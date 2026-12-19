@@ -1,0 +1,738 @@
+import AppKit
+import SwiftUI
+import FieldglassCore
+
+// MARK: - DIPS Stitch Graph Optimization & Interactive Pre-Stitch Seam Alignment Inspector
+
+struct StitchInspectorView: View {
+    let model: AppModel
+
+    @ViewState private var selectedSeamID: Int?
+    @ViewState private var selectedWavelength: Int?
+    @ViewState private var viewMode: PreStitchViewMode = .anaglyph
+    @ViewState private var highlightOverlap = true
+    @ViewState private var curtain: Double = 0.5
+    @ViewState private var deltaX: Double = 0
+    @ViewState private var deltaY: Double = 0
+
+    @ViewState private var loadedPair: PreStitchSeamPair?
+    @ViewState private var loadError: String?
+    @ViewState private var isLoadingPair = false
+    @ViewState private var previewImage: NSImage?
+    @ViewState private var liveMetrics: PreStitchAlignmentMetrics?
+    @ViewState private var nominalMetrics: PreStitchAlignmentMetrics?
+    @ViewState private var solvedMetrics: PreStitchAlignmentMetrics?
+    @ViewState private var loadToken = 0
+
+    private var overlay: DIPSStitchOverlay? { model.bundle?.stitchOverlay }
+
+    private var selectedSeam: DIPSStitchSeam? {
+        guard let overlay else { return nil }
+        if let id = selectedSeamID, let match = overlay.seams.first(where: { $0.id == id }) {
+            return match
+        }
+        return overlay.worstResidualSeam ?? overlay.worstSeam ?? overlay.seams.first
+    }
+
+    private var activeStepX: Double { (selectedSeam?.solvedStepX ?? 0) + deltaX }
+    private var activeStepY: Double { (selectedSeam?.solvedStepY ?? 0) + deltaY }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerBar
+            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+
+            if let overlay {
+                HStack(spacing: 0) {
+                    graphColumn(overlay)
+                        .frame(width: 400)
+                        .background(Darkroom.sidebar)
+                    Rectangle().fill(Darkroom.hairline).frame(width: 1)
+                    preStitchColumn(overlay)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Darkroom.canvas)
+                }
+            } else {
+                Text("No stitching metadata loaded.")
+                    .foregroundStyle(Darkroom.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(width: 1120, height: 740)
+        .background(Darkroom.canvas)
+        .preferredColorScheme(.dark)
+        .onAppear {
+            if let overlay {
+                let initial = model.inspectedSeamID ?? overlay.worstResidualSeam?.id ?? overlay.worstSeam?.id ?? overlay.seams.first?.id
+                selectedSeamID = initial
+                if let seam = overlay.seams.first(where: { $0.id == initial }) ?? overlay.seams.first {
+                    let waves = PreStitchSeamLoader.availableWavelengths(overlay: overlay, seam: seam)
+                    selectedWavelength = waves.first
+                    triggerPairLoad(overlay: overlay, seam: seam, wavelength: waves.first)
+                }
+            }
+        }
+    }
+
+    // MARK: - Header
+
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "point.3.connected.trianglepath.dotted")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(WorkbenchPalette.emerald)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("DIPS Stitch Graph & Pre-Stitch Seam Inspector")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+                if let ov = overlay {
+                    Text(verbatim: String(
+                        format: "%d×%d Grid (%d tiles · %d seams) · %@ · %.0f%% overlap · blend %d px · Huber IRLS (%d iter)",
+                        ov.gridCols, ov.gridRows, ov.tileCount, ov.seams.count,
+                        ov.strategy.uppercased(), ov.overlapPercent, ov.blendWidthPx, ov.irlsIterations
+                    ))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Darkroom.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+            if let seam = selectedSeam {
+                Button { model.jumpToSeam(seam) } label: {
+                    Label("Jump on Mosaic", systemImage: "scope")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Close inspector and zoom to F\(seam.tileA) ↔ F\(seam.tileB) at 200%")
+            }
+            Button("Done") { model.showStitchInspector = false }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .keyboardShortcut(.cancelAction)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Darkroom.sidebar)
+    }
+
+    // MARK: - Left Column: Overall Grid & Huber IRLS Graph Optimization
+
+    private func graphColumn(_ ov: DIPSStitchOverlay) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("GLOBAL GRID & GRAPH OPTIMIZATION")
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .tracking(0.8)
+                    .foregroundStyle(Darkroom.secondary)
+                Spacer()
+                Text("Drift vectors 4×")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(WorkbenchPalette.amber.opacity(0.9))
+            }
+
+            StitchGraphCanvas(
+                overlay: ov,
+                selectedSeamID: selectedSeam?.id,
+                onSelectSeam: { selectSeam($0, in: ov) }
+            )
+            .frame(height: 268)
+            .background(RoundedRectangle(cornerRadius: 9).fill(Darkroom.canvas))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Darkroom.hairline))
+
+            // Global solver summary metrics
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                metricCard("Mean Conf", ov.meanConfidence.map { String(format: "%.3f", $0) } ?? "—", accent: WorkbenchPalette.emerald)
+                metricCard("Min Conf", ov.minConfidence.map { String(format: "%.3f", $0) } ?? "—", accent: WorkbenchPalette.seam(ov.worstSeam?.qualityBucket ?? "excellent"))
+                metricCard("IRLS Mean Δ", String(format: "%.2f px", ov.meanResidualPx), accent: ov.meanResidualPx < 2 ? WorkbenchPalette.emerald : WorkbenchPalette.amber)
+                metricCard("IRLS Max Δ", String(format: "%.2f px", ov.maxResidualPx), accent: ov.maxResidualPx < 3 ? WorkbenchPalette.emerald : WorkbenchPalette.orange)
+                metricCard("Tile Size", "\(ov.tileWidthPx)×\(ov.tileHeightPx)", accent: Darkroom.text)
+                metricCard("Mosaic Size", "\(Int(ov.mosaicWidthPx.rounded()))×\(Int(ov.mosaicHeightPx.rounded()))", accent: Darkroom.text)
+            }
+
+            HStack {
+                Text("SEAM GRAPH EDGES (\(ov.seams.count))")
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .tracking(0.8)
+                    .foregroundStyle(Darkroom.secondary)
+                Spacer()
+                Text("Click a seam to inspect pre-stitch")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+
+            ScrollView {
+                LazyVStack(spacing: 3) {
+                    ForEach(ov.seams) { seam in
+                        seamRow(seam, isSelected: seam.id == selectedSeam?.id, isWorstConf: seam.id == ov.worstSeam?.id, isWorstResid: seam.id == ov.worstResidualSeam?.id) {
+                            selectSeam(seam, in: ov)
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .padding(12)
+    }
+
+    private func metricCard(_ title: String, _ value: String, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: title)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(Darkroom.tertiary)
+            Text(verbatim: value)
+                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(accent)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Darkroom.card))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+    }
+
+    private func seamRow(_ seam: DIPSStitchSeam, isSelected: Bool, isWorstConf: Bool, isWorstResid: Bool, action: @escaping () -> Void) -> some View {
+        let color = WorkbenchPalette.seam(seam.qualityBucket)
+        return Button(action: action) {
+            HStack(spacing: 7) {
+                Circle().fill(color).frame(width: 7, height: 7)
+                Text(verbatim: "F\(seam.tileA)↔F\(seam.tileB)")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Darkroom.text)
+                    .frame(width: 56, alignment: .leading)
+                Text(verbatim: seam.orientation == "vertical" ? "V" : "H")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Darkroom.secondary)
+                    .padding(.horizontal, 4).padding(.vertical, 1)
+                    .background(RoundedRectangle(cornerRadius: 3).fill(Color.white.opacity(0.08)))
+                Text(verbatim: String(format: "r %.2f", seam.confidence))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(color)
+                Text(verbatim: String(format: "Δ%.2fpx", seam.residualPx))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(seam.residualPx > 2.5 ? WorkbenchPalette.amber : Darkroom.secondary)
+                Spacer(minLength: 0)
+                if isWorstConf {
+                    badge("min r", WorkbenchPalette.amber)
+                } else if isWorstResid {
+                    badge("max Δ", WorkbenchPalette.orange)
+                }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 6).fill(isSelected ? Color.white.opacity(0.12) : Darkroom.card.opacity(0.55)))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(isSelected ? WorkbenchPalette.emerald.opacity(0.65) : Color.clear, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func badge(_ text: String, _ color: Color) -> some View {
+        Text(verbatim: text)
+            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+            .foregroundStyle(Color.black.opacity(0.88))
+            .padding(.horizontal, 5).padding(.vertical, 1.5)
+            .background(Capsule().fill(color))
+    }
+
+    // MARK: - Right Column: Interactive Pre-Stitch Seam Viewer
+
+    private func preStitchColumn(_ ov: DIPSStitchOverlay) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let seam = selectedSeam {
+                // Toolbar: view mode + wavelength + overlap guides toggle
+                HStack(spacing: 8) {
+                    Text(verbatim: "PRE-STITCH OVERLAP · F\(seam.tileA) ↔ F\(seam.tileB)")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .tracking(0.8)
+                        .foregroundStyle(Darkroom.secondary)
+
+                    Spacer(minLength: 4)
+
+                    // Mode switcher
+                    HStack(spacing: 3) {
+                        ForEach(PreStitchViewMode.allCases, id: \.self) { m in
+                            Button {
+                                viewMode = m
+                                rerenderPreview()
+                            } label: {
+                                Text(verbatim: m.label)
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: viewMode == m))
+                        }
+                    }
+
+                    // Overlap border highlight toggle
+                    Button {
+                        highlightOverlap.toggle()
+                        rerenderPreview()
+                    } label: {
+                        Label("Guides", systemImage: "rectangle.dashed")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: highlightOverlap))
+                    .help("Show exact overlap corridor border (green) & feather blend zone (amber dashed)")
+                }
+
+                // Channel selector pills (when pre-stitch multi-channel tiles exist)
+                let waves = PreStitchSeamLoader.availableWavelengths(overlay: ov, seam: seam)
+                if !waves.isEmpty {
+                    HStack(spacing: 6) {
+                        Text("Channel:")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Darkroom.tertiary)
+                        ForEach(waves, id: \.self) { nm in
+                            Button {
+                                selectedWavelength = nm
+                                triggerPairLoad(overlay: ov, seam: seam, wavelength: nm)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Circle().fill(ChannelLoader.defaultTint(forWavelengthNm: nm, fallbackIndex: 0).color).frame(width: 6, height: 6)
+                                    Text(verbatim: "\(nm) nm")
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                }
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: selectedWavelength == nm))
+                        }
+                        Spacer(minLength: 0)
+                        if let pair = loadedPair {
+                            Text(verbatim: "\(pair.planeA.width)×\(pair.planeA.height) raw pre-stitch tiles")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(Darkroom.tertiary)
+                        }
+                    }
+                }
+
+                // Live Preview Stage
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color(hex: 0x07090D))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Darkroom.hairline))
+
+                    if let img = previewImage {
+                        Image(nsImage: img)
+                            .resizable()
+                            .interpolation(.none)
+                            .aspectRatio(contentMode: .fit)
+                            .padding(8)
+                    } else if isLoadingPair {
+                        VStack(spacing: 8) {
+                            ProgressView().controlSize(.regular)
+                            Text("Loading pre-stitch source tiles F\(seam.tileA) & F\(seam.tileB)…")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(Darkroom.secondary)
+                        }
+                    } else {
+                        VStack(spacing: 8) {
+                            Image(systemName: "square.on.square.dashed")
+                                .font(.system(size: 28, weight: .light))
+                                .foregroundStyle(Darkroom.tertiary)
+                            Text(loadError ?? "Pre-stitch source tiles not found next to this mosaic")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Darkroom.secondary)
+                                .multilineTextAlignment(.center)
+                            Text("Keep the DIPS _denoised/ or _corrected/ folder alongside _stitched/ to inspect raw tile alignment interactively.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Darkroom.tertiary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 420)
+                        }
+                        .padding(24)
+                    }
+
+                    // Top-left mode legend pill
+                    if previewImage != nil {
+                        VStack {
+                            HStack {
+                                legendPill(seam: seam)
+                                Spacer()
+                                if let m = liveMetrics {
+                                    telemetryPill(m)
+                                }
+                            }
+                            .padding(10)
+                            Spacer()
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // Interactive Presets + Sliders Panel
+                controlsPanel(ov: ov, seam: seam)
+            }
+        }
+        .padding(12)
+    }
+
+    private func legendPill(seam: DIPSStitchSeam) -> some View {
+        let content: String = switch viewMode {
+        case .anaglyph: "Cyan = F\(seam.tileA)  ·  Magenta = F\(seam.tileB)  ·  White = Aligned"
+        case .curtain:  "◀ F\(seam.tileA) (Tile A)  ┃  F\(seam.tileB) (Tile B) ▶"
+        case .residual: "Blue = F\(seam.tileA) > F\(seam.tileB)  ·  Black = Match  ·  Orange = F\(seam.tileB) > F\(seam.tileA)"
+        }
+        return Text(verbatim: content)
+            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            .foregroundStyle(Darkroom.text)
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(Capsule().fill(Color.black.opacity(0.76)))
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16)))
+    }
+
+    private func telemetryPill(_ m: PreStitchAlignmentMetrics) -> some View {
+        let color: Color = m.zncc >= 0.85 ? WorkbenchPalette.emerald : (m.zncc >= 0.65 ? WorkbenchPalette.amber : WorkbenchPalette.red)
+        return HStack(spacing: 8) {
+            Text(verbatim: String(format: "ZNCC r = %.3f", m.zncc))
+                .foregroundStyle(color)
+            Text(verbatim: String(format: "MAE %.3f", m.meanAbsError))
+                .foregroundStyle(Darkroom.secondary)
+            Text(verbatim: "\(m.overlapWidth)×\(m.overlapHeight) px")
+                .foregroundStyle(Darkroom.tertiary)
+        }
+        .font(.system(size: 10, weight: .bold, design: .monospaced))
+        .padding(.horizontal, 9).padding(.vertical, 4)
+        .background(Capsule().fill(Color.black.opacity(0.80)))
+        .overlay(Capsule().strokeBorder(color.opacity(0.45)))
+    }
+
+    private func controlsPanel(ov: DIPSStitchOverlay, seam: DIPSStitchSeam) -> some View {
+        let pair = loadedPair
+        let nomDx = (pair?.nominalStepX ?? seam.solvedStepX) - seam.solvedStepX
+        let nomDy = (pair?.nominalStepY ?? seam.solvedStepY) - seam.solvedStepY
+        let measDx = seam.measuredStepX - seam.solvedStepX
+        let measDy = seam.measuredStepY - seam.solvedStepY
+
+        let isNominal = abs(deltaX - nomDx) < 0.25 && abs(deltaY - nomDy) < 0.25
+        let isMeasured = abs(deltaX - measDx) < 0.25 && abs(deltaY - measDy) < 0.25
+        let isSolved = abs(deltaX) < 0.25 && abs(deltaY) < 0.25
+
+        return VStack(alignment: .leading, spacing: 8) {
+            // 1-click alignment preset buttons
+            HStack(spacing: 6) {
+                Text("Preset:")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Darkroom.secondary)
+
+                Button {
+                    deltaX = clampDelta(nomDx)
+                    deltaY = clampDelta(nomDy)
+                    rerenderPreview()
+                } label: {
+                    Text("Nominal (Pre-Stitch)")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: isNominal && !isSolved))
+                .disabled(pair == nil)
+                .help("Set Tile B to its un-registered nominal microscope grid position")
+
+                Button {
+                    deltaX = clampDelta(measDx)
+                    deltaY = clampDelta(measDy)
+                    rerenderPreview()
+                } label: {
+                    Text("Pairwise Measured")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: isMeasured && !isSolved))
+                .disabled(pair == nil)
+                .help("Set Tile B to the raw pairwise correlation offset before graph optimization")
+
+                Button {
+                    deltaX = 0
+                    deltaY = 0
+                    rerenderPreview()
+                } label: {
+                    Text("Graph-Optimized (DIPS)")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: isSolved))
+                .disabled(pair == nil)
+                .help("Snap Tile B to the globally consistent Huber IRLS solution")
+
+                Spacer(minLength: 0)
+
+                if let nm = nominalMetrics, let sm = solvedMetrics {
+                    Text(verbatim: String(format: "Nominal r %.2f → Solved r %.2f", nm.zncc, sm.zncc))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(sm.zncc >= nm.zncc ? WorkbenchPalette.emerald : WorkbenchPalette.amber)
+                }
+            }
+
+            // ΔX / ΔY interactive alignment sliders
+            HStack(spacing: 14) {
+                shiftSlider(
+                    axis: "ΔX",
+                    stepValue: activeStepX,
+                    delta: Binding(
+                        get: { deltaX },
+                        set: { deltaX = $0; rerenderPreview() }
+                    ),
+                    disabled: pair == nil
+                )
+                shiftSlider(
+                    axis: "ΔY",
+                    stepValue: activeStepY,
+                    delta: Binding(
+                        get: { deltaY },
+                        set: { deltaY = $0; rerenderPreview() }
+                    ),
+                    disabled: pair == nil
+                )
+            }
+
+            if viewMode == .curtain {
+                HStack(spacing: 8) {
+                    Text("Curtain")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(WorkbenchPalette.gold)
+                        .frame(width: 52, alignment: .leading)
+                    Slider(
+                        value: Binding(get: { curtain }, set: { curtain = $0; rerenderPreview() }),
+                        in: 0.05...0.95
+                    )
+                    .controlSize(.small)
+                    Text(verbatim: "\(Int((curtain * 100).rounded()))%")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Darkroom.secondary)
+                        .frame(width: 38, alignment: .trailing)
+                }
+            }
+
+            // Compact step vector comparison footer
+            HStack(spacing: 14) {
+                Text(verbatim: String(format: "Measured step: (%+.1f, %+.1f) px", seam.measuredStepX, seam.measuredStepY))
+                Text(verbatim: String(format: "Solved step: (%+.1f, %+.1f) px", seam.solvedStepX, seam.solvedStepY))
+                Text(verbatim: String(format: "Graph residual: %.2f px", seam.residualPx))
+                    .foregroundStyle(seam.residualPx < 2 ? WorkbenchPalette.emerald : WorkbenchPalette.amber)
+                Spacer(minLength: 0)
+            }
+            .font(.system(size: 9.5, design: .monospaced))
+            .foregroundStyle(Darkroom.tertiary)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Darkroom.card))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Darkroom.hairline))
+    }
+
+    private func shiftSlider(axis: String, stepValue: Double, delta: Binding<Double>, disabled: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                Text(verbatim: axis)
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Darkroom.text)
+                Text(verbatim: String(format: "%+.1f px  (step %.1f)", delta.wrappedValue, stepValue))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(abs(delta.wrappedValue) < 0.05 ? WorkbenchPalette.emerald : WorkbenchPalette.amber)
+                Spacer(minLength: 0)
+                Button("−1") { delta.wrappedValue = clampDelta(delta.wrappedValue - 1) }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(disabled)
+                Button("+1") { delta.wrappedValue = clampDelta(delta.wrappedValue + 1) }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(disabled)
+            }
+            Slider(value: delta, in: -45...45, step: 0.5)
+                .controlSize(.small)
+                .disabled(disabled)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func clampDelta(_ v: Double) -> Double {
+        min(45, max(-45, (v * 2).rounded() / 2))
+    }
+
+    // MARK: - Selection & Async Tile Loading
+
+    private func selectSeam(_ seam: DIPSStitchSeam, in ov: DIPSStitchOverlay) {
+        selectedSeamID = seam.id
+        model.inspectedSeamID = seam.id
+        deltaX = 0
+        deltaY = 0
+        let waves = PreStitchSeamLoader.availableWavelengths(overlay: ov, seam: seam)
+        let nm = (selectedWavelength.flatMap { waves.contains($0) ? $0 : nil }) ?? waves.first
+        selectedWavelength = nm
+        triggerPairLoad(overlay: ov, seam: seam, wavelength: nm)
+    }
+
+    private func triggerPairLoad(overlay: DIPSStitchOverlay, seam: DIPSStitchSeam, wavelength: Int?) {
+        loadToken += 1
+        let token = loadToken
+        isLoadingPair = true
+        loadError = nil
+        loadedPair = nil
+        previewImage = nil
+        liveMetrics = nil
+        nominalMetrics = nil
+        solvedMetrics = nil
+
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<PreStitchSeamPair, any Error> in
+                Result { try PreStitchSeamLoader.loadPair(overlay: overlay, seam: seam, wavelengthNm: wavelength) }
+            }.value
+            guard token == loadToken else { return }
+            isLoadingPair = false
+            switch result {
+            case .success(let pair):
+                loadedPair = pair
+                nominalMetrics = PreStitchSeamLoader.evaluateAlignment(pair: pair, stepX: pair.nominalStepX, stepY: pair.nominalStepY)
+                solvedMetrics = PreStitchSeamLoader.evaluateAlignment(pair: pair, stepX: seam.solvedStepX, stepY: seam.solvedStepY)
+                rerenderPreview()
+            case .failure:
+                loadError = "Pre-stitch source files for F\(seam.tileA) & F\(seam.tileB) were not found next to this mosaic."
+            }
+        }
+    }
+
+    private func rerenderPreview() {
+        guard let pair = loadedPair, let ov = overlay else { return }
+        let sx = activeStepX
+        let sy = activeStepY
+        liveMetrics = PreStitchSeamLoader.evaluateAlignment(pair: pair, stepX: sx, stepY: sy)
+        if let cg = PreStitchSeamLoader.renderPreview(
+            pair: pair,
+            stepX: sx,
+            stepY: sy,
+            mode: viewMode,
+            curtain: curtain,
+            highlightOverlap: highlightOverlap,
+            blendWidthPx: ov.blendWidthPx,
+            maxEdge: 680
+        ) {
+            previewImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        }
+    }
+}
+
+// MARK: - Interactive Global Grid & Huber IRLS Graph Optimization Canvas
+
+private struct StitchGraphCanvas: View {
+    let overlay: DIPSStitchOverlay
+    let selectedSeamID: Int?
+    let onSelectSeam: (DIPSStitchSeam) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let pad: CGFloat = 20
+            let availW = max(1, geo.size.width - pad * 2)
+            let availH = max(1, geo.size.height - pad * 2)
+            let mosaicW = max(1, overlay.mosaicWidthPx)
+            let mosaicH = max(1, overlay.mosaicHeightPx)
+            let scale = min(availW / mosaicW, availH / mosaicH)
+            let originX = pad + (availW - mosaicW * scale) * 0.5
+            let originY = pad + (availH - mosaicH * scale) * 0.5
+
+            let mapPt: (Double, Double) -> CGPoint = { x, y in
+                CGPoint(x: originX + x * scale, y: originY + y * scale)
+            }
+
+            let tileByID = Dictionary(uniqueKeysWithValues: overlay.tiles.map { ($0.id, $0) })
+            let driftExaggeration = 4.0
+
+            ZStack(alignment: .topLeading) {
+                Canvas { ctx, _ in
+                    // 1. Nominal tile footprints (dashed) + Graph-Optimized solved tile footprints
+                    for tile in overlay.tiles {
+                        let nomRect = CGRect(
+                            x: originX + tile.nominalX * scale,
+                            y: originY + tile.nominalY * scale,
+                            width: Double(overlay.tileWidthPx) * scale,
+                            height: Double(overlay.tileHeightPx) * scale
+                        )
+                        ctx.stroke(
+                            Path(nomRect),
+                            with: .color(.white.opacity(0.14)),
+                            style: StrokeStyle(lineWidth: 0.8, dash: [3, 3])
+                        )
+
+                        let solvedRect = CGRect(
+                            x: originX + tile.solvedX * scale,
+                            y: originY + tile.solvedY * scale,
+                            width: Double(overlay.tileWidthPx) * scale,
+                            height: Double(overlay.tileHeightPx) * scale
+                        )
+                        ctx.fill(Path(solvedRect), with: .color(Color(hex: 0x161D29).opacity(0.65)))
+                        ctx.stroke(Path(solvedRect), with: .color(.white.opacity(0.32)), lineWidth: 1)
+                    }
+
+                    // 2. Overlap corridors highlighted subtly inside the graph view
+                    for seam in overlay.seams where seam.hasOverlapRect {
+                        let isSel = seam.id == selectedSeamID
+                        let ovRect = CGRect(
+                            x: originX + seam.overlapX * mosaicW * scale,
+                            y: originY + seam.overlapY * mosaicH * scale,
+                            width: seam.overlapW * mosaicW * scale,
+                            height: seam.overlapH * mosaicH * scale
+                        )
+                        let c = WorkbenchPalette.seam(seam.qualityBucket)
+                        ctx.fill(Path(ovRect), with: .color(c.opacity(isSel ? 0.36 : 0.14)))
+                    }
+
+                    // 3. Graph edges between tile centers
+                    for seam in overlay.seams {
+                        guard let tA = tileByID[seam.tileA], let tB = tileByID[seam.tileB] else { continue }
+                        let cA = mapPt(tA.solvedX + Double(overlay.tileWidthPx) * 0.5, tA.solvedY + Double(overlay.tileHeightPx) * 0.5)
+                        let cB = mapPt(tB.solvedX + Double(overlay.tileWidthPx) * 0.5, tB.solvedY + Double(overlay.tileHeightPx) * 0.5)
+                        let isSel = seam.id == selectedSeamID
+                        let edgeColor = WorkbenchPalette.seam(seam.qualityBucket)
+
+                        var path = Path()
+                        path.move(to: cA)
+                        path.addLine(to: cB)
+                        if isSel {
+                            ctx.stroke(path, with: .color(.white.opacity(0.95)), style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                        }
+                        ctx.stroke(path, with: .color(edgeColor), style: StrokeStyle(lineWidth: isSel ? 2.6 : 1.8, lineCap: .round))
+                    }
+
+                    // 4. Exaggerated drift arrows (Nominal center → Graph-Solved center)
+                    for tile in overlay.tiles {
+                        let nomC = mapPt(tile.nominalX + Double(overlay.tileWidthPx) * 0.5, tile.nominalY + Double(overlay.tileHeightPx) * 0.5)
+                        let dx = tile.shiftFromNominalX * driftExaggeration * scale
+                        let dy = tile.shiftFromNominalY * driftExaggeration * scale
+                        let tip = CGPoint(x: nomC.x + dx, y: nomC.y + dy)
+                        if hypot(dx, dy) > 1.5 {
+                            var arrow = Path()
+                            arrow.move(to: nomC)
+                            arrow.addLine(to: tip)
+                            ctx.stroke(arrow, with: .color(WorkbenchPalette.amber.opacity(0.92)), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                            let dot = CGRect(x: tip.x - 2.5, y: tip.y - 2.5, width: 5, height: 5)
+                            ctx.fill(Path(ellipseIn: dot), with: .color(WorkbenchPalette.amber))
+                        }
+                    }
+                }
+
+                // 5. Tile labels (F0..F8) + net shift readout
+                ForEach(overlay.tiles) { tile in
+                    let center = mapPt(tile.solvedX + Double(overlay.tileWidthPx) * 0.5, tile.solvedY + Double(overlay.tileHeightPx) * 0.5)
+                    VStack(spacing: 0) {
+                        Text(verbatim: "F\(tile.id)")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(Darkroom.text)
+                        Text(verbatim: String(format: "%+.0f,%+.0f", tile.shiftFromNominalX, tile.shiftFromNominalY))
+                            .font(.system(size: 8, design: .monospaced))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                    .padding(.horizontal, 4).padding(.vertical, 2)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.65)))
+                    .position(x: center.x, y: center.y)
+                    .allowsHitTesting(false)
+                }
+
+                // 6. Clickable edge midpoint hit-targets
+                ForEach(overlay.seams) { seam in
+                    if let tA = tileByID[seam.tileA], let tB = tileByID[seam.tileB] {
+                        let cA = mapPt(tA.solvedX + Double(overlay.tileWidthPx) * 0.5, tA.solvedY + Double(overlay.tileHeightPx) * 0.5)
+                        let cB = mapPt(tB.solvedX + Double(overlay.tileWidthPx) * 0.5, tB.solvedY + Double(overlay.tileHeightPx) * 0.5)
+                        let mid = CGPoint(x: (cA.x + cB.x) * 0.5, y: (cA.y + cB.y) * 0.5)
+                        let isSel = seam.id == selectedSeamID
+                        Button { onSelectSeam(seam) } label: {
+                            Text(verbatim: String(format: "%.2f", seam.confidence))
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(isSel ? Color.black : Darkroom.text)
+                                .padding(.horizontal, 4).padding(.vertical, 1.5)
+                                .background(Capsule().fill(isSel ? WorkbenchPalette.emerald : Color.black.opacity(0.82)))
+                                .overlay(Capsule().strokeBorder(WorkbenchPalette.seam(seam.qualityBucket), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .position(x: mid.x, y: mid.y)
+                        .help("Select seam F\(seam.tileA) ↔ F\(seam.tileB) (Δ\(String(format: "%.2f", seam.residualPx)) px)")
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,29 @@
+# Swift Package Manager
+.build/
+.swiftpm/
+Packages/
+Package.resolved
+
+# App bundle, iconset, DMG & local build outputs
+build/
+*.app/
+*.dmg
+*.icns
+*.iconset/
+
+# Xcode / macOS
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+.DS_Store
+._*
+*.swp
+*~
+
+# Local test scratch & microscopy outputs
+*.tif
+*.tiff
+*.ims
+*.png
+!docs/assets/*.png

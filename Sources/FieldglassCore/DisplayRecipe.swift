@@ -1,0 +1,134 @@
+import Foundation
+
+/// Serializable, human-readable display recipe (`.fieldglass.json`) for 100% deterministic
+/// figure reproduction across FOVs, conditions (Control vs Treated), and CLI batch exports.
+public struct DisplayRecipeChannel: Codable, Sendable, Equatable {
+    public let index: Int
+    public let wavelengthNm: Int?
+    public let label: String
+    public let blackPoint: UInt16
+    public let whitePoint: UInt16
+    public let gamma: Float
+    public let tint: ChannelTint
+    public let lut: ChannelLUT
+    public let isVisible: Bool
+
+    public init(
+        index: Int,
+        wavelengthNm: Int?,
+        label: String,
+        blackPoint: UInt16,
+        whitePoint: UInt16,
+        gamma: Float,
+        tint: ChannelTint,
+        lut: ChannelLUT,
+        isVisible: Bool
+    ) {
+        self.index = index
+        self.wavelengthNm = wavelengthNm
+        self.label = label
+        self.blackPoint = blackPoint
+        self.whitePoint = whitePoint
+        self.gamma = gamma
+        self.tint = tint
+        self.lut = lut
+        self.isVisible = isVisible
+    }
+
+    public init(from channel: LoadedChannel) {
+        self.index = channel.index
+        self.wavelengthNm = channel.wavelengthNm
+        self.label = channel.label
+        self.blackPoint = channel.display.blackPoint
+        self.whitePoint = channel.display.whitePoint
+        self.gamma = channel.display.gamma
+        self.tint = channel.display.tint
+        self.lut = channel.display.lut
+        self.isVisible = channel.display.isVisible
+    }
+
+    public var displaySettings: ChannelDisplaySettings {
+        ChannelDisplaySettings(
+            blackPoint: blackPoint,
+            whitePoint: whitePoint,
+            gamma: gamma,
+            tint: tint,
+            lut: lut,
+            isVisible: isVisible
+        )
+    }
+}
+
+public struct DisplayRecipe: Codable, Sendable, Equatable {
+    public let schemaVersion: Int
+    public let createdAt: String
+    public let sourceTitle: String?
+    public let showScaleBar: Bool
+    public let showMasks: Bool
+    public let showClipOverlay: Bool
+    public let channels: [DisplayRecipeChannel]
+
+    public init(
+        schemaVersion: Int = 1,
+        createdAt: String = ISO8601DateFormatter().string(from: Date()),
+        sourceTitle: String? = nil,
+        showScaleBar: Bool = true,
+        showMasks: Bool = true,
+        showClipOverlay: Bool = false,
+        channels: [DisplayRecipeChannel]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.createdAt = createdAt
+        self.sourceTitle = sourceTitle
+        self.showScaleBar = showScaleBar
+        self.showMasks = showMasks
+        self.showClipOverlay = showClipOverlay
+        self.channels = channels
+    }
+
+    public static func capture(
+        from bundle: ChannelBundle,
+        showScaleBar: Bool = true,
+        showMasks: Bool = true,
+        showClipOverlay: Bool = false
+    ) -> DisplayRecipe {
+        DisplayRecipe(
+            sourceTitle: bundle.title,
+            showScaleBar: showScaleBar,
+            showMasks: showMasks,
+            showClipOverlay: showClipOverlay,
+            channels: bundle.channels.map(DisplayRecipeChannel.init(from:))
+        )
+    }
+
+    /// Applies recipe channel settings to `bundle`, matching by wavelength first and index second.
+    public func applied(to bundle: ChannelBundle) -> ChannelBundle {
+        var out = bundle
+        for i in out.channels.indices {
+            let ch = out.channels[i]
+            let match = channels.first { ch.wavelengthNm != nil && $0.wavelengthNm == ch.wavelengthNm }
+                ?? channels.first { $0.index == i }
+            if let match {
+                out.channels[i].display = match.displaySettings
+            }
+        }
+        return out
+    }
+
+    public func encodeJSON() throws -> Data {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try enc.encode(self)
+    }
+
+    public func save(to url: URL) throws {
+        let data = try encodeJSON()
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }
+
+    public static func load(from url: URL) throws -> DisplayRecipe {
+        let data = try Data(contentsOf: url)
+        return try JSONDecoder().decode(DisplayRecipe.self, from: data)
+    }
+}

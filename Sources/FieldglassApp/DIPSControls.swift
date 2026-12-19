@@ -1,0 +1,324 @@
+import SwiftUI
+import FieldglassCore
+
+// Shared DIPS v0.15 controls used by both the full darkroom window and the QuickView HUD.
+
+// MARK: - Label colour (mirrors MSL labelColor)
+
+enum LabelPalette {
+    static func color(_ id: UInt16) -> Color {
+        let f = Double(id)
+        let h = (f * 0.6180339887).truncatingRemainder(dividingBy: 1)
+        let s = 0.62 + 0.30 * (f * 0.3819660113).truncatingRemainder(dividingBy: 1)
+        let v = 0.88 + 0.12 * (f * 0.7548776662).truncatingRemainder(dividingBy: 1)
+        return Color(hue: h, saturation: s, brightness: v)
+    }
+}
+
+/// `Cell #142` (vivid, label-coloured) or `bg` for label 0.
+struct CellIDPill: View {
+    let id: UInt16
+
+    var body: some View {
+        Text(verbatim: id == 0 ? "bg" : "Cell #\(id)")
+            .font(.system(size: 10, weight: .bold, design: .monospaced))
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .foregroundStyle(id == 0 ? Darkroom.secondary : Color.black.opacity(0.85))
+            .background(Capsule().fill(id == 0 ? Color.white.opacity(0.08) : LabelPalette.color(id)))
+    }
+}
+
+// MARK: - Masks toggle / label-mask badge
+
+struct MasksToggleButton: View {
+    let model: AppModel
+    let bundle: ChannelBundle
+
+    var body: some View {
+        if bundle.hasMaskOverlay {
+            Button { model.toggleMasks() } label: {
+                Label("Masks (\(bundle.maskCellCount))", systemImage: "circle.hexagongrid")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMasks))
+            .help("Toggle Cellpose segmentation outlines (M)")
+        }
+    }
+}
+
+struct LabelMaskBadge: View {
+    let cells: Int
+
+    var body: some View {
+        Label("Label Mask · \(Fmt.grouped(cells)) cells", systemImage: "circle.hexagongrid.fill")
+            .font(.system(size: 10.5, weight: .semibold))
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .foregroundStyle(Color(red: 0.62, green: 0.80, blue: 1.0))
+            .background(Capsule().fill(Color(red: 0.35, green: 0.55, blue: 1.0).opacity(0.16)))
+            .overlay(Capsule().strokeBorder(Color(red: 0.45, green: 0.65, blue: 1.0).opacity(0.45)))
+    }
+}
+
+// MARK: - DIPS stage switcher
+
+struct DIPSStageBar: View {
+    let model: AppModel
+    let stages: [DIPSStageEntry]
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(stages) { stage in
+                Button { model.switchStage(to: stage) } label: {
+                    Text(verbatim: stage.displayName)
+                        .font(.system(size: 10.5, weight: stage.isCurrent ? .semibold : .regular))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 3)
+                        .padding(.horizontal, 4)
+                        .foregroundStyle(stage.isCurrent ? Color.black.opacity(0.85) : Darkroom.secondary)
+                        .background(RoundedRectangle(cornerRadius: 5)
+                            .fill(stage.isCurrent ? Color.white.opacity(0.86) : Color.clear))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(stage.isCurrent || model.isStageLoading)
+                .help("Show the \(stage.displayName) stage with the exact same contrast and viewport (Space blinks)")
+            }
+            if model.isStageLoading {
+                ProgressView().controlSize(.mini).padding(.horizontal, 4)
+            }
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.25)))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
+    }
+}
+
+/// Top-centre pill shown briefly after a stage blink.
+struct StageHUDPill: View {
+    let text: String
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(.system(size: 12, weight: .heavy, design: .rounded))
+            .tracking(1.6)
+            .padding(.horizontal, 14).padding(.vertical, 6)
+            .foregroundStyle(Darkroom.text)
+            .background(Capsule().fill(Color.black.opacity(0.72)))
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.18)))
+            .shadow(color: .black.opacity(0.5), radius: 10, y: 3)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+    }
+}
+
+// MARK: - Provenance popover
+
+struct DIPSInfoButton: View {
+    let bundle: ChannelBundle
+    let info: DIPSMetadataSummary
+    @ViewState private var isPresented = false
+
+    private var qcLevel: String? {
+        guard let sev = info.denoiseQCSeverity?.lowercased(), !sev.isEmpty else { return nil }
+        if sev.contains("fail") || sev.contains("error") || sev.contains("red") { return "fail" }
+        if sev.contains("warn") || sev.contains("amber") || sev.contains("yellow") { return "warn" }
+        return nil
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button { isPresented.toggle() } label: {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Darkroom.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("DIPS provenance (i)")
+            .popover(isPresented: $isPresented, arrowEdge: .bottom) { popover }
+            if let level = qcLevel {
+                Text(verbatim: level == "fail" ? "QC FAIL" : "QC WARN")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 5).padding(.vertical, 2)
+                    .foregroundStyle(level == "fail" ? Darkroom.clipRed : Darkroom.amber)
+                    .background(Capsule().fill((level == "fail" ? Darkroom.clipRed : Darkroom.amber).opacity(0.16)))
+                    .help(info.denoiseQCDetail ?? "Denoise QC: \(info.denoiseQCSeverity ?? "")")
+            }
+        }
+    }
+
+    private var rows: [(String, String)] {
+        var out: [(String, String)] = []
+        func add(_ k: String, _ v: String?) { if let v, !v.isEmpty { out.append((k, v)) } }
+        add("Stage", bundle.dipsStages.first(where: \.isCurrent)?.displayName ?? info.stageName)
+        add("Projection", info.projectionMethod)
+        add("Format", info.tiffFormat)
+        add("Objective", info.objective)
+        add("Camera", [info.camera, info.binning.map { "bin \($0)" }].compactMap { $0 }.joined(separator: " · "))
+        var cal: [String] = []
+        if let x = info.resolutionXUm ?? bundle.physicalSizeXUm { cal.append(String(format: "XY %.3f µm/px", x)) }
+        if let z = info.resolutionZUm ?? bundle.stackDimensions?.spacingZUm { cal.append(String(format: "Z %.3f µm", z)) }
+        add("Calibration", cal.joined(separator: " · "))
+        add("Stitch", [info.stitchGrid, info.stitchStrategy, info.stitchQuality].compactMap { $0 }.joined(separator: " · "))
+        if bundle.hasMaskOverlay || bundle.isLabelMask {
+            add("Segmentation", "\(Fmt.grouped(bundle.maskCellCount)) cells\(bundle.maskURL.map { " · \($0.lastPathComponent)" } ?? "")")
+        }
+        if let d = bundle.stackDimensions, d.hasZ || d.hasT {
+            add("Hyperstack", "Z \(d.sizeZ) · T \(d.sizeT) · C \(d.sizeC)")
+        }
+        add("Denoise QC", [info.denoiseQCSeverity, info.denoiseQCDetail].compactMap { $0 }.joined(separator: " — "))
+        return out
+    }
+
+    private var popover: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("DIPS Provenance")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Darkroom.text)
+            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    GridRow {
+                        Text(verbatim: row.0)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Darkroom.tertiary)
+                        Text(verbatim: row.1)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(Darkroom.text)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 360, alignment: .leading)
+        .background(Darkroom.card)
+    }
+}
+
+// MARK: - Hyperstack bar (Z / T scrubber + MIP)
+
+struct HyperstackBar: View {
+    let model: AppModel
+
+    var body: some View {
+        if let d = model.bundle?.stackDimensions, d.hasZ || d.hasT {
+            HStack(spacing: 14) {
+                CineControls(model: model)
+                if d.hasZ { zControls(d) }
+                if d.hasZ && d.hasT { Divider().frame(height: 14).overlay(Darkroom.hairline) }
+                if d.hasT { tControls(d) }
+                if model.isSliceLoading && !model.isMIPComputing {
+                    ProgressView().controlSize(.mini)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .background(Darkroom.sidebar)
+            .overlay(alignment: .top) { Rectangle().fill(Darkroom.hairline).frame(height: 1) }
+        }
+    }
+
+    @ViewBuilder
+    private func zControls(_ d: StackDimensions) -> some View {
+        HStack(spacing: 6) {
+            Text("Z").font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(Darkroom.secondary)
+            Button { model.stepZ(-1) } label: { Image(systemName: "chevron.left") }
+                .help("Previous Z slice ([)")
+            Slider(
+                value: Binding(get: { Double(model.displayZ + 1) }, set: { model.setZ(Int($0.rounded()) - 1) }),
+                in: 1...Double(max(d.sizeZ, 2)),
+                step: 1
+            )
+            .controlSize(.mini)
+            .frame(minWidth: 90, maxWidth: 260)
+            .disabled(model.isMIP)
+            Button { model.stepZ(1) } label: { Image(systemName: "chevron.right") }
+                .help("Next Z slice (])")
+            Text(verbatim: zReadout(d))
+                .font(Darkroom.mono)
+                .monospacedDigit()
+                .foregroundStyle(Darkroom.text)
+                .fixedSize()
+            Button { model.toggleMIP() } label: {
+                HStack(spacing: 4) {
+                    if model.isMIPComputing { ProgressView().controlSize(.mini) }
+                    Text("MIP")
+                }
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isMIP))
+            .help("Max Intensity Projection across all \(d.sizeZ) Z slices (P)")
+        }
+        .buttonStyle(DarkroomButtonStyle(compact: true))
+    }
+
+    @ViewBuilder
+    private func tControls(_ d: StackDimensions) -> some View {
+        HStack(spacing: 6) {
+            Text("T").font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(Darkroom.secondary)
+            Button { model.stepT(-1) } label: { Image(systemName: "chevron.left") }
+                .help("Previous time frame ({)")
+            Slider(
+                value: Binding(get: { Double(model.displayT + 1) }, set: { model.setT(Int($0.rounded()) - 1) }),
+                in: 1...Double(max(d.sizeT, 2)),
+                step: 1
+            )
+            .controlSize(.mini)
+            .frame(minWidth: 90, maxWidth: 220)
+            Button { model.stepT(1) } label: { Image(systemName: "chevron.right") }
+                .help("Next time frame (})")
+            Text(verbatim: "\(model.displayT + 1) / \(d.sizeT)")
+                .font(Darkroom.mono)
+                .monospacedDigit()
+                .foregroundStyle(Darkroom.text)
+                .fixedSize()
+        }
+        .buttonStyle(DarkroomButtonStyle(compact: true))
+    }
+
+    private func zReadout(_ d: StackDimensions) -> String {
+        if model.isMIP { return "MIP of \(d.sizeZ)" }
+        var s = "\(model.displayZ + 1) / \(d.sizeZ)"
+        if let dz = d.spacingZUm, dz > 0 { s += String(format: "  (%.2f µm)", Double(model.displayZ) * dz) }
+        return s
+    }
+}
+
+// MARK: - Cine playback (▶ / ⏸ + fps menu)
+
+struct CineControls: View {
+    let model: AppModel
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Button { model.toggleCine() } label: {
+                Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                    .frame(width: 14)
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isPlaying))
+            .disabled(!model.canPlayCine)
+            .help(model.isPlaying ? "Pause playback (\\)" : "Play \(model.bundle?.stackDimensions?.hasT == true ? "T" : "Z") at \(model.cineFPS) fps (\\)")
+            Menu {
+                ForEach([4, 8, 15], id: \.self) { fps in
+                    Button {
+                        model.setCineFPS(fps)
+                    } label: {
+                        if fps == model.cineFPS {
+                            Label("\(fps) fps", systemImage: "checkmark")
+                        } else {
+                            Text(verbatim: "\(fps) fps")
+                        }
+                    }
+                }
+            } label: {
+                Text(verbatim: "\(model.cineFPS) fps")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Darkroom.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Playback speed")
+        }
+    }
+}

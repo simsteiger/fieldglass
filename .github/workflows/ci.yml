@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Swift toolchain
+        run: swift --version
+
+      - name: Guard forbidden Option-Space hotkey
+        run: |
+          if grep -rnE 'optionSpace|⌥Space' Sources/; then
+            echo "error: Option-Space must never be bound (conflicts with Alfred)" >&2
+            exit 1
+          fi
+
+      - name: Build FieldglassCore and FieldglassApp
+        run: swift build
+
+      - name: Run Swift Testing suite
+        run: |
+          PLUGIN="/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib"
+          if [[ -f "${PLUGIN}" ]]; then
+            swift test -Xswiftc -load-plugin-library -Xswiftc "${PLUGIN}"
+          else
+            swift test
+          fi
+
+      - name: Validate build scripts
+        run: |
+          bash -n scripts/build-app.sh
+          bash -n scripts/package-dmg.sh

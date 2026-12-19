@@ -1,0 +1,903 @@
+import AppKit
+import Foundation
+import SwiftUI
+import FieldglassCore
+
+// MARK: - Entry point
+
+/// Explicit entry point: headless `--export` mode is decided BEFORE NSApplication exists,
+/// so CI/agent runs never create a window or touch the WindowServer.
+@main
+enum FieldglassMain {
+    static func main() {
+        let args = Array(CommandLine.arguments.dropFirst())
+        if let selfTestIdx = args.firstIndex(of: "--gui-self-test") {
+            let outPath = selfTestIdx + 1 < args.count ? args[selfTestIdx + 1] : "/tmp/fieldglass-gui-selftest"
+            MainActor.assumeIsolated {
+                GUISelfTest.run(outputDirectory: HeadlessCLI.resolve(outPath))
+            }
+            return
+        }
+        if let demoIdx = args.firstIndex(of: "--render-demo-frames") {
+            let outPath = demoIdx + 1 < args.count ? args[demoIdx + 1] : "/tmp/fieldglass-demo-frames"
+            MainActor.assumeIsolated {
+                GUISelfTest.renderDemoFrames(outputDirectory: HeadlessCLI.resolve(outPath))
+            }
+            return
+        }
+        if let exitCode = HeadlessCLI.runIfRequested(arguments: args) {
+            exit(exitCode)
+        }
+        // We route argv paths ourselves; stop AppKit from also re-delivering them as open events.
+        UserDefaults.standard.register(defaults: ["NSTreatUnknownArgumentsAsOpen": "NO"])
+        let paths = HeadlessCLI.existingPathURLs(from: args)
+        let quickView = args.contains("--quickview")
+        let background = args.contains("--background")
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            let delegate = AppDelegate(initialURLs: quickView ? [] : paths, quickViewURLs: quickView ? paths : [],
+                                       startInBackground: background)
+            AppDelegate.shared = delegate // NSApplication.delegate is weak
+            app.delegate = delegate
+            app.setActivationPolicy(.regular)
+            app.run()
+        }
+    }
+}
+
+// MARK: - Headless CLI
+
+enum HeadlessCLI {
+    static let usage = """
+    Usage:
+      Fieldglass [file1.tif file2.tif ... | folder]              Launch the GUI
+      Fieldglass --quickview <file.tif ...|folder>               Launch straight into the QuickView HUD
+      Fieldglass --background                                    Start the menu bar companion without a window
+      Fieldglass --export <out.png> <file1.tif|.ims ...|folder>  Headless composite export
+          [--raw]        use matching raw siblings where present
+          [--clip]       paint 65535 pixels with the clip highlight
+          [--masks]      draw the auto-discovered Cellpose mask outlines
+          [--scale-bar]  burn in a calibrated scale bar (needs µm/px metadata)
+          [--seams]      draw color-coded DIPS stitching seam confidence lines
+          [--grid]       export a multi-panel Split-Channel Grid (each channel + Composite)
+          [--diff <p>]   export a signed stage residual map (input − partner)
+          [--diff-gain <F>] amplification gain for --diff (default 3.0)
+          [--recipe <r>] apply a saved .fieldglass.json display recipe
+          [--mip]        compute Max Intensity Projection across all Z slices
+          [--z <1..N>]   select a 1-based Z slice instead of the middle slice
+    """
+
+    /// Returns an exit code when the invocation is headless (export / help), nil to launch the GUI.
+    static func runIfRequested(arguments args: [String]) -> Int32? {
+        if args.contains("--help") || args.contains("-h") {
+            print(usage)
+            return 0
+        }
+        guard let exportIndex = args.firstIndex(of: "--export") else { return nil }
+
+        guard exportIndex + 1 < args.count, !args[exportIndex + 1].hasPrefix("--") else {
+            printError("--export requires an output PNG path.\n\n\(usage)")
+            return 2
+        }
+        let outputURL = resolve(args[exportIndex + 1])
+        var showRaw = false
+        var showClip = false
+        var showMasks = false
+        var showScaleBar = false
+        var showSeams = false
+        var exportGrid = false
+        var diffPartnerURL: URL?
+        var diffGain: Float = 3.0
+        var recipeURL: URL?
+        var computeMIP = false
+        var requestedZ: Int?
+        var inputs: [URL] = []
+        var i = 0
+        while i < args.count {
+            defer { i += 1 }
+            if i == exportIndex || i == exportIndex + 1 { continue }
+            let a = args[i]
+            switch a {
+            case "--raw": showRaw = true
+            case "--clip": showClip = true
+            case "--masks": showMasks = true
+            case "--scale-bar": showScaleBar = true
+            case "--seams": showSeams = true
+            case "--grid": exportGrid = true
+            case "--diff":
+                if i + 1 < args.count {
+                    diffPartnerURL = resolve(args[i + 1])
+                    i += 1
+                }
+            case "--diff-gain":
+                if i + 1 < args.count, let g = Float(args[i + 1]), g > 0 {
+                    diffGain = g
+                    i += 1
+                }
+            case "--recipe":
+                if i + 1 < args.count {
+                    recipeURL = resolve(args[i + 1])
+                    i += 1
+                }
+            case "--mip": computeMIP = true
+            case "--z":
+                if i + 1 < args.count, let z1 = Int(args[i + 1]), z1 >= 1 {
+                    requestedZ = z1 - 1
+                    i += 1
+                }
+            default:
+                if a.hasPrefix("-") { continue }
+                inputs.append(resolve(a))
+            }
+        }
+        guard !inputs.isEmpty else {
+            printError("no input TIFF files or folder given.\n\n\(usage)")
+            return 2
+        }
+
+        do {
+            let started = Date()
+            var bundle = try ChannelLoader.load(urls: inputs, zIndex: requestedZ, tIndex: 0, mip: computeMIP)
+            if let recipeURL {
+                let recipe = try DisplayRecipe.load(from: recipeURL)
+                bundle = recipe.applied(to: bundle)
+            }
+            if let partnerURL = diffPartnerURL {
+                let partner = try ChannelLoader.load(urls: [partnerURL], zIndex: requestedZ, tIndex: 0, mip: computeMIP)
+                try HeadlessExporter.exportStageDifferencePNG(current: bundle, partner: partner, to: outputURL,
+                                                              gain: diffGain, showScaleBar: showScaleBar)
+            } else if exportGrid {
+                try HeadlessExporter.exportSplitGridPNG(bundle: bundle, to: outputURL, showRaw: showRaw,
+                                                        showClipOverlay: showClip, showMasks: showMasks, showScaleBar: showScaleBar)
+            } else {
+                try HeadlessExporter.exportPNG(bundle: bundle, to: outputURL, showRaw: showRaw,
+                                               showClipOverlay: showClip, showMasks: showMasks,
+                                               showScaleBar: showScaleBar, showStitchSeams: showSeams)
+            }
+            printSummary(bundle: bundle, output: outputURL, showRaw: showRaw, showClip: showClip, showMasks: showMasks,
+                         showScaleBar: showScaleBar, elapsed: Date().timeIntervalSince(started))
+            return 0
+        } catch {
+            printError(error.localizedDescription)
+            return 1
+        }
+    }
+
+    /// Non-flag CLI arguments that exist on disk (ignores `-psn_…`, `-NSFoo YES` and similar noise).
+    static func existingPathURLs(from args: [String]) -> [URL] {
+        args.filter { !$0.hasPrefix("-") }
+            .map(resolve)
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    static func resolve(_ path: String) -> URL {
+        URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL
+    }
+
+    private static func printSummary(bundle: ChannelBundle, output: URL, showRaw: Bool, showClip: Bool, showMasks: Bool,
+                                     showScaleBar: Bool, elapsed: TimeInterval) {
+        var lines: [String] = []
+        lines.append("Fieldglass headless export")
+        lines.append("  source     : \(bundle.title)  (\(bundle.sourceDirectory.path))")
+        lines.append("  format     : \(bundle.fileFormat ?? (bundle.isStandardRGB ? "RGB TIFF" : "TIFF"))")
+        lines.append("  dimensions : \(bundle.width) × \(bundle.height)")
+        if bundle.hasValidCalibration, let x = bundle.physicalSizeXUm {
+            let y = bundle.effectivePhysicalSizeYUm ?? x
+            lines.append(abs(y - x) > x * 0.001
+                         ? String(format: "  calibration: %.4f × %.4f µm/px", x, y)
+                         : String(format: "  calibration: %.4f µm/px", x))
+        } else {
+            lines.append("  calibration: none (uncalibrated pixels)\(showScaleBar ? "  [scale bar skipped]" : "")")
+        }
+        lines.append("  channels   : \(bundle.channels.count)\(bundle.hasAnyRawSibling ? "  (raw siblings present)" : "")")
+        if let d = bundle.stackDimensions, d.hasZ || d.hasT {
+            var stack = "Z \(d.sizeZ) · T \(d.sizeT) · C \(d.sizeC)  (showing \(d.isMIP ? "MIP" : "z \(d.currentZ + 1)"), t \(d.currentT + 1))"
+            if let dz = d.spacingZUm { stack += String(format: "  Δz %.3f µm", dz) }
+            lines.append("  hyperstack : \(stack)")
+        }
+        if bundle.isLabelMask {
+            lines.append("  label mask : \(bundle.maskCellCount) cells")
+        } else if bundle.hasMaskOverlay {
+            lines.append("  masks      : \(bundle.maskCellCount) cells (\(bundle.maskURL?.lastPathComponent ?? "mask"))\(showMasks ? "  [drawn]" : "")")
+        }
+        if let stage = bundle.dipsStages.first(where: \.isCurrent) {
+            let others = bundle.dipsStages.filter { !$0.isCurrent }.map(\.displayName)
+            lines.append("  DIPS stage : \(stage.displayName)\(others.isEmpty ? "" : "  (also: \(others.joined(separator: ", ")))")")
+        } else if let stageName = bundle.dipsInfo?.stageName {
+            lines.append("  DIPS stage : \(stageName)")
+        }
+        var clipChannels = 0
+        var clipPixels = 0
+        for ch in bundle.channels {
+            let s = ch.stats
+            let d = ch.display
+            if s.hasClipWarning { clipChannels += 1; clipPixels += s.clippedHighCount }
+            let name = ch.label.padding(toLength: max(ch.label.count, 10), withPad: " ", startingAt: 0)
+            var line = "  [\(ch.index + 1)] \(name) \(d.tint.name.padding(toLength: 8, withPad: " ", startingAt: 0))"
+            line += " p01–p99 \(s.p01)–\(s.p99)"
+            line += "  window \(d.blackPoint)–\(d.whitePoint)"
+            line += "  median \(s.median)  max \(s.maxValue)"
+            line += "  clip65535 \(s.clippedHighCount)"
+            line += "  raw:\(ch.hasMatchingRawSibling ? "yes" : "no")"
+            lines.append(line)
+        }
+        lines.append("  clip warns : \(clipChannels) channel(s), \(clipPixels) saturated px")
+        let opts = [showRaw ? "raw" : nil, showClip ? "clip-overlay" : nil, showMasks ? "masks" : nil,
+                    showScaleBar && bundle.hasValidCalibration ? "scale-bar" : nil].compactMap { $0 }
+        if !opts.isEmpty {
+            lines.append("  options    : \(opts.joined(separator: " "))")
+        }
+        lines.append("  output     : \(output.path)")
+        lines.append(String(format: "  elapsed    : %.2fs", elapsed))
+        print(lines.joined(separator: "\n"))
+    }
+
+    static func printError(_ message: String) {
+        FileHandle.standardError.write(Data("fieldglass: error: \(message)\n".utf8))
+    }
+}
+
+// MARK: - App delegate
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSWindowDelegate {
+    static var shared: AppDelegate?
+
+    let model = AppModel()
+    let quickView = QuickViewController()
+    private var window: NSWindow?
+    var mainWindow: NSWindow? { window }
+    private var statusItem: NSStatusItem?
+    private var hotKey: GlobalHotKey?
+    private let initialURLs: [URL]
+    private let quickViewURLs: [URL]
+    private let startInBackground: Bool
+
+    init(initialURLs: [URL], quickViewURLs: [URL] = [], startInBackground: Bool = false) {
+        self.initialURLs = initialURLs
+        self.quickViewURLs = quickViewURLs
+        self.startInBackground = startInBackground
+        super.init()
+    }
+
+    /// The model the user is looking at: the QuickView HUD's when its panel is key, else the main window's.
+    private var activeModel: AppModel {
+        quickView.isKeyPanel ? quickView.model : model
+    }
+
+    /// True while a text field (e.g. the numeric B/W entry) has keyboard focus: plain-letter menu
+    /// equivalents must never steal its keystrokes.
+    private var isEditingText: Bool {
+        NSApp.keyWindow?.firstResponder is NSTextView
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        NSApp.mainMenu = buildMainMenu()
+        installStatusItem()
+        NSApp.servicesProvider = self
+        NSUpdateDynamicServices()
+        applyHotKeyPreset(QuickViewHotKeyPreset.stored, announceConflict: false)
+        quickView.onPromote = { [weak self] state in
+            self?.promoteFromQuickView(state)
+        }
+
+        if !quickViewURLs.isEmpty {
+            quickView.show(urls: quickViewURLs)
+            return
+        }
+        // --background: menu bar companion only; the window appears on Dock click / Open / Finder.
+        if startInBackground && initialURLs.isEmpty { return }
+        showMainWindow()
+        if !initialURLs.isEmpty {
+            model.open(urls: initialURLs)
+        }
+    }
+
+    /// Finder double-click, Dock drop, `open -a Fieldglass.app a.tif`, and `fieldglass://` URLs.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let schemeURLs = urls.filter { $0.scheme?.lowercased() == "fieldglass" }
+        schemeURLs.forEach(handleSchemeURL)
+        let files = urls.filter(\.isFileURL)
+        guard !files.isEmpty else { return }
+        showMainWindow()
+        // Never silently drop a newly opened file: always reload (finishLoad re-fits and redraws).
+        model.reload(urls: files)
+    }
+
+    // MARK: Services (Finder › right-click › Services)
+
+    @objc func quickViewService(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        let urls = Self.fileURLs(from: pboard)
+        guard !urls.isEmpty else {
+            error.pointee = "No .tif/.tiff files or folders were passed to Fieldglass QuickView." as NSString
+            return
+        }
+        quickView.show(urls: urls)
+    }
+
+    @objc func openInFijiService(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        let urls = Self.fileURLs(from: pboard)
+        guard !urls.isEmpty else {
+            error.pointee = "No files were passed to Open in Fiji." as NSString
+            return
+        }
+        let files = urls.flatMap { url -> [URL] in
+            var isDir: ObjCBool = false
+            FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+            return isDir.boolValue ? ChannelLoader.listTIFFsInDirectory(of: url.appendingPathComponent("_")) : [url]
+        }
+        FijiBridge.open(files) { [weak self] message, isError in
+            if isError { self?.showError(message) }
+        }
+    }
+
+    private static func fileURLs(from pboard: NSPasteboard) -> [URL] {
+        let objects = pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        return (objects as? [URL]) ?? []
+    }
+
+    // MARK: Optional QuickView hotkey (Off by default; never Option-Space)
+
+    private func applyHotKeyPreset(_ preset: QuickViewHotKeyPreset, announceConflict: Bool) {
+        hotKey?.unregister()
+        hotKey = nil
+        QuickViewHotKeyPreset.stored = preset
+        guard preset != .off else { return }
+        hotKey = preset.register { [weak self] in self?.quickView.toggleFromHotKey() }
+        if hotKey == nil {
+            QuickViewHotKeyPreset.stored = .off
+            if announceConflict {
+                showError("\(preset.title) is already taken by macOS or another app, so the QuickView hotkey stays Off. Pick another shortcut in the menu bar › QuickView Hotkey.")
+            }
+        }
+    }
+
+    @objc private func menuSetHotKey(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let preset = QuickViewHotKeyPreset(rawValue: raw) else { return }
+        applyHotKeyPreset(preset, announceConflict: true)
+    }
+
+    /// The menu bar companion keeps Services/QuickView alive after the last window closes; quit via ⌘Q or the menu bar.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { statusItem == nil }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { showMainWindow() }
+        return true
+    }
+
+    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
+
+    // MARK: Windows
+
+    func showMainWindow() {
+        if window == nil { makeWindow() }
+        guard let win = window else { return }
+        model.setCleanView(false) // controls must never be hidden when the window is (re)opened
+        if win.isMiniaturized { win.deminiaturize(nil) }
+        let screen = (NSScreen.main ?? win.screen)?.visibleFrame
+        let frame = win.frame
+        let offScreen = screen.map { !$0.intersects(frame) } ?? false
+        if frame.width < win.minSize.width || frame.height < win.minSize.height || offScreen {
+            let size = NSSize(width: 1320, height: 860)
+            if let screen {
+                let w = min(size.width, screen.width)
+                let h = min(size.height, screen.height)
+                win.setFrame(NSRect(x: screen.midX - w / 2, y: screen.midY - h / 2, width: w, height: h), display: true)
+            } else {
+                win.setContentSize(size)
+                win.center()
+            }
+        }
+        // macOS 14+ frequently ignores a lone activate() from Finder/Services; use every lever.
+        // (.activateIgnoringOtherApps is a deprecated no-op since macOS 14, so it is omitted.)
+        NSApp.activate()
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        win.orderFrontRegardless()
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    private func makeWindow() {
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1320, height: 860),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Fieldglass"
+        win.titlebarAppearsTransparent = true
+        win.titleVisibility = .hidden
+        win.backgroundColor = NSColor(srgbRed: 0x0B / 255, green: 0x0E / 255, blue: 0x13 / 255, alpha: 1)
+        win.minSize = NSSize(width: 900, height: 600)
+        win.isReleasedWhenClosed = false
+        // Finder double-click brings the window to the user's current Space instead of switching Spaces.
+        win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        win.delegate = self
+        win.contentView = NSHostingView(rootView: ContentView(model: model))
+        win.center()
+        win.setFrameAutosaveName("FieldglassMainWindow")
+        window = win
+        model.window = win
+    }
+
+    private func promoteFromQuickView(_ state: ViewStateSnapshot) {
+        showMainWindow()
+        model.adopt(state)
+    }
+
+    // MARK: NSWindowDelegate
+
+    /// ⌘W / red close button: drop the bundle, caches and GPU textures at once, so memory returns to
+    /// baseline and the old image can never reappear when the window is reopened.
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        model.clear(purgeCaches: true)
+    }
+
+    // MARK: fieldglass:// URL scheme
+
+    private func handleSchemeURL(_ url: URL) {
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let paths = (comps?.queryItems ?? [])
+            .filter { $0.name == "path" }
+            .compactMap(\.value)
+            .map(HeadlessCLI.resolve)
+        let action = (url.host ?? comps?.path ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !paths.isEmpty else {
+            showError("fieldglass://\(action) needs at least one ?path=<percent-encoded path>")
+            return
+        }
+        switch action {
+        case "open":
+            showMainWindow()
+            model.reload(urls: paths)
+        case "quickview":
+            quickView.show(urls: paths)
+        case "open-stack":
+            let stack = paths.count == 1 ? ChannelLoader.findSiblingChannelURLs(for: paths[0]) : paths
+            showMainWindow()
+            model.reload(urls: stack.isEmpty ? paths : stack)
+        case "fiji":
+            FijiBridge.open(paths) { [weak self] message, isError in
+                if isError { self?.showError(message) }
+            }
+        default:
+            showError("Unknown Fieldglass URL action “\(action)”. Use open, quickview, open-stack or fiji.")
+        }
+    }
+
+    private func showError(_ message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Fieldglass"
+        alert.informativeText = message
+        NSApp.activate()
+        alert.runModal()
+    }
+
+    // MARK: Menu bar companion
+
+    private func installStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            let image = NSImage(systemSymbolName: "viewfinder.circle", accessibilityDescription: "Fieldglass")
+            image?.isTemplate = true
+            button.image = image
+            button.toolTip = "Fieldglass — QuickView & darkroom"
+        }
+        let menu = NSMenu()
+        let qv = add(menu, "QuickView Finder Selection", #selector(menuQuickViewFinder), "")
+        qv.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: nil)
+        add(menu, "Open Files or Folder…", #selector(menuOpen), "o")
+        add(menu, "Show Fieldglass Window", #selector(menuShowWindow), "")
+        menu.addItem(.separator())
+        let hotKeyMenu = NSMenu(title: "QuickView Hotkey")
+        for preset in QuickViewHotKeyPreset.allCases {
+            let item = add(hotKeyMenu, preset.title, #selector(menuSetHotKey(_:)), "")
+            item.representedObject = preset.rawValue
+        }
+        let hotKeyItem = NSMenuItem(title: "QuickView Hotkey", action: nil, keyEquivalent: "")
+        hotKeyItem.submenu = hotKeyMenu
+        menu.addItem(hotKeyItem)
+        menu.addItem(.separator())
+        add(menu, "Set Fieldglass as Default for .tif / .tiff", #selector(menuSetDefaultTIFF), "")
+        add(menu, "Restore Preview as Default for .tif / .tiff", #selector(menuRestorePreviewDefault), "")
+        add(menu, "Open Selected in Fiji", #selector(menuFijiFinderSelection), "f", [.command, .shift])
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Fieldglass", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        item.menu = menu
+        statusItem = item
+    }
+
+    @objc private func menuQuickViewFinder() { quickView.quickViewFinderSelection() }
+    @objc private func menuShowWindow() { showMainWindow() }
+
+    @objc private func menuFijiFinderSelection() {
+        switch FinderBridge.currentSelection() {
+        case .items(let urls):
+            let files = urls.flatMap { url -> [URL] in
+                var isDir: ObjCBool = false
+                FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+                return isDir.boolValue ? ChannelLoader.listTIFFsInDirectory(of: url.appendingPathComponent("_")) : [url]
+            }
+            FijiBridge.open(files) { [weak self] message, isError in
+                if isError { self?.showError(message) }
+            }
+        case .frontFolder:
+            showError("Select one or more .tif/.tiff files in Finder first.")
+        case .unavailable(let hint):
+            showError(hint)
+        }
+    }
+
+    @objc private func menuSetDefaultTIFF() {
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil else {
+            showError("Run Fieldglass from Fieldglass.app (scripts/build-app.sh) to register it as the default TIFF viewer.")
+            return
+        }
+        Task { @MainActor [weak self] in
+            do {
+                try await NSWorkspace.shared.setDefaultApplication(at: bundleURL, toOpen: .tiff)
+                let alert = NSAlert()
+                alert.messageText = "Fieldglass is now the default for .tif / .tiff"
+                alert.informativeText = "Double-clicking a TIFF in Finder now opens it in the Fieldglass darkroom. Right-click › Services › QuickView in Fieldglass gives an instant QuickView."
+                NSApp.activate()
+                alert.runModal()
+            } catch {
+                self?.showError("Could not set default app: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    @objc private func menuRestorePreviewDefault() {
+        guard let preview = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Preview") else {
+            showError("Preview.app was not found.")
+            return
+        }
+        Task { @MainActor [weak self] in
+            do {
+                try await NSWorkspace.shared.setDefaultApplication(at: preview, toOpen: .tiff)
+            } catch {
+                self?.showError("Could not restore Preview as default: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private var isDefaultTIFFApp: Bool {
+        guard let current = NSWorkspace.shared.urlForApplication(toOpen: .tiff) else { return false }
+        return current.standardizedFileURL.resolvingSymlinksInPath() == Bundle.main.bundleURL.standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    // MARK: Menu
+
+    private func buildMainMenu() -> NSMenu {
+        let main = NSMenu()
+
+        // App menu
+        let appMenu = NSMenu(title: "Fieldglass")
+        appMenu.addItem(withTitle: "About Fieldglass", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        add(appMenu, "Set as Default for .tif / .tiff", #selector(menuSetDefaultTIFF), "")
+        add(appMenu, "Install “fieldglass” CLI Tool…", #selector(menuInstallCLI), "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide Fieldglass", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit Fieldglass", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        addSubmenu(appMenu, to: main)
+
+        // File
+        let file = NSMenu(title: "File")
+        add(file, "Open…", #selector(menuOpen), "o")
+        add(file, "QuickView Finder Selection", #selector(menuQuickViewFinder), "")
+        add(file, "Load Sibling Channels", #selector(menuLoadSiblings), "l")
+        file.addItem(.separator())
+        add(file, "Lock Contrast Across FOVs", #selector(menuContrastLock), "k")
+        add(file, "Save Display Recipe…", #selector(menuSaveRecipe), "s", [.command, .shift])
+        add(file, "Apply Display Recipe…", #selector(menuApplyRecipe), "r", [.command, .option])
+        add(file, "Copy Display Recipe JSON", #selector(menuCopyRecipe), "", [])
+        file.addItem(.separator())
+        add(file, "Export Composite PNG…", #selector(menuExport), "e")
+        add(file, "Copy Composite", #selector(menuCopy), "c", [.command, .shift])
+        add(file, "Open Active Stack in Fiji", #selector(menuFiji), "f", [.command, .shift])
+        file.addItem(.separator())
+        file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        addSubmenu(file, to: main)
+
+        // View
+        let view = NSMenu(title: "View")
+        add(view, "Fit to Window", #selector(menuFit), "0", [])
+        add(view, "Actual Size (1:1)", #selector(menuActualSize), "1")
+        add(view, "Zoom In", #selector(menuZoomIn), "+", [])
+        add(view, "Zoom Out", #selector(menuZoomOut), "-", [])
+        add(view, "Pixel Grid at ≥ 800%", #selector(menuPixelGrid), "", [])
+        add(view, "Peak-Preserving Downsampling (Max Mip)", #selector(menuPeakMip), "", [])
+        view.addItem(.separator())
+        add(view, "Auto 1–99% All Channels", #selector(menuAutoAll), "a", [])
+        add(view, "Toggle Log γ 0.45", #selector(menuToggleLog), "l", [])
+        add(view, "Cycle LUT (Tint → Gray → Fire → Viridis → Cyan Hot → Inv)", #selector(menuCycleLUT), "f", [])
+        add(view, "Toggle Clip Overlay", #selector(menuToggleClip), "c", [])
+        add(view, "Blink DIPS Stage / Raw", #selector(menuSpace), " ", [])
+        add(view, "Toggle Segmentation Masks", #selector(menuMasks), "m", [])
+        view.addItem(.separator())
+        add(view, "Split-Curtain Stage Wipe", #selector(menuWipe), "w", [])
+        add(view, "Residual / Difference Stage View", #selector(menuDiff), "d", [])
+        add(view, "Stitching Seam Overlay", #selector(menuSeams), "s", [])
+        add(view, "Spotiflow Spot Overlay", #selector(menuSpots), "o", [])
+        view.addItem(.separator())
+        add(view, "Scale Bar", #selector(menuScaleBar), "b", [])
+        add(view, "Ruler & Line Profile", #selector(menuRuler), "r", [])
+        add(view, "Split Channel Grid", #selector(menuSplitGrid), "g", [])
+        view.addItem(.separator())
+        add(view, "Previous Z Slice", #selector(menuZPrev), "[", [])
+        add(view, "Next Z Slice", #selector(menuZNext), "]", [])
+        add(view, "Previous Time Frame", #selector(menuTPrev), "{", [])
+        add(view, "Next Time Frame", #selector(menuTNext), "}", [])
+        add(view, "Toggle Max Intensity Projection (MIP)", #selector(menuMIP), "p", [])
+        add(view, "Play Z / T", #selector(menuCine), "\\", [])
+        view.addItem(.separator())
+        add(view, "Toggle Clean View (Hide Panels)", #selector(menuCleanView), "\t", [])
+        view.addItem(.separator())
+        let fullScreen = view.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fullScreen.keyEquivalentModifierMask = [.command, .control]
+        addSubmenu(view, to: main)
+
+        // DIPS
+        let dips = NSMenu(title: "DIPS")
+        add(dips, "Open DIPS Pipeline Runner…", #selector(menuRunDIPS), "d", [.command, .shift])
+        add(dips, "Raw .ims Pre-Stitch Tile Grid…", #selector(menuIMSTileGrid), "i", [.command, .option])
+        add(dips, "Stitch Graph & Pre-Stitch Inspector…", #selector(menuStitchInspector), "s", [.command, .option])
+        add(dips, "Spotiflow Investigator…", #selector(menuSpotiflowInvestigator), "o", [.command, .option])
+        add(dips, "Load Spotiflow Spots CSV…", #selector(menuLoadSpotiflowCSV), "", [])
+        dips.addItem(.separator())
+        add(dips, "Jump to Worst Stitching Seam", #selector(menuWorstSeam), "", [])
+        add(dips, "Clear Cell Selection", #selector(menuClearCell), "", [])
+        addSubmenu(dips, to: main)
+
+        // Channels
+        let channels = NSMenu(title: "Channels")
+        for i in 1...AppModel.maxChannels {
+            let item = add(channels, "Toggle Channel \(i)", #selector(menuToggleChannel(_:)), "\(i)", [])
+            item.tag = i - 1
+        }
+        channels.addItem(.separator())
+        for i in 1...AppModel.maxChannels {
+            let item = add(channels, "Solo Channel \(i)", #selector(menuSoloChannel(_:)), "\(i)", [.option])
+            item.tag = i - 1
+        }
+        addSubmenu(channels, to: main)
+
+        // Window
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        add(windowMenu, "Show Fieldglass Window", #selector(menuShowWindow), "")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        addSubmenu(windowMenu, to: main)
+        NSApp.windowsMenu = windowMenu
+
+        return main
+    }
+
+    private func addSubmenu(_ menu: NSMenu, to main: NSMenu) {
+        let item = NSMenuItem(title: menu.title, action: nil, keyEquivalent: "")
+        item.submenu = menu
+        main.addItem(item)
+    }
+
+    @discardableResult
+    private func add(_ menu: NSMenu, _ title: String, _ action: Selector, _ key: String,
+                     _ mods: NSEvent.ModifierFlags = [.command]) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = mods
+        item.target = self
+        menu.addItem(item)
+        return item
+    }
+
+    @objc private func menuOpen() {
+        showMainWindow()
+        model.presentOpenPanel()
+    }
+    @objc private func menuExport() { activeModel.presentExportPanel() }
+    @objc private func menuContrastLock() { activeModel.toggleContrastLock() }
+    @objc private func menuSaveRecipe() { activeModel.presentSaveRecipePanel() }
+    @objc private func menuApplyRecipe() { activeModel.presentApplyRecipePanel() }
+    @objc private func menuCopyRecipe() { activeModel.copyRecipeToPasteboard() }
+    @objc private func menuInstallCLI() {
+        let exe = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/Fieldglass").path
+        let targetDir = FileManager.default.fileExists(atPath: "/opt/homebrew/bin") ? "/opt/homebrew/bin" : "/usr/local/bin"
+        let linkPath = "\(targetDir)/fieldglass"
+        do {
+            if FileManager.default.fileExists(atPath: linkPath) {
+                try FileManager.default.removeItem(atPath: linkPath)
+            }
+            try FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: exe)
+            let alert = NSAlert()
+            alert.messageText = "Installed CLI tool at \(linkPath)"
+            alert.informativeText = "You can now run `fieldglass image.ims`, `fieldglass --export out.png --grid --mip --scale-bar image.ims`, or `fieldglass --help` from Terminal."
+            NSApp.activate()
+            alert.runModal()
+        } catch {
+            showError("Could not link \(linkPath): \(error.localizedDescription)\nRun: ln -sf '\(exe)' '\(linkPath)'")
+        }
+    }
+    @objc private func menuCopy() { activeModel.copyCompositeToPasteboard() }
+    @objc private func menuFiji() { activeModel.openActiveInFiji() }
+    @objc private func menuLoadSiblings() { activeModel.loadSiblingStack() }
+    @objc private func menuActualSize() { activeModel.actualSize() }
+
+    /// Plain-key (no modifier) actions: never while typing in a text field, always on the visible model.
+    private func plainKey(_ body: (AppModel) -> Void) {
+        guard !isEditingText else { return }
+        body(activeModel)
+    }
+
+    @objc private func menuFit() { plainKey { $0.fit() } }
+    @objc private func menuZoomIn() { plainKey { $0.zoomStep(in: true) } }
+    @objc private func menuZoomOut() { plainKey { $0.zoomStep(in: false) } }
+    @objc private func menuAutoAll() { plainKey { $0.autoWindowAll() } }
+    @objc private func menuToggleLog() { plainKey { $0.toggleLogGamma() } }
+    @objc private func menuCycleLUT() { plainKey { $0.cycleLUT() } }
+    @objc private func menuToggleClip() { plainKey { $0.toggleClipOverlay() } }
+    @objc private func menuSpace() { plainKey { $0.spaceAction() } }
+    @objc private func menuCleanView() { plainKey { $0.toggleCleanView() } }
+    @objc private func menuMasks() { plainKey { $0.toggleMasks() } }
+    @objc private func menuZPrev() { plainKey { $0.stepZ(-1) } }
+    @objc private func menuZNext() { plainKey { $0.stepZ(1) } }
+    @objc private func menuTPrev() { plainKey { $0.stepT(-1) } }
+    @objc private func menuTNext() { plainKey { $0.stepT(1) } }
+    @objc private func menuMIP() { plainKey { $0.toggleMIP() } }
+    @objc private func menuCine() { plainKey { $0.toggleCine() } }
+    @objc private func menuScaleBar() { plainKey { $0.toggleScaleBar() } }
+    @objc private func menuRuler() { plainKey { $0.toggleRulerMode() } }
+    @objc private func menuSplitGrid() { plainKey { $0.toggleSplitGrid() } }
+    @objc private func menuWipe() { plainKey { $0.toggleCompare(.wipe) } }
+    @objc private func menuDiff() { plainKey { $0.toggleCompare(.difference) } }
+    @objc private func menuSeams() { plainKey { $0.toggleSeams() } }
+    @objc private func menuSpots() { plainKey { $0.toggleSpots() } }
+    @objc private func menuIMSTileGrid() {
+        showMainWindow()
+        model.openIMSTileGrid()
+    }
+    @objc private func menuStitchInspector() {
+        showMainWindow()
+        model.openStitchInspector()
+    }
+    @objc private func menuSpotiflowInvestigator() {
+        showMainWindow()
+        model.openSpotiflowInvestigator()
+    }
+    @objc private func menuLoadSpotiflowCSV() {
+        showMainWindow()
+        model.presentLoadSpotiflowCSVPanel()
+    }
+    @objc private func menuWorstSeam() { activeModel.jumpToWorstSeam() }
+    @objc private func menuClearCell() { activeModel.selectCell(id: nil) }
+    @objc private func menuRunDIPS() {
+        guard !isEditingText || NSApp.keyWindow === window else { return }
+        showMainWindow()
+        model.openRunner()
+    }
+    @objc private func menuPixelGrid() { activeModel.togglePixelGrid() }
+    @objc private func menuPeakMip() { activeModel.togglePeakPreservingMip() }
+    @objc private func menuToggleChannel(_ sender: NSMenuItem) { plainKey { $0.toggleVisibility(sender.tag) } }
+    @objc private func menuSoloChannel(_ sender: NSMenuItem) { activeModel.solo(sender.tag) }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        let model = activeModel
+        let hasBundle = model.bundle != nil
+        // Plain-key equivalents (digits, letters, [ ] { } \\ + - Space Tab) stay with the focused text field.
+        if item.keyEquivalentModifierMask.isEmpty, !item.keyEquivalent.isEmpty, isEditingText {
+            return false
+        }
+        switch item.action {
+        case #selector(menuWipe):
+            item.state = model.compareMode == .wipe ? .on : .off
+            return model.canCompare || model.compareMode != .off
+        case #selector(menuDiff):
+            item.state = model.compareMode == .difference ? .on : .off
+            return model.canCompare || model.compareMode != .off
+        case #selector(menuSeams):
+            item.state = model.showStitchSeams ? .on : .off
+            return model.canShowSeams
+        case #selector(menuSpots):
+            item.state = model.showSpotiflowOverlay ? .on : .off
+            return model.canShowSpots
+        case #selector(menuIMSTileGrid):
+            return model.canOpenIMSTileGrid
+        case #selector(menuSpotiflowInvestigator), #selector(menuLoadSpotiflowCSV):
+            return hasBundle
+        case #selector(menuWorstSeam), #selector(menuStitchInspector):
+            return model.canShowSeams
+        case #selector(menuClearCell):
+            return model.selectedCellID != nil
+        case #selector(menuRunDIPS):
+            return true
+        case #selector(menuOpen), #selector(menuShowWindow), #selector(menuQuickViewFinder),
+             #selector(menuFijiFinderSelection), #selector(menuRestorePreviewDefault),
+             #selector(menuInstallCLI):
+            return true
+        case #selector(menuContrastLock):
+            item.state = model.isContrastLocked ? .on : .off
+            return hasBundle && model.bundle?.isLabelMask != true
+        case #selector(menuSaveRecipe), #selector(menuApplyRecipe), #selector(menuCopyRecipe):
+            return hasBundle && model.bundle?.isLabelMask != true
+        case #selector(menuSetDefaultTIFF):
+            let isDefault = isDefaultTIFFApp
+            item.title = isDefault ? "✓ Default for .tif / .tiff" : "Set Fieldglass as Default for .tif / .tiff"
+            return !isDefault
+        case #selector(menuSetHotKey(_:)):
+            item.state = (item.representedObject as? String) == QuickViewHotKeyPreset.stored.rawValue ? .on : .off
+            return true
+        case #selector(menuCleanView):
+            item.state = model.cleanView ? .on : .off
+            return hasBundle
+        case #selector(menuLoadSiblings):
+            if model.canLoadSiblings {
+                item.title = "Load Sibling Channels (\(model.siblingChannelURLs.count) ch)"
+                return true
+            }
+            item.title = "Load Sibling Channels"
+            return false
+        case #selector(menuToggleChannel(_:)), #selector(menuSoloChannel(_:)):
+            let count = model.bundle?.channels.count ?? 0
+            if item.action == #selector(menuToggleChannel(_:)), item.tag < count, let ch = model.bundle?.channels[item.tag] {
+                item.state = ch.display.isVisible ? .on : .off
+                item.title = "Toggle Channel \(item.tag + 1) — \(ch.label)"
+            }
+            return item.tag < count
+        case #selector(menuToggleClip):
+            item.state = model.showClipOverlay ? .on : .off
+            return hasBundle
+        case #selector(menuToggleLog):
+            item.state = model.isLogGammaAll ? .on : .off
+            return hasBundle
+        case #selector(menuSpace):
+            if let b = model.bundle, b.dipsStages.count > 1 {
+                item.title = "Blink DIPS Stage (now \(model.currentStage?.displayName ?? "—"))"
+                return true
+            }
+            guard model.bundle?.hasAnyRawSibling == true else {
+                item.title = "Blink (no DIPS stage or raw sibling)"
+                return false
+            }
+            item.title = model.showRaw ? "Show Corrected (Raw Blink)" : "Show Raw (Raw Blink)"
+            return true
+        case #selector(menuMasks):
+            item.state = model.showMasks && model.bundle?.hasMaskOverlay == true ? .on : .off
+            return model.bundle?.hasMaskOverlay == true
+        case #selector(menuZPrev), #selector(menuZNext):
+            return model.bundle?.stackDimensions?.hasZ == true && !model.isMIP
+        case #selector(menuTPrev), #selector(menuTNext):
+            return model.bundle?.stackDimensions?.hasT == true
+        case #selector(menuMIP):
+            item.state = model.isMIP ? .on : .off
+            return model.bundle?.stackDimensions?.hasZ == true
+        case #selector(menuCine):
+            item.title = model.isPlaying ? "Pause Z / T Playback" : "Play Z / T"
+            return model.canPlayCine
+        case #selector(menuScaleBar):
+            item.state = model.showScaleBar && model.canShowScaleBar ? .on : .off
+            return model.canShowScaleBar
+        case #selector(menuRuler):
+            item.state = model.rulerMode ? .on : .off
+            return hasBundle && !model.splitGrid
+        case #selector(menuSplitGrid):
+            item.state = model.splitGrid ? .on : .off
+            return model.canSplitGrid
+        case #selector(menuPixelGrid):
+            item.state = model.showPixelGrid ? .on : .off
+            return true
+        case #selector(menuPeakMip):
+            item.state = model.peakPreservingMip ? .on : .off
+            return true
+        default:
+            return hasBundle
+        }
+    }
+}
