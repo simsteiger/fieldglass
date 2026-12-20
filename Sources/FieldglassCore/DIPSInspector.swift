@@ -47,8 +47,8 @@ public enum DIPSInspector {
     }
 
     private static func matches(_ url: URL, _ width: Int, _ height: Int) -> Bool {
-        guard let meta = try? TIFFReader.readMetadata(url: url) else { return false }
-        return meta.width == width && meta.height == height
+        guard let dims = try? TIFFReader.readFirstPageDimensions(url: url) else { return false }
+        return dims.width == width && dims.height == height
     }
 
     public static func findMaskURL(for imageURL: URL, width: Int, height: Int) -> URL? {

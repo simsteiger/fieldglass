@@ -1,5 +1,117 @@
 import Foundation
 
+public struct LoadProgressUpdate: Sendable, Equatable {
+    public let stage: String
+    public let detail: String?
+    public let fraction: Double
+
+    public init(stage: String, detail: String? = nil, fraction: Double) {
+        self.stage = stage
+        self.detail = detail
+        self.fraction = min(max(fraction, 0), 1)
+    }
+}
+
+public struct LoadTimingReport: Sendable, Equatable {
+    public let indexMs: Double
+    public let decodeMs: Double
+    public let histogramMs: Double
+    public let dipsMs: Double
+    public let totalMs: Double
+    public let fileBytes: Int64
+    public let isRemoteVolume: Bool
+    public let volumeName: String?
+
+    public init(indexMs: Double, decodeMs: Double, histogramMs: Double, dipsMs: Double,
+                totalMs: Double, fileBytes: Int64, isRemoteVolume: Bool, volumeName: String?) {
+        self.indexMs = indexMs
+        self.decodeMs = decodeMs
+        self.histogramMs = histogramMs
+        self.dipsMs = dipsMs
+        self.totalMs = totalMs
+        self.fileBytes = fileBytes
+        self.isRemoteVolume = isRemoteVolume
+        self.volumeName = volumeName
+    }
+
+    public var dominantBottleneck: String {
+        if isRemoteVolume && (indexMs + decodeMs + dipsMs) > 250 {
+            let vol = volumeName ?? "Network Share"
+            if dipsMs > decodeMs { return "Network directory scan (\(vol))" }
+            return "Network drive I/O (\(vol))"
+        }
+        let maxPhase = max(indexMs, max(decodeMs, max(histogramMs, dipsMs)))
+        if maxPhase == decodeMs { return "Pixel decode / decompression" }
+        if maxPhase == dipsMs { return "DIPS metadata & sibling scan" }
+        if maxPhase == histogramMs { return "16-bit histogram calculation" }
+        return "File header indexing"
+    }
+
+    public var compactSummary: String {
+        let sec = totalMs >= 1000 ? String(format: "%.2f s", totalMs / 1000) : String(format: "%.0f ms", totalMs)
+        let loc = isRemoteVolume ? "Network (\(volumeName ?? "SMB"))" : (volumeName ?? "Local")
+        var parts = [sec, loc]
+        if fileBytes > 0 && decodeMs > 5 {
+            let mb = Double(fileBytes) / (1024 * 1024)
+            let mbps = mb / (totalMs / 1000.0)
+            if mb >= 1 {
+                parts.append(String(format: "%.0f MB · %.0f MB/s", mb, mbps))
+            }
+        }
+        parts.append("decode \(Int(decodeMs.rounded())) ms · DIPS \(Int(dipsMs.rounded())) ms")
+        return parts.joined(separator: " · ")
+    }
+}
+
+public struct DIPSFastContext: Sendable {
+    public let dipsInfo: DIPSMetadataSummary?
+    public let dipsOverview: DIPSDatasetOverview?
+    public let stitchOverlay: DIPSStitchOverlay?
+    public let stitchableIMSTiles: [URL]
+    public let channelLabelsByIndex: [Int: String]
+    public let channelWavelengthsByIndex: [Int: Int]
+    public let physicalSizeXUm: Double?
+    public let physicalSizeYUm: Double?
+    public let isRemoteVolume: Bool
+}
+
+public struct DIPSStagesAndMasks: Sendable {
+    public let dipsStages: [DIPSStageEntry]
+    public let maskURL: URL?
+    public let maskPlane: TIFFPlane?
+    public let maskCellCount: Int
+    public let deferredRemoteMaskBytes: Int64?
+    public let processContext: ProcessExperimentContext?
+}
+
+public struct DIPSStatsAndSpots: Sendable {
+    public let cellTable: DIPSCellTable?
+    public let spotiflowRuns: [SpotiflowRun]
+    public let rawSiblingsByIndex: [Int: (url: URL, plane: TIFFPlane)]
+}
+
+public struct DIPSEnrichment: Sendable {
+    public let dipsInfo: DIPSMetadataSummary?
+    public let maskURL: URL?
+    public let maskPlane: TIFFPlane?
+    public let maskCellCount: Int
+    public let dipsOverview: DIPSDatasetOverview?
+    public let stitchOverlay: DIPSStitchOverlay?
+    public let cellTable: DIPSCellTable?
+    public let dipsStages: [DIPSStageEntry]
+    public let spotiflowRuns: [SpotiflowRun]
+    public let rawSiblingsByIndex: [Int: (url: URL, plane: TIFFPlane)]
+    public let channelLabelsByIndex: [Int: String]
+    public let channelWavelengthsByIndex: [Int: Int]
+    public let physicalSizeXUm: Double?
+    public let physicalSizeYUm: Double?
+    public let processContext: ProcessExperimentContext?
+    public let stitchableIMSTiles: [URL]
+    public let elapsedMs: Double
+}
+
+public typealias LoadProgressHandler = @Sendable (LoadProgressUpdate) -> Void
+
 public enum ChannelLoader {
     public static func parseWavelengthNm(from fileName: String) -> Int? {
         let name = (fileName as NSString).lastPathComponent.lowercased()
@@ -186,7 +298,11 @@ public enum ChannelLoader {
         IMSReader.invalidateCache()
     }
 
-    public static func load(urls: [URL], zIndex: Int? = nil, tIndex: Int = 0, mip: Bool = false) throws -> ChannelBundle {
+    public static func load(urls: [URL], zIndex: Int? = nil, tIndex: Int = 0, mip: Bool = false,
+                            includeDIPSContext: Bool = true,
+                            progress: LoadProgressHandler? = nil,
+                            onTiming: (@Sendable (LoadTimingReport) -> Void)? = nil) throws -> ChannelBundle {
+        progress?(LoadProgressUpdate(stage: "Resolving inputs…", detail: urls.first?.lastPathComponent, fraction: 0.05))
         let expanded = try urls.flatMap { url -> [URL] in
             guard !url.lastPathComponent.hasPrefix("._") else { return [] }
             if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
@@ -197,12 +313,220 @@ public enum ChannelLoader {
             if wavelengths.count == files.count && Set(files.map(fieldOfView)).count == 1 { return files }
             return Array(files.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }.prefix(1))
         }
-        return try build(urls: sortedChannels(expanded).map(\.url), zIndex: zIndex, tIndex: tIndex, mip: mip, previous: nil)
+        return try build(urls: sortedChannels(expanded).map(\.url), zIndex: zIndex, tIndex: tIndex, mip: mip,
+                         previous: nil, includeDIPSContext: includeDIPSContext, progress: progress, onTiming: onTiming)
     }
 
-    public static func loadSlice(of bundle: ChannelBundle, zIndex: Int, tIndex: Int, mip: Bool = false) throws -> ChannelBundle {
+    public static func loadSlice(of bundle: ChannelBundle, zIndex: Int, tIndex: Int, mip: Bool = false,
+                                 progress: LoadProgressHandler? = nil) throws -> ChannelBundle {
         guard bundle.stackDimensions != nil else { return bundle }
-        return try build(urls: bundle.sourceURLs, zIndex: zIndex, tIndex: tIndex, mip: mip, previous: bundle)
+        return try build(urls: bundle.sourceURLs, zIndex: zIndex, tIndex: tIndex, mip: mip,
+                         previous: bundle, includeDIPSContext: true, progress: progress, onTiming: nil)
+    }
+
+    /// Phase 2 — Wave 1 (fast): sidecar calibration, fallback channel names, DIPS stepper overview,
+    /// stitch overlay JSON (lazy pre-stitch tile resolution on remote SMB), and stitchable `.ims` tiles.
+    public static func loadDIPSFastContext(for bundle: ChannelBundle) -> DIPSFastContext {
+        let urls = bundle.sourceURLs
+        guard let first = urls.first, !bundle.isLabelMask, !bundle.isStandardRGB else {
+            return DIPSFastContext(
+                dipsInfo: bundle.dipsInfo, dipsOverview: bundle.dipsOverview,
+                stitchOverlay: bundle.stitchOverlay, stitchableIMSTiles: [],
+                channelLabelsByIndex: [:], channelWavelengthsByIndex: [:],
+                physicalSizeXUm: bundle.physicalSizeXUm, physicalSizeYUm: bundle.physicalSizeYUm,
+                isRemoteVolume: false
+            )
+        }
+        let isRemote = VolumeProbe.isRemoteVolume(first)
+        let width = bundle.width, height = bundle.height
+        let sidecar: DIPSMetadataSummary? = bundle.dipsInfo ?? DIPSInspector.readMetadataSummary(for: urls)
+
+        var channelLabelsByIndex: [Int: String] = [:]
+        var channelWavelengthsByIndex: [Int: Int] = [:]
+        let stack = urls.count == 1 && bundle.channels.count > 1
+        if stack && bundle.fileFormat != "IMS" &&
+            bundle.channels.contains(where: { ($0.plane.metadata.channelName ?? "").isEmpty }) {
+            let names = DIPSInspector.channelNames(for: first, count: bundle.channels.count)
+            for (i, n) in names.enumerated() where i < bundle.channels.count && !n.isEmpty {
+                channelLabelsByIndex[i] = n
+                if let nm = parseWavelengthNm(from: n) { channelWavelengthsByIndex[i] = nm }
+            }
+        }
+
+        let overview = DIPSPipeline.inspectOverview(
+            for: urls, currentMaskURL: bundle.maskURL, currentMaskCellCount: bundle.maskCellCount
+        )
+        // On remote SMB shares, skip eager pre-stitch folder crawling until the user opens Pre-Stitch.
+        let stitchOverlay = DIPSPipeline.readStitchOverlay(
+            for: urls, imageWidth: width, imageHeight: height, includePreStitchSources: !isRemote
+        )
+
+        if let targets = overview?.experimentChannelTargets, !targets.isEmpty {
+            for ch in bundle.channels {
+                let nm = channelWavelengthsByIndex[ch.index] ?? ch.wavelengthNm
+                let base = channelLabelsByIndex[ch.index] ?? ch.label
+                if let nm, base == "\(nm) nm",
+                   let target = targets[nm]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !target.isEmpty {
+                    channelLabelsByIndex[ch.index] = "\(nm) nm · \(target)"
+                }
+            }
+        }
+
+        var imsTiles: [URL] = []
+        if let rawStep = overview?.steps.first(where: { $0.step == .rawIMS }), rawStep.openURLs.count >= 2 {
+            imsTiles = rawStep.openURLs
+        } else if first.pathExtension.lowercased() == "ims",
+                  let entries = try? FileManager.default.contentsOfDirectory(
+                      at: bundle.sourceDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+                  ) {
+            imsTiles = IMSTileGridLoader.discoverStitchableTiles(from: entries)
+        }
+
+        return DIPSFastContext(
+            dipsInfo: sidecar,
+            dipsOverview: overview,
+            stitchOverlay: stitchOverlay,
+            stitchableIMSTiles: imsTiles,
+            channelLabelsByIndex: channelLabelsByIndex,
+            channelWavelengthsByIndex: channelWavelengthsByIndex,
+            physicalSizeXUm: bundle.physicalSizeXUm ?? sidecar?.resolutionXUm,
+            physicalSizeYUm: bundle.physicalSizeYUm ?? sidecar?.resolutionYUm ?? sidecar?.resolutionXUm,
+            isRemoteVolume: isRemote
+        )
+    }
+
+    /// Phase 2 — Wave 2 (stages, masks, Process QC): discovers sibling DIPS stages, Process QC context,
+    /// and Cellpose mask. Huge masks (> 32 MB) on remote SMB shares are recorded by URL and loaded
+    /// on demand when the user toggles Masks (`M`) instead of saturating the network on initial open.
+    public static func loadDIPSStagesAndMasks(for bundle: ChannelBundle, isRemoteVolume: Bool) -> DIPSStagesAndMasks {
+        let urls = bundle.sourceURLs
+        guard let first = urls.first, !bundle.isLabelMask, !bundle.isStandardRGB else {
+            return DIPSStagesAndMasks(
+                dipsStages: bundle.dipsStages, maskURL: bundle.maskURL,
+                maskPlane: bundle.maskPlane, maskCellCount: bundle.maskCellCount,
+                deferredRemoteMaskBytes: nil, processContext: nil
+            )
+        }
+        let width = bundle.width, height = bundle.height
+        let stages = DIPSInspector.discoverStages(for: urls, width: width, height: height)
+
+        var maskURL: URL? = bundle.maskURL
+        var maskPlane: TIFFPlane? = bundle.maskPlane
+        var cells = bundle.maskCellCount
+        var deferredBytes: Int64? = nil
+        if maskPlane == nil, let match = DIPSInspector.findMaskURL(for: first, width: width, height: height) {
+            maskURL = match
+            let size = VolumeProbe.fileSize(match) ?? 0
+            if isRemoteVolume && size > 32 * 1024 * 1024 {
+                deferredBytes = size
+            } else if let loaded = try? TIFFReader.read(url: match) {
+                maskPlane = loaded
+                cells = DIPSInspector.countUniqueLabels(in: loaded.pixels)
+            }
+        }
+
+        let processContext = ProcessCorrectionAnalyzer.discoverContext(for: bundle)
+        return DIPSStagesAndMasks(
+            dipsStages: stages,
+            maskURL: maskURL,
+            maskPlane: maskPlane,
+            maskCellCount: cells,
+            deferredRemoteMaskBytes: deferredBytes,
+            processContext: processContext
+        )
+    }
+
+    /// Phase 2 — Wave 3 (cell stats CSV, Spotiflow runs, and local raw siblings).
+    public static func loadDIPSStatsAndSpots(for bundle: ChannelBundle, isRemoteVolume: Bool) -> DIPSStatsAndSpots {
+        let urls = bundle.sourceURLs
+        guard let first = urls.first, !bundle.isLabelMask, !bundle.isStandardRGB else {
+            return DIPSStatsAndSpots(cellTable: bundle.cellTable, spotiflowRuns: bundle.spotiflowRuns, rawSiblingsByIndex: [:])
+        }
+        let width = bundle.width, height = bundle.height
+        let cellTable = DIPSStatsReader.findAndLoadCellTable(for: first, maskURL: bundle.maskURL)
+        let spotiflowRuns = SpotiflowReader.discoverRuns(
+            for: urls, channels: bundle.channels, maskPlane: bundle.maskPlane, width: width, height: height
+        )
+        var rawSiblings: [Int: (url: URL, plane: TIFFPlane)] = [:]
+        let stack = urls.count == 1 && bundle.channels.count > 1
+        // Skip eager full-plane raw sibling reads over remote SMB shares (available via stage blink).
+        if !isRemoteVolume && !stack && bundle.stackDimensions == nil {
+            for ch in bundle.channels {
+                if let raw = matchingRaw(for: ch.plane) {
+                    rawSiblings[ch.index] = (raw.url, raw)
+                }
+            }
+        }
+        return DIPSStatsAndSpots(cellTable: cellTable, spotiflowRuns: spotiflowRuns, rawSiblingsByIndex: rawSiblings)
+    }
+
+    /// Combined Phase 2 background enrichment convenience wrapper (runs all 3 waves sequentially).
+    public static func loadDIPSEnrichment(
+        for bundle: ChannelBundle,
+        stageProgress: (@Sendable (String) -> Void)? = nil
+    ) -> DIPSEnrichment {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        guard bundle.sourceURLs.first != nil, !bundle.isLabelMask, !bundle.isStandardRGB else {
+            return DIPSEnrichment(
+                dipsInfo: bundle.dipsInfo, maskURL: bundle.maskURL, maskPlane: bundle.maskPlane,
+                maskCellCount: bundle.maskCellCount, dipsOverview: bundle.dipsOverview,
+                stitchOverlay: bundle.stitchOverlay, cellTable: bundle.cellTable,
+                dipsStages: bundle.dipsStages, spotiflowRuns: bundle.spotiflowRuns,
+                rawSiblingsByIndex: [:], channelLabelsByIndex: [:], channelWavelengthsByIndex: [:],
+                physicalSizeXUm: bundle.physicalSizeXUm, physicalSizeYUm: bundle.physicalSizeYUm,
+                processContext: nil, stitchableIMSTiles: [], elapsedMs: 0
+            )
+        }
+        stageProgress?("Scanning DIPS pipeline & seams…")
+        let fast = loadDIPSFastContext(for: bundle)
+        let midBundle = ChannelBundle(
+            title: bundle.title, sourceDirectory: bundle.sourceDirectory,
+            width: bundle.width, height: bundle.height, channels: bundle.channels,
+            isStandardRGB: bundle.isStandardRGB,
+            physicalSizeXUm: fast.physicalSizeXUm ?? bundle.physicalSizeXUm,
+            physicalSizeYUm: fast.physicalSizeYUm ?? bundle.physicalSizeYUm,
+            fileFormat: bundle.fileFormat, isLabelMask: bundle.isLabelMask,
+            maskURL: bundle.maskURL, maskPlane: bundle.maskPlane, maskCellCount: bundle.maskCellCount,
+            stackDimensions: bundle.stackDimensions, sourceURLs: bundle.sourceURLs,
+            dipsStages: bundle.dipsStages, dipsInfo: fast.dipsInfo ?? bundle.dipsInfo,
+            dipsOverview: fast.dipsOverview ?? bundle.dipsOverview,
+            stitchOverlay: fast.stitchOverlay ?? bundle.stitchOverlay,
+            cellTable: bundle.cellTable, spotiflow: bundle.spotiflow, spotiflowRuns: bundle.spotiflowRuns
+        )
+        stageProgress?("Loading stages, masks & Process QC…")
+        let heavy = loadDIPSStagesAndMasks(for: midBundle, isRemoteVolume: fast.isRemoteVolume)
+        let withMask = ChannelBundle(
+            title: midBundle.title, sourceDirectory: midBundle.sourceDirectory,
+            width: midBundle.width, height: midBundle.height, channels: midBundle.channels,
+            isStandardRGB: midBundle.isStandardRGB,
+            physicalSizeXUm: midBundle.physicalSizeXUm, physicalSizeYUm: midBundle.physicalSizeYUm,
+            fileFormat: midBundle.fileFormat, isLabelMask: midBundle.isLabelMask,
+            maskURL: heavy.maskURL ?? midBundle.maskURL,
+            maskPlane: heavy.maskPlane ?? midBundle.maskPlane,
+            maskCellCount: heavy.maskPlane != nil ? heavy.maskCellCount : midBundle.maskCellCount,
+            stackDimensions: midBundle.stackDimensions, sourceURLs: midBundle.sourceURLs,
+            dipsStages: heavy.dipsStages.isEmpty ? midBundle.dipsStages : heavy.dipsStages,
+            dipsInfo: midBundle.dipsInfo, dipsOverview: midBundle.dipsOverview,
+            stitchOverlay: midBundle.stitchOverlay, cellTable: midBundle.cellTable,
+            spotiflow: midBundle.spotiflow, spotiflowRuns: midBundle.spotiflowRuns
+        )
+        stageProgress?("Loading cell stats & Spotiflow…")
+        let extra = loadDIPSStatsAndSpots(for: withMask, isRemoteVolume: fast.isRemoteVolume)
+        let elapsedMs = max(0, (CFAbsoluteTimeGetCurrent() - t0) * 1000)
+        return DIPSEnrichment(
+            dipsInfo: fast.dipsInfo, maskURL: heavy.maskURL, maskPlane: heavy.maskPlane,
+            maskCellCount: heavy.maskCellCount, dipsOverview: fast.dipsOverview,
+            stitchOverlay: fast.stitchOverlay, cellTable: extra.cellTable,
+            dipsStages: heavy.dipsStages, spotiflowRuns: extra.spotiflowRuns,
+            rawSiblingsByIndex: extra.rawSiblingsByIndex,
+            channelLabelsByIndex: fast.channelLabelsByIndex,
+            channelWavelengthsByIndex: fast.channelWavelengthsByIndex,
+            physicalSizeXUm: fast.physicalSizeXUm, physicalSizeYUm: fast.physicalSizeYUm,
+            processContext: heavy.processContext,
+            stitchableIMSTiles: fast.stitchableIMSTiles,
+            elapsedMs: elapsedMs
+        )
     }
 
     private enum Source: Sendable {
@@ -255,19 +579,33 @@ public enum ChannelLoader {
         }
     }
 
-    private static func build(urls: [URL], zIndex: Int?, tIndex: Int, mip: Bool, previous: ChannelBundle?) throws -> ChannelBundle {
+    private static func build(urls: [URL], zIndex: Int?, tIndex: Int, mip: Bool, previous: ChannelBundle?,
+                              includeDIPSContext: Bool = true,
+                              progress: LoadProgressHandler? = nil,
+                              onTiming: (@Sendable (LoadTimingReport) -> Void)? = nil) throws -> ChannelBundle {
         guard let first = urls.first else { throw FieldglassError.emptyInput }
+        let tStart = CFAbsoluteTimeGetCurrent()
+        let isRemote = VolumeProbe.isRemoteVolume(first)
+        let volName = VolumeProbe.volumeName(first)
+        let totalBytes: Int64 = urls.reduce(0) { $0 + (VolumeProbe.fileSize($1) ?? 0) }
         let directory = first.deletingLastPathComponent()
         let files = sortedChannels(urls)
         var standardRGB = false
         var dimensions: StackDimensions?
         var sidecar = previous?.dipsInfo
         let planes: [TIFFPlane]
+        var tAfterIndex = tStart
+        var tAfterDecode = tStart
         do {
+            progress?(LoadProgressUpdate(
+                stage: first.pathExtension.lowercased() == "ims" ? "Reading Imaris HDF5 headers…" : "Indexing TIFF / OME-TIFF headers…",
+                detail: first.lastPathComponent, fraction: 0.14
+            ))
             let indices = try urls.map(Source.init)
             let index = indices[0].shape
             if case .ims(let ims) = indices[0] { sidecar = ims.summary }
-            else if previous == nil { sidecar = DIPSInspector.readMetadataSummary(for: urls) }
+            else if previous == nil && includeDIPSContext { sidecar = DIPSInspector.readMetadataSummary(for: urls) }
+            tAfterIndex = CFAbsoluteTimeGetCurrent()
             if indices.count > 1 {
                 for (url, source) in zip(urls, indices) {
                     let other = source.shape
@@ -287,7 +625,12 @@ public enum ChannelLoader {
                                        currentZ: zIndex ?? index.z / 2, currentT: tIndex,
                                        spacingZUm: index.spacing ?? sidecar?.resolutionZUm, isMIP: mip && index.z > 1)
             if dims.hasZ || dims.hasT { dimensions = dims }
+            let decodeStage = dims.isMIP
+                ? "Computing Max Intensity Projection (\(dims.sizeC) ch × \(dims.sizeZ) Z)…"
+                : "Decoding \(dims.sizeC) channel\(dims.sizeC == 1 ? "" : "s") (\(index.width)×\(index.height))…"
+            progress?(LoadProgressUpdate(stage: decodeStage, detail: isRemote ? "Streaming over network share" : nil, fraction: 0.32))
             let selection = try selectedPlanes(indices, dims)
+            tAfterDecode = CFAbsoluteTimeGetCurrent()
             // A thumbnail or pyramid IFD is not a second channel.
             if urls.count == 1 && selection.contains(where: { $0.width != index.width || $0.height != index.height }) {
                 planes = [selection[0]]
@@ -295,16 +638,26 @@ public enum ChannelLoader {
                 planes = selection
             }
         } catch FieldglassError.unsupportedTIFFFormat where urls.count == 1 {
+            progress?(LoadProgressUpdate(stage: "Decoding RGB TIFF via ImageIO…", detail: first.lastPathComponent, fraction: 0.45))
             planes = try TIFFReader.readStandardRGB(url: first)
+            tAfterIndex = CFAbsoluteTimeGetCurrent()
+            tAfterDecode = tAfterIndex
             standardRGB = true
         }
         let reference = planes[0]
         let stack = files.count == 1 && planes.count > 1
+        progress?(LoadProgressUpdate(stage: "Computing exact 16-bit histograms…",
+                                     detail: "\(planes.count) ch · \(reference.width)×\(reference.height)", fraction: 0.72))
         let allStats = try parallel(count: planes.count) { batch in
             batch.map { HistogramMath.computeStats(pixels: planes[$0].pixels) }
         }
+        let tAfterHist = CFAbsoluteTimeGetCurrent()
+        if includeDIPSContext {
+            progress?(LoadProgressUpdate(stage: "Scanning DIPS stages, masks & seams…",
+                                         detail: isRemote ? "Checking sibling folders on network share" : nil, fraction: 0.86))
+        }
         let fallbackNames: [String]
-        if stack && !standardRGB && reference.metadata.fileFormat != "IMS" &&
+        if includeDIPSContext && stack && !standardRGB && reference.metadata.fileFormat != "IMS" &&
             planes.contains(where: { ($0.metadata.channelName ?? "").isEmpty }) {
             fallbackNames = previous?.channels.map(\.label) ?? DIPSInspector.channelNames(for: first, count: planes.count)
         } else { fallbackNames = [] }
@@ -322,7 +675,7 @@ public enum ChannelLoader {
         let mask: TIFFPlane?
         if let previous {
             mask = previous.maskPlane
-        } else if !labelMask, !standardRGB,
+        } else if includeDIPSContext, !labelMask, !standardRGB,
                   let match = DIPSInspector.findMaskURL(for: first, width: reference.width, height: reference.height) {
             mask = try? TIFFReader.read(url: match)
         } else {
@@ -331,11 +684,11 @@ public enum ChannelLoader {
         let cells = labelMask ? DIPSInspector.countUniqueLabels(in: reference.pixels)
             : previous?.maskCellCount ?? mask.map { DIPSInspector.countUniqueLabels(in: $0.pixels) } ?? 0
         let maskURL = labelMask ? first : mask?.url
-        let dipsOverview = previous?.dipsOverview ?? DIPSPipeline.inspectOverview(
-            for: urls, currentMaskURL: maskURL, currentMaskCellCount: cells)
-        let stitchOverlay = previous?.stitchOverlay ?? DIPSPipeline.readStitchOverlay(
-            for: urls, imageWidth: reference.width, imageHeight: reference.height)
-        let cellTable = previous?.cellTable ?? DIPSStatsReader.findAndLoadCellTable(for: first, maskURL: maskURL)
+        let dipsOverview = previous?.dipsOverview ?? (includeDIPSContext ? DIPSPipeline.inspectOverview(
+            for: urls, currentMaskURL: maskURL, currentMaskCellCount: cells) : nil)
+        let stitchOverlay = previous?.stitchOverlay ?? (includeDIPSContext ? DIPSPipeline.readStitchOverlay(
+            for: urls, imageWidth: reference.width, imageHeight: reference.height) : nil)
+        let cellTable = previous?.cellTable ?? (includeDIPSContext ? DIPSStatsReader.findAndLoadCellTable(for: first, maskURL: maskURL) : nil)
         var channels: [LoadedChannel] = []
         var used = Set<ChannelTint>()
         for (index, plane) in planes.enumerated() {
@@ -346,7 +699,7 @@ public enum ChannelLoader {
                 )
             }
             let old = previous.flatMap { $0.channels.indices.contains(index) ? $0.channels[index] : nil }
-            let raw = stack || dimensions != nil ? nil : matchingRaw(for: plane)
+            let raw = (!includeDIPSContext || stack || dimensions != nil) ? nil : matchingRaw(for: plane)
             let stats = allStats[index]
             let window: (black: UInt16, white: UInt16) = standardRGB ? (0, 65535) : HistogramMath.defaultWindow(for: stats)
             let embedded = plane.metadata.channelName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -383,10 +736,24 @@ public enum ChannelLoader {
                 rawSiblingURL: raw?.url, rawPlane: raw, display: old?.display ?? settings
             ))
         }
-        let stages = previous?.dipsStages ?? DIPSInspector.discoverStages(for: urls, width: reference.width, height: reference.height)
-        let spotiflow = previous?.spotiflow ?? SpotiflowReader.discover(
+        let stages = previous?.dipsStages ?? (includeDIPSContext ? DIPSInspector.discoverStages(for: urls, width: reference.width, height: reference.height) : [])
+        let spotiflowRuns = previous?.spotiflowRuns ?? (includeDIPSContext ? SpotiflowReader.discoverRuns(
             for: urls, channels: channels, maskPlane: mask, width: reference.width, height: reference.height
-        )
+        ) : [])
+        let tEnd = CFAbsoluteTimeGetCurrent()
+        progress?(LoadProgressUpdate(stage: "Uploading GPU textures…", detail: nil, fraction: 0.96))
+        if let onTiming {
+            onTiming(LoadTimingReport(
+                indexMs: max(0, (tAfterIndex - tStart) * 1000),
+                decodeMs: max(0, (tAfterDecode - tAfterIndex) * 1000),
+                histogramMs: max(0, (tAfterHist - tAfterDecode) * 1000),
+                dipsMs: max(0, (tEnd - tAfterHist) * 1000),
+                totalMs: max(0, (tEnd - tStart) * 1000),
+                fileBytes: totalBytes,
+                isRemoteVolume: isRemote,
+                volumeName: volName
+            ))
+        }
         return ChannelBundle(
             title: urls.count == 1 ? first.lastPathComponent : directory.lastPathComponent,
             sourceDirectory: directory, width: reference.width, height: reference.height, channels: channels,
@@ -396,7 +763,8 @@ public enum ChannelLoader {
             isLabelMask: labelMask, maskURL: maskURL, maskPlane: mask, maskCellCount: cells,
             stackDimensions: dimensions, sourceURLs: urls, dipsStages: stages, dipsInfo: sidecar,
             dipsOverview: dipsOverview, stitchOverlay: stitchOverlay, cellTable: cellTable,
-            spotiflow: spotiflow
+            spotiflow: spotiflowRuns.first?.dataset,
+            spotiflowRuns: spotiflowRuns
         )
     }
 }

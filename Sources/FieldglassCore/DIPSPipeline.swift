@@ -107,10 +107,58 @@ public enum DIPSPipeline {
         )
     }
 
-    public static func readStitchOverlay(for urls: [URL], imageWidth: Int, imageHeight: Int) -> DIPSStitchOverlay? {
+    public static func readStitchOverlay(
+        for urls: [URL],
+        imageWidth: Int,
+        imageHeight: Int,
+        includePreStitchSources: Bool = true
+    ) -> DIPSStitchOverlay? {
         guard imageWidth >= 0, imageHeight >= 0, let current = urls.first else { return nil }
         guard let metadata = stitchMetadata(for: current) else { return nil }
-        return parseStitch(metadata, imageWidth: imageWidth, imageHeight: imageHeight)?.overlay
+        return parseStitch(
+            metadata,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            includePreStitchSources: includePreStitchSources
+        )?.overlay
+    }
+
+    /// Lazily resolves pre-stitch source tile URLs on demand (used when `readStitchOverlay` skipped
+    /// directory scans on remote SMB shares until the user opens the Pre-Stitch Inspector).
+    public static func populatePreStitchSources(for overlay: DIPSStitchOverlay, near url: URL) -> DIPSStitchOverlay {
+        guard overlay.tiles.allSatisfy({ $0.sourceURLs.isEmpty }) else { return overlay }
+        guard let expRoot = DIPSFiles.experimentRoot(containing: url),
+              let projRoot = DIPSFiles.projectionRoot(for: url, experiment: expRoot) else { return overlay }
+        var preferredStages: [String] = []
+        for stage in overlay.channelSources.values where !preferredStages.contains(stage) {
+            preferredStages.append(stage)
+        }
+        for fallback in ["_denoised", "_corrected", "_uncorrected", "_raw"] where !preferredStages.contains(fallback) {
+            preferredStages.append(fallback)
+        }
+        let sourceMap = discoverPreStitchTiles(in: projRoot, preferredStages: preferredStages, tileCount: overlay.tileCount)
+        guard !sourceMap.isEmpty else { return overlay }
+        let updatedTiles = overlay.tiles.map { t in
+            DIPSStitchTile(
+                id: t.id, gridCol: t.gridCol, gridRow: t.gridRow,
+                nominalX: t.nominalX, nominalY: t.nominalY,
+                solvedX: t.solvedX, solvedY: t.solvedY,
+                normX: t.normX, normY: t.normY, normW: t.normW, normH: t.normH,
+                sourceURLs: sourceMap[t.id] ?? t.sourceURLs
+            )
+        }
+        return DIPSStitchOverlay(
+            gridRows: overlay.gridRows, gridCols: overlay.gridCols, tileCount: overlay.tileCount,
+            overlapPercent: overlay.overlapPercent, strategy: overlay.strategy,
+            meanConfidence: overlay.meanConfidence, minConfidence: overlay.minConfidence,
+            seams: overlay.seams, tiles: updatedTiles,
+            tileWidthPx: overlay.tileWidthPx, tileHeightPx: overlay.tileHeightPx,
+            blendWidthPx: overlay.blendWidthPx,
+            meanResidualPx: overlay.meanResidualPx, maxResidualPx: overlay.maxResidualPx,
+            irlsIterations: overlay.irlsIterations,
+            channelSources: overlay.channelSources,
+            mosaicWidthPx: overlay.mosaicWidthPx, mosaicHeightPx: overlay.mosaicHeightPx
+        )
     }
 
     static func fovToken(in url: URL) -> String? {
@@ -228,11 +276,13 @@ enum DIPSFiles {
     }
 
     static func directories(_ folder: URL) -> [URL] {
-        entries(folder).filter(isDirectory)
+        // Use prefetched URLResourceValues (.isDirectoryKey) instead of per-entry FileManager.fileExists
+        // to eliminate hundreds of individual SMB/NFS stat() round-trips on remote shares!
+        entries(folder).filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
     }
 
     static func files(_ folder: URL) -> [URL] {
-        entries(folder).filter { !isDirectory($0) }
+        entries(folder).filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true }
     }
 
     static func imageTIFFs(_ folder: URL) -> [URL] {
@@ -473,7 +523,7 @@ private extension DIPSPipeline {
             let images = stitchImages(in: root)
             if images.isEmpty { continue }
             let metadata = stitchMetadata(near: images, root: root)
-            let badge = metadata.flatMap { parseStitch($0)?.badge } ?? "Stitched"
+            let badge = metadata.flatMap { parseStitch($0, includePreStitchSources: false)?.badge } ?? "Stitched"
             return StitchSelection(images: images, metadata: metadata, directory: images.first?.deletingLastPathComponent() ?? root, badge: badge)
         }
         return StitchSelection(images: [], metadata: nil, directory: nil, badge: "Stitched")
@@ -554,7 +604,12 @@ private extension DIPSPipeline {
         let overlay: DIPSStitchOverlay
     }
 
-    static func parseStitch(_ url: URL, imageWidth: Int = 0, imageHeight: Int = 0) -> ParsedStitch? {
+    static func parseStitch(
+        _ url: URL,
+        imageWidth: Int = 0,
+        imageHeight: Int = 0,
+        includePreStitchSources: Bool = true
+    ) -> ParsedStitch? {
         guard let data = try? Data(contentsOf: url),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let tilesJSON = json["tiles"] as? [String: Any] ?? [:]
@@ -596,11 +651,12 @@ private extension DIPSPipeline {
             preferredStages.append(fallback)
         }
 
-        // Discover real pre-stitch tile files per tile index (F0..F<n-1>) from the projection root.
-        let expRoot = DIPSFiles.experimentRoot(containing: url)
-        let projRoot = expRoot.flatMap { DIPSFiles.projectionRoot(for: url, experiment: $0) }
+        // Discover real pre-stitch tile files per tile index (F0..F<n-1>) from the projection root
+        // when requested (skipped for stepper badges and remote SMB initial opens to avoid slow scans).
         var tileSourceMap: [Int: [URL]] = [:]
-        if let projRoot {
+        if includePreStitchSources,
+           let expRoot = DIPSFiles.experimentRoot(containing: url),
+           let projRoot = DIPSFiles.projectionRoot(for: url, experiment: expRoot) {
             tileSourceMap = discoverPreStitchTiles(in: projRoot, preferredStages: preferredStages, tileCount: tileCount)
         }
 
@@ -608,10 +664,10 @@ private extension DIPSPipeline {
         var tileW = 1024
         var tileH = 1024
         if let sampleTile = tileSourceMap.values.first?.first,
-           let meta = try? TIFFReader.readMetadata(url: sampleTile),
-           meta.width > 0, meta.height > 0 {
-            tileW = meta.width
-            tileH = meta.height
+           let dims = try? TIFFReader.readFirstPageDimensions(url: sampleTile),
+           dims.width > 0, dims.height > 0 {
+            tileW = dims.width
+            tileH = dims.height
         } else if imageWidth > 0, imageHeight > 0, cols > 0, rows > 0 {
             let denomX = Double(cols) - Double(max(0, cols - 1)) * (overlap / 100.0)
             let denomY = Double(rows) - Double(max(0, rows - 1)) * (overlap / 100.0)

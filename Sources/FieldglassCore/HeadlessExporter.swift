@@ -43,9 +43,11 @@ public enum HeadlessExporter {
     private struct Layer: Sendable {
         let pixels: [UInt16]
         let lut: [SIMD4<Float>]
+        let hasBlackFloor: Bool
 
         init(plane: TIFFPlane, settings: ChannelDisplaySettings, overlay: Bool) {
             pixels = plane.pixels
+            hasBlackFloor = settings.blackPoint > 0
             let black = Float(settings.blackPoint)
             let range = max(1, Float(settings.whitePoint) - black)
             let tint = SIMD3<Float>(settings.tint.r, settings.tint.g, settings.tint.b)
@@ -62,8 +64,22 @@ public enum HeadlessExporter {
                 case .cyanHot: rgb = ChannelLUT.evaluateCyanHot(g)
                 case .invertedGray: rgb = SIMD3(repeating: 1 - g)
                 }
-                // Carry saturation in the unused fourth lane across the additive blend.
-                return SIMD4(rgb, overlay && value == 65535 ? 1 : 0)
+                // Encode clip flags in the unused fourth lane:
+                // >= 100 = hardware 65535 saturation, >= 1 = display white-clipped (>= W),
+                // <= -1 = display black-crushed (<= B when B > 0).
+                let clipFlag: Float
+                if !overlay {
+                    clipFlag = 0
+                } else if value == 65535 {
+                    clipFlag = 1000
+                } else if settings.whitePoint < 65535 && value >= Int(settings.whitePoint) {
+                    clipFlag = 10
+                } else if settings.blackPoint > 0 && value <= Int(settings.blackPoint) {
+                    clipFlag = -1
+                } else {
+                    clipFlag = 0
+                }
+                return SIMD4(rgb, clipFlag)
             }
         }
     }
@@ -122,10 +138,15 @@ public enum HeadlessExporter {
                             sums[i] += layer.lut[Int(layer.pixels[start + i])]
                         }
                     }
+                    let crushableCount = layers.reduce(0) { $0 + ($1.hasBlackFloor ? 1 : 0) }
                     for i in 0..<length {
                         let sum = sums[i]
-                        if sum.w > 0 {
-                            output[start + i] = SIMD4(255, 56, 31, 255)
+                        if showClipOverlay && sum.w >= 500 {
+                            output[start + i] = SIMD4(255, 20, 184, 255)   // true 65535 sensor saturation
+                        } else if showClipOverlay && sum.w >= 5 {
+                            output[start + i] = SIMD4(255, 61, 26, 255)    // display white-clipped (>= W)
+                        } else if showClipOverlay && crushableCount > 0 && sum.w <= Float(-crushableCount) + 0.5 {
+                            output[start + i] = SIMD4(26, 112, 255, 255)   // display black-crushed (<= B)
                         } else {
                             let rgb = simd_clamp(sum, .zero, SIMD4(repeating: 1))
                             if let labels {
@@ -159,7 +180,14 @@ public enum HeadlessExporter {
         return image
     }
 
-    private static func drawScaleBar(_ spec: ScaleBarSpec, width: Int, height: Int, data: inout Data) throws {
+    static func drawScaleBar(
+        _ spec: ScaleBarSpec,
+        width: Int,
+        height: Int,
+        data: inout Data,
+        corner: ExportScaleBarCorner = .bottomRight,
+        showLabel: Bool = true
+    ) throws {
         try data.withUnsafeMutableBytes { bytes in
             guard let space = CGColorSpace(name: CGColorSpace.sRGB),
                   let context = CGContext(data: bytes.baseAddress, width: width, height: height,
@@ -167,10 +195,18 @@ public enum HeadlessExporter {
                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
             else { throw FieldglassError.exportFailed("Could not create the scale bar bitmap.") }
             let size = min(40, max(10, (CGFloat(width) / 64).rounded()))
-            let margin = min(size, max(2, CGFloat(height) / 8)).rounded()
+            let margin = min(size, max(4, CGFloat(height) / 14)).rounded()
             let thickness = max(3, (size / 3).rounded())
-            let length = spec.lengthDisplayPixels.rounded()
-            let bar = CGRect(x: CGFloat(width) - margin - length, y: margin, width: length, height: thickness)
+            let length = min(CGFloat(width) * 0.45, spec.lengthDisplayPixels.rounded())
+            let barX: CGFloat = (corner == .bottomLeft || corner == .topLeft) ? margin : (CGFloat(width) - margin - length)
+            // CGContext origin is bottom-left!
+            let barY: CGFloat
+            if corner == .topLeft || corner == .topRight {
+                barY = CGFloat(height) - margin - thickness - (showLabel ? (size * 1.45).rounded() : 0)
+            } else {
+                barY = margin
+            }
+            let bar = CGRect(x: barX, y: max(2, barY), width: length, height: thickness)
             let white = CGColor(gray: 1, alpha: 1), dark = CGColor(gray: 0, alpha: 0.86)
             let radius = thickness / 2
             let path = CGPath(roundedRect: bar, cornerWidth: radius, cornerHeight: radius, transform: nil)
@@ -181,22 +217,24 @@ public enum HeadlessExporter {
             context.setFillColor(white)
             context.addPath(path)
             context.fillPath()
-            let font = CTFontCreateWithName("Menlo-Bold" as CFString, size, nil)
-            let label = NSAttributedString(string: spec.label, attributes: [
-                NSAttributedString.Key(kCTFontAttributeName as String): font,
-                NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true
-            ])
-            let line = CTLineCreateWithAttributedString(label)
-            let labelWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-            let x = min(bar.midX - labelWidth / 2, CGFloat(width) - labelWidth - margin)
-            let baseline = CGPoint(x: x.rounded(), y: bar.maxY + (size * 0.5).rounded())
-            context.setLineJoin(.round)
-            context.setTextDrawingMode(.stroke)
-            context.textPosition = baseline
-            CTLineDraw(line, context)
-            context.setTextDrawingMode(.fill)
-            context.textPosition = baseline
-            CTLineDraw(line, context)
+            if showLabel {
+                let font = CTFontCreateWithName("Menlo-Bold" as CFString, size, nil)
+                let label = NSAttributedString(string: spec.label, attributes: [
+                    NSAttributedString.Key(kCTFontAttributeName as String): font,
+                    NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true
+                ])
+                let line = CTLineCreateWithAttributedString(label)
+                let labelWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+                let x = max(margin, min(bar.midX - labelWidth / 2, CGFloat(width) - labelWidth - margin))
+                let baseline = CGPoint(x: x.rounded(), y: bar.maxY + (size * 0.45).rounded())
+                context.setLineJoin(.round)
+                context.setTextDrawingMode(.stroke)
+                context.textPosition = baseline
+                CTLineDraw(line, context)
+                context.setTextDrawingMode(.fill)
+                context.textPosition = baseline
+                CTLineDraw(line, context)
+            }
         }
     }
 
@@ -375,7 +413,7 @@ public enum HeadlessExporter {
         try writePNG(image: image, to: outputURL)
     }
 
-    private static func drawStitchSeams(_ overlay: DIPSStitchOverlay, width: Int, height: Int, data: inout Data) {
+    static func drawStitchSeams(_ overlay: DIPSStitchOverlay, width: Int, height: Int, data: inout Data) {
         data.withUnsafeMutableBytes { bytes in
             guard let space = CGColorSpace(name: CGColorSpace.sRGB),
                   let ctx = CGContext(data: bytes.baseAddress, width: width, height: height,
@@ -474,7 +512,7 @@ public enum HeadlessExporter {
         }
     }
 
-    private static func drawTileBadge(_ ctx: CGContext, in rect: CGRect, title: String, tint: ChannelTint, isComposite: Bool) {
+    static func drawTileBadge(_ ctx: CGContext, in rect: CGRect, title: String, tint: ChannelTint, isComposite: Bool) {
         let fontSize = min(32, max(12, rect.width / 46.0))
         let pad = fontSize * 0.55
         let font = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)

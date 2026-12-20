@@ -7,19 +7,21 @@ struct ChannelSidebarView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let bundle = model.bundle {
-                BundleHeader(model: model, bundle: bundle)
-                Rectangle().fill(Darkroom.hairline).frame(height: 1)
                 ScrollView {
-                    VStack(spacing: 10) {
-                        if bundle.isLabelMask {
-                            LabelMaskCard(bundle: bundle)
-                        } else {
-                            ForEach(bundle.channels.indices, id: \.self) { i in
-                                ChannelCard(model: model, index: i, channel: bundle.channels[i])
+                    VStack(spacing: 0) {
+                        BundleHeader(model: model, bundle: bundle)
+                        Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                        VStack(spacing: 10) {
+                            if bundle.isLabelMask {
+                                LabelMaskCard(bundle: bundle)
+                            } else {
+                                ForEach(Array(bundle.channels.enumerated()), id: \.element.id) { i, ch in
+                                    ChannelCard(model: model, index: i, channel: ch)
+                                }
                             }
                         }
+                        .padding(10)
                     }
-                    .padding(10)
                 }
                 .scrollIndicators(.never)
                 Rectangle().fill(Darkroom.hairline).frame(height: 1)
@@ -52,12 +54,30 @@ private struct BundleHeader: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if let info = bundle.dipsInfo {
-                    DIPSInfoButton(bundle: bundle, info: info)
+                    DIPSInfoButton(model: model, bundle: bundle, info: info)
                 }
             }
 
             if bundle.isLabelMask {
                 LabelMaskBadge(cells: bundle.maskCellCount)
+            }
+
+            if model.isEnrichingDIPS {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(verbatim: model.dipsEnrichmentStage ?? "Loading DIPS context…")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Darkroom.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Button("Skip") { model.skipDIPSEnrichment() }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Skip background DIPS folder scan (useful on slow network shares)")
+                }
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.04)))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
             }
 
             if bundle.dipsStages.count > 1 {
@@ -74,6 +94,11 @@ private struct BundleHeader: View {
                 CellPopulationStrip(model: model, table: table)
             }
 
+            if let spotDS = model.effectiveSpotiflow {
+                SpotiflowSidebarCard(model: model, dataset: spotDS)
+                    .padding(.vertical, 2)
+            }
+
             if model.canLoadSiblings {
                 Button {
                     model.loadSiblingStack()
@@ -84,60 +109,78 @@ private struct BundleHeader: View {
                 .help(model.siblingChannelURLs.map(\.lastPathComponent).joined(separator: "\n"))
             }
 
-            HStack(spacing: 6) {
-                Text(model.zoomBadge)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .padding(.horizontal, 6).padding(.vertical, 3)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.07)))
-                    .foregroundStyle(Darkroom.secondary)
-                if bundle.isLabelMask {
-                    EmptyView()
-                } else if bundle.isStandardRGB {
-                    Button("Linear 0–65535") { model.resetLinearAll() }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Restore true photo colours (linear, γ 1)")
-                } else {
-                    Button("Auto 1–99%") { model.autoWindowAll() }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Reset every channel to its 1st–99th percentile window (A)")
-                    Button {
-                        model.toggleContrastLock()
-                    } label: {
-                        Image(systemName: model.isContrastLocked ? "lock.fill" : "lock.open")
+            if !bundle.isLabelMask {
+                Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                    .padding(.vertical, 1)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    if bundle.isLabelMask {
+                        EmptyView()
+                    } else if bundle.isStandardRGB {
+                        Button("Linear 0–65535") { model.resetLinearAll() }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .help("Restore true photo colours (linear, γ 1)")
+                    } else {
+                        Button("1–99%") { model.autoWindowAll() }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isAutoWindowAll))
+                            .help("Auto 1–99% across all channels (A)")
+                        Button("Smart") { model.smartBrightnessAll() }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.smartAutoLevelAll > 0))
+                            .help("Toggle Smart Brightness on/off (⇧A): suppresses background noise, preserves foreground peaks")
+                        Button("Full") { model.toggleFullWindowAll() }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isFullWindowAll))
+                            .help("Toggle Full data range on/off across all channels (⇧F)")
+                        Button {
+                            model.toggleContrastLock()
+                        } label: {
+                            Image(systemName: model.isContrastLocked ? "lock.fill" : "lock.open")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isContrastLocked))
+                        .help(model.isContrastLocked ? "Contrast locked across FOVs (⌘K to unlock)" : "Lock current B/W, γ, tint & LUT across FOVs (⌘K)")
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isContrastLocked))
-                    .help(model.isContrastLocked ? "Contrast locked across FOVs (⌘K to unlock)" : "Lock current B/W, γ, tint & LUT across FOVs (⌘K)")
-                }
-                Button {
-                    model.toggleClipOverlay()
-                } label: {
-                    Label("Clip", systemImage: "exclamationmark.square")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showClipOverlay))
-                .help("Highlight 65535 pixels on visible channels (C)")
-                MasksToggleButton(model: model, bundle: bundle)
-                Spacer(minLength: 0)
-                if bundle.dipsStages.count > 1 || bundle.isLabelMask {
-                    EmptyView()
-                } else if bundle.hasAnyRawSibling {
-                    Button {
-                        model.toggleRawBlink()
-                    } label: {
-                        Text(model.showRaw ? "RAW" : "Raw Blink")
+                    Spacer(minLength: 2)
+                    if !bundle.isLabelMask {
+                        Button {
+                            model.toggleClipOverlay()
+                        } label: {
+                            Label("Clip", systemImage: "exclamationmark.square")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showClipOverlay))
+                        .help("HiLo clipping & 65535 saturation overlay: blue ≤ B, red ≥ W, magenta = 65535 (C)")
+                        Button {
+                            model.resetDisplayAll()
+                        } label: {
+                            Image(systemName: "arrow.counterclockwise")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Reset all channels to visible, 1–99%, γ 1.00, Tint LUT, and turn off Clip / Raw")
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showRaw))
-                    .help("Blink between corrected and same-shape raw sibling (Space)")
-                } else if !bundle.isStandardRGB && !bundle.hasMaskOverlay {
-                    Text("No raw sibling")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Darkroom.tertiary)
-                        .help("No raw file with identical dimensions was found next to these channels")
+                }
+
+                let showRawButton = bundle.dipsStages.count <= 1 && !bundle.isLabelMask && bundle.hasAnyRawSibling
+                let hasAnyMask = bundle.hasMaskOverlay || (!bundle.isLabelMask && bundle.maskURL != nil)
+                if hasAnyMask || showRawButton {
+                    HStack(spacing: 6) {
+                        MasksToggleButton(model: model, bundle: bundle)
+                        if showRawButton {
+                            Button {
+                                model.toggleRawBlink()
+                            } label: {
+                                Text(model.showRaw ? "RAW" : "Raw Blink")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showRaw))
+                            .help("Blink between corrected and same-shape raw sibling (Space)")
+                        }
+                        Spacer(minLength: 0)
+                    }
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 34) // clear the transparent title bar
-        .padding(.bottom, 10)
+        .padding(.horizontal, 14)
+        .padding(.top, 36) // clear the transparent title bar
+        .padding(.bottom, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -196,7 +239,7 @@ private struct ChannelCard: View {
                         .truncationMode(.middle)
                 }
                 Spacer(minLength: 4)
-                if channel.stats.hasClipWarning || d.isWhiteAtCeiling {
+                if channel.stats.hasClipWarning && model.bundle?.isStandardRGB != true {
                     ClipPill(count: channel.stats.clippedHighCount)
                 }
                 SwatchButton(tint: d.tint) { model.setTint(index, $0) }
@@ -208,20 +251,26 @@ private struct ChannelCard: View {
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Toggle channel (\(index + 1))")
-                Button("S") { model.solo(index) }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSoloed(index)))
-                    .help("Solo channel (⌥\(index + 1))")
+                if (model.bundle?.channels.count ?? 0) > 1 {
+                    Button("S") { model.solo(index) }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSoloed(index)))
+                        .help("Solo channel (⌥\(index + 1)) — click again to restore prior visibility")
+                }
             }
 
             HistogramControlView(
                 adaptiveBins: channel.stats.adaptiveBins,
+                adaptiveLinearBins: channel.stats.adaptiveLinearBins,
                 adaptiveMin: channel.stats.adaptiveDomainMin,
                 adaptiveMax: channel.stats.adaptiveDomainMax,
                 fullBins: channel.stats.displayBins,
+                fullLinearBins: channel.stats.displayLinearBins,
                 useFullAxis: useFullAxis,
+                hasDetachedZeroPadding: channel.stats.hasDetachedZeroPadding,
                 tint: d.tint.color,
                 black: d.blackPoint,
                 white: d.whitePoint,
+                gamma: d.gamma,
                 p01: channel.stats.p01,
                 p99: channel.stats.p99
             ) { black, white in
@@ -270,36 +319,43 @@ private struct ChannelCard: View {
 
             LUTSwitcher(selection: d.lut) { model.setLUT(index, $0) }
 
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Button("1–99%") { model.applyPreset(.p1to99, channel: index) }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isPresetActive(.p1to99, channel: index)))
                     .help("Window to 1st–99th percentile, γ 1.00")
+                Button("Smart") { model.smartBrightness(channel: index) }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.smartAutoLevel(channel: index) > 0))
+                    .help("Toggle Smart Brightness on/off for this channel")
                 Button("Log") { model.applyPreset(.log, channel: index) }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: abs(d.gamma - WindowPreset.logGamma) < 0.001))
-                    .help("1st–99th percentile with log-like γ 0.45 (lifts faint signal)")
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isPresetActive(.log, channel: index)))
+                    .help("Toggle log-like γ 0.45 ↔ 1.00 (lifts faint signal)")
                 Button("Full") { model.applyPreset(.full, channel: index) }
-                    .help("Window to full data range, γ 1.00")
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isPresetActive(.full, channel: index)))
+                    .help("Toggle full data range on/off for this channel")
                 if model.bundle?.isStandardRGB == true {
                     Button("Linear") { model.resetLinear(index) }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
                         .help("Reset Linear 0–65535 (true photo colour)")
                 }
                 Spacer(minLength: 4)
                 Button {
                     model.toggleFullAxis(channel)
                 } label: {
-                    Text(useFullAxis ? "Axis 16-bit" : "Axis Data")
+                    Text(useFullAxis ? "16-bit" : "Data")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: useFullAxis))
                 .help(useFullAxis
-                      ? "Histogram spans 0–65,535. Click for the data-adaptive axis."
-                      : "Histogram spans the data (\(Fmt.grouped(channel.stats.adaptiveDomainMin))–\(Fmt.grouped(channel.stats.adaptiveDomainMax))). Click for the full 16-bit axis.")
+                      ? "Histogram axis: full 0–65,535. Click for data-adaptive axis."
+                      : "Histogram axis: data-adaptive (\(Fmt.grouped(channel.stats.adaptiveDomainMin))–\(Fmt.grouped(channel.stats.adaptiveDomainMax))). Click for full 16-bit axis.")
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 9).fill(Darkroom.card))
         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Darkroom.hairline))
         .opacity(d.isVisible ? 1 : 0.55)
+        .onChange(of: d.blackPoint) { _, _ in if isEditingWindow { isEditingWindow = false } }
+        .onChange(of: d.whitePoint) { _, _ in if isEditingWindow { isEditingWindow = false } }
     }
 
     // MARK: Numeric B/W entry (Return commits, Esc cancels)

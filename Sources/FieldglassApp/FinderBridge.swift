@@ -262,9 +262,38 @@ enum FijiBridge {
         }
     }
 
-    /// Opens files in Fiji via an explicit ImageJ macro invocation so macOS never drops `odoc` AppleEvents
-    /// during Fiji's JVM startup, `.ims` opens windowlessly via Bio-Formats `series_1`, and separate
-    /// channels merge cleanly into a calibrated Composite stack with Fieldglass's exact B/W windows.
+    /// Returns the currently running Fiji application, if any.
+    static func runningFijiApp() -> NSRunningApplication? {
+        for bid in bundleIdentifiers {
+            if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
+                return app
+            }
+        }
+        return NSWorkspace.shared.runningApplications.first { app in
+            let name = app.localizedName?.lowercased() ?? ""
+            let bundle = app.bundleURL?.lastPathComponent.lowercased() ?? ""
+            return name == "fiji" || name == "imagej" || bundle == "fiji.app"
+        }
+    }
+
+    /// Checks whether ImageJ2's single-instance RMI server stub (`--port7`) is active on disk.
+    private static func hasSingleInstanceStub(port: Int = 7) -> Bool {
+        let user = NSUserName()
+        let candidates = [
+            (NSTemporaryDirectory() as NSString).appendingPathComponent("ImageJ-\(user)-\(port).stub"),
+            "/tmp/ImageJ-\(user)-\(port).stub",
+        ]
+        return candidates.contains { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    /// Opens files inside a **single Fiji instance** (never spawning duplicate Fiji apps):
+    /// - If Fiji is not running yet, launches it once with `--force-single-instance --port7 -macro <ijm>`
+    ///   so Bio-Formats `.ims`, Composite channel merging, and Fieldglass B/W + LUTs apply cleanly AND
+    ///   every subsequent click reuses this exact Fiji instance via ImageJ2's port-7 RMI server.
+    /// - If Fiji is already running WITH its port-7 single-instance stub, forwards `-macro <ijm>` directly
+    ///   into that running Fiji instance and exits the launcher immediately (zero second Dock icon).
+    /// - If Fiji was launched manually outside Fieldglass (no port-7 stub), sends files via `NSWorkspace`
+    ///   directly to the running Fiji instance so no duplicate JVM/app is ever created.
     static func open(request: FijiOpenRequest, report: @escaping @MainActor (String, Bool) -> Void) {
         guard !request.urls.isEmpty else {
             report("Nothing to open in Fiji", true)
@@ -272,6 +301,30 @@ enum FijiBridge {
         }
         guard let app = fijiURL() else {
             report("Fiji is not installed (looked for sc.fiji and /Applications/Fiji.app). Get it at fiji.sc", true)
+            return
+        }
+
+        let existingFiji = runningFijiApp()
+        let stubReady = hasSingleInstanceStub(port: 7)
+
+        // If Fiji is already running from a manual Finder/Spotlight launch (without --port7 RMI),
+        // route directly to that existing Fiji instance instead of spawning a second Fiji application.
+        if let existingFiji, !stubReady {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            config.createsNewApplicationInstance = false
+            Task { @MainActor in
+                do {
+                    _ = try await NSWorkspace.shared.open(request.urls, withApplicationAt: app, configuration: config)
+                    existingFiji.activate()
+                    let kind = request.urls.count == 1
+                        ? request.urls[0].lastPathComponent
+                        : "\(request.urls.count) files"
+                    report("Opened \(kind) in existing Fiji", false)
+                } catch {
+                    report("Fiji handoff failed: \(error.localizedDescription)", true)
+                }
+            }
             return
         }
 
@@ -288,23 +341,23 @@ enum FijiBridge {
 
             let proc = Process()
             proc.executableURL = exe
-            proc.arguments = ["--no-splash", "-macro", macroURL.path]
+            proc.arguments = ["--no-splash", "--force-single-instance", "--port7", "-macro", macroURL.path]
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = FileHandle.nullDevice
             do {
                 try proc.run()
                 let pid = proc.processIdentifier
-                // Activate the launched Fiji window cleanly once it attaches to WindowServer.
+                let alreadyRunning = existingFiji
                 Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(900))
-                    if let running = NSRunningApplication(processIdentifier: pid) {
-                        running.activate()
+                    try? await Task.sleep(for: .milliseconds(alreadyRunning != nil ? 450 : 900))
+                    if let target = alreadyRunning ?? runningFijiApp() ?? NSRunningApplication(processIdentifier: pid) {
+                        target.activate()
                     }
                 }
                 let kind = request.urls.count == 1
                     ? request.urls[0].lastPathComponent
                     : "\(request.urls.count) channels (Composite)"
-                report("Opening \(kind) in Fiji…", false)
+                report(alreadyRunning != nil ? "Opened \(kind) in Fiji" : "Launching Fiji with \(kind)…", false)
                 return
             } catch {
                 // Fall through to NSWorkspace fallback below
@@ -314,6 +367,7 @@ enum FijiBridge {
         // Fallback if executable could not be launched directly
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
+        config.createsNewApplicationInstance = false
         Task { @MainActor in
             do {
                 _ = try await NSWorkspace.shared.open(request.urls, withApplicationAt: app, configuration: config)

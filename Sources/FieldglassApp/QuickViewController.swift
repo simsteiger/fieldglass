@@ -53,11 +53,16 @@ final class QuickViewController: NSObject, NSWindowDelegate {
         case .items(let urls):
             show(urls: urls)
         case .frontFolder(let folder):
-            let tiffs = ChannelLoader.listTIFFsInDirectory(of: folder.appendingPathComponent("_"))
-            if let first = tiffs.first {
-                show(urls: [first])
-            } else {
-                show(hint: "No .tif/.tiff selected in Finder — and \(folder.lastPathComponent) has none")
+            Task { [weak self] in
+                let first = await Task.detached(priority: .userInitiated) {
+                    ChannelLoader.listTIFFsInDirectory(of: folder.appendingPathComponent("_")).first
+                }.value
+                guard let self else { return }
+                if let first {
+                    self.show(urls: [first])
+                } else {
+                    self.show(hint: "No .tif/.tiff selected in Finder — and \(folder.lastPathComponent) has none")
+                }
             }
         case .unavailable(let hint):
             show(hint: hint)
@@ -167,13 +172,17 @@ final class QuickViewController: NSObject, NSWindowDelegate {
             switch event.charactersIgnoringModifiers ?? "" {
             case "{": model.stepT(-1); return true
             case "}": model.stepT(1); return true
+            case "A", "a": model.smartBrightnessAll(); return true
+            case "F", "f": model.toggleFullWindowAll(); return true
+            case "+", "=": model.zoomStep(in: true); return true
             default: return false
             }
         }
         guard mods.isEmpty else { return false }
 
         switch Int(event.keyCode) {
-        case 53:                                                 // Escape: ruler first, then dismiss
+        case 53:                                                 // Escape: dismiss error, then ruler, then close
+            if model.errorMessage != nil { model.dismissError(); return true }
             if !model.escapeAction() { close() }
             return true
         case 49:                                                 // Space
@@ -189,8 +198,6 @@ final class QuickViewController: NSObject, NSWindowDelegate {
         switch event.charactersIgnoringModifiers ?? "" {
         case "[": model.stepZ(-1); return true
         case "]": model.stepZ(1); return true
-        case "{": model.stepT(-1); return true
-        case "}": model.stepT(1); return true
         case "\\": model.toggleCine(); return true
         default: break
         }
@@ -208,7 +215,7 @@ final class QuickViewController: NSObject, NSWindowDelegate {
         case "f": model.cycleLUT()
         case "l": model.toggleLogGamma()
         case "c": model.toggleClipOverlay()
-        case "a": model.applyPresetAll(.p1to99)
+        case "a": model.autoWindowAll()
         case "0": model.fit()
         case "=", "+": model.zoomStep(in: true)
         case "-": model.zoomStep(in: false)
@@ -267,7 +274,7 @@ struct QuickViewHUD: View {
                 }
                 .padding(.top, 10)
                 .padding(.horizontal, 18)
-                if model.isLoading { LoadingOverlay() }
+                if model.isLoading { LoadingOverlay(state: model.loadingState, onCancel: { model.cancelLoad() }) }
             }
             HyperstackBar(model: model)
                 .fixedSize(horizontal: false, vertical: true)
@@ -309,7 +316,7 @@ private struct QuickTopBar: View {
                         .foregroundStyle(Darkroom.secondary)
                         .lineLimit(1)
                     if let info = b.dipsInfo {
-                        DIPSInfoButton(bundle: b, info: info)
+                        DIPSInfoButton(model: model, bundle: b, info: info)
                     }
                     if b.isLabelMask {
                         LabelMaskBadge(cells: b.maskCellCount)
@@ -344,31 +351,42 @@ private struct QuickTopBar: View {
             .padding(.leading, 70) // traffic lights
 
             HStack(spacing: 10) {
-                if model.bundle?.isLabelMask != true {
+                if model.bundle?.isStandardRGB == true {
+                    Button("Linear 0–65535") { model.resetLinearAll() }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Restore true photo colours (linear, γ 1)")
+                } else if model.bundle?.isLabelMask != true {
                 PillGroup {
-                    ForEach(WindowPreset.allCases, id: \.self) { preset in
-                        Button(preset.rawValue) { model.applyPresetAll(preset) }
-                            .buttonStyle(DarkroomButtonStyle(compact: true,
-                                                             active: preset == .log && model.isLogGammaAll))
-                    }
+                    Button("1–99%") { model.autoWindowAll() }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isAutoWindowAll))
+                    Button("Smart") { model.smartBrightnessAll() }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.smartAutoLevelAll > 0))
+                        .help("Toggle Smart Brightness on/off (⇧A)")
+                    Button("Log") { model.toggleLogGamma() }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isLogGammaAll))
+                    Button("Full") { model.toggleFullWindowAll() }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isFullWindowAll))
+                        .help("Toggle Full range on/off (⇧F)")
                 }
                 LUTMenu(selection: model.uniformLUT) { model.setLUTAll($0) }
                     .help("LUT for all channels (F cycles)")
                 }
-                Button { model.toggleClipOverlay() } label: {
-                    Label("Clip", systemImage: "exclamationmark.square")
+                if model.bundle?.isLabelMask != true {
+                    Button { model.toggleClipOverlay() } label: {
+                        Label("Clip", systemImage: "exclamationmark.square")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showClipOverlay))
+                    .help("HiLo clipping & 65535 saturation overlay (C)")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showClipOverlay))
-                .help("Highlight 65535 pixels (C)")
                 if let b = model.bundle {
                     MasksToggleButton(model: model, bundle: b)
                 }
-                if model.bundle?.hasAnyRawSibling == true {
+                if model.bundle?.dipsStages.count ?? 0 <= 1, model.bundle?.isLabelMask != true, model.bundle?.hasAnyRawSibling == true {
                     Button(model.showRaw ? "RAW" : "Raw Blink") { model.toggleRawBlink() }
                         .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showRaw))
                         .help("Blink raw sibling (Space)")
                 }
-                OverlayToggleButtons(model: model)
+                OverlayToggleButtons(model: model, allowWorkbenchTools: false)
                 Spacer(minLength: 0)
                 Text(verbatim: model.zoomBadge)
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -391,7 +409,10 @@ private struct QuickBottomBar: View {
     var body: some View {
         HStack(spacing: 12) {
             CursorReadoutView(model: model)
-            if let ch = model.bundle?.channels.first(where: { $0.display.isVisible }) ?? model.bundle?.channels.first {
+                .clipped()
+            if model.bundle?.isLabelMask != true,
+               model.bundle?.channels.count == 1,
+               let ch = model.bundle?.channels.first {
                 Text(verbatim: "p01–p99 \(Fmt.grouped(ch.stats.p01))–\(Fmt.grouped(ch.stats.p99)) · med \(Fmt.grouped(ch.stats.median)) · max \(Fmt.grouped(ch.stats.maxValue))")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Darkroom.tertiary)

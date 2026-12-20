@@ -39,28 +39,79 @@ public enum HistogramMath {
         let minimum = values[0], maximum = values[6]
         let p01 = values[2], p99 = values[4], p999 = values[5]
         let span = max(Int(p99) - Int(p01), 64)
-        var lo = max(0, min(Int(minimum), Int(p01)) - max(16, span / 8))
-        var hi = max(Int(p99) + max(64, span / 2), Int(p999) + max(32, span / 6))
-        if Int(maximum) <= hi * 2 { hi = max(hi, Int(maximum)) }
-        hi = min(65535, max(lo + 16, hi))
+
+        // Detect detached border-padding zeros (common in `dips stitch` mosaics where out-of-footprint
+        // perimeter pixels are 0 while real camera dark offset sits at 150–600).
+        let detachedZeros = counts[0] > 0 && counts[0] < max(1, pixels.count / 20) && Int(p01) > 32
+
+        var lo: Int
+        if detachedZeros {
+            lo = max(1, Int(p01) - max(16, min(Int(p01) / 3, span / 10)))
+        } else {
+            let baseLo = min(Int(minimum), Int(p01))
+            lo = max(0, baseLo - max(8, min(baseLo / 5, span / 12)))
+        }
+
+        // Keep adaptive hi tight around real signal (p99..p999) so rare hot pixels don't crush B/W
+        // into the left 20% of the histogram.
+        let p99Target = Int(p99) + max(64, span / 2)
+        let p999Target = Int(p999) + max(32, span / 8)
+        let p99Ceiling = Int(p99) * 2 + max(256, span / 2)
+        var hi = max(p99Target, min(p999Target, p99Ceiling))
+        if Int(maximum) <= hi + max(256, span / 3) {
+            hi = max(hi, Int(maximum))
+        }
+        hi = min(65535, max(lo + 32, hi))
         if maximum <= minimum || hi - lo >= 52000 { (lo, hi) = (0, 65535) }
 
-        func displayBins(from lower: Int, through upper: Int) -> [Float] {
+        func buildBins(from lower: Int, through upper: Int) -> (log: [Float], linear: [Float]) {
             var bins = [Int](repeating: 0, count: 256)
-            // Exclude the off-axis tail rather than inventing a spike at the upper boundary.
             for level in lower...upper {
                 bins[(level - lower) * 256 / (upper - lower + 1)] += counts[level]
             }
-            let denominator = log1p(Double(max(1, bins.max() ?? 0)))
-            return bins.map { Float(log1p(Double($0)) / denominator) }
+            // If lower == 0 and the image has detached zero padding, exclude bin 0 when picking peak scale
+            // so a 0.3% stitch border never squashes the true fluorescence distribution.
+            let scaleBins: [Int]
+            if lower == 0 && detachedZeros {
+                scaleBins = Array(bins.dropFirst())
+            } else {
+                scaleBins = bins
+            }
+            let maxCount = max(1, scaleBins.max() ?? 1)
+            let logDenom = log1p(Double(maxCount))
+            let logBins = bins.map { Float(min(1.0, log1p(Double($0)) / logDenom)) }
+
+            // Fiji-style outlier-capped linear normalization: cap extreme dark-noise spikes at the
+            // 96th-percentile non-empty bin × 1.8 (or second-tallest × 1.5 when sparse) so the cell
+            // fluorescence shoulder stays clearly visible alongside the background peak.
+            let nonZero = scaleBins.filter { $0 > 0 }.sorted()
+            let linCap: Double
+            if nonZero.count >= 16 {
+                let p96 = nonZero[min(nonZero.count - 1, Int(Double(nonZero.count - 1) * 0.96))]
+                linCap = Double(max(1, min(maxCount, max(p96 * 2, maxCount / 6))))
+            } else if nonZero.count >= 2 {
+                let second = nonZero[nonZero.count - 2]
+                linCap = Double(max(1, maxCount > second * 2 ? Int(Double(second) * 1.5) : maxCount))
+            } else {
+                linCap = Double(maxCount)
+            }
+            let linearBins = bins.map { Float(min(1.0, Double($0) / linCap)) }
+            return (logBins, linearBins)
         }
-        let full = displayBins(from: 0, through: 65535)
-        let adaptive = lo == 0 && hi == 65535 ? full : displayBins(from: lo, through: hi)
+
+        let full = buildBins(from: 0, through: 65535)
+        let adaptive = lo == 0 && hi == 65535 ? full : buildBins(from: lo, through: hi)
         return ChannelStats(
             minValue: minimum, maxValue: maximum,
             p001: values[1], p01: p01, median: values[3], p99: p99, p999: p999,
             clippedHighCount: counts[65535], zeroCount: counts[0], totalPixels: pixels.count,
-            displayBins: full, adaptiveDomainMin: UInt16(lo), adaptiveDomainMax: UInt16(hi), adaptiveBins: adaptive
+            displayBins: full.log,
+            displayLinearBins: full.linear,
+            adaptiveDomainMin: UInt16(lo),
+            adaptiveDomainMax: UInt16(hi),
+            adaptiveBins: adaptive.log,
+            adaptiveLinearBins: adaptive.linear,
+            hasDetachedZeroPadding: detachedZeros
         )
     }
 
@@ -70,6 +121,119 @@ public enum HistogramMath {
 
     public static func fullRangeWindow(for stats: ChannelStats) -> (black: UInt16, white: UInt16) {
         stats.maxValue > stats.minValue ? (stats.minValue, stats.maxValue) : (0, .max)
+    }
+
+    /// Microscopy-intelligent one-click Smart Brightness (`B, W, γ`):
+    /// 1. Finds the smoothed background noise peak (`bgMode`) in `[validMin, p75]` (skipping detached
+    ///    stitch zero-padding) and estimates its lower-half Gaussian spread `bgSigma` uncontaminated
+    ///    by positive fluorescence.
+    /// 2. Sets `black = bgMode + 1.0 * bgSigma` so empty background snaps to clean darkroom black
+    ///    instead of muddy camera-pedestal haze.
+    /// 3. Isolates true foreground pixels (`> bgMode + 3.5 * bgSigma`) and sets `white = p98.5(foreground)`,
+    ///    automatically adapting whether cells/puncta cover 1%, 10%, or 80% of the FOV without blowing
+    ///    out bright nucleoli or RNA spots.
+    /// 4. Applies a gentle HDR-aware `γ` (`0.78` or `0.88` only when foreground dynamic range is wide;
+    ///    `1.0` for normal channels) so faint structures read clearly alongside unclipped bright peaks.
+    ///
+    /// Deterministic and idempotent: always produces the same optimal `(black, white, gamma)` on one click.
+    public static func smartFluorescenceWindow(
+        pixels: [UInt16],
+        stats: ChannelStats
+    ) -> (black: UInt16, white: UInt16, gamma: Float) {
+        guard !pixels.isEmpty, stats.maxValue > stats.minValue else {
+            let full = fullRangeWindow(for: stats)
+            return (full.black, full.white, 1.0)
+        }
+        let counts = histogram(pixels)
+        let total = pixels.count
+        let skipZero = stats.hasDetachedZeroPadding
+        var validMin = Int(stats.minValue)
+        if skipZero {
+            validMin = 1
+            while validMin < Int(stats.maxValue), counts[validMin] == 0 { validMin += 1 }
+        }
+        let p75 = Int(percentile(75, counts: counts, total: total))
+        let p85 = Int(percentile(85, counts: counts, total: total))
+        let loSearch = max(validMin, Int(stats.p01))
+        let hiSearch = max(loSearch + 1, min(65535, p75))
+
+        // 5-bin smoothed mode inside [loSearch, hiSearch]
+        var mode = loSearch
+        var bestSmooth = -1
+        for level in loSearch...hiSearch {
+            let a = max(loSearch, level - 2)
+            let b = min(hiSearch, level + 2)
+            var sum = 0
+            for k in a...b { sum += counts[k] }
+            if sum > bestSmooth {
+                bestSmooth = sum
+                mode = level
+            }
+        }
+
+        // Lower-half background sigma from samples in [validMin, mode]
+        var belowTotal = 0
+        for level in validMin...mode { belowTotal += counts[level] }
+        let bgSigma: Double
+        if belowTotal > 100 {
+            let targetRank = max(1, Int(ceil(0.16 * Double(belowTotal))))
+            var acc = 0
+            var p16Below = validMin
+            for level in validMin...mode {
+                acc += counts[level]
+                if acc >= targetRank { p16Below = level; break }
+            }
+            bgSigma = max(2.0, Double(mode - p16Below) / 1.4)
+        } else {
+            bgSigma = max(2.0, Double(max(0, mode - Int(stats.p01))) / 2.0)
+        }
+
+        // 1. Clean background pedestal suppression
+        var black = Int((Double(mode) + 1.0 * bgSigma).rounded())
+        black = max(Int(stats.p01), min(black, p85))
+        black = min(max(black, 0), 65534)
+
+        // 2. Foreground-only 98.5th percentile + HDR-aware gamma
+        let fgThresh = min(65534, Int((Double(mode) + 3.5 * bgSigma).rounded()))
+        var fgTotal = 0
+        if fgThresh + 1 <= 65535 {
+            for level in (fgThresh + 1)...65535 { fgTotal += counts[level] }
+        }
+
+        var white: Int
+        var gamma: Float = 1.0
+        if fgTotal >= max(64, total / 2000) {
+            let medRank = max(1, fgTotal / 2)
+            let hiRank = max(1, Int(ceil(0.985 * Double(fgTotal))))
+            var acc = 0
+            var fgMed = fgThresh + 1
+            var fgP985 = Int(stats.p99)
+            var gotMed = false
+            for level in (fgThresh + 1)...65535 {
+                acc += counts[level]
+                if !gotMed && acc >= medRank { fgMed = level; gotMed = true }
+                if acc >= hiRank { fgP985 = level; break }
+            }
+            white = fgP985
+            let hdr = Double(max(1, fgP985 - black)) / Double(max(1, fgMed - black))
+            if hdr > 5.0 { gamma = 0.78 }
+            else if hdr > 3.2 { gamma = 0.88 }
+        } else {
+            white = Int(stats.p999)
+        }
+
+        white = min(65535, max(black + 16, white))
+        return (UInt16(black), UInt16(white), gamma)
+    }
+
+    /// Backwards-compatible wrapper (deterministic single-click Smart Brightness).
+    public static func fijiAutoWindow(
+        pixels: [UInt16],
+        stats: ChannelStats,
+        step: Int = 1
+    ) -> (black: UInt16, white: UInt16) {
+        let res = smartFluorescenceWindow(pixels: pixels, stats: stats)
+        return (res.black, res.white)
     }
 
     public static func percentileWindow(

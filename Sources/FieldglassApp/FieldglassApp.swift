@@ -240,15 +240,18 @@ enum HeadlessCLI {
 // MARK: - App delegate
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSWindowDelegate, NSMenuDelegate {
     static var shared: AppDelegate?
 
     let model = AppModel()
     let quickView = QuickViewController()
+    lazy var workbenchWindows = WorkbenchWindowManager(model: model)
     private var window: NSWindow?
     var mainWindow: NSWindow? { window }
     private var statusItem: NSStatusItem?
     private var hotKey: GlobalHotKey?
+    private var mainKeyMonitor: Any?
+    private var openRecentMenu: NSMenu?
     private let initialURLs: [URL]
     private let quickViewURLs: [URL]
     private let startInBackground: Bool
@@ -273,11 +276,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
+        model.windowManager = workbenchWindows
         NSApp.mainMenu = buildMainMenu()
         installStatusItem()
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
         applyHotKeyPreset(QuickViewHotKeyPreset.stored, announceConflict: false)
+        // Window-level Esc monitor:
+        // - Inside a workbench subwindow (not editing text), Esc closes that subwindow cleanly.
+        // - Inside the main darkroom window (not editing text), Esc clears Ruler / ROI / Compare / Cell / Clean View.
+        mainKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.keyCode == 53 else { return event }
+            guard !self.isEditingText else { return event }
+            if self.workbenchWindows.isWorkbenchWindow(NSApp.keyWindow) {
+                return self.workbenchWindows.closeKeyWorkbenchWindow() ? nil : event
+            }
+            guard NSApp.keyWindow === self.window, self.window?.attachedSheet == nil else { return event }
+            if self.model.errorMessage != nil {
+                self.model.dismissError()
+                return nil
+            }
+            return self.model.escapeAction() ? nil : event
+        }
         quickView.onPromote = { [weak self] state in
             self?.promoteFromQuickView(state)
         }
@@ -322,13 +342,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             error.pointee = "No files were passed to Open in Fiji." as NSString
             return
         }
-        let files = urls.flatMap { url -> [URL] in
-            var isDir: ObjCBool = false
-            FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-            return isDir.boolValue ? ChannelLoader.listTIFFsInDirectory(of: url.appendingPathComponent("_")) : [url]
-        }
-        FijiBridge.open(files) { [weak self] message, isError in
-            if isError { self?.showError(message) }
+        Task { [weak self] in
+            let files = await Task.detached(priority: .userInitiated) {
+                urls.flatMap { url -> [URL] in
+                    var isDir: ObjCBool = false
+                    FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+                    return isDir.boolValue ? ChannelLoader.listTIFFsInDirectory(of: url.appendingPathComponent("_")) : [url]
+                }
+            }.value
+            FijiBridge.open(files) { [weak self] message, isError in
+                if isError { self?.showError(message) }
+            }
         }
     }
 
@@ -361,6 +385,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// The menu bar companion keeps Services/QuickView alive after the last window closes; quit via ⌘Q or the menu bar.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { statusItem == nil }
 
+    /// ⌘Q / Quit Fieldglass: ALWAYS terminates immediately even when workbench subwindows or QuickView are open.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        workbenchWindows.closeAll()
+        quickView.close()
+        return .terminateNow
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag { showMainWindow() }
         return true
@@ -379,7 +410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let frame = win.frame
         let offScreen = screen.map { !$0.intersects(frame) } ?? false
         if frame.width < win.minSize.width || frame.height < win.minSize.height || offScreen {
-            let size = NSSize(width: 1320, height: 860)
+            let size = NSSize(width: 1380, height: 880)
             if let screen {
                 let w = min(size.width, screen.width)
                 let h = min(size.height, screen.height)
@@ -399,7 +430,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private func makeWindow() {
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1320, height: 860),
+            contentRect: NSRect(x: 0, y: 0, width: 1380, height: 880),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -408,7 +439,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
         win.backgroundColor = NSColor(srgbRed: 0x0B / 255, green: 0x0E / 255, blue: 0x13 / 255, alpha: 1)
-        win.minSize = NSSize(width: 900, height: 600)
+        win.minSize = NSSize(width: 1020, height: 660)
         win.isReleasedWhenClosed = false
         // Finder double-click brings the window to the user's current Space instead of switching Spaces.
         win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -427,10 +458,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     // MARK: NSWindowDelegate
 
-    /// ⌘W / red close button: drop the bundle, caches and GPU textures at once, so memory returns to
-    /// baseline and the old image can never reappear when the window is reopened.
+    /// ⌘W / red close button: drop the bundle, caches, dataset-bound subwindows and GPU textures at once,
+    /// so memory returns to baseline and the old image can never reappear when the window is reopened.
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow, closing === window else { return }
+        workbenchWindows.closeDataBoundWindows(keepRunningRunner: true)
         model.clear(purgeCaches: true)
     }
 
@@ -454,9 +486,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case "quickview":
             quickView.show(urls: paths)
         case "open-stack":
-            let stack = paths.count == 1 ? ChannelLoader.findSiblingChannelURLs(for: paths[0]) : paths
             showMainWindow()
-            model.reload(urls: stack.isEmpty ? paths : stack)
+            if paths.count == 1 {
+                let first = paths[0]
+                Task { [weak self] in
+                    let stack = await Task.detached(priority: .userInitiated) {
+                        ChannelLoader.findSiblingChannelURLs(for: first)
+                    }.value
+                    self?.model.reload(urls: stack.isEmpty ? paths : stack)
+                }
+            } else {
+                model.reload(urls: paths)
+            }
         case "fiji":
             FijiBridge.open(paths) { [weak self] message, isError in
                 if isError { self?.showError(message) }
@@ -515,13 +556,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuFijiFinderSelection() {
         switch FinderBridge.currentSelection() {
         case .items(let urls):
-            let files = urls.flatMap { url -> [URL] in
-                var isDir: ObjCBool = false
-                FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-                return isDir.boolValue ? ChannelLoader.listTIFFsInDirectory(of: url.appendingPathComponent("_")) : [url]
-            }
-            FijiBridge.open(files) { [weak self] message, isError in
-                if isError { self?.showError(message) }
+            Task { [weak self] in
+                let files = await Task.detached(priority: .userInitiated) {
+                    urls.flatMap { url -> [URL] in
+                        var isDir: ObjCBool = false
+                        FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+                        return isDir.boolValue ? ChannelLoader.listTIFFsInDirectory(of: url.appendingPathComponent("_")) : [url]
+                    }
+                }.value
+                FijiBridge.open(files) { [weak self] message, isError in
+                    if isError { self?.showError(message) }
+                }
             }
         case .frontFolder:
             showError("Select one or more .tif/.tiff files in Finder first.")
@@ -592,6 +637,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // File
         let file = NSMenu(title: "File")
         add(file, "Open…", #selector(menuOpen), "o")
+        let recentSub = NSMenu(title: "Open Recent")
+        recentSub.delegate = self
+        openRecentMenu = recentSub
+        let recentItem = NSMenuItem(title: "Open Recent", action: nil, keyEquivalent: "")
+        recentItem.submenu = recentSub
+        file.addItem(recentItem)
         add(file, "QuickView Finder Selection", #selector(menuQuickViewFinder), "")
         add(file, "Load Sibling Channels", #selector(menuLoadSiblings), "l")
         file.addItem(.separator())
@@ -600,7 +651,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(file, "Apply Display Recipe…", #selector(menuApplyRecipe), "r", [.command, .option])
         add(file, "Copy Display Recipe JSON", #selector(menuCopyRecipe), "", [])
         file.addItem(.separator())
-        add(file, "Export Composite PNG…", #selector(menuExport), "e")
+        add(file, "Export & Crop Studio…", #selector(menuExport), "e")
+        add(file, "Quick Export Composite PNG…", #selector(menuQuickExport), "e", [.command, .shift])
         add(file, "Copy Composite", #selector(menuCopy), "c", [.command, .shift])
         add(file, "Open Active Stack in Fiji", #selector(menuFiji), "f", [.command, .shift])
         file.addItem(.separator())
@@ -617,6 +669,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(view, "Peak-Preserving Downsampling (Max Mip)", #selector(menuPeakMip), "", [])
         view.addItem(.separator())
         add(view, "Auto 1–99% All Channels", #selector(menuAutoAll), "a", [])
+        add(view, "Smart Brightness Toggle (All Channels)", #selector(menuSmartAutoAll), "A", [.shift])
+        add(view, "Full Range Toggle (All Channels)", #selector(menuFullAll), "F", [.shift])
         add(view, "Toggle Log γ 0.45", #selector(menuToggleLog), "l", [])
         add(view, "Cycle LUT (Tint → Gray → Fire → Viridis → Cyan Hot → Inv)", #selector(menuCycleLUT), "f", [])
         add(view, "Toggle Clip Overlay", #selector(menuToggleClip), "c", [])
@@ -630,16 +684,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         view.addItem(.separator())
         add(view, "Scale Bar", #selector(menuScaleBar), "b", [])
         add(view, "Ruler & Line Profile", #selector(menuRuler), "r", [])
+        add(view, "Crop / ROI Box (3D Z · Export · Spots)", #selector(menuCanvasROI), "x", [])
         add(view, "Split Channel Grid", #selector(menuSplitGrid), "g", [])
+        add(view, "3D Orthogonal Z-View (Cell / Line)…", #selector(menuZOrtho), "z", [.command, .option])
         view.addItem(.separator())
         add(view, "Previous Z Slice", #selector(menuZPrev), "[", [])
         add(view, "Next Z Slice", #selector(menuZNext), "]", [])
-        add(view, "Previous Time Frame", #selector(menuTPrev), "{", [])
-        add(view, "Next Time Frame", #selector(menuTNext), "}", [])
+        add(view, "Previous Time Frame", #selector(menuTPrev), "{", [.shift])
+        add(view, "Next Time Frame", #selector(menuTNext), "}", [.shift])
         add(view, "Toggle Max Intensity Projection (MIP)", #selector(menuMIP), "p", [])
         add(view, "Play Z / T", #selector(menuCine), "\\", [])
         view.addItem(.separator())
         add(view, "Toggle Clean View (Hide Panels)", #selector(menuCleanView), "\t", [])
+        add(view, "Toggle DIPS Provenance Info", #selector(menuProvenance), "i", [])
         view.addItem(.separator())
         let fullScreen = view.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         fullScreen.keyEquivalentModifierMask = [.command, .control]
@@ -648,7 +705,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // DIPS
         let dips = NSMenu(title: "DIPS")
         add(dips, "Open DIPS Pipeline Runner…", #selector(menuRunDIPS), "d", [.command, .shift])
+        add(dips, "Run Spotiflow (Single / Multi-Model)…", #selector(menuRunSpotiflow), "", [])
         add(dips, "Raw .ims Pre-Stitch Tile Grid…", #selector(menuIMSTileGrid), "i", [.command, .option])
+        add(dips, "Process Correction Investigator (FFC & CA)…", #selector(menuProcessInspector), "p", [.command, .option])
         add(dips, "Stitch Graph & Pre-Stitch Inspector…", #selector(menuStitchInspector), "s", [.command, .option])
         add(dips, "Spotiflow Investigator…", #selector(menuSpotiflowInvestigator), "o", [.command, .option])
         add(dips, "Load Spotiflow Spots CSV…", #selector(menuLoadSpotiflowCSV), "", [])
@@ -703,7 +762,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         showMainWindow()
         model.presentOpenPanel()
     }
-    @objc private func menuExport() { activeModel.presentExportPanel() }
+    @objc private func menuExport() {
+        if quickView.isKeyPanel {
+            activeModel.presentQuickExportPNGPanel()
+        } else {
+            model.presentExportPanel()
+        }
+    }
+    @objc private func menuQuickExport() { activeModel.presentQuickExportPNGPanel() }
+    @objc private func menuOpenRecentFile(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let item = model.recentFiles.first(where: { $0.id == id }) else { return }
+        showMainWindow()
+        model.openRecent(item)
+    }
+    @objc private func menuOpenRecentFolder(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String,
+              let folder = model.recentFolders.first(where: { $0.path == path }) else { return }
+        showMainWindow()
+        model.openRecentFolder(folder, browseInPanel: false)
+    }
+    @objc private func menuClearRecent() { model.clearRecentItems() }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === openRecentMenu else { return }
+        menu.removeAllItems()
+        let files = model.recentFiles
+        let folders = model.recentFolders
+        if files.isEmpty && folders.isEmpty {
+            let empty = NSMenuItem(title: "No Recent Files or Folders", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+            return
+        }
+        for item in files.prefix(10) {
+            let mi = NSMenuItem(title: "\(item.title)  (\(item.formatBadge))", action: #selector(menuOpenRecentFile(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = item.id
+            menu.addItem(mi)
+        }
+        if !folders.isEmpty {
+            if !files.isEmpty { menu.addItem(.separator()) }
+            let header = NSMenuItem(title: "Recent Folders", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            for folder in folders.prefix(6) {
+                let mi = NSMenuItem(title: "📁 \(folder.name) — \(folder.parentPath)", action: #selector(menuOpenRecentFolder(_:)), keyEquivalent: "")
+                mi.target = self
+                mi.representedObject = folder.path
+                menu.addItem(mi)
+            }
+        }
+        menu.addItem(.separator())
+        let clear = NSMenuItem(title: "Clear Menu", action: #selector(menuClearRecent), keyEquivalent: "")
+        clear.target = self
+        menu.addItem(clear)
+    }
     @objc private func menuContrastLock() { activeModel.toggleContrastLock() }
     @objc private func menuSaveRecipe() { activeModel.presentSaveRecipePanel() }
     @objc private func menuApplyRecipe() { activeModel.presentApplyRecipePanel() }
@@ -731,21 +845,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuLoadSiblings() { activeModel.loadSiblingStack() }
     @objc private func menuActualSize() { activeModel.actualSize() }
 
-    /// Plain-key (no modifier) actions: never while typing in a text field, always on the visible model.
+    /// Plain-key (non-Command/Control) actions: only when the main darkroom or QuickView panel is key
+    /// (never while typing in a text field or while focused on an auxiliary workbench subwindow).
     private func plainKey(_ body: (AppModel) -> Void) {
-        guard !isEditingText else { return }
+        guard !isEditingText, isMainOrQuickViewKey else { return }
         body(activeModel)
+    }
+
+    private var isMainOrQuickViewKey: Bool {
+        let key = NSApp.keyWindow
+        return (key === window || quickView.isKeyPanel) && key?.sheetParent == nil && key?.attachedSheet == nil
     }
 
     @objc private func menuFit() { plainKey { $0.fit() } }
     @objc private func menuZoomIn() { plainKey { $0.zoomStep(in: true) } }
     @objc private func menuZoomOut() { plainKey { $0.zoomStep(in: false) } }
     @objc private func menuAutoAll() { plainKey { $0.autoWindowAll() } }
+    @objc private func menuSmartAutoAll() { plainKey { $0.smartBrightnessAll() } }
+    @objc private func menuFullAll() { plainKey { $0.toggleFullWindowAll() } }
     @objc private func menuToggleLog() { plainKey { $0.toggleLogGamma() } }
     @objc private func menuCycleLUT() { plainKey { $0.cycleLUT() } }
     @objc private func menuToggleClip() { plainKey { $0.toggleClipOverlay() } }
     @objc private func menuSpace() { plainKey { $0.spaceAction() } }
     @objc private func menuCleanView() { plainKey { $0.toggleCleanView() } }
+    @objc private func menuProvenance() { plainKey { if $0.bundle?.dipsInfo != nil { $0.showProvenancePopover.toggle() } } }
     @objc private func menuMasks() { plainKey { $0.toggleMasks() } }
     @objc private func menuZPrev() { plainKey { $0.stepZ(-1) } }
     @objc private func menuZNext() { plainKey { $0.stepZ(1) } }
@@ -755,7 +878,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuCine() { plainKey { $0.toggleCine() } }
     @objc private func menuScaleBar() { plainKey { $0.toggleScaleBar() } }
     @objc private func menuRuler() { plainKey { $0.toggleRulerMode() } }
+    @objc private func menuCanvasROI() { plainKey { $0.toggleSpotROIMode(autoOpenInvestigator: false) } }
     @objc private func menuSplitGrid() { plainKey { $0.toggleSplitGrid() } }
+    @objc private func menuZOrtho() {
+        showMainWindow()
+        model.openZOrthoForSelectedCell()
+    }
     @objc private func menuWipe() { plainKey { $0.toggleCompare(.wipe) } }
     @objc private func menuDiff() { plainKey { $0.toggleCompare(.difference) } }
     @objc private func menuSeams() { plainKey { $0.toggleSeams() } }
@@ -763,6 +891,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuIMSTileGrid() {
         showMainWindow()
         model.openIMSTileGrid()
+    }
+    @objc private func menuProcessInspector() {
+        showMainWindow()
+        model.openProcessInspector()
     }
     @objc private func menuStitchInspector() {
         showMainWindow()
@@ -783,50 +915,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         showMainWindow()
         model.openRunner()
     }
+    @objc private func menuRunSpotiflow() {
+        showMainWindow()
+        model.openRunner(.spots)
+    }
     @objc private func menuPixelGrid() { activeModel.togglePixelGrid() }
     @objc private func menuPeakMip() { activeModel.togglePeakPreservingMip() }
     @objc private func menuToggleChannel(_ sender: NSMenuItem) { plainKey { $0.toggleVisibility(sender.tag) } }
-    @objc private func menuSoloChannel(_ sender: NSMenuItem) { activeModel.solo(sender.tag) }
+    @objc private func menuSoloChannel(_ sender: NSMenuItem) { plainKey { $0.solo(sender.tag) } }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         let model = activeModel
         let hasBundle = model.bundle != nil
-        // Plain-key equivalents (digits, letters, [ ] { } \\ + - Space Tab) stay with the focused text field.
-        if item.keyEquivalentModifierMask.isEmpty, !item.keyEquivalent.isEmpty, isEditingText {
+        let isLabelMask = model.bundle?.isLabelMask == true
+        let isRGB = model.bundle?.isStandardRGB == true
+        let inQuickView = quickView.isKeyPanel
+
+        // Any menu equivalent lacking Command or Control (plain letters, Shift+A, Shift+F, Option+1-6, Tab, Space)
+        // must NEVER hijack text fields or fire while focused inside a workbench subwindow!
+        if !item.keyEquivalent.isEmpty,
+           item.keyEquivalentModifierMask.intersection([.command, .control]).isEmpty,
+           (isEditingText || !isMainOrQuickViewKey) {
             return false
         }
+
         switch item.action {
         case #selector(menuWipe):
-            item.state = model.compareMode == .wipe ? .on : .off
-            return model.canCompare || model.compareMode != .off
+            item.state = model.activeCompare == .wipe ? .on : .off
+            return !model.splitGrid && (model.canCompare || model.compareMode != .off)
         case #selector(menuDiff):
-            item.state = model.compareMode == .difference ? .on : .off
-            return model.canCompare || model.compareMode != .off
+            item.state = model.activeCompare == .difference ? .on : .off
+            return !model.splitGrid && (model.canCompare || model.compareMode != .off)
         case #selector(menuSeams):
             item.state = model.showStitchSeams ? .on : .off
-            return model.canShowSeams
+            return !inQuickView && model.canShowSeams
         case #selector(menuSpots):
             item.state = model.showSpotiflowOverlay ? .on : .off
-            return model.canShowSpots
+            return !inQuickView && model.canShowSpots
         case #selector(menuIMSTileGrid):
-            return model.canOpenIMSTileGrid
+            return self.model.canOpenIMSTileGrid
+        case #selector(menuProcessInspector):
+            return self.model.canInspectProcessCorrection
+        case #selector(menuZOrtho):
+            return self.model.canOpenZOrtho
         case #selector(menuSpotiflowInvestigator), #selector(menuLoadSpotiflowCSV):
-            return hasBundle
-        case #selector(menuWorstSeam), #selector(menuStitchInspector):
-            return model.canShowSeams
+            return self.model.bundle != nil && self.model.bundle?.isLabelMask != true
+        case #selector(menuWorstSeam):
+            return !inQuickView && model.canShowSeams
+        case #selector(menuStitchInspector):
+            return self.model.canShowSeams
         case #selector(menuClearCell):
-            return model.selectedCellID != nil
-        case #selector(menuRunDIPS):
+            return !inQuickView && model.selectedCellID != nil
+        case #selector(menuRunDIPS), #selector(menuRunSpotiflow):
             return true
         case #selector(menuOpen), #selector(menuShowWindow), #selector(menuQuickViewFinder),
              #selector(menuFijiFinderSelection), #selector(menuRestorePreviewDefault),
-             #selector(menuInstallCLI):
+             #selector(menuInstallCLI), #selector(menuOpenRecentFile(_:)),
+             #selector(menuOpenRecentFolder(_:)), #selector(menuClearRecent):
             return true
         case #selector(menuContrastLock):
             item.state = model.isContrastLocked ? .on : .off
-            return hasBundle && model.bundle?.isLabelMask != true
+            return hasBundle && !isLabelMask && !isRGB
         case #selector(menuSaveRecipe), #selector(menuApplyRecipe), #selector(menuCopyRecipe):
-            return hasBundle && model.bundle?.isLabelMask != true
+            return hasBundle && !isLabelMask
         case #selector(menuSetDefaultTIFF):
             let isDefault = isDefaultTIFFApp
             item.title = isDefault ? "✓ Default for .tif / .tiff" : "Set Fieldglass as Default for .tif / .tiff"
@@ -836,7 +987,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return true
         case #selector(menuCleanView):
             item.state = model.cleanView ? .on : .off
-            return hasBundle
+            return !inQuickView && hasBundle
+        case #selector(menuProvenance):
+            item.state = model.showProvenancePopover ? .on : .off
+            return !inQuickView && model.bundle?.dipsInfo != nil
         case #selector(menuLoadSiblings):
             if model.canLoadSiblings {
                 item.title = "Load Sibling Channels (\(model.siblingChannelURLs.count) ch)"
@@ -844,19 +998,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
             item.title = "Load Sibling Channels"
             return false
-        case #selector(menuToggleChannel(_:)), #selector(menuSoloChannel(_:)):
-            let count = model.bundle?.channels.count ?? 0
-            if item.action == #selector(menuToggleChannel(_:)), item.tag < count, let ch = model.bundle?.channels[item.tag] {
+        case #selector(menuToggleChannel(_:)):
+            let count = isLabelMask ? 0 : (model.bundle?.channels.count ?? 0)
+            if item.tag < count, let ch = model.bundle?.channels[item.tag] {
                 item.state = ch.display.isVisible ? .on : .off
                 item.title = "Toggle Channel \(item.tag + 1) — \(ch.label)"
+                return true
             }
-            return item.tag < count
+            item.state = .off
+            item.title = "Toggle Channel \(item.tag + 1)"
+            return false
+        case #selector(menuSoloChannel(_:)):
+            let count = isLabelMask ? 0 : (model.bundle?.channels.count ?? 0)
+            if count > 1, item.tag < count, let ch = model.bundle?.channels[item.tag] {
+                item.state = model.isSoloed(item.tag) ? .on : .off
+                item.title = "Solo Channel \(item.tag + 1) — \(ch.label)"
+                return true
+            }
+            item.state = .off
+            item.title = "Solo Channel \(item.tag + 1)"
+            return false
+        case #selector(menuAutoAll):
+            item.state = model.isAutoWindowAll ? .on : .off
+            return hasBundle && !isLabelMask && !isRGB
+        case #selector(menuSmartAutoAll):
+            item.state = model.smartAutoLevelAll > 0 ? .on : .off
+            return hasBundle && !isLabelMask && !isRGB
+        case #selector(menuFullAll):
+            item.state = model.isFullWindowAll ? .on : .off
+            return hasBundle && !isLabelMask
+        case #selector(menuCycleLUT):
+            return hasBundle && !isLabelMask
         case #selector(menuToggleClip):
             item.state = model.showClipOverlay ? .on : .off
-            return hasBundle
+            return hasBundle && !isLabelMask
         case #selector(menuToggleLog):
             item.state = model.isLogGammaAll ? .on : .off
-            return hasBundle
+            return hasBundle && !isLabelMask && !isRGB
         case #selector(menuSpace):
             if let b = model.bundle, b.dipsStages.count > 1 {
                 item.title = "Blink DIPS Stage (now \(model.currentStage?.displayName ?? "—"))"
@@ -869,16 +1047,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             item.title = model.showRaw ? "Show Corrected (Raw Blink)" : "Show Raw (Raw Blink)"
             return true
         case #selector(menuMasks):
-            item.state = model.showMasks && model.bundle?.hasMaskOverlay == true ? .on : .off
-            return model.bundle?.hasMaskOverlay == true
+            let hasLoaded = model.bundle?.hasMaskOverlay == true
+            let hasDeferred = !isLabelMask && model.bundle?.maskURL != nil
+            item.state = model.showMasks && hasLoaded ? .on : .off
+            return (hasLoaded || hasDeferred) && !model.isMaskLoading
         case #selector(menuZPrev), #selector(menuZNext):
             return model.bundle?.stackDimensions?.hasZ == true && !model.isMIP
         case #selector(menuTPrev), #selector(menuTNext):
             return model.bundle?.stackDimensions?.hasT == true
         case #selector(menuMIP):
             item.state = model.isMIP ? .on : .off
-            return model.bundle?.stackDimensions?.hasZ == true
+            return model.bundle?.stackDimensions?.hasZ == true && !model.isMIPComputing
         case #selector(menuCine):
+            item.state = model.isPlaying ? .on : .off
             item.title = model.isPlaying ? "Pause Z / T Playback" : "Play Z / T"
             return model.canPlayCine
         case #selector(menuScaleBar):
@@ -887,6 +1068,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(menuRuler):
             item.state = model.rulerMode ? .on : .off
             return hasBundle && !model.splitGrid
+        case #selector(menuCanvasROI):
+            item.state = (model.spotROIMode || model.spotROIRect != nil) ? .on : .off
+            return !inQuickView && hasBundle && !model.splitGrid
         case #selector(menuSplitGrid):
             item.state = model.splitGrid ? .on : .off
             return model.canSplitGrid

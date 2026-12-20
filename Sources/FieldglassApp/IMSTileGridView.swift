@@ -61,7 +61,7 @@ struct IMSTileGridView: View {
                 footerBar(grid)
             }
         }
-        .frame(width: 1060, height: 740)
+        .frame(minWidth: 860, maxWidth: .infinity, minHeight: 620, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
         .onAppear { loadGrid(mip: false) }
@@ -89,13 +89,12 @@ struct IMSTileGridView: View {
             }
             Spacer(minLength: 0)
             Button {
-                model.showIMSTileGrid = false
                 model.openRunner(.process)
             } label: {
                 Label("Run dips process…", systemImage: "play.rectangle")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
-            Button("Done") { model.showIMSTileGrid = false }
+            Button("Done") { model.closeSubwindow(.imsTileGrid) }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                 .keyboardShortcut(.cancelAction)
         }
@@ -179,56 +178,64 @@ struct IMSTileGridView: View {
                             .aspectRatio(contentMode: .fit)
                             .frame(width: drawW, height: drawH)
 
-                        // Exact stage-positioned interactive tile overlays (click any tile to open full-res .ims)
-                        if grid.hasStageCoordinates {
-                            let minX = grid.tiles.compactMap(\.extMinXUm).min() ?? 0
-                            let maxX = grid.tiles.compactMap(\.extMaxXUm).max() ?? 1
-                            let minY = grid.tiles.compactMap(\.extMinYUm).min() ?? 0
-                            let maxY = grid.tiles.compactMap(\.extMaxYUm).max() ?? 1
-                            let spanX = max(1e-6, maxX - minX)
-                            let spanY = max(1e-6, maxY - minY)
+                        // Interactive tile overlays (exact stage coordinates when available, else uniform grid fallback!)
+                        let minX = grid.tiles.compactMap(\.extMinXUm).min() ?? 0
+                        let maxX = grid.tiles.compactMap(\.extMaxXUm).max() ?? 1
+                        let minY = grid.tiles.compactMap(\.extMinYUm).min() ?? 0
+                        let maxY = grid.tiles.compactMap(\.extMaxYUm).max() ?? 1
+                        let spanX = max(1e-6, maxX - minX)
+                        let spanY = max(1e-6, maxY - minY)
+                        let gCols = max(1, grid.gridCols)
+                        let gRows = max(1, grid.gridRows)
 
-                            ForEach(grid.tiles) { tile in
-                                if let tx0 = tile.extMinXUm, let tx1 = tile.extMaxXUm,
+                        ForEach(grid.tiles) { tile in
+                            let rect: CGRect = {
+                                if grid.hasStageCoordinates,
+                                   let tx0 = tile.extMinXUm, let tx1 = tile.extMaxXUm,
                                    let ty0 = tile.extMinYUm, let ty1 = tile.extMaxYUm {
-                                    let rx = (tx0 - minX) / spanX * drawW
-                                    let ry = (ty0 - minY) / spanY * drawH
-                                    let rw = (tx1 - tx0) / spanX * drawW
-                                    let rh = (ty1 - ty0) / spanY * drawH
-                                    let isHover = hoveredTileID == tile.id
-                                    Button { openTile(tile) } label: {
-                                        ZStack(alignment: .topLeading) {
-                                            Rectangle()
-                                                .fill(isHover ? WorkbenchPalette.emerald.opacity(0.10) : Color.clear)
-                                                .overlay(
-                                                    Rectangle().strokeBorder(
-                                                        isHover ? WorkbenchPalette.emerald : (showBorders ? Color.white.opacity(0.32) : Color.clear),
-                                                        style: StrokeStyle(lineWidth: isHover ? 2 : 1, dash: isHover ? [] : [4, 3])
-                                                    )
-                                                )
-                                            if showBorders || isHover {
-                                                HStack(spacing: 4) {
-                                                    Text(verbatim: "F\(tile.id)")
-                                                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                                        .foregroundStyle(isHover ? Color.black : Darkroom.text)
-                                                    Text(verbatim: "\(tile.sizeZ)Z")
-                                                        .font(.system(size: 9, design: .monospaced))
-                                                        .foregroundStyle(isHover ? Color.black.opacity(0.75) : Darkroom.secondary)
-                                                }
-                                                .padding(.horizontal, 6).padding(.vertical, 2.5)
-                                                .background(RoundedRectangle(cornerRadius: 4).fill(isHover ? WorkbenchPalette.emerald : Color.black.opacity(0.68)))
-                                                .padding(6)
-                                            }
-                                        }
-                                        .frame(width: rw, height: rh)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .offset(x: rx, y: ry)
-                                    .onHover { inside in hoveredTileID = inside ? tile.id : (hoveredTileID == tile.id ? nil : hoveredTileID) }
-                                    .help("Click to open full-resolution 3D stack \(tile.fileName) (\(tile.widthPx)×\(tile.heightPx)×\(tile.sizeZ) Z)")
+                                    return CGRect(
+                                        x: (tx0 - minX) / spanX * drawW,
+                                        y: (ty0 - minY) / spanY * drawH,
+                                        width: (tx1 - tx0) / spanX * drawW,
+                                        height: (ty1 - ty0) / spanY * drawH
+                                    )
                                 }
+                                let cw = drawW / CGFloat(gCols)
+                                let ch = drawH / CGFloat(gRows)
+                                return CGRect(x: CGFloat(tile.gridCol) * cw, y: CGFloat(tile.gridRow) * ch, width: cw, height: ch)
+                            }()
+                            let isHover = hoveredTileID == tile.id
+                            Button { openTile(tile) } label: {
+                                ZStack(alignment: .topLeading) {
+                                    Rectangle()
+                                        .fill(isHover ? WorkbenchPalette.emerald.opacity(0.10) : Color.clear)
+                                        .overlay(
+                                            Rectangle().strokeBorder(
+                                                isHover ? WorkbenchPalette.emerald : (showBorders ? Color.white.opacity(0.32) : Color.clear),
+                                                style: StrokeStyle(lineWidth: isHover ? 2 : 1, dash: isHover ? [] : [4, 3])
+                                            )
+                                        )
+                                    if showBorders || isHover {
+                                        HStack(spacing: 4) {
+                                            Text(verbatim: "F\(tile.id)")
+                                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(isHover ? Color.black : Darkroom.text)
+                                            Text(verbatim: "\(tile.sizeZ)Z")
+                                                .font(.system(size: 9, design: .monospaced))
+                                                .foregroundStyle(isHover ? Color.black.opacity(0.75) : Darkroom.secondary)
+                                        }
+                                        .padding(.horizontal, 6).padding(.vertical, 2.5)
+                                        .background(RoundedRectangle(cornerRadius: 4).fill(isHover ? WorkbenchPalette.emerald : Color.black.opacity(0.68)))
+                                        .padding(6)
+                                    }
+                                }
+                                .frame(width: rect.width, height: rect.height)
+                                .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .offset(x: rect.minX, y: rect.minY)
+                            .onHover { inside in hoveredTileID = inside ? tile.id : (hoveredTileID == tile.id ? nil : hoveredTileID) }
+                            .help("Click to open full-resolution 3D stack \(tile.fileName) (\(tile.widthPx)×\(tile.heightPx)×\(tile.sizeZ) Z)")
                         }
                     }
                     .frame(width: drawW, height: drawH)

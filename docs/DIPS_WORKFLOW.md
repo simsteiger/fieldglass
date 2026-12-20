@@ -14,8 +14,9 @@ Open *any* file inside a DIPS experiment folder (`*.ims`, `_TIF_MaxProj/_correct
 - **`experiment.yaml`** — reads experiment name and optional channel biological targets (e.g., `488 nm · C23`).
 - **Both DIPS folder layouts** — stage-first (`_corrected/_405/`) and wavelength-first (`_405/_corrected/`), plus renamed projection roots like `_TIF_MaxProj 2`.
 - **Every completed pipeline step** — rendered in the 6-step **Pipeline Stepper** (`IMS → Process → Denoise → Stitch → Segment → Stats`).
-  - Click any **completed** step pill to jump straight to that step's output for the current FOV (or stitched mosaic).
-  - Click any **missing** step pill to launch the in-app **DIPS Pipeline Runner** pre-configured for that step.
+  - Click any **green (completed)** step to inspect/navigate directly (raw `.ims` stage grid, processed/denoised stage, stitched mosaic/seams, Cellpose mask toggle, or Population Stats popover) — completed steps never nag you to re-run them.
+  - Click any **dashed (missing)** step or the primary **`Run <Next>…`** button to launch the in-app **DIPS Pipeline Runner** pre-configured for that step.
+  - When **all 6 steps are green**, the stepper shows a calm **`✓`** completion state with two secondary actions: **`Folder`** (reveal experiment directory in Finder) and **`Re-run…`** (explicitly open the runner if you want to re-run a step). Right-clicking any dot also offers `Inspect`, `Reveal in Finder`, and `Re-run`.
 
 ---
 
@@ -90,3 +91,22 @@ Press **`⇧⌘D`** (or **DIPS › Open DIPS Pipeline Runner…**) to configure 
 - Shows the **exact copyable shell command** before executing—never hides flags or mutates data without explicit confirmation.
 - Streams live stdout/stderr (including progress bars) into the built-in console with one-click **`Cancel (SIGTERM)`**.
 - On completion, flushes cached indices automatically so you can load the fresh outputs immediately.
+
+---
+
+## 9. DIPS Process Correction Investigator — Physical FFC & Chromatic Aberration (`⌥⌘P`)
+
+Click **`Process QC`** in the sidebar (or **DIPS › Process Correction Investigator (FFC & CA)… `⌥⌘P`**, or right-click the **Process** stepper dot) on any tile, raw `.ims`, or **Final Stitched Mosaic** to quantitatively verify what `dips process` changed:
+- **Works even with `store_raw: false`:** Automatically pairs `_corrected/` planes with `_uncorrected/` OR directly computes the raw MIP from the original `.ims` tiles at the experiment root.
+- **Physical dark-offset-subtracted 2D quadratic FFC model (`I_corr = g(x, y) · (I_raw_aligned − B_dark)`):** Recovers the camera's dark pedestal (`B₀`) and smooth optical illumination dome (`center → corner` gain + `R²` fit quality) with **zero cell/signal bleed-through**.
+- **Gradient-ZNCC 3×3 local affine CA measurement:** Immune to illumination shading; measures exact center translation, radial lateral chromatic magnification (`%`), max corner shift (`px` & `nm`), and overlays a magnified 3×3 color-coded **Shift Vector** field across the FOV.
+- **Interactive slider & 4 views:** **`Curtain`** (Before ◀┃▶ After), **`Morph`** (0%→100% smooth blend), **`Move`** (Cyan/Magenta anaglyph), and **`FFC Gain`** (smooth optical boost dome), plus **`Blink`**, individual **`F0..F8`** tile grid switching, **`Final Stitch (3×3)`** full-mosaic before/after mode, and **`Analyze All N Tiles`** batch consistency summary.
+
+---
+
+## 10. Smart Multi-Run Spotiflow Batch & Dense Spot Rendering (`Spots` tab)
+
+- **Run Single or Multi-Model Spotiflow directly inside Fieldglass:** Open **DIPS › Run Spotiflow (Single / Multi-Model)…** (or click **`Spotiflow…`** / **`+`** in the sidebar).
+- **Smart presets:** `Single (general)` (auto-skips `405 nm` DAPI), **`Compare 3 Models`** (queues `general`, `hybiss`, and `synth_complex` into named `_spots/<run>/` folders), `Per-Channel`, or `+ Local Model…` for custom trained checkpoints.
+- **Multi-run A↔B consensus comparison:** Open **Spotiflow Investigator (`⌥⌘O`)** to switch between runs and compare any two runs side-by-side (Emerald = consensus, Cyan = A-only, Amber = B-only) with live **F1**, **Jaccard**, and mean localization offset (`Δ px`).
+- **120 FPS dense spot overlay:** Filtered spots and A↔B comparisons are cached; canvas rendering uses image-space viewport culling, batched color `Path` drawing (1–4 draw calls instead of 10,000+), and zoom-adaptive LOD (translucent micro-dots + screen-space thinning when zoomed out on 10,000–100,000+ spots, expanding into rings and subpixel crosshairs as you zoom in).

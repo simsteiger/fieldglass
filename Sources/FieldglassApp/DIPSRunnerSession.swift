@@ -2,16 +2,22 @@ import Foundation
 import Observation
 import FieldglassCore
 
-/// Live in-app `dips` run: option state, exact shell preview, streamed console and cancellation.
+/// Live in-app `dips` & multi-run Spotiflow runner: option state, batch queue, exact preview, streamed console and cancellation.
 @MainActor
 @Observable
 final class DIPSRunnerSession {
     static let executableKey = "FGDipsExecutablePath"
+    static let spotiflowPythonKey = "FGSpotiflowPythonPath"
 
     var kind: DIPSCommandKind = .process
     var options = DIPSCommandOptions()
     var inputPath = ""
     private(set) var executableOverride = UserDefaults.standard.string(forKey: DIPSRunnerSession.executableKey) ?? ""
+
+    // MARK: Multi-Run Spotiflow Batch State
+    var spotiflowRuns: [SpotiflowRunConfig] = []
+    var spotiflowOutputPath = ""
+    private(set) var spotiflowPythonOverride = UserDefaults.standard.string(forKey: DIPSRunnerSession.spotiflowPythonKey) ?? ""
 
     private(set) var console = ""
     private(set) var isRunning = false
@@ -25,10 +31,29 @@ final class DIPSRunnerSession {
 
     var succeeded: Bool { exitCode == 0 && !wasCancelled }
 
+    /// Clears stale per-dataset Spotiflow channel lists & previous run results when opening a new image.
+    func resetForNewDataset() {
+        guard !isRunning else { return }
+        spotiflowRuns = []
+        spotiflowOutputPath = ""
+        exitCode = nil
+        wasCancelled = false
+        launchError = nil
+        console = ""
+        startedAt = nil
+        finishedAt = nil
+    }
+
     // MARK: Setup
+
+    @ObservationIgnored private var cachedExecutableKey: String?
+    @ObservationIgnored private var cachedExecutableValue: URL?
+    @ObservationIgnored private var cachedSpotiflowPythonKey: String?
+    @ObservationIgnored private var cachedSpotiflowPythonValue: URL?
 
     func setExecutableOverride(_ path: String) {
         executableOverride = path
+        cachedExecutableKey = nil
         let trimmed = path.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty {
             UserDefaults.standard.removeObject(forKey: Self.executableKey)
@@ -37,33 +62,126 @@ final class DIPSRunnerSession {
         }
     }
 
+    func setSpotiflowPythonOverride(_ path: String) {
+        spotiflowPythonOverride = path
+        cachedSpotiflowPythonKey = nil
+        let trimmed = path.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.spotiflowPythonKey)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: Self.spotiflowPythonKey)
+        }
+    }
+
     var executable: URL? {
         let trimmed = executableOverride.trimmingCharacters(in: .whitespaces)
-        return DIPSRunner.findExecutable(overridePath: trimmed.isEmpty ? nil : (trimmed as NSString).expandingTildeInPath)
+        if cachedExecutableKey == trimmed { return cachedExecutableValue }
+        let resolved = DIPSRunner.findExecutable(overridePath: trimmed.isEmpty ? nil : (trimmed as NSString).expandingTildeInPath)
+        cachedExecutableKey = trimmed
+        cachedExecutableValue = resolved
+        return resolved
+    }
+
+    var spotiflowPython: URL? {
+        let trimmed = spotiflowPythonOverride.trimmingCharacters(in: .whitespaces)
+        if cachedSpotiflowPythonKey == trimmed { return cachedSpotiflowPythonValue }
+        let resolved = SpotiflowRunner.findPythonExecutable(overridePath: trimmed.isEmpty ? nil : (trimmed as NSString).expandingTildeInPath)
+        cachedSpotiflowPythonKey = trimmed
+        cachedSpotiflowPythonValue = resolved
+        return resolved
     }
 
     var inputURL: URL {
         URL(fileURLWithPath: (inputPath as NSString).expandingTildeInPath)
     }
 
+    var spotiflowOutputURL: URL {
+        URL(fileURLWithPath: (spotiflowOutputPath as NSString).expandingTildeInPath)
+    }
+
     var arguments: [String] {
         DIPSRunner.buildArguments(kind: kind, inputURL: inputURL, options: options)
     }
 
-    var commandPreview: String {
-        DIPSRunner.shellPreview(executable: executable, arguments: arguments)
+    var enabledSpotiflowCount: Int {
+        spotiflowRuns.filter(\.enabled).count
     }
 
-    /// Pre-selects a step and fills a sensible input path (only while idle and never over a user edit).
+    func commandPreview(bundle: ChannelBundle? = nil, currentZ: Int? = nil, isMIP: Bool = false) -> String {
+        if kind == .spots {
+            if let b = bundle {
+                let spec = SpotiflowRunner.buildSpec(
+                    bundle: b, runs: spotiflowRuns,
+                    outputSpotsDir: spotiflowOutputPath.isEmpty ? nil : spotiflowOutputURL,
+                    currentZ: currentZ, useMIP: isMIP
+                )
+                return SpotiflowRunner.shellPreview(python: spotiflowPython, spec: spec)
+            }
+            return "Open an image in Fieldglass to run Spotiflow batch detection."
+        }
+        return DIPSRunner.shellPreview(executable: executable, arguments: arguments)
+    }
+
+    var commandPreview: String {
+        commandPreview(bundle: nil)
+    }
+
+    // MARK: Spotiflow Batch Helpers
+
+    func applySingleSpotiflowPreset(for bundle: ChannelBundle?) {
+        spotiflowRuns = SpotiflowRunner.singleDefaultPreset(for: bundle)
+    }
+
+    func applyCompareModelsPreset(for bundle: ChannelBundle?) {
+        spotiflowRuns = SpotiflowRunner.compareModelsPreset(for: bundle)
+    }
+
+    func applyPerChannelPreset(for bundle: ChannelBundle?) {
+        spotiflowRuns = SpotiflowRunner.perChannelPreset(for: bundle)
+    }
+
+    func addSpotiflowRun(model: String = "hybiss", label: String? = nil, bundle: ChannelBundle?) {
+        let chs = SpotiflowRunner.nonDAPIWavelengths(in: bundle)
+        let baseName = label ?? URL(fileURLWithPath: model).lastPathComponent
+        let existing = Set(spotiflowRuns.map(\.label))
+        var unique = baseName
+        var n = 2
+        while existing.contains(unique) {
+            unique = "\(baseName)_\(n)"
+            n += 1
+        }
+        spotiflowRuns.append(SpotiflowRunConfig(label: unique, modelNameOrPath: model, channels: chs))
+    }
+
+    func removeSpotiflowRun(id: UUID) {
+        spotiflowRuns.removeAll { $0.id == id }
+    }
+
+    /// Pre-selects a step and fills sensible input/output paths (never overwriting an active run).
     func prepare(kind newKind: DIPSCommandKind, bundle: ChannelBundle?) {
         guard !isRunning else { return }
         kind = newKind
         let suggested = Self.defaultInput(for: newKind, bundle: bundle)
         if inputPath.isEmpty || inputPath == lastSuggested { inputPath = suggested ?? inputPath }
         lastSuggested = suggested ?? lastSuggested
+
+        if newKind == .spots {
+            if spotiflowRuns.isEmpty {
+                spotiflowRuns = SpotiflowRunner.singleDefaultPreset(for: bundle)
+            }
+            let suggestedOut = SpotiflowRunner.defaultSpotsDirectory(
+                for: bundle,
+                fallbackDirectory: bundle?.sourceDirectory ?? inputURL
+            ).path
+            if spotiflowOutputPath.isEmpty || spotiflowOutputPath == lastSuggestedSpotsOut {
+                spotiflowOutputPath = suggestedOut
+            }
+            lastSuggestedSpotsOut = suggestedOut
+        }
     }
 
     @ObservationIgnored private var lastSuggested = ""
+    @ObservationIgnored private var lastSuggestedSpotsOut = ""
 
     static func defaultInput(for kind: DIPSCommandKind, bundle: ChannelBundle?) -> String? {
         guard let b = bundle else { return nil }
@@ -78,9 +196,15 @@ final class DIPSRunnerSession {
 
     // MARK: Run
 
-    func start() {
+    func start(bundle: ChannelBundle? = nil, currentZ: Int? = nil, isMIP: Bool = false) {
         guard !isRunning else { return }
         launchError = nil
+
+        if kind == .spots {
+            startSpotiflowBatch(bundle: bundle, currentZ: currentZ, isMIP: isMIP)
+            return
+        }
+
         guard let exe = executable else {
             launchError = "dips executable not found. Set its path below (e.g. …/.venv/bin/dips)."
             return
@@ -97,7 +221,40 @@ final class DIPSRunnerSession {
         }
         let workDir = isDir.boolValue ? inputURL : inputURL.deletingLastPathComponent()
         let args = arguments
-        console = "$ \(DIPSRunner.shellPreview(executable: exe, arguments: args))\n"
+        launchProcess(executable: exe, arguments: args, workingDirectory: workDir,
+                      header: "$ \(DIPSRunner.shellPreview(executable: exe, arguments: args))\n")
+    }
+
+    private func startSpotiflowBatch(bundle: ChannelBundle?, currentZ: Int?, isMIP: Bool) {
+        guard let b = bundle else {
+            launchError = "Open a fluorescence image in Fieldglass first to run Spotiflow."
+            return
+        }
+        guard let py = spotiflowPython else {
+            launchError = "No Python environment with spotiflow found. Point to a .venv/bin/python with spotiflow installed."
+            return
+        }
+        let activeRuns = spotiflowRuns.filter(\.enabled)
+        guard !activeRuns.isEmpty else {
+            launchError = "Enable at least one Spotiflow run configuration."
+            return
+        }
+        let outDir = spotiflowOutputPath.trimmingCharacters(in: .whitespaces).isEmpty
+            ? SpotiflowRunner.defaultSpotsDirectory(for: b, fallbackDirectory: b.sourceDirectory)
+            : spotiflowOutputURL
+        let spec = SpotiflowRunner.buildSpec(bundle: b, runs: activeRuns, outputSpotsDir: outDir, currentZ: currentZ, useMIP: isMIP)
+        do {
+            let (scriptURL, specURL) = try SpotiflowRunner.prepareExecutionFiles(spec: spec)
+            let header = "$ \(SpotiflowRunner.shellPreview(python: py, spec: spec))\n"
+            launchProcess(executable: py, arguments: ["-u", scriptURL.path, specURL.path],
+                          workingDirectory: b.sourceDirectory, header: header)
+        } catch {
+            launchError = "Could not prepare Spotiflow batch: \(error.localizedDescription)"
+        }
+    }
+
+    private func launchProcess(executable: URL, arguments: [String], workingDirectory: URL, header: String) {
+        console = header
         exitCode = nil
         wasCancelled = false
         finishedAt = nil
@@ -106,13 +263,12 @@ final class DIPSRunnerSession {
         runToken += 1
         let token = runToken
         do {
-            let proc = try DIPSRunner.start(executable: exe, arguments: args, workingDirectory: workDir) { [weak self] chunk in
+            let proc = try DIPSRunner.start(executable: executable, arguments: arguments, workingDirectory: workingDirectory) { [weak self] chunk in
                 Task { @MainActor in self?.append(chunk, token: token) }
             }
             process = proc
             Task { [weak self] in
                 let code = await proc.waitForExit()
-                // Let the pipe's last readability callbacks land before reporting completion.
                 try? await Task.sleep(for: .milliseconds(150))
                 self?.finish(code: code, token: token)
             }
@@ -135,7 +291,6 @@ final class DIPSRunnerSession {
         let chunk = raw.replacingOccurrences(of: "\r\n", with: "\n")
         for ch in chunk {
             if ch == "\r" {
-                // Progress bars rewrite their line.
                 if let nl = console.lastIndex(of: "\n") {
                     console.removeSubrange(console.index(after: nl)...)
                 } else {
@@ -157,11 +312,7 @@ final class DIPSRunnerSession {
         finishedAt = Date()
         process = nil
         if code == 0, !wasCancelled {
-            // New files on disk: the folder / stage / overview caches are stale.
             ChannelLoader.invalidateCaches()
-            console += "\n✓ Finished (exit 0)\n"
-        } else {
-            console += "\n✗ \(wasCancelled ? "Cancelled" : "Failed") (exit \(code))\n"
         }
     }
 }

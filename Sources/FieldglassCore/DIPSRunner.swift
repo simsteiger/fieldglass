@@ -128,6 +128,8 @@ public enum DIPSRunner {
             ]
             if options.statsVisualize { args.append("--visualize") }
             return args
+        case .spots:
+            return ["spots", inputURL.path]
         case .zproject:
             let method = options.projection == "stack" ? "maximum" : options.projection
             return ["zproject", inputURL.path, "--method", method]
@@ -142,7 +144,7 @@ public enum DIPSRunner {
         switch kind {
         case .process:
             return overview?.experimentRoot ?? fallbackDirectory
-        case .denoise, .stitch, .segment, .stats, .zproject:
+        case .denoise, .stitch, .segment, .stats, .spots, .zproject:
             return overview?.projectionRoot ?? overview?.experimentRoot ?? fallbackDirectory
         }
     }

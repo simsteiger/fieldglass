@@ -3,8 +3,34 @@ import ImageIO
 import zlib
 import simd
 
+/// Lightweight volume-locality and file-size check so Quick Look, QuickView, and caches avoid
+/// heavy network traffic or persistent caching on mounted SMB/NFS/WebDAV shares (e.g. `/Volumes/...`).
+public enum VolumeProbe {
+    public static func isRemoteVolume(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        if let vals = try? url.resourceValues(forKeys: [.volumeIsLocalKey]),
+           let local = vals.volumeIsLocal {
+            return !local
+        }
+        return false
+    }
+
+    public static func fileSize(_ url: URL) -> Int64? {
+        guard let vals = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let size = vals.fileSize else { return nil }
+        return Int64(size)
+    }
+
+    public static func volumeName(_ url: URL) -> String? {
+        guard url.isFileURL else { return nil }
+        return try? url.resourceValues(forKeys: [.volumeNameKey]).volumeName
+    }
+}
+
 /// Cache only index values. Reads and directory parsing happen outside the lock.
 /// A concurrent reload prevents stale in-flight parses from repopulating the cache.
+/// Remote mounted shares (`URLVolumeIsLocalKey == false`) bypass caching to prevent stale metadata
+/// and unnecessary retention across network mounts.
 final class StackIndexCache<Value: Sendable>: @unchecked Sendable {
     private struct Key: Hashable {
         let path: String
@@ -23,6 +49,7 @@ final class StackIndexCache<Value: Sendable>: @unchecked Sendable {
     }
 
     func index(_ url: URL, parse: () throws -> Value) throws -> Value {
+        if VolumeProbe.isRemoteVolume(url) { return try parse() }
         let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: canonical.path),
               let size = attrs[.size] as? Int, let modified = attrs[.modificationDate] as? Date else { return try parse() }
@@ -32,7 +59,7 @@ final class StackIndexCache<Value: Sendable>: @unchecked Sendable {
         let value = try parse()
         lock.withLock {
             guard generation == version else { return }
-            if values.count >= 128 { values.removeAll(keepingCapacity: true) }
+            if values.count >= 64 { values.removeAll(keepingCapacity: true) }
             values[key] = value
         }
         return value
@@ -171,8 +198,41 @@ public enum TIFFReader {
         try inspectStack(url: url).metadata
     }
 
+    /// Ultra-fast 1-IFD dimension probe (never walks multi-page IFD chains over SMB/NFS shares).
+    public static func readFirstPageDimensions(url: URL) throws -> (width: Int, height: Int) {
+        let file = try File(url: url)
+        let offsets = try file.offsets(maxCount: 1)
+        let first = try file.directory(at: Int(offsets[0]))
+        let width = try first.value(256)
+        let height = try first.value(257)
+        return (width, height)
+    }
+
     public static func inspectStack(url: URL) throws -> TIFFStackIndex {
         try cache.index(url) { try parseStack(url: url) }
+    }
+
+    /// Fast, network-safe first-page reader for Quick Look on remote mounted shares:
+    /// inspects ONLY IFD #0 (1 positional seek instead of walking hundreds of Z-stack IFDs over SMB)
+    /// and returns `nil` without decoding pixels if the plane exceeds `pixelLimit`.
+    public static func readFirstPageIfWithinBudget(url: URL, pixelLimit: Int) throws -> TIFFPlane? {
+        let file = try File(url: url)
+        let offsets = try file.offsets(maxCount: 1)
+        let first = try file.directory(at: Int(offsets[0]))
+        let parser = try MicroscopeInfo(first: first)
+        let info = parser.info
+        let metadata = try first.metadata(0, max(1, info.images), info)
+        guard metadata.width > 0, metadata.height > 0,
+              metadata.width <= pixelLimit / max(1, metadata.height) else {
+            return nil
+        }
+        if metadata.isFloat32Source {
+            let (pixels, range) = PixelReduction.normalize(try first.decodeFloats(metadata),
+                                                           invert: metadata.photometricInterpretation == 0)
+            let updated = try first.metadata(0, max(1, info.images), info, range: range)
+            return TIFFPlane(url: url, metadata: updated, pixels: pixels)
+        }
+        return TIFFPlane(url: url, metadata: metadata, pixels: try first.decode(metadata))
     }
 
     private static func parseStack(url: URL) throws -> TIFFStackIndex {
@@ -398,12 +458,13 @@ public enum TIFFReader {
             return (start, start + count * entrySize)
         }
 
-        func offsets() throws -> [UInt64] {
+        func offsets(maxCount: Int = .max) throws -> [UInt64] {
             var offset = try number(slot, slot)
             var seen = Set<Int>(), result = [UInt64]()
             repeat {
                 guard seen.insert(offset).inserted else { throw FieldglassError.invalidTIFFHeader(url, "Cyclic IFD.") }
                 result.append(UInt64(offset))
+                if result.count >= maxCount { break }
                 offset = try number(bounds(offset).end, slot)
             } while offset != 0
             return result

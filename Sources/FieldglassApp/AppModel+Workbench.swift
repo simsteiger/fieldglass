@@ -30,17 +30,39 @@ extension AppModel {
         compareGeneration += 1
         selectedCellID = nil
         activeSignalProfileFilter = nil
+        showPopulationPopover = false
         showStitchSeams = false
-        showStitchInspector = false
+        closeDataBoundSubwindows(keepRunningRunner: true)
         inspectedSeamID = nil
-        showIMSTileGrid = false
+        cachedProcessContext = nil
+        processTileCache = [:]
+        discoveredStitchableIMSTiles = []
         imsTileGridURLs = []
-        customSpotiflow = nil
+        customSpotiflowRuns = []
+        activeSpotiflowRunID = nil
+        compareSpotiflowRunID = nil
+        spotCompareFilter = .all
+        spotChannelThresholds = [:]
         showSpotiflowOverlay = false
-        showSpotiflowInvestigator = false
         hiddenSpotChannels = []
+        spotSyncWithImageChannels = true
+        spotROIMode = false
+        spotROIOpensInvestigatorOnRelease = false
+        spotROIRect = nil
+        spotROIDragStart = nil
+        spotInvestigationScope = .fullImage
         selectedSpotID = nil
+        hoveredSpotID = nil
+        spotColocOnlyOverlay = false
+        spotColocHighlightIDs = []
+        spotColocPairLabels = nil
         spotCellFilter = .all
+        spotFilterCache = nil
+        spotGridFilterCache = nil
+        spotCompareCache = nil
+        spotSpatialIndexCache = nil
+        spotCellCountsCache = nil
+        runner.resetForNewDataset()
     }
 
     // MARK: Stage compare (W wipe · D residual)
@@ -88,10 +110,15 @@ extension AppModel {
             requestRedraw()
             return
         }
+        if splitGrid {
+            flashStatus("Stage compare is unavailable in Split Grid — press G to leave the grid")
+            return
+        }
         guard canCompare else {
             flashStatus("Stage compare needs a second same-shape DIPS stage or a raw sibling")
             return
         }
+        stopCine()
         compareMode = mode
         resolveCompare()
         requestRedraw()
@@ -271,6 +298,7 @@ extension AppModel {
 
     /// Selects a cell from the population list and centers the canvas on its centroid at 200 %.
     func selectAndCenter(cell id: UInt16) {
+        if splitGrid { toggleSplitGrid() }
         selectCell(id: id)
         if let s = bundle?.cellTable?.cellsByID[id], let cx = s.centroidX, let cy = s.centroidY {
             focus(onImage: CGPoint(x: cx, y: cy), atScale: 2.0)
@@ -328,6 +356,42 @@ extension AppModel {
         return CGRect(x: t.normX * w, y: t.normY * h, width: t.normW * w, height: t.normH * h)
     }
 
+    /// Hit-tests visible seam confidence pills from `CompositorMTKView.mouseUp` so clicking a seam
+    /// opens the Pre-Stitch Inspector while keeping the entire seam overlay `.allowsHitTesting(false)`
+    /// (zero stolen scroll/pinch zoom events and 120 FPS even on huge 10×10+ stitches!).
+    func handleSeamPillClick(atDevice devicePoint: CGPoint) -> Bool {
+        guard showStitchSeams, let overlay = bundle?.stitchOverlay, !overlay.seams.isEmpty else { return false }
+        let s = max(backingScale, 0.5)
+        let click = CGPoint(x: devicePoint.x / s, y: devicePoint.y / s)
+        // In Split Grid, seams render on the Composite tile (last tile); outside grid, tile 0.
+        let tiles = renderTiles
+        let targetTileIndex = gridLayout != nil ? max(0, tiles.count - 1) : 0
+        let tileRectPx = tiles.indices.contains(targetTileIndex) ? tiles[targetTileIndex].rect : CGRect(origin: .zero, size: viewportPixelSize)
+        let tileRectPt = CGRect(x: tileRectPx.minX / s, y: tileRectPx.minY / s, width: tileRectPx.width / s, height: tileRectPx.height / s)
+        guard tileRectPt.contains(click) else { return false }
+        let pillBounds = tileRectPt.insetBy(dx: 76, dy: 52)
+        let declutter = overlay.seams.count > 16
+        let minSegLen: CGFloat = declutter ? 150 : 68
+        var testedCount = 0
+        for seam in overlay.seams {
+            if declutter && testedCount >= 24 { break }
+            let flagged = seam.qualityBucket != "excellent" || seam.residualPx >= 2.0
+            guard let (ia, ib) = seamImagePoints(seam) else { continue }
+            let a = viewPoint(fromImage: ia, tile: targetTileIndex)
+            let b = viewPoint(fromImage: ib, tile: targetTileIndex)
+            guard let (ca, cb) = StitchSeamOverlay.clipSegment(a, b, to: pillBounds) else { continue }
+            let segLen = hypot(cb.x - ca.x, cb.y - ca.y)
+            guard segLen >= (flagged ? 68 : minSegLen) else { continue }
+            testedCount += 1
+            let mid = CGPoint(x: (ca.x + cb.x) * 0.5, y: (ca.y + cb.y) * 0.5)
+            if abs(click.x - mid.x) <= 64 && abs(click.y - mid.y) <= 13 {
+                openStitchInspector(seam: seam)
+                return true
+            }
+        }
+        return false
+    }
+
     func openStitchInspector(seam: DIPSStitchSeam? = nil) {
         guard let overlay = bundle?.stitchOverlay, !overlay.seams.isEmpty else {
             flashStatus("No stitching graph data for this image")
@@ -369,15 +433,65 @@ extension AppModel {
         }
     }
 
-    /// Stepper click: multi-tile `.ims` opens the pre-stitch stage grid; single/present step opens output; missing step opens runner.
+    /// First missing runnable pipeline step (nil when all steps are already green).
+    func nextMissingStep(in overview: DIPSDatasetOverview) -> DIPSPipelineStep? {
+        overview.steps.first { !$0.isPresent && $0.step != .rawIMS }
+    }
+
+    func revealInFinder(_ url: URL) {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    /// Stepper click: GREEN steps ALWAYS inspect/navigate (never nag to re-run); GRAY missing steps open the runner.
     func activate(step: DIPSPipelineStep) {
         if step.step == .rawIMS, step.openURLs.count >= 2 {
             openIMSTileGrid(urls: step.openURLs)
             return
         }
-        if step.isPresent, !step.openURLs.isEmpty {
-            reload(urls: step.openURLs)
-        } else if step.step == .rawIMS {
+        if step.isPresent {
+            switch step.step {
+            case .stats:
+                if bundle?.cellTable != nil {
+                    showPopulationPopover.toggle()
+                } else if let csv = step.detailPath {
+                    revealInFinder(csv)
+                    flashStatus("Revealed \(csv.lastPathComponent) in Finder")
+                } else {
+                    flashStatus("Stats already completed")
+                }
+                return
+            case .segment:
+                if bundle?.hasMaskOverlay == true {
+                    toggleMasks()
+                    return
+                }
+                if !step.openURLs.isEmpty {
+                    reload(urls: step.openURLs)
+                    return
+                }
+            case .stitch:
+                if step.isCurrent, canShowSeams {
+                    toggleSeams()
+                    return
+                }
+                if !step.openURLs.isEmpty {
+                    reload(urls: step.openURLs)
+                    return
+                }
+            default:
+                if !step.openURLs.isEmpty {
+                    reload(urls: step.openURLs)
+                    return
+                }
+            }
+            if let path = step.detailPath ?? step.openURLs.first {
+                revealInFinder(path)
+                flashStatus("Revealed \(step.step.label) output in Finder")
+            }
+            return
+        }
+        // Step is NOT present yet: offer to run it (except rawIMS which comes from the microscope).
+        if step.step == .rawIMS {
             flashStatus("No .ims source found next to this experiment")
         } else {
             openRunner(Self.commandKind(for: step.step))
@@ -386,16 +500,13 @@ extension AppModel {
 
     // MARK: Pre-Stitch Raw .ims Tile Grid
 
+    /// Pure O(1) memory accessor — populated off-main-thread during Phase-2 enrichment (NEVER touches disk in View.body!).
     var stitchableIMSTileURLs: [URL] {
         if let rawStep = bundle?.dipsOverview?.steps.first(where: { $0.step == .rawIMS }),
            rawStep.openURLs.count >= 2 {
             return rawStep.openURLs
         }
-        guard let dir = bundle?.sourceDirectory,
-              let entries = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
-            return []
-        }
-        return IMSTileGridLoader.discoverStitchableTiles(from: entries)
+        return discoveredStitchableIMSTiles
     }
 
     var canOpenIMSTileGrid: Bool { stitchableIMSTileURLs.count >= 2 }
@@ -410,14 +521,72 @@ extension AppModel {
         showIMSTileGrid = true
     }
 
-    // MARK: Spotiflow Subpixel Spot Investigator (O / ⌥⌘O)
+    // MARK: Spotiflow Subpixel Spot Investigator & Multi-Run Comparison (O / ⌥⌘O)
 
-    var effectiveSpotiflow: SpotiflowDataset? { customSpotiflow ?? bundle?.spotiflow }
+    var allSpotiflowRuns: [SpotiflowRun] {
+        (bundle?.spotiflowRuns ?? []) + customSpotiflowRuns
+    }
+
+    var activeSpotiflowRun: SpotiflowRun? {
+        let runs = allSpotiflowRuns
+        if let id = activeSpotiflowRunID, let match = runs.first(where: { $0.id == id }) {
+            return match
+        }
+        return runs.first
+    }
+
+    var compareSpotiflowRun: SpotiflowRun? {
+        guard let cid = compareSpotiflowRunID,
+              let active = activeSpotiflowRun,
+              cid != active.id else { return nil }
+        return allSpotiflowRuns.first { $0.id == cid }
+    }
+
+    var effectiveSpotiflow: SpotiflowDataset? {
+        activeSpotiflowRun?.dataset ?? bundle?.spotiflow
+    }
     var canShowSpots: Bool { effectiveSpotiflow != nil }
+
+    func selectSpotiflowRun(_ runID: String) {
+        activeSpotiflowRunID = runID
+        if compareSpotiflowRunID == runID { compareSpotiflowRunID = nil }
+        hiddenSpotChannels = []
+        spotChannelThresholds = [:]
+        selectedSpotID = nil
+        hoveredSpotID = nil
+        clearSpotColocHighlight()
+        spotSpatialIndexCache = nil
+        invalidateSpotCaches()
+        if let name = activeSpotiflowRun?.name {
+            flashStatus("Spotiflow run: \(name)")
+        }
+    }
+
+    func clearSpotColocHighlight() {
+        spotColocOnlyOverlay = false
+        spotColocHighlightIDs = []
+        spotColocPairLabels = nil
+    }
+
+    func toggleSpotiflowCompare(with runID: String?) {
+        guard let runID, runID != activeSpotiflowRun?.id else {
+            compareSpotiflowRunID = nil
+            spotCompareFilter = .all
+            return
+        }
+        if compareSpotiflowRunID == runID {
+            compareSpotiflowRunID = nil
+            spotCompareFilter = .all
+        } else {
+            compareSpotiflowRunID = runID
+            spotCompareFilter = .all
+            showSpotiflowOverlay = true
+        }
+    }
 
     func toggleSpots() {
         guard let ds = effectiveSpotiflow else {
-            flashStatus("No Spotiflow detections loaded — use DIPS › Load Spotiflow Spots CSV…")
+            flashStatus("No Spotiflow detections loaded — click Run Spots… or DIPS › Load Spotiflow Spots CSV…")
             return
         }
         showSpotiflowOverlay.toggle()
@@ -426,15 +595,455 @@ extension AppModel {
                     : "Spotiflow overlay off")
     }
 
-    func openSpotiflowInvestigator() {
-        showSpotiflowInvestigator = true
+    func openSpotiflowInvestigator(scope explicitScope: SpotInvestigationScope? = nil) {
+        if let explicitScope {
+            spotInvestigationScope = explicitScope
+        } else if let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx {
+            spotInvestigationScope = .region(minX: r.minX, minY: r.minY, maxX: r.maxX, maxY: r.maxY)
+        } else if let cid = selectedCellID, let ds = effectiveSpotiflow, (ds.totalSpotsPerCell[cid] ?? 0) > 0 {
+            spotInvestigationScope = .cell(cid)
+        } else if let sid = selectedSpotID, let sp = effectiveSpotiflow?.spots.first(where: { $0.id == sid }) {
+            spotInvestigationScope = .spotNeighborhood(spotID: sp.id, centerX: sp.xPx, centerY: sp.yPx, radiusPx: 64)
+        } else if !isFitMode, let vp = currentViewportImageRect(), let b = bundle,
+                  vp.width < Double(b.width) * 0.85 || vp.height < Double(b.height) * 0.85 {
+            spotInvestigationScope = .viewport(minX: vp.minX, minY: vp.minY, maxX: vp.maxX, maxY: vp.maxY)
+        } else {
+            spotInvestigationScope = .fullImage
+        }
+        presentSheet(.spotiflowInvestigator)
     }
 
-    func filteredSpotiflowSpots() -> [SpotiflowSpot] {
-        guard let ds = effectiveSpotiflow else { return [] }
-        let hiddenLabels = Set(ds.channels.filter { hiddenSpotChannels.contains($0.id) }.map(\.label))
-        return ds.spots.filter { spot in
-            guard spot.probability >= spotProbThreshold else { return false }
+    /// Image-pixel rectangle currently visible on the main canvas (tile 0).
+    func currentViewportImageRect() -> CGRect? {
+        guard let b = bundle, scale > 0, viewportPixelSize.width > 0, viewportPixelSize.height > 0 else { return nil }
+        let o = viewOrigin
+        let c = contentPixelSize
+        let x0 = max(0, (-o.x) / scale)
+        let y0 = max(0, (-o.y) / scale)
+        let x1 = min(Double(b.width), (c.width - o.x) / scale)
+        let y1 = min(Double(b.height), (c.height - o.y) / scale)
+        guard x1 > x0, y1 > y0 else { return nil }
+        return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+    }
+
+    // MARK: Per-Channel Spot Controls (Channel-Viewer style: Sync / All / per-channel Eye & Solo)
+
+    /// Returns the EXACT display color used by the live image channel matching `(wavelengthNm, label)`
+    /// so every Spotiflow UI surface (overlay, grid, sidebar, investigator, cell card, 3D Z) matches 1:1.
+    func spotChannelColor(wavelengthNm: Int?, label: String) -> Color {
+        if let b = bundle {
+            if let nm = wavelengthNm, let ch = b.channels.first(where: { $0.wavelengthNm == nm }) {
+                return ch.display.tint.color
+            }
+            if let ch = b.channels.first(where: { $0.label.lowercased() == label.lowercased() }) {
+                return ch.display.tint.color
+            }
+        }
+        if let nm = wavelengthNm {
+            return ChannelLoader.defaultTint(forWavelengthNm: nm, fallbackIndex: 0).color
+        }
+        return WorkbenchPalette.emerald
+    }
+
+    func effectiveHiddenSpotChannelLabels(for dataset: SpotiflowDataset, ignoringImageSync: Bool = false) -> Set<String> {
+        var hidden = Set(dataset.channels.filter { hiddenSpotChannels.contains($0.id) }.map(\.label))
+        if spotSyncWithImageChannels && !ignoringImageSync, let b = bundle {
+            let visibleChannels = b.channels.filter(\.display.isVisible)
+            for ch in dataset.channels {
+                let matchesVisible = visibleChannels.contains { SpotiflowReader.summaryMatchesChannel(ch, channel: $0) }
+                let matchesAnyImageCh = b.channels.contains { SpotiflowReader.summaryMatchesChannel(ch, channel: $0) }
+                // Hide a spot channel when its corresponding image channel is toggled off!
+                if matchesAnyImageCh && !matchesVisible {
+                    hidden.insert(ch.label)
+                }
+            }
+        }
+        return hidden
+    }
+
+    func toggleSpotChannel(_ channelID: String) {
+        if spotSyncWithImageChannels, let ds = effectiveSpotiflow {
+            // Seed explicit hidden set from current synced visibility before switching to independent mode
+            let syncedHiddenLabels = effectiveHiddenSpotChannelLabels(for: ds)
+            hiddenSpotChannels = Set(ds.channels.filter { syncedHiddenLabels.contains($0.label) }.map(\.id))
+            spotSyncWithImageChannels = false
+        }
+        if hiddenSpotChannels.contains(channelID) {
+            hiddenSpotChannels.remove(channelID)
+        } else {
+            hiddenSpotChannels.insert(channelID)
+        }
+        invalidateSpotCaches()
+    }
+
+    func isSpotChannelSoloed(_ channelID: String) -> Bool {
+        guard let ds = effectiveSpotiflow, ds.channels.count > 1 else { return false }
+        let hidden = effectiveHiddenSpotChannelLabels(for: ds)
+        return ds.channels.allSatisfy { $0.id == channelID ? !hidden.contains($0.label) : hidden.contains($0.label) }
+    }
+
+    func soloSpotChannel(_ channelID: String) {
+        guard let ds = effectiveSpotiflow, ds.channels.count > 1 else { return }
+        let alreadySolo = isSpotChannelSoloed(channelID)
+        spotSyncWithImageChannels = false
+        if alreadySolo {
+            hiddenSpotChannels.removeAll()
+        } else {
+            hiddenSpotChannels = Set(ds.channels.map(\.id).filter { $0 != channelID })
+        }
+        invalidateSpotCaches()
+    }
+
+    func showAllSpotChannels() {
+        spotSyncWithImageChannels = false
+        hiddenSpotChannels.removeAll()
+        invalidateSpotCaches()
+    }
+
+    func toggleSpotSyncWithImageChannels() {
+        spotSyncWithImageChannels.toggle()
+        if spotSyncWithImageChannels { hiddenSpotChannels.removeAll() }
+        invalidateSpotCaches()
+        flashStatus(spotSyncWithImageChannels ? "Spot channels synced with image channels" : "Independent spot channel controls")
+    }
+
+    func invalidateSpotCaches() {
+        spotFilterCache = nil
+        spotGridFilterCache = nil
+        spotCompareCache = nil
+        spotCellCountsCache = nil
+    }
+
+    // MARK: Unified Canvas Crop / ROI Box (X) & Effortless O(1) Direct Spot Clicking
+
+    func toggleSpotROIMode(autoOpenInvestigator: Bool = false) {
+        guard bundle != nil else { return }
+        if splitGrid {
+            if autoOpenInvestigator {
+                toggleSplitGrid() // Auto-exit Split Grid when user clicks "Pick Region on Image…" from Investigator!
+            } else {
+                flashStatus("Exit Split Grid (G) to draw a crop / ROI box")
+                return
+            }
+        }
+        // Always allow toggling OFF cleanly if already in ROI mode!
+        if spotROIMode {
+            spotROIMode = false
+            spotROIOpensInvestigatorOnRelease = false
+            flashStatus("Crop / ROI mode off")
+            return
+        }
+        if !autoOpenInvestigator, spotROIRect != nil {
+            clearSpotROI()
+            flashStatus("Cleared Crop / ROI box")
+            return
+        }
+        spotROIMode = true
+        spotROIOpensInvestigatorOnRelease = autoOpenInvestigator
+        if rulerMode || ruler != nil {
+            rulerMode = false
+            clearRuler()
+        }
+        if compareMode != .off { setCompare(.off) }
+        if autoOpenInvestigator { showSpotiflowOverlay = true }
+        flashStatus("Drag a Crop / ROI box on the image — use it for 3D Z-View, Export & Crop, or Spotiflow (Esc cancels)")
+    }
+
+    func spotROIBegin(device p: CGPoint) {
+        guard spotROIMode, let b = bundle else { return }
+        let ip = imagePoint(fromDevice: p)
+        let clamped = CGPoint(x: min(max(ip.x, 0), Double(b.width)), y: min(max(ip.y, 0), Double(b.height)))
+        spotROIDragStart = clamped
+        spotROIRect = CGRect(origin: clamped, size: .zero)
+    }
+
+    func spotROIDrag(device p: CGPoint) {
+        guard spotROIMode, let start = spotROIDragStart, let b = bundle else { return }
+        let ip = imagePoint(fromDevice: p)
+        let cx = min(max(ip.x, 0), Double(b.width))
+        let cy = min(max(ip.y, 0), Double(b.height))
+        spotROIRect = CGRect(x: min(start.x, cx), y: min(start.y, cy), width: abs(cx - start.x), height: abs(cy - start.y))
+    }
+
+    func spotROIEnd(device p: CGPoint) {
+        guard spotROIMode else { return }
+        spotROIDrag(device: p)
+        spotROIDragStart = nil
+        spotROIMode = false
+        let autoSpot = spotROIOpensInvestigatorOnRelease
+        spotROIOpensInvestigatorOnRelease = false
+        guard let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx else {
+            spotROIRect = nil
+            if autoSpot {
+                if handleSpotClick(atDevice: p),
+                   let sid = selectedSpotID,
+                   let sp = effectiveSpotiflow?.spots.first(where: { $0.id == sid }) {
+                    openSpotiflowInvestigator(scope: .spotNeighborhood(spotID: sp.id, centerX: sp.xPx, centerY: sp.yPx, radiusPx: 64))
+                } else {
+                    selectCell(atDevice: p)
+                    if let cid = selectedCellID {
+                        openSpotiflowInvestigator(scope: .cell(cid))
+                    }
+                }
+            }
+            return
+        }
+        if autoSpot {
+            openSpotiflowInvestigator(scope: .region(minX: r.minX, minY: r.minY, maxX: r.maxX, maxY: r.maxY))
+        } else {
+            let umInfo: String = {
+                guard let um = bundle?.physicalSizeXUm, um > 0 else { return "" }
+                return String(format: " (%.1f × %.1f µm)", r.width * um, r.height * um)
+            }()
+            flashStatus("ROI \(Int(r.width)) × \(Int(r.height)) px\(umInfo) — choose 3D Z-View, Crop & Export, or Spots")
+        }
+    }
+
+    func clearSpotROI() {
+        spotROIRect = nil
+        spotROIMode = false
+        spotROIOpensInvestigatorOnRelease = false
+        spotROIDragStart = nil
+    }
+
+    /// Cached O(1) spatial hash index over the active Spotiflow run for instant click & hover hit-testing.
+    func activeSpotSpatialIndex() -> SpotiflowSpatialIndex? {
+        guard let ds = effectiveSpotiflow else { return nil }
+        let key = "\(textureGeneration)|\(activeSpotiflowRun?.id ?? "direct")|\(ds.totalCount)"
+        if let cached = spotSpatialIndexCache, cached.key == key {
+            return cached.index
+        }
+        let idx = SpotiflowSpatialIndex(spots: ds.spots, cellSize: 32.0)
+        spotSpatialIndexCache = (key, idx)
+        return idx
+    }
+
+    /// Shared O(1) spot hit-test (used by BOTH hover ring AND click selection, generous 18 pt radius!).
+    func hitTestSpot(atDevice devicePoint: CGPoint) -> SpotiflowSpot? {
+        guard showSpotiflowOverlay, let ds = effectiveSpotiflow, let index = activeSpotSpatialIndex() else { return nil }
+        let loc = localize(devicePoint)
+        guard let tileIdx = loc.tile else { return nil }
+        let ip = imagePoint(fromDevice: devicePoint)
+        let s = max(backingScale, 0.5)
+        // Generous 18 pt target radius makes clicking spots effortless even at Fit zoom, while still picking the exact closest spot!
+        let maxRadiusImg = max(4.5, 18.0 * s / max(scale, 0.05))
+        let tiles = renderTiles
+        let tileChannel: LoadedChannel? = {
+            guard tiles.indices.contains(tileIdx), tiles[tileIdx].channelIndex >= 0,
+                  let chs = bundle?.channels, chs.indices.contains(tiles[tileIdx].channelIndex) else { return nil }
+            return chs[tiles[tileIdx].channelIndex]
+        }()
+        let hidden = effectiveHiddenSpotChannelLabels(for: ds, ignoringImageSync: tileChannel != nil)
+        let colocOnly = spotColocOnlyOverlay && !spotColocHighlightIDs.isEmpty
+        let colocIDs = spotColocHighlightIDs
+
+        return index.nearestSpot(toX: Double(ip.x), y: Double(ip.y), maxRadiusPx: maxRadiusImg) { spot in
+            guard spot.probability >= effectiveSpotThreshold(for: spot.channelLabel) else { return false }
+            if colocOnly && !colocIDs.contains(spot.id) { return false }
+            if hidden.contains(spot.channelLabel) { return false }
+            if let tileChannel, !SpotiflowReader.spotMatchesChannel(spot, channel: tileChannel) { return false }
+            switch spotCellFilter {
+            case .all: return true
+            case .inCell: return spot.isInsideCell
+            case .outsideCell: return !spot.isInsideCell
+            }
+        }
+    }
+
+    /// Single-click spot hit-test on canvas when Spotiflow overlay is visible.
+    func handleSpotClick(atDevice devicePoint: CGPoint) -> Bool {
+        guard let hit = hitTestSpot(atDevice: devicePoint) else { return false }
+        selectedSpotID = hit.id
+        flashStatus(String(format: "Spot #%d (%@) · p=%.3f · peak %@ — click Spot #%d pill to inspect",
+                           hit.id, hit.channelLabel, hit.probability,
+                           hit.peakIntensity.map { Fmt.grouped(Int($0)) } ?? "—", hit.id))
+        return true
+    }
+
+    var hoveredSpot: SpotiflowSpot? {
+        guard let id = hoveredSpotID, let ds = effectiveSpotiflow else { return nil }
+        return ds.spots.first { $0.id == id }
+    }
+
+    /// Filtered per-cell spot counts (matching active probability threshold & channel filters) for `CellInspectorCard`.
+    func filteredSpotCounts(forCell id: UInt16) -> (total: Int, perWavelength: [Int: Int]) {
+        guard let ds = effectiveSpotiflow else { return (0, [:]) }
+        let key = spotFilterKey(for: ds)
+        if let cached = spotCellCountsCache, cached.key == key {
+            return (cached.totals[id] ?? 0, cached.counts[id] ?? [:])
+        }
+        let filtered = filteredSpotiflowSpots()
+        var byCell: [UInt16: [Int: Int]] = [:]
+        var totals: [UInt16: Int] = [:]
+        for sp in filtered {
+            guard let cid = sp.cellID, cid > 0 else { continue }
+            byCell[cid, default: [:]][sp.wavelengthNm ?? 0, default: 0] += 1
+            totals[cid, default: 0] += 1
+        }
+        spotCellCountsCache = (key, byCell, totals)
+        return (totals[id] ?? 0, byCell[id] ?? [:])
+    }
+
+    // MARK: 3D Orthogonal Z-View & Oblique Line-Z (Original .ims / _TIF_Stack / Stitched Tile .ims)
+
+    var canOpenZOrtho: Bool {
+        guard let b = bundle, !b.isLabelMask, !b.isStandardRGB else { return false }
+        return ZOrthoExtractor.likelyHasZSource(for: b)
+    }
+
+    /// Explicit dynamic label so the microscopist ALWAYS sees which ROI/cell/line 3D Z-View will inspect!
+    /// Priority: Drawn ROI Box > Selected Cell > Ruler Line > View Center.
+    var zOrthoTargetLabel: String {
+        if let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx { return "3D Z · ROI" }
+        if let cid = selectedCellID { return "3D Z · Cell #\(cid)" }
+        if let r = ruler, hypot(r.end.x - r.start.x, r.end.y - r.start.y) >= 2 { return "3D Z · Line" }
+        return "3D Z-View"
+    }
+
+    func openZOrthoForCropRect(_ crop: ExportCropRect, title: String? = nil) {
+        let rect = CGRect(x: crop.x, y: crop.y, width: crop.width, height: crop.height)
+        let label = title ?? "Cropped ROI (\(crop.width)×\(crop.height) px)"
+        presentSheet(.zOrtho(.cell(cellID: nil, rect: rect, title: label)))
+    }
+
+    func openZOrthoForSelectedCell(cellID explicitID: UInt16? = nil) {
+        guard let b = bundle else { return }
+        if let explicitID {
+            if let mask = b.maskPlane, let rect = ZOrthoExtractor.cellBoundingRect(in: mask, cellID: explicitID, padPx: 28) {
+                presentSheet(.zOrtho(.cell(cellID: explicitID, rect: rect, title: "Cell #\(explicitID)")))
+                return
+            }
+            if let stats = b.cellTable?.cellsByID[explicitID], let cx = stats.centroidX, let cy = stats.centroidY {
+                let rect = CGRect(x: max(0, cx - 80), y: max(0, cy - 80), width: 160, height: 160)
+                presentSheet(.zOrtho(.cell(cellID: explicitID, rect: rect, title: "Cell #\(explicitID)")))
+                return
+            }
+        }
+        // Drawn ROI box takes priority over a previously clicked cell (matches zOrthoTargetLabel!)
+        if let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx {
+            presentSheet(.zOrtho(.cell(cellID: nil, rect: r, title: "ROI \(Int(r.width))×\(Int(r.height)) px")))
+            return
+        }
+        if let cid = selectedCellID {
+            if let mask = b.maskPlane, let rect = ZOrthoExtractor.cellBoundingRect(in: mask, cellID: cid, padPx: 28) {
+                presentSheet(.zOrtho(.cell(cellID: cid, rect: rect, title: "Cell #\(cid)")))
+                return
+            }
+            if let stats = b.cellTable?.cellsByID[cid], let cx = stats.centroidX, let cy = stats.centroidY {
+                let rect = CGRect(x: max(0, cx - 80), y: max(0, cy - 80), width: 160, height: 160)
+                presentSheet(.zOrtho(.cell(cellID: cid, rect: rect, title: "Cell #\(cid)")))
+                return
+            }
+        }
+        if let r = ruler, hypot(r.end.x - r.start.x, r.end.y - r.start.y) >= 2 {
+            presentSheet(.zOrtho(.line(start: r.start, end: r.end, widthPx: rulerLineWidthPx)))
+            return
+        }
+        // Fallback: 220×220 px crop around the current canvas center
+        let half = 110.0
+        let cx = min(max(Double(center.x), half), max(half, Double(b.width) - half))
+        let cy = min(max(Double(center.y), half), max(half, Double(b.height) - half))
+        let rect = CGRect(x: max(0, cx - half), y: max(0, cy - half),
+                          width: min(Double(b.width), half * 2), height: min(Double(b.height), half * 2))
+        presentSheet(.zOrtho(.cell(cellID: nil, rect: rect, title: "View Center (\(Int(cx)), \(Int(cy)))")))
+    }
+
+    func openZOrthoForRuler() {
+        guard let r = ruler, hypot(r.end.x - r.start.x, r.end.y - r.start.y) >= 2 else {
+            flashStatus("Draw a ruler line (R) first to extract a 3D Line-Z cross-section")
+            return
+        }
+        presentSheet(.zOrtho(.line(start: r.start, end: r.end, widthPx: rulerLineWidthPx)))
+    }
+
+    func openZOrthoForScope(_ scope: SpotInvestigationScope) {
+        guard let b = bundle else { return }
+        switch scope {
+        case .cell(let cid):
+            openZOrthoForSelectedCell(cellID: cid)
+        case .region(let x0, let y0, let x1, let y1), .viewport(let x0, let y0, let x1, let y1):
+            let w = min(384.0, max(64.0, x1 - x0))
+            let h = min(384.0, max(64.0, y1 - y0))
+            let cx = (x0 + x1) * 0.5
+            let cy = (y0 + y1) * 0.5
+            let rect = CGRect(x: max(0, cx - w * 0.5), y: max(0, cy - h * 0.5), width: w, height: h)
+            presentSheet(.zOrtho(.cell(cellID: nil, rect: rect, title: scope.shortLabel)))
+        case .spotNeighborhood(let sid, let cx, let cy, _):
+            let rect = CGRect(x: max(0, cx - 72), y: max(0, cy - 72), width: 144, height: 144)
+            presentSheet(.zOrtho(.cell(cellID: nil, rect: rect, title: "Spot #\(sid)")))
+        case .fullImage:
+            let half = 128.0
+            let cx = Double(b.width) * 0.5
+            let cy = Double(b.height) * 0.5
+            let rect = CGRect(x: max(0, cx - half), y: max(0, cy - half),
+                              width: min(Double(b.width), half * 2), height: min(Double(b.height), half * 2))
+            presentSheet(.zOrtho(.cell(cellID: nil, rect: rect, title: "Center Region")))
+        }
+    }
+
+    /// Pure O(1) memory accessor — populated off-main-thread during Phase-2 enrichment (NEVER touches disk in View.body!).
+    var canInspectProcessCorrection: Bool {
+        guard let b = bundle, !b.isLabelMask, !b.isStandardRGB else { return false }
+        if cachedProcessContext != nil { return true }
+        if let ov = b.dipsOverview {
+            let hasProc = ov.steps.contains { $0.step == .process && $0.isPresent }
+            let hasRaw = ov.steps.contains { $0.step == .rawIMS && $0.isPresent }
+            if hasProc && hasRaw { return true }
+        }
+        return false
+    }
+
+    func openProcessInspector() {
+        guard let b = bundle, !b.isLabelMask, !b.isStandardRGB else { return }
+        // ProcessInspectorView reuses `cachedProcessContext` instantly or discovers off-main-thread if needed.
+        showProcessInspector = true
+    }
+
+    /// Effective Spotiflow probability threshold for `channelLabel` (per-channel override if set, else global `spotProbThreshold`).
+    func effectiveSpotThreshold(for channelLabel: String) -> Double {
+        spotChannelThresholds[channelLabel] ?? spotProbThreshold
+    }
+
+    var hasCustomPerChannelSpotThresholds: Bool {
+        !spotChannelThresholds.isEmpty
+    }
+
+    /// Sets the global probability threshold across all channels (clears per-channel overrides so the global slider stays predictable).
+    func setSpotProbThreshold(_ value: Double) {
+        let clamped = min(max((value * 100).rounded() / 100, 0.0), 0.99)
+        if clamped != spotProbThreshold || !spotChannelThresholds.isEmpty {
+            spotProbThreshold = clamped
+            spotChannelThresholds.removeAll()
+            invalidateSpotCaches()
+        }
+    }
+
+    /// Sets an independent probability threshold strictly for `channelLabel` (e.g., 488 nm vs 637 nm).
+    func setSpotChannelThreshold(_ value: Double, for channelLabel: String) {
+        let clamped = min(max((value * 100).rounded() / 100, 0.0), 0.99)
+        if spotChannelThresholds[channelLabel] != clamped {
+            spotChannelThresholds[channelLabel] = clamped
+            invalidateSpotCaches()
+        }
+    }
+
+    func resetSpotChannelThresholds() {
+        guard !spotChannelThresholds.isEmpty else { return }
+        spotChannelThresholds.removeAll()
+        invalidateSpotCaches()
+        flashStatus(String(format: "All spot channels synced to p ≥ %.2f", spotProbThreshold))
+    }
+
+    func filteredSpots(in dataset: SpotiflowDataset, ignoringImageSync: Bool = false, applyColocFilter: Bool = true) -> [SpotiflowSpot] {
+        let hiddenLabels = effectiveHiddenSpotChannelLabels(for: dataset, ignoringImageSync: ignoringImageSync)
+        let colocOnly = applyColocFilter && spotColocOnlyOverlay && !spotColocHighlightIDs.isEmpty
+        let colocIDs = spotColocHighlightIDs
+        let overrides = spotChannelThresholds
+        let globalP = spotProbThreshold
+        return dataset.spots.filter { spot in
+            let thresh = overrides[spot.channelLabel] ?? globalP
+            guard spot.probability >= thresh else { return false }
+            if colocOnly && !colocIDs.contains(spot.id) { return false }
             if hiddenLabels.contains(spot.channelLabel) { return false }
             switch spotCellFilter {
             case .all: return true
@@ -442,6 +1051,58 @@ extension AppModel {
             case .outsideCell: return !spot.isInsideCell
             }
         }
+    }
+
+    func spotFilterKey(for ds: SpotiflowDataset, ignoringImageSync: Bool = false) -> String {
+        let runKey = activeSpotiflowRun?.id ?? "direct"
+        let hiddenKey = effectiveHiddenSpotChannelLabels(for: ds, ignoringImageSync: ignoringImageSync).sorted().joined(separator: ",")
+        let visMask = (spotSyncWithImageChannels && !ignoringImageSync)
+            ? (bundle?.channels.map { $0.display.isVisible ? "1" : "0" }.joined() ?? "")
+            : "indep"
+        let colocKey = spotColocOnlyOverlay ? "coloc:\(spotColocHighlightIDs.count)" : "all"
+        let perChKey = spotChannelThresholds.isEmpty
+            ? "u"
+            : spotChannelThresholds.keys.sorted().map { "\($0)=\(String(format: "%.2f", spotChannelThresholds[$0] ?? spotProbThreshold))" }.joined(separator: ";")
+        return "\(textureGeneration)|\(runKey)|\(ds.totalCount)|\(String(format: "%.4f", spotProbThreshold))|\(perChKey)|\(spotCellFilter.rawValue)|\(hiddenKey)|\(visMask)|\(colocKey)"
+    }
+
+    func filteredSpotiflowSpots(ignoringImageSync: Bool = false) -> [SpotiflowSpot] {
+        guard let ds = effectiveSpotiflow else { return [] }
+        let key = spotFilterKey(for: ds, ignoringImageSync: ignoringImageSync)
+        if ignoringImageSync {
+            if let cached = spotGridFilterCache, cached.key == key { return cached.spots }
+            let result = filteredSpots(in: ds, ignoringImageSync: true)
+            spotGridFilterCache = (key, result)
+            return result
+        }
+        if let cached = spotFilterCache, cached.key == key {
+            return cached.spots
+        }
+        let result = filteredSpots(in: ds, ignoringImageSync: false)
+        spotFilterCache = (key, result)
+        return result
+    }
+
+    func activeSpotiflowComparison() -> SpotiflowComparison? {
+        guard let runA = activeSpotiflowRun, let runB = compareSpotiflowRun else { return nil }
+        let hiddenKey = effectiveHiddenSpotChannelLabels(for: runA.dataset, ignoringImageSync: splitGrid).sorted().joined(separator: ",")
+        let perChKey = spotChannelThresholds.isEmpty
+            ? "u"
+            : spotChannelThresholds.keys.sorted().map { "\($0)=\(String(format: "%.2f", spotChannelThresholds[$0] ?? spotProbThreshold))" }.joined(separator: ";")
+        let key = "\(textureGeneration)|\(runA.id)|\(runB.id)|\(splitGrid)|\(String(format: "%.4f", spotProbThreshold))|\(perChKey)|\(spotCellFilter.rawValue)|\(hiddenKey)|\(String(format: "%.2f", spotMatchRadiusPx))"
+        if let cached = spotCompareCache, cached.key == key {
+            return cached.comparison
+        }
+        // NEVER apply Run A's colocalization IDs to Run B!
+        let cmp = SpotiflowReader.compare(
+            runAName: runA.name,
+            spotsA: filteredSpots(in: runA.dataset, ignoringImageSync: splitGrid, applyColocFilter: false),
+            runBName: runB.name,
+            spotsB: filteredSpots(in: runB.dataset, ignoringImageSync: splitGrid, applyColocFilter: false),
+            matchRadiusPx: spotMatchRadiusPx
+        )
+        spotCompareCache = (key, cmp)
+        return cmp
     }
 
     func presentLoadSpotiflowCSVPanel() {
@@ -453,20 +1114,49 @@ extension AppModel {
         panel.directoryURL = b.sourceDirectory
         panel.allowsMultipleSelection = true
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-        if let loaded = SpotiflowReader.load(
-            csvURLs: panel.urls,
-            channels: b.channels,
-            maskPlane: b.maskPlane,
-            width: b.width,
-            height: b.height
-        ) {
-            customSpotiflow = loaded
-            spotProbThreshold = loaded.defaultThreshold
-            hiddenSpotChannels = []
-            showSpotiflowOverlay = true
-            flashStatus("Loaded \(Fmt.grouped(loaded.totalCount)) Spotiflow spots across \(loaded.channels.count) channel(s)")
-        } else {
-            errorMessage = "Could not parse Spotiflow coordinates (expected x_px/y_px or x/y CSV columns)."
+        let selectedURLs = panel.urls
+        let channels = b.channels
+        let maskPlane = b.maskPlane
+        let width = b.width
+        let height = b.height
+        let token = loadToken
+        flashStatus("Loading Spotiflow CSV…")
+        Task { [weak self] in
+            let loaded = await Task.detached(priority: .userInitiated) {
+                SpotiflowReader.load(
+                    csvURLs: selectedURLs,
+                    channels: channels,
+                    maskPlane: maskPlane,
+                    width: width,
+                    height: height
+                )
+            }.value
+            await MainActor.run {
+                guard let self, self.loadToken == token else { return }
+                if let loaded {
+                    let runID = "custom-\(UUID().uuidString)"
+                    let runName = selectedURLs.count == 1
+                        ? selectedURLs[0].deletingPathExtension().lastPathComponent
+                        : "CSV (\(selectedURLs.count) files)"
+                    let run = SpotiflowRun(id: runID, name: runName, modelName: loaded.modelName ?? runName,
+                                           directory: loaded.sourceDirectory, dataset: loaded)
+                    self.customSpotiflowRuns.append(run)
+                    self.activeSpotiflowRunID = runID
+                    self.compareSpotiflowRunID = nil
+                    self.spotProbThreshold = loaded.defaultThreshold
+                    self.spotChannelThresholds = [:]
+                    self.hiddenSpotChannels = []
+                    self.selectedSpotID = nil
+                    self.hoveredSpotID = nil
+                    self.clearSpotColocHighlight()
+                    self.spotSpatialIndexCache = nil
+                    self.invalidateSpotCaches()
+                    self.showSpotiflowOverlay = true
+                    self.flashStatus("Loaded \(Fmt.grouped(loaded.totalCount)) Spotiflow spots across \(loaded.channels.count) channel(s)")
+                } else {
+                    self.errorMessage = "Could not parse Spotiflow coordinates (expected x_px/y_px or x/y CSV columns)."
+                }
+            }
         }
     }
 
@@ -490,7 +1180,7 @@ extension AppModel {
             flashStatus("Contrast lock off — new FOVs auto-window 1–99%")
             return
         }
-        guard let recipe = currentDisplayRecipe() else { return }
+        guard let b = bundle, !b.isLabelMask, !b.isStandardRGB, let recipe = currentDisplayRecipe() else { return }
         lockedRecipe = recipe
         flashStatus("Contrast locked across FOVs (⌘K)")
     }

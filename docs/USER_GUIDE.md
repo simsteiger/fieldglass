@@ -22,11 +22,14 @@ Fieldglass is a native macOS Apple Silicon GPU darkroom and QuickView companion 
 
 ## 2. Darkroom Display & Precision Contrast
 
-### Exact 16-bit Histograms & Windowing
-- Every fluorescence channel opens with an exact 65,536-bin **1st–99th percentile** auto-window (avoiding Preview's full-range black screen and avoiding 0.1–99.9% blown-highlight failure on sparse signals).
-- The histogram uses a **data-adaptive axis** (`Axis Data`) so low-count camera data (e.g. 500–4,000 out of 65,535) spreads across the full control width. Click **`Axis Data`** to toggle to the full `0–65,535` range (`Axis 16-bit`).
+### Exact 16-bit Histograms, Smart Brightness & HiLo Clipping
+- Every fluorescence channel opens with an exact 65,536-bin **1st–99th percentile** auto-window (`Auto`, key `A`), or press **`Smart` (`⇧A`)** for deterministic one-click microscopy Smart Brightness: suppresses the camera background noise pedestal (`mode + 1σ`), sets `W` to the **foreground-only `p98.5`** (protecting sparse nucleoli and puncta from clipping), and applies gentle HDR-aware `γ` only when foreground dynamic range is wide.
+- Each channel card renders a **Fiji-style dual Linear + subtle Log-ghost histogram** with a live **B→W (`γ`) transfer ramp** overlaid across the curve. Detached zero-padding borders (common on stitched mosaics) are automatically flagged (`0-pad`) and excluded from the data-adaptive axis (`Data` / `16-bit`).
 - Drag the **`B`** (black) and **`W`** (white) handles directly, or **double-click** the `black — white` numbers to type exact `uint16` bounds (`Return` commits, `Esc` cancels).
-- **Saturation honesty:** Channels with `65535` pixels show a **`65535 CLIP`** badge; press **`C`** to paint saturated pixels bright clip-red across visible channels.
+- **3-State HiLo + Sensor Saturation Clip Overlay (`C`):** Press **`C`** (or click **`Clip`**) to inspect clipping live at any zoom level (using GPU peak-preserving max mips so saturated pixels never average away when zoomed out):
+  - **Cobalt Blue (`≤ B`):** display black-crushed pixels / zero-padded margins
+  - **Vivid Red-Orange (`≥ W`):** display white-clipped pixels
+  - **Hot Magenta (`= 65535`):** true 16-bit hardware sensor saturation (also flagged by the **`65535 CLIP`** badge).
 
 ### Scientific LUTs & Multi-Channel Color Integrity
 Each channel supports six lookup tables rendered natively in Metal:
@@ -82,8 +85,12 @@ To compare Control vs Treated images or multiple FOVs with scientifically identi
 
 - **QuickView → Full Darkroom (`↩ Return`):** Promotes the decoded bundle and full view state straight into the main darkroom window and immediately purges the HUD's GPU textures and memory.
 - **Clean View (`Tab`):** Hides sidebar and bottom bars for distraction-free inspection; click **`Show Controls ⇥ Tab`** (or press `Tab`) to restore.
-- **Open in Fiji (`⇧⌘F`):** Generates an explicit ImageJ macro and launches Fiji directly (`--no-splash -macro`) so macOS never drops files during JVM startup:
+- **Open in Fiji (`⇧⌘F`):** Stays cleanly inside **one single Fiji instance** (never spawning duplicate Fiji apps/JVMs). Launches with `--no-splash --force-single-instance --port7 -macro` on first handoff so every subsequent click reuses the same running Fiji via ImageJ2's port-7 RMI server (and routes via native `NSWorkspace` if Fiji was started manually outside Fieldglass):
   - Opens Imaris **`.ims`** stacks windowlessly via **Bio-Formats Importer (`series_1`, Composite Hyperstack)** without blocking series-picker popups.
   - Opens multiple separate single-channel TIFFs stacked in Fieldglass via **`Merge Channels...`** into a single calibrated Composite stack.
   - Restores your exact Fieldglass **B/W contrast windows, LUTs, active Z-slice, and physical `µm/px` calibration** inside Fiji (and applies `glasbey_on_dark` for Cellpose label masks).
+- **Instant Load + Network Share Safety (SMB/NFS):**
+  - Opening any image uses **two-phase loading**: pixels and exact 16-bit histograms render on GPU immediately while DIPS context (masks, seams, cell CSVs, Spotiflow runs) populates silently in the background with a non-blocking **`Skip`** button in the sidebar.
+  - A live loading overlay shows stage progress, volume badge (`Local SSD` vs `Network · <share>`), elapsed time, and automatic bottleneck diagnosis when a network mount or large compressed stack slows I/O.
+  - Finder Quick Look extensions automatically detect remote volumes (`URLVolumeIsLocalKey == false`), prefer Imaris's embedded 256 KB `/Thumbnail/Data` for remote `.ims` icons, open each `.ims` once, avoid multi-IFD walks over SMB, and never cache remote indices.
 - **Clean memory on close (`⌘W`):** Closing the main window or QuickView immediately cancels in-flight loads and purges all CPU pixel buffers and Metal GPU textures so RAM returns to baseline and stale images can never reappear.

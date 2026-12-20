@@ -41,6 +41,20 @@ struct MasksToggleButton: View {
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMasks))
             .help("Toggle Cellpose segmentation outlines (M)")
+        } else if !bundle.isLabelMask, bundle.maskURL != nil {
+            Button { model.toggleMasks() } label: {
+                HStack(spacing: 4) {
+                    if model.isMaskLoading {
+                        ProgressView().controlSize(.mini).scaleEffect(0.75)
+                    } else {
+                        Image(systemName: "circle.hexagongrid")
+                    }
+                    Text(model.isMaskLoading ? "Loading…" : "Masks (load)")
+                }
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .disabled(model.isMaskLoading)
+            .help("Load large segmentation mask on demand from network share (M)")
         }
     }
 }
@@ -114,9 +128,9 @@ struct StageHUDPill: View {
 // MARK: - Provenance popover
 
 struct DIPSInfoButton: View {
+    let model: AppModel
     let bundle: ChannelBundle
     let info: DIPSMetadataSummary
-    @ViewState private var isPresented = false
 
     private var qcLevel: String? {
         guard let sev = info.denoiseQCSeverity?.lowercased(), !sev.isEmpty else { return nil }
@@ -126,22 +140,26 @@ struct DIPSInfoButton: View {
     }
 
     var body: some View {
+        let isPresented = Binding(get: { model.showProvenancePopover }, set: { model.showProvenancePopover = $0 })
         HStack(spacing: 4) {
-            Button { isPresented.toggle() } label: {
+            Button { model.showProvenancePopover.toggle() } label: {
                 Image(systemName: "info.circle")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Darkroom.secondary)
             }
             .buttonStyle(.plain)
             .help("DIPS provenance (i)")
-            .popover(isPresented: $isPresented, arrowEdge: .bottom) { popover }
+            .popover(isPresented: isPresented, arrowEdge: .bottom) { popover }
             if let level = qcLevel {
-                Text(verbatim: level == "fail" ? "QC FAIL" : "QC WARN")
-                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 5).padding(.vertical, 2)
-                    .foregroundStyle(level == "fail" ? Darkroom.clipRed : Darkroom.amber)
-                    .background(Capsule().fill((level == "fail" ? Darkroom.clipRed : Darkroom.amber).opacity(0.16)))
-                    .help(info.denoiseQCDetail ?? "Denoise QC: \(info.denoiseQCSeverity ?? "")")
+                Button { model.showProvenancePopover.toggle() } label: {
+                    Text(verbatim: level == "fail" ? "QC FAIL" : "QC WARN")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .foregroundStyle(level == "fail" ? Darkroom.clipRed : Darkroom.amber)
+                        .background(Capsule().fill((level == "fail" ? Darkroom.clipRed : Darkroom.amber).opacity(0.16)))
+                }
+                .buttonStyle(.plain)
+                .help(info.denoiseQCDetail ?? "Denoise QC: \(info.denoiseQCSeverity ?? "") — click for details")
             }
         }
     }
@@ -224,6 +242,7 @@ struct HyperstackBar: View {
         HStack(spacing: 6) {
             Text("Z").font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(Darkroom.secondary)
             Button { model.stepZ(-1) } label: { Image(systemName: "chevron.left") }
+                .disabled(model.isMIP || model.displayZ <= 0)
                 .help("Previous Z slice ([)")
             Slider(
                 value: Binding(get: { Double(model.displayZ + 1) }, set: { model.setZ(Int($0.rounded()) - 1) }),
@@ -234,6 +253,7 @@ struct HyperstackBar: View {
             .frame(minWidth: 90, maxWidth: 260)
             .disabled(model.isMIP)
             Button { model.stepZ(1) } label: { Image(systemName: "chevron.right") }
+                .disabled(model.isMIP || model.displayZ >= d.sizeZ - 1)
                 .help("Next Z slice (])")
             Text(verbatim: zReadout(d))
                 .font(Darkroom.mono)
@@ -247,6 +267,7 @@ struct HyperstackBar: View {
                 }
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isMIP))
+            .disabled(model.isMIPComputing)
             .help("Max Intensity Projection across all \(d.sizeZ) Z slices (P)")
         }
         .buttonStyle(DarkroomButtonStyle(compact: true))
@@ -257,6 +278,7 @@ struct HyperstackBar: View {
         HStack(spacing: 6) {
             Text("T").font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(Darkroom.secondary)
             Button { model.stepT(-1) } label: { Image(systemName: "chevron.left") }
+                .disabled(model.displayT <= 0)
                 .help("Previous time frame ({)")
             Slider(
                 value: Binding(get: { Double(model.displayT + 1) }, set: { model.setT(Int($0.rounded()) - 1) }),
@@ -266,6 +288,7 @@ struct HyperstackBar: View {
             .controlSize(.mini)
             .frame(minWidth: 90, maxWidth: 220)
             Button { model.stepT(1) } label: { Image(systemName: "chevron.right") }
+                .disabled(model.displayT >= d.sizeT - 1)
                 .help("Next time frame (})")
             Text(verbatim: "\(model.displayT + 1) / \(d.sizeT)")
                 .font(Darkroom.mono)

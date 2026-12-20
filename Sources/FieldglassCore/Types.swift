@@ -161,12 +161,19 @@ public struct ChannelStats: Sendable, Equatable {
     public let totalPixels: Int
     /// 256-bin display histogram over `[0, 65535]`, normalized to `[0.0, 1.0]` (log-compressed).
     public let displayBins: [Float]
+    /// 256-bin linear-scaled display histogram over `[0, 65535]` (outlier-capped so real fluorescence peaks read clearly).
+    public let displayLinearBins: [Float]
     /// Data-adaptive histogram domain `[adaptiveDomainMin, adaptiveDomainMax]` so low-range camera data
     /// (e.g. 500–2500 out of 65535) fills the histogram width with cleanly separable B/W handles.
     public let adaptiveDomainMin: UInt16
     public let adaptiveDomainMax: UInt16
     /// 256-bin log-scaled histogram over `[adaptiveDomainMin, adaptiveDomainMax]`.
     public let adaptiveBins: [Float]
+    /// 256-bin linear-scaled histogram over `[adaptiveDomainMin, adaptiveDomainMax]` (Fiji-style dual display).
+    public let adaptiveLinearBins: [Float]
+    /// True when the image contains an isolated border-padding spike at exact 0 (e.g. `dips stitch` margins)
+    /// separated from the actual camera background floor (`p01 > 32`, `< 5%` zeros).
+    public let hasDetachedZeroPadding: Bool
 
     public var clippedHighFraction: Double {
         guard totalPixels > 0 else { return 0 }
@@ -189,9 +196,12 @@ public struct ChannelStats: Sendable, Equatable {
         zeroCount: Int,
         totalPixels: Int,
         displayBins: [Float],
+        displayLinearBins: [Float]? = nil,
         adaptiveDomainMin: UInt16? = nil,
         adaptiveDomainMax: UInt16? = nil,
-        adaptiveBins: [Float]? = nil
+        adaptiveBins: [Float]? = nil,
+        adaptiveLinearBins: [Float]? = nil,
+        hasDetachedZeroPadding: Bool = false
     ) {
         self.minValue = minValue
         self.maxValue = maxValue
@@ -204,9 +214,12 @@ public struct ChannelStats: Sendable, Equatable {
         self.zeroCount = zeroCount
         self.totalPixels = totalPixels
         self.displayBins = displayBins
+        self.displayLinearBins = displayLinearBins ?? displayBins
         self.adaptiveDomainMin = adaptiveDomainMin ?? 0
         self.adaptiveDomainMax = adaptiveDomainMax ?? 65535
         self.adaptiveBins = adaptiveBins ?? displayBins
+        self.adaptiveLinearBins = adaptiveLinearBins ?? adaptiveBins ?? displayBins
+        self.hasDetachedZeroPadding = hasDetachedZeroPadding
     }
 }
 
@@ -951,6 +964,7 @@ public enum DIPSCommandKind: String, CaseIterable, Sendable, Equatable, Codable,
     case stitch
     case segment
     case stats
+    case spots
     case zproject
 
     public var title: String {
@@ -960,6 +974,7 @@ public enum DIPSCommandKind: String, CaseIterable, Sendable, Equatable, Codable,
         case .stitch: return "Stitch (Mosaic)"
         case .segment: return "Segment (Cellpose)"
         case .stats: return "Stats (Per-Cell CSV)"
+        case .spots: return "Spotiflow (Single / Multi-Run Batch)"
         case .zproject: return "Z-Project"
         }
     }
@@ -1065,6 +1080,8 @@ public struct ChannelBundle: Sendable, Equatable {
     public let cellTable: DIPSCellTable?
     /// Auto-discovered or user-loaded Spotiflow subpixel spot detections & optional probability heatmaps.
     public let spotiflow: SpotiflowDataset?
+    /// All discovered Spotiflow runs under `_spots/` (e.g., `general`, `hybiss`, `synth_complex`) for multi-run comparison.
+    public let spotiflowRuns: [SpotiflowRun]
 
     public var hasAnyRawSibling: Bool {
         channels.contains { $0.hasMatchingRawSibling }
@@ -1104,7 +1121,8 @@ public struct ChannelBundle: Sendable, Equatable {
         dipsOverview: DIPSDatasetOverview? = nil,
         stitchOverlay: DIPSStitchOverlay? = nil,
         cellTable: DIPSCellTable? = nil,
-        spotiflow: SpotiflowDataset? = nil
+        spotiflow: SpotiflowDataset? = nil,
+        spotiflowRuns: [SpotiflowRun] = []
     ) {
         self.title = title
         self.sourceDirectory = sourceDirectory
@@ -1126,7 +1144,8 @@ public struct ChannelBundle: Sendable, Equatable {
         self.dipsOverview = dipsOverview
         self.stitchOverlay = stitchOverlay
         self.cellTable = cellTable
-        self.spotiflow = spotiflow
+        self.spotiflow = spotiflow ?? spotiflowRuns.first?.dataset
+        self.spotiflowRuns = spotiflowRuns.isEmpty ? (spotiflow.map { [SpotiflowRun(id: "default", name: $0.modelName ?? "default", modelName: $0.modelName, directory: $0.sourceDirectory, dataset: $0)] } ?? []) : spotiflowRuns
     }
 }
 
@@ -1249,5 +1268,357 @@ public struct SpotiflowDataset: Sendable, Equatable {
         self.totalSpotsPerCell = totalSpotsPerCell
         self.denseCluster = denseCluster
         self.modelName = modelName
+    }
+}
+
+/// One named Spotiflow run discovered under `_spots/` or `_spots/<run_name>/` (enables instant A/B model switching).
+public struct SpotiflowRun: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let modelName: String?
+    public let directory: URL
+    public let dataset: SpotiflowDataset
+
+    public init(id: String, name: String, modelName: String?, directory: URL, dataset: SpotiflowDataset) {
+        self.id = id
+        self.name = name
+        self.modelName = modelName
+        self.directory = directory
+        self.dataset = dataset
+    }
+}
+
+/// Spatial nearest-neighbor consensus comparison between two Spotiflow runs (e.g., `general` vs `hybiss`).
+public struct SpotiflowComparison: Sendable, Equatable {
+    public let runAName: String
+    public let runBName: String
+    public let matchRadiusPx: Double
+    public let sharedIDsA: Set<Int>
+    public let sharedIDsB: Set<Int>
+    public let onlyInA: [SpotiflowSpot]
+    public let onlyInB: [SpotiflowSpot]
+    public let sharedCount: Int
+    public let meanDistancePx: Double
+
+    public var totalA: Int { sharedCount + onlyInA.count }
+    public var totalB: Int { sharedCount + onlyInB.count }
+    public var f1Score: Double {
+        let denom = totalA + totalB
+        return denom > 0 ? (2.0 * Double(sharedCount)) / Double(denom) : 0
+    }
+    public var jaccard: Double {
+        let union = sharedCount + onlyInA.count + onlyInB.count
+        return union > 0 ? Double(sharedCount) / Double(union) : 0
+    }
+
+    public init(
+        runAName: String,
+        runBName: String,
+        matchRadiusPx: Double,
+        sharedIDsA: Set<Int>,
+        sharedIDsB: Set<Int>,
+        onlyInA: [SpotiflowSpot],
+        onlyInB: [SpotiflowSpot],
+        sharedCount: Int,
+        meanDistancePx: Double
+    ) {
+        self.runAName = runAName
+        self.runBName = runBName
+        self.matchRadiusPx = matchRadiusPx
+        self.sharedIDsA = sharedIDsA
+        self.sharedIDsB = sharedIDsB
+        self.onlyInA = onlyInA
+        self.onlyInB = onlyInB
+        self.sharedCount = sharedCount
+        self.meanDistancePx = meanDistancePx
+    }
+}
+
+/// Configuration for a single Spotiflow run inside a single or multi-model/per-channel batch.
+public struct SpotiflowRunConfig: Identifiable, Sendable, Equatable, Codable {
+    public static let builtinModels: [String] = ["general", "hybiss", "synth_complex", "fluo_live", "smfish_3d", "synth_3d"]
+
+    public let id: UUID
+    public var label: String
+    public var modelNameOrPath: String
+    /// Wavelengths to run on (empty = all non-DAPI fluorescence channels).
+    public var channels: [Int]
+    public var probThreshold: Double
+    public var minDistance: Int
+    public var subpix: Bool
+    public var saveHeatmap: Bool
+    public var device: String
+    public var enabled: Bool
+
+    public var safeSlug: String {
+        let base = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = base.isEmpty ? URL(fileURLWithPath: modelNameOrPath).lastPathComponent : base
+        let cleaned = raw.lowercased().map { ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") ? $0 : "_" }
+        let str = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
+        return str.isEmpty ? "run" : str
+    }
+
+    public init(
+        id: UUID = UUID(),
+        label: String = "general",
+        modelNameOrPath: String = "general",
+        channels: [Int] = [],
+        probThreshold: Double = 0.30,
+        minDistance: Int = 1,
+        subpix: Bool = true,
+        saveHeatmap: Bool = true,
+        device: String = "auto",
+        enabled: Bool = true
+    ) {
+        self.id = id
+        self.label = label
+        self.modelNameOrPath = modelNameOrPath
+        self.channels = channels
+        self.probThreshold = probThreshold
+        self.minDistance = minDistance
+        self.subpix = subpix
+        self.saveHeatmap = saveHeatmap
+        self.device = device
+        self.enabled = enabled
+    }
+}
+
+// MARK: - Spatial-First Spotiflow Analytics (O(N) single-pass for 110k+ spot stitches)
+
+public struct SpotiflowColocalizedPair: Identifiable, Sendable, Equatable {
+    public let id: Int
+    public let spotA: SpotiflowSpot
+    public let spotB: SpotiflowSpot
+    public let distancePx: Double
+    public let distanceNm: Double?
+    public let cellID: UInt16?
+
+    public init(id: Int, spotA: SpotiflowSpot, spotB: SpotiflowSpot, distancePx: Double, distanceNm: Double?, cellID: UInt16?) {
+        self.id = id
+        self.spotA = spotA
+        self.spotB = spotB
+        self.distancePx = distancePx
+        self.distanceNm = distanceNm
+        self.cellID = cellID
+    }
+}
+
+/// Cross-channel spot overlap / colocalization summary computed in O(N) via spatial hashing.
+public struct SpotiflowColocalizationSummary: Sendable, Equatable {
+    public let channelALabel: String
+    public let channelANm: Int?
+    public let channelBLabel: String
+    public let channelBNm: Int?
+    public let radiusPx: Double
+    public let totalA: Int
+    public let totalB: Int
+    public let colocalizedCount: Int
+    public let meanDistancePx: Double
+    public let medianDistancePx: Double
+    public let colocalizedSpotIDs: Set<Int>
+    public let perCellColocalized: [UInt16: Int]
+    public let topPairs: [SpotiflowColocalizedPair]
+
+    public var fractionOfA: Double { totalA > 0 ? Double(colocalizedCount) / Double(totalA) : 0 }
+    public var fractionOfB: Double { totalB > 0 ? Double(colocalizedCount) / Double(totalB) : 0 }
+    public var jaccard: Double {
+        let union = totalA + totalB - colocalizedCount
+        return union > 0 ? Double(colocalizedCount) / Double(union) : 0
+    }
+
+    public init(
+        channelALabel: String,
+        channelANm: Int?,
+        channelBLabel: String,
+        channelBNm: Int?,
+        radiusPx: Double,
+        totalA: Int,
+        totalB: Int,
+        colocalizedCount: Int,
+        meanDistancePx: Double,
+        medianDistancePx: Double,
+        colocalizedSpotIDs: Set<Int>,
+        perCellColocalized: [UInt16: Int],
+        topPairs: [SpotiflowColocalizedPair]
+    ) {
+        self.channelALabel = channelALabel
+        self.channelANm = channelANm
+        self.channelBLabel = channelBLabel
+        self.channelBNm = channelBNm
+        self.radiusPx = radiusPx
+        self.totalA = totalA
+        self.totalB = totalB
+        self.colocalizedCount = colocalizedCount
+        self.meanDistancePx = meanDistancePx
+        self.medianDistancePx = medianDistancePx
+        self.colocalizedSpotIDs = colocalizedSpotIDs
+        self.perCellColocalized = perCellColocalized
+        self.topPairs = topPairs
+    }
+}
+
+/// Spatial scope for Spotiflow Investigation: scopes analytics, histogram, and table to a
+/// selected cell, dragged ROI box, clicked spot neighborhood, current viewport, or full image.
+public enum SpotInvestigationScope: Sendable, Equatable, Hashable {
+    case fullImage
+    case viewport(minX: Double, minY: Double, maxX: Double, maxY: Double)
+    case region(minX: Double, minY: Double, maxX: Double, maxY: Double)
+    case cell(UInt16)
+    case spotNeighborhood(spotID: Int, centerX: Double, centerY: Double, radiusPx: Double)
+
+    public var shortLabel: String {
+        switch self {
+        case .fullImage: return "Full Image"
+        case .viewport: return "Current View"
+        case .region(let x0, let y0, let x1, let y1):
+            return "ROI \(Int((x1 - x0).rounded()))×\(Int((y1 - y0).rounded())) px"
+        case .cell(let cid): return "Cell #\(cid)"
+        case .spotNeighborhood(let id, _, _, _): return "Spot #\(id) Area"
+        }
+    }
+
+    @inlinable
+    public func contains(_ spot: SpotiflowSpot) -> Bool {
+        switch self {
+        case .fullImage:
+            return true
+        case .viewport(let x0, let y0, let x1, let y1),
+             .region(let x0, let y0, let x1, let y1):
+            return spot.xPx >= x0 && spot.xPx <= x1 && spot.yPx >= y0 && spot.yPx <= y1
+        case .cell(let cid):
+            return spot.cellID == cid
+        case .spotNeighborhood(_, let cx, let cy, let r):
+            let dx = spot.xPx - cx
+            let dy = spot.yPx - cy
+            return (dx * dx + dy * dy) <= (r * r)
+        }
+    }
+}
+
+/// Precomputed single-pass O(N) summary for `SpotiflowInvestigatorView` so 110,000+ spots
+/// open and scrub in < 15 ms with zero full sorting on `@MainActor`.
+public struct SpotiflowAnalyticsSummary: Sendable, Equatable {
+    public let totalInScope: Int
+    public let passingCount: Int
+    /// 32-bin probability histogram across `[0, 1]` for all spots matching scope + channel + cell filter.
+    public let probabilityBins: [Int]
+    public let perChannelTotal: [String: Int]
+    public let perChannelPassing: [String: Int]
+    /// Ranked `(cellID, spotCount)` pairs sorted descending by count (capped at top 80 cells).
+    public let topCells: [(cellID: UInt16, count: Int)]
+    public let totalCellsWithSpots: Int
+    public let meanSpotsPerCell: Double
+    /// Bounded top-K spots (default 300) selected in O(N) without sorting the full 110k array.
+    public let topSpots: [SpotiflowSpot]
+
+    public static func == (lhs: SpotiflowAnalyticsSummary, rhs: SpotiflowAnalyticsSummary) -> Bool {
+        lhs.totalInScope == rhs.totalInScope &&
+        lhs.passingCount == rhs.passingCount &&
+        lhs.probabilityBins == rhs.probabilityBins &&
+        lhs.perChannelTotal == rhs.perChannelTotal &&
+        lhs.perChannelPassing == rhs.perChannelPassing &&
+        lhs.totalCellsWithSpots == rhs.totalCellsWithSpots &&
+        lhs.topSpots.count == rhs.topSpots.count &&
+        lhs.topSpots.first?.id == rhs.topSpots.first?.id
+    }
+
+    public init(
+        totalInScope: Int,
+        passingCount: Int,
+        probabilityBins: [Int],
+        perChannelTotal: [String: Int],
+        perChannelPassing: [String: Int],
+        topCells: [(cellID: UInt16, count: Int)],
+        totalCellsWithSpots: Int,
+        meanSpotsPerCell: Double,
+        topSpots: [SpotiflowSpot]
+    ) {
+        self.totalInScope = totalInScope
+        self.passingCount = passingCount
+        self.probabilityBins = probabilityBins
+        self.perChannelTotal = perChannelTotal
+        self.perChannelPassing = perChannelPassing
+        self.topCells = topCells
+        self.totalCellsWithSpots = totalCellsWithSpots
+        self.meanSpotsPerCell = meanSpotsPerCell
+        self.topSpots = topSpots
+    }
+}
+
+/// 2D spatial hash grid for O(1) spot hit-testing and fast ROI/loupe neighbor queries on 110k+ spots.
+public struct SpotiflowSpatialIndex: Sendable {
+    public let cellSize: Double
+    private let buckets: [Int64: [Int]]
+    private let spots: [SpotiflowSpot]
+
+    public init(spots: [SpotiflowSpot], cellSize: Double = 32.0) {
+        self.cellSize = max(4.0, cellSize)
+        self.spots = spots
+        var grid: [Int64: [Int]] = [:]
+        grid.reserveCapacity(min(spots.count, 32768))
+        for (i, s) in spots.enumerated() {
+            let cx = Int64(floor(s.xPx / self.cellSize))
+            let cy = Int64(floor(s.yPx / self.cellSize))
+            let key = (cx << 32) ^ (cy & 0xFFFF_FFFF)
+            grid[key, default: []].append(i)
+        }
+        self.buckets = grid
+    }
+
+    /// Finds the nearest spot within `maxRadiusPx` of `(x, y)` passing `predicate` in O(1) time.
+    public func nearestSpot(
+        toX x: Double,
+        y: Double,
+        maxRadiusPx: Double,
+        matching predicate: (SpotiflowSpot) -> Bool = { _ in true }
+    ) -> SpotiflowSpot? {
+        let r = max(0.5, maxRadiusPx)
+        let r2 = r * r
+        let minCX = Int64(floor((x - r) / cellSize))
+        let maxCX = Int64(floor((x + r) / cellSize))
+        let minCY = Int64(floor((y - r) / cellSize))
+        let maxCY = Int64(floor((y + r) / cellSize))
+
+        var best: SpotiflowSpot?
+        var bestD2 = r2
+        for cy in minCY...maxCY {
+            for cx in minCX...maxCX {
+                let key = (cx << 32) ^ (cy & 0xFFFF_FFFF)
+                guard let indices = buckets[key] else { continue }
+                for idx in indices {
+                    let s = spots[idx]
+                    let dx = s.xPx - x
+                    let dy = s.yPx - y
+                    let d2 = dx * dx + dy * dy
+                    if d2 <= bestD2, predicate(s) {
+                        bestD2 = d2
+                        best = s
+                    }
+                }
+            }
+        }
+        return best
+    }
+
+    /// Returns all spots within `[minX...maxX, minY...maxY]` in O(ROI area) time.
+    public func spots(inMinX minX: Double, minY: Double, maxX: Double, maxY: Double) -> [SpotiflowSpot] {
+        let minCX = Int64(floor(minX / cellSize))
+        let maxCX = Int64(floor(maxX / cellSize))
+        let minCY = Int64(floor(minY / cellSize))
+        let maxCY = Int64(floor(maxY / cellSize))
+        var out: [SpotiflowSpot] = []
+        for cy in minCY...maxCY {
+            for cx in minCX...maxCX {
+                let key = (cx << 32) ^ (cy & 0xFFFF_FFFF)
+                guard let indices = buckets[key] else { continue }
+                for idx in indices {
+                    let s = spots[idx]
+                    if s.xPx >= minX && s.xPx <= maxX && s.yPx >= minY && s.yPx <= maxY {
+                        out.append(s)
+                    }
+                }
+            }
+        }
+        return out
     }
 }

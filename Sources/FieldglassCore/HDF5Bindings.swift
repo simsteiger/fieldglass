@@ -62,7 +62,8 @@ struct HDF5Bindings: Sendable {
             "\(home)/Projekte lokal/dips/.venv/lib/python3.12/site-packages/h5py/.dylibs/" + name,
             "/opt/homebrew/opt/hdf5/lib/libhdf5.dylib",
             "/opt/homebrew/lib/libhdf5.dylib",
-            "/usr/local/opt/hdf5/lib/libhdf5.dylib"
+            "/usr/local/opt/hdf5/lib/libhdf5.dylib",
+            "/usr/local/lib/libhdf5.dylib"
         ]
         // Keep the library loaded for the process lifetime, as its function pointers are cached.
         var libraryHandle: UnsafeMutableRawPointer?

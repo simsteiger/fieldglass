@@ -171,6 +171,25 @@ enum CompositorShader {
         return mix(mix(a, b, fr.x), mix(c, d, fr.x), fr.y);
     }
 
+    // Peak-preserving footprint read for clipping detection: never averages away a clipped/saturated pixel.
+    float fg_sample_max(texture2d<uint, access::read> t, float2 img, uint2 px, uint lod) {
+        uint levels = t.get_num_mip_levels();
+        uint l = min(lod, levels > 0u ? levels - 1u : 0u);
+        if (l == 0u) { return float(t.read(px).r); }
+        uint lw = t.get_width(l);
+        uint lh = t.get_height(l);
+        float2 p = img / float(1u << l) - 0.5;
+        float2 f0 = floor(p);
+        int2 maxc = int2(int(lw) - 1, int(lh) - 1);
+        int2 i0 = clamp(int2(f0), int2(0), maxc);
+        int2 i1 = clamp(int2(f0) + 1, int2(0), maxc);
+        float a = float(t.read(uint2(i0.x, i0.y), l).r);
+        float b = float(t.read(uint2(i1.x, i0.y), l).r);
+        float c = float(t.read(uint2(i0.x, i1.y), l).r);
+        float d = float(t.read(uint2(i1.x, i1.y), l).r);
+        return max(max(a, b), max(c, d));
+    }
+
     float3 fg_pixelGrid(float3 color, float2 img, float scale, bool on) {
         if (!on || scale < 8.0) { return color; }
         float2 f = fract(img) * scale;   // device px from the image pixel's top-left edge
@@ -208,13 +227,17 @@ enum CompositorShader {
     }
 
     // Additive channel composite of one set of 6 textures with the live windows / gamma / LUTs.
+    // clipKind: 0 none, 1 display black-crushed (<= B on all visible ch), 2 display white-clipped (>= W), 3 sensor 65535.
     float3 fg_composite(thread const array<texture2d<uint, access::read>, 6> &t, constant ChannelUniform *ch,
                         int n, int only, float2 img, uint2 px, uint lod, uint availMask,
-                        thread bool &clipped) {
+                        bool checkClip, thread uint &clipKind) {
         float3 sum = float3(0.0);
         float invSum = 0.0;
         int visibleCount = 0;
         int invCount = 0;
+        int crushedCount = 0;
+        int crushableCount = 0;
+        uint hiClip = 0u;
         for (int i = 0; i < 6; ++i) {
             if (i >= n) { break; }
             ChannelUniform c = ch[i];
@@ -225,7 +248,20 @@ enum CompositorShader {
             }
             if (((availMask >> uint(i)) & 1u) == 0u) { continue; }
             float v = fg_sample(t[i], img, px, lod);
-            if (v >= 65534.5) { clipped = true; }
+            if (checkClip) {
+                float vmax = fg_sample_max(t[i], img, px, lod);
+                if (vmax >= 65534.5) {
+                    hiClip = 3u;
+                } else if (c.white < 65534.5 && vmax >= c.white) {
+                    hiClip = max(hiClip, 2u);
+                }
+                if (c.black > 0.5) {
+                    crushableCount += 1;
+                    // Exact LOD-0 sample checks dark crushing accurately even when mip pyramid is peak-preserving.
+                    float raw0 = float(t[i].read(px).r);
+                    if (raw0 <= c.black) { crushedCount += 1; }
+                }
+            }
             float tt = clamp((v - c.black) / max(1.0, c.white - c.black), 0.0, 1.0);
             float g = pow(tt, c.gamma);
             visibleCount += 1;
@@ -242,6 +278,13 @@ enum CompositorShader {
                 sum += fg_cyan_hot(g);
             } else {
                 sum += g * c.tint.rgb;
+            }
+        }
+        if (checkClip) {
+            if (hiClip > 0u) {
+                clipKind = hiClip;
+            } else if (visibleCount > 0 && crushableCount > 0 && crushedCount == crushableCount) {
+                clipKind = 1u;
             }
         }
         // Inverted gray: ink-black signal on clean white paper when every visible channel uses it;
@@ -363,7 +406,7 @@ enum CompositorShader {
         int n = int(u[1].y);
         int only = int(floor(u[3].z + 0.5));
         bool clipOverlay = u[1].z > 0.5;
-        bool clipped = false;
+        uint clipKind = 0u;
         uint fullMask = 63u;
         float3 color;
 
@@ -371,9 +414,9 @@ enum CompositorShader {
             float d = fg_signedResidual(tex, ptex, ch, n, only, img, px, lod, partnerMask, diffGain);
             color = fg_diverge(d);
         } else if (compareMode == 1u && in.position.x < wipeX) {
-            color = fg_composite(ptex, ch, n, only, img, px, lod, partnerMask, clipped);
+            color = fg_composite(ptex, ch, n, only, img, px, lod, partnerMask, clipOverlay, clipKind);
         } else {
-            color = fg_composite(tex, ch, n, only, img, px, lod, fullMask, clipped);
+            color = fg_composite(tex, ch, n, only, img, px, lod, fullMask, clipOverlay, clipKind);
         }
 
         // Cellpose overlay on fluorescence: crisp coloured outline, barely-there interior tint (nearest LOD 0).
@@ -396,7 +439,15 @@ enum CompositorShader {
             }
         }
         if (selectedID > 0u && hasMask) { color = fg_cellHalo(color, maskTex, img, px, selectedID, scale, iW, iH); }
-        if (clipOverlay && clipped && compareMode != 2u) { color = float3(1.0, 0.24, 0.12); }
+        if (clipOverlay && clipKind != 0u && compareMode != 2u) {
+            if (clipKind == 3u) {
+                color = float3(1.0, 0.08, 0.72);       // true 16-bit sensor saturation (65535)
+            } else if (clipKind == 2u) {
+                color = float3(1.0, 0.24, 0.10);       // display white-clipped (>= W)
+            } else {
+                color = float3(0.10, 0.44, 1.0);       // display black-crushed (<= B)
+            }
+        }
         color = fg_pixelGrid(color, img, scale, grid);
         if (compareMode == 1u) { color = fg_wipeLine(color, in.position.x, wipeX); }
         return float4(color, 1.0);
@@ -579,7 +630,9 @@ final class MetalCompositor {
     /// raw blink is on, and the mask only when its identity changes. Mips are generated on the GPU in a
     /// command buffer committed before the frame's render pass.
     private func syncTextures(_ model: AppModel, _ bundle: ChannelBundle) {
-        let peak = model.peakPreservingMip
+        // When Clip is on, build the peak-preserving max mip pyramid so saturated / >= W pixels
+        // never get averaged away at zoomed-out Fit scale.
+        let peak = model.peakPreservingMip || model.showClipOverlay
         let channels = Array(bundle.channels.prefix(AppModel.maxChannels))
         var needMips: [MTLTexture] = []
 
@@ -718,7 +771,7 @@ final class MetalCompositor {
         if let bundle = model.bundle { syncTextures(model, bundle) }
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: targetW, height: targetH, mipmapped: false)
         td.usage = [.renderTarget, .shaderRead]
-        td.storageMode = .shared
+        td.storageMode = device.hasUnifiedMemory ? .shared : .managed
         guard let target = device.makeTexture(descriptor: td),
               let cmd = queue.makeCommandBuffer() else { return nil }
         let rpd = MTLRenderPassDescriptor()
@@ -732,6 +785,10 @@ final class MetalCompositor {
             encodeScene(into: enc, model: model, bundle: bundle, targetW: targetW, targetH: targetH)
         }
         enc.endEncoding()
+        if !device.hasUnifiedMemory, let blit = cmd.makeBlitCommandEncoder() {
+            blit.synchronize(resource: target)
+            blit.endEncoding()
+        }
         cmd.commit()
         cmd.waitUntilCompleted()
 
@@ -823,7 +880,8 @@ final class CompositorMTKView: MTKView {
     private var lastDragPoint: NSPoint?
     private var isPanning = false
     private var isMeasuring = false
-    /// Device point of a mouse-down that may still turn into a click (cell selection) if it never drags.
+    private var isDrawingSpotROI = false
+    /// Device point of a mouse-down that may still turn into a click (cell/spot selection) if it never drags.
     private var pendingClickDevice: CGPoint?
 
     init(model: AppModel) {
@@ -942,7 +1000,9 @@ final class CompositorMTKView: MTKView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        model?.updateCursor(device: devicePoint(event))
+        let dp = devicePoint(event)
+        model?.updateCursor(device: dp)
+        model?.rulerHoverMove(device: dp)
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -966,28 +1026,47 @@ final class CompositorMTKView: MTKView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        if let model, model.rulerMode, !wantsPan(event) {
-            isMeasuring = true
-            model.rulerBegin(device: devicePoint(event))
+        let panMod = wantsPan(event)
+        if let model, model.spotROIMode, !panMod {
+            isDrawingSpotROI = true
+            model.spotROIBegin(device: devicePoint(event))
             return
         }
-        if event.clickCount == 2 {
+        if let model, model.rulerMode, !panMod {
+            isMeasuring = true
+            model.rulerPressDown(device: devicePoint(event))
+            return
+        }
+        // Only double-click to Fit when NOT clicking rapidly on spots in Spotiflow overlay!
+        if event.clickCount == 2, !panMod, model?.hitTestSpot(atDevice: devicePoint(event)) == nil {
             model?.fit()
             return
         }
         lastDragPoint = convert(event.locationInWindow, from: nil)
-        pendingClickDevice = devicePoint(event)
+        // Option-click pans only — never fire cell/spot selection on an Option-click inside Ruler/ROI mode!
+        pendingClickDevice = panMod ? nil : devicePoint(event)
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if isDrawingSpotROI {
+            guard model?.spotROIMode == true else { isDrawingSpotROI = false; return }
+            let dp = devicePoint(event)
+            model?.spotROIDrag(device: dp)
+            model?.updateCursor(device: dp)
+            return
+        }
         if isMeasuring {
-            model?.rulerDrag(device: devicePoint(event))
-            model?.updateCursor(device: devicePoint(event))
+            guard model?.rulerMode == true else { isMeasuring = false; return }
+            let dp = devicePoint(event)
+            model?.rulerDrag(device: dp)
+            model?.updateCursor(device: dp)
             return
         }
         let p = convert(event.locationInWindow, from: nil)
         guard let last = lastDragPoint else { lastDragPoint = p; return }
         if !isPanning {
+            // 4 pt deadzone prevents trackpad/mouse click micro-jitter from swallowing spot or cell clicks!
+            if hypot(p.x - last.x, p.y - last.y) < 4.0 { return }
             isPanning = true
             NSCursor.closedHand.set()
         }
@@ -998,9 +1077,18 @@ final class CompositorMTKView: MTKView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if isDrawingSpotROI {
+            isDrawingSpotROI = false
+            if model?.spotROIMode == true {
+                model?.spotROIEnd(device: devicePoint(event))
+            }
+            return
+        }
         if isMeasuring {
             isMeasuring = false
-            model?.rulerDrag(device: devicePoint(event))
+            if model?.rulerMode == true {
+                model?.rulerReleaseUp(device: devicePoint(event))
+            }
             return
         }
         lastDragPoint = nil
@@ -1009,8 +1097,11 @@ final class CompositorMTKView: MTKView {
             isPanning = false
             NSCursor.crosshair.set()
         }
-        if !wasPanning, event.clickCount == 1, let click = pendingClickDevice {
-            model?.selectCell(atDevice: click)
+        if !wasPanning, let click = pendingClickDevice {
+            if model?.handleSeamPillClick(atDevice: click) != true,
+               model?.handleSpotClick(atDevice: click) != true {
+                model?.selectCell(atDevice: click)
+            }
         }
         pendingClickDevice = nil
     }

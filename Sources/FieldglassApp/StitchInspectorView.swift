@@ -16,6 +16,7 @@ struct StitchInspectorView: View {
     @ViewState private var deltaY: Double = 0
 
     @ViewState private var loadedPair: PreStitchSeamPair?
+    @ViewState private var resolvedOverlay: DIPSStitchOverlay?
     @ViewState private var loadError: String?
     @ViewState private var isLoadingPair = false
     @ViewState private var previewImage: NSImage?
@@ -24,7 +25,7 @@ struct StitchInspectorView: View {
     @ViewState private var solvedMetrics: PreStitchAlignmentMetrics?
     @ViewState private var loadToken = 0
 
-    private var overlay: DIPSStitchOverlay? { model.bundle?.stitchOverlay }
+    private var overlay: DIPSStitchOverlay? { resolvedOverlay ?? model.bundle?.stitchOverlay }
 
     private var selectedSeam: DIPSStitchSeam? {
         guard let overlay else { return nil }
@@ -58,7 +59,7 @@ struct StitchInspectorView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(width: 1120, height: 740)
+        .frame(minWidth: 940, maxWidth: .infinity, minHeight: 640, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
         .onAppear {
@@ -362,9 +363,12 @@ struct StitchInspectorView: View {
     }
 
     private func legendPill(seam: DIPSStitchSeam) -> some View {
+        let curtainText: String = seam.orientation == "horizontal"
+            ? "▲ F\(seam.tileA) (Tile A)  ━  F\(seam.tileB) (Tile B) ▼"
+            : "◀ F\(seam.tileA) (Tile A)  ┃  F\(seam.tileB) (Tile B) ▶"
         let content: String = switch viewMode {
         case .anaglyph: "Cyan = F\(seam.tileA)  ·  Magenta = F\(seam.tileB)  ·  White = Aligned"
-        case .curtain:  "◀ F\(seam.tileA) (Tile A)  ┃  F\(seam.tileB) (Tile B) ▶"
+        case .curtain:  curtainText
         case .residual: "Blue = F\(seam.tileA) > F\(seam.tileB)  ·  Black = Match  ·  Orange = F\(seam.tileB) > F\(seam.tileA)"
         }
         return Text(verbatim: content)
@@ -559,13 +563,29 @@ struct StitchInspectorView: View {
         nominalMetrics = nil
         solvedMetrics = nil
 
+        let firstURL = model.bundle?.sourceURLs.first
         Task {
-            let result = await Task.detached(priority: .userInitiated) { () -> Result<PreStitchSeamPair, any Error> in
-                Result { try PreStitchSeamLoader.loadPair(overlay: overlay, seam: seam, wavelengthNm: wavelength) }
+            let result = await Task.detached(priority: .userInitiated) { () -> (DIPSStitchOverlay, Result<PreStitchSeamPair, any Error>) in
+                var activeOverlay = overlay
+                var activeWavelength = wavelength
+                if activeOverlay.tiles.allSatisfy({ $0.sourceURLs.isEmpty }), let firstURL {
+                    activeOverlay = DIPSPipeline.populatePreStitchSources(for: activeOverlay, near: firstURL)
+                    if activeWavelength == nil {
+                        activeWavelength = PreStitchSeamLoader.availableWavelengths(overlay: activeOverlay, seam: seam).first
+                    }
+                }
+                let loaded = Result { try PreStitchSeamLoader.loadPair(overlay: activeOverlay, seam: seam, wavelengthNm: activeWavelength) }
+                return (activeOverlay, loaded)
             }.value
             guard token == loadToken else { return }
+            if result.0.tiles.contains(where: { !$0.sourceURLs.isEmpty }) {
+                resolvedOverlay = result.0
+                if selectedWavelength == nil {
+                    selectedWavelength = PreStitchSeamLoader.availableWavelengths(overlay: result.0, seam: seam).first
+                }
+            }
             isLoadingPair = false
-            switch result {
+            switch result.1 {
             case .success(let pair):
                 loadedPair = pair
                 nominalMetrics = PreStitchSeamLoader.evaluateAlignment(pair: pair, stepX: pair.nominalStepX, stepY: pair.nominalStepY)

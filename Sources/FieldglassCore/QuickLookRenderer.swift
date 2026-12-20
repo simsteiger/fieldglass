@@ -28,21 +28,41 @@ public enum QuickLookRenderer {
     }
 
     public static func renderThumbnailCGImage(url: URL, maxPixelDimension: Int = 512) throws -> CGImage {
-        if let bitmap = try scientificBitmap(url, limit: maxPixelDimension, metadata: false),
+        let remote = VolumeProbe.isRemoteVolume(url)
+        // On remote SMB/NFS shares, prefer Imaris's built-in 256×256 `/Thumbnail/Data` (~256 KB single read)
+        // instead of transferring multi-MB 3D pyramid chunks for Finder icon thumbnails.
+        if remote, url.pathExtension.lowercased() == "ims",
+           let embedded = IMSReader.readEmbeddedThumbnail(url: url) {
+            return embedded
+        }
+        if let bitmap = try scientificBitmap(url, limit: maxPixelDimension, metadata: false, remote: remote),
            let image = bitmap.makeImage() { return image }
         return try standardImage(url, limit: maxPixelDimension)
     }
 
-    private static func scientificBitmap(_ url: URL, limit: Int, metadata: Bool) throws -> CGContext? {
+    private static func scientificBitmap(_ url: URL, limit: Int, metadata: Bool, remote: Bool? = nil) throws -> CGContext? {
+        let isRemote = remote ?? VolumeProbe.isRemoteVolume(url)
         let maximum = max(1, limit)
         if url.pathExtension.lowercased() == "ims" {
-            return try imarisBitmap(url, limit: maximum, metadata: metadata)
+            return try imarisBitmap(url, limit: maximum, metadata: metadata, remote: isRemote)
         }
         do {
-            // Reserve room for the downsampled bitmap and PNG alongside the decoded UInt16 plane.
+            if isRemote {
+                // Network-share guard: never walk 500 IFDs over SMB and cap byte/pixel reads tightly
+                // so browsing huge `/Volumes/...` microscopy folders never stalls Finder.
+                let byteBudget: Int64 = metadata ? 250_000_000 : 64_000_000
+                if let fileBytes = VolumeProbe.fileSize(url), fileBytes > byteBudget {
+                    return nil
+                }
+                let remotePixelBudget = metadata ? 12_000_000 : 4_500_000
+                if let plane = try TIFFReader.readFirstPageIfWithinBudget(url: url, pixelLimit: remotePixelBudget) {
+                    return try rasterize(plane, limit: maximum, metadata: metadata)
+                }
+                return nil
+            }
+            // Local volume: full IFD index with Quick Look memory budget.
             let index = try TIFFReader.inspectStack(url: url)
             let info = index.metadata
-            // Compressed planes can also need a full strip-sized decoding buffer.
             let pixelLimit = info.isFloat32Source ? 9_500_000 : (info.compression == 1 ? 28_000_000 : 18_000_000)
             if info.width * info.height <= pixelLimit {
                 let page = index.pageIndex(c: 0, z: index.sizeZ / 2, t: 0)
@@ -55,13 +75,13 @@ public enum QuickLookRenderer {
         return nil
     }
 
-    /// Streams up to 4 channels sequentially from an Imaris `.ims` file into a false-color composite
-    /// while staying well inside macOS Quick Look extension memory ceilings.
-    private static func imarisBitmap(_ url: URL, limit: Int, metadata: Bool) throws -> CGContext? {
-        let index = try IMSReader.inspectStack(url: url)
-        guard index.width * index.height <= 9_500_000 else {
-            throw FieldglassError.fileUnreadable(url, "IMS plane exceeds Quick Look memory budget.")
-        }
+    /// Streams up to 4 channels in a **single HDF5 open** from the smallest matching Imaris pyramid level
+    /// into a false-color composite, with strict network-share budgets so remote mounts stay fast.
+    private static func imarisBitmap(_ url: URL, limit: Int, metadata: Bool, remote: Bool) throws -> CGContext? {
+        let (index, planes) = try IMSReader.readQuickLookCompositePlanes(
+            url: url, targetMaxEdge: limit, maxChannels: 4, remoteShare: remote
+        )
+        guard !planes.isEmpty else { return nil }
         let ratio = min(1, Double(limit) / Double(max(index.width, index.height)))
         let width = max(1, Int((Double(index.width) * ratio).rounded()))
         let height = max(1, Int((Double(index.height) * ratio).rounded()))
@@ -73,7 +93,7 @@ public enum QuickLookRenderer {
             throw FieldglassError.exportFailed("Cannot allocate the Imaris Quick Look bitmap.")
         }
 
-        let channelCount = min(index.sizeC, 4)
+        let channelCount = planes.count
         let midZ = index.sizeZ / 2
         var accum = [SIMD3<Float>](repeating: .zero, count: width * height)
 
@@ -83,8 +103,7 @@ public enum QuickLookRenderer {
 
         var used = Set<ChannelTint>()
         var anyClip = false
-        for c in 0..<channelCount {
-            let plane = try IMSReader.readPyramidPreviewPlane(index: index, channel: c, targetMaxEdge: limit)
+        for (c, plane) in planes.enumerated() {
             let stats = HistogramMath.computeStats(pixels: plane.pixels)
             if stats.hasClipWarning && !plane.metadata.isFloat32Source { anyClip = true }
             let window = HistogramMath.defaultWindow(for: stats)

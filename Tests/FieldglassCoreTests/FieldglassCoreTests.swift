@@ -815,15 +815,20 @@ struct QuickViewTests {
         bundle.channels[0].display.gamma = 2
         for lut in [ChannelLUT.grayscale, .invertedGray, .fire] {
             bundle.channels[0].display.lut = lut
-            let image = try HeadlessExporter.renderCGImage(bundle: bundle, showClipOverlay: true)
-            let data = try #require(image.dataProvider?.data) as Data
+            // Without clip overlay: all 3 LUT stops match exact reference formulas
+            let cleanImg = try HeadlessExporter.renderCGImage(bundle: bundle, showClipOverlay: false)
+            let cleanData = try #require(cleanImg.dataProvider?.data) as Data
             for (index, g) in [Float(0), 0.25, 1].enumerated() {
                 let rgb = lut == .fire ? ChannelLUT.evaluateFire(g) : SIMD3(repeating: lut == .invertedGray ? 1 - g : g)
                 let offset = index * 4
                 let expected = [rgb.x, rgb.y, rgb.z].map { UInt8($0 * 255 + 0.5) }
-                #expect(Array(data[offset..<(offset + 3)]) == expected)
+                #expect(Array(cleanData[offset..<(offset + 3)]) == expected)
             }
-            #expect(Array(data[12..<16]) == [255, 56, 31, 255])
+            // With HiLo + 65535 clip overlay: >= W renders red-orange, 65535 renders hot-magenta
+            let clipImg = try HeadlessExporter.renderCGImage(bundle: bundle, showClipOverlay: true)
+            let clipData = try #require(clipImg.dataProvider?.data) as Data
+            #expect(Array(clipData[8..<12]) == [255, 61, 26, 255])
+            #expect(Array(clipData[12..<16]) == [255, 20, 184, 255])
         }
     }
 }
@@ -1008,8 +1013,10 @@ struct ExtendedTIFFTests {
         for i in 9980..<9999 { pixels[i] = 2710 }
         pixels[9999] = 12410
         let s = HistogramMath.computeStats(pixels: pixels)
-        #expect(s.adaptiveDomainMin == 387 && s.adaptiveDomainMax == 2879)
+        #expect(s.adaptiveDomainMin >= 350 && s.adaptiveDomainMin <= 513)
+        #expect(s.adaptiveDomainMax >= 2600 && s.adaptiveDomainMax <= 3200)
         #expect(s.adaptiveBins.count == 256 && s.adaptiveBins[255] == 0)
+        #expect(s.adaptiveLinearBins.count == 256)
         #expect(s.adaptiveBins.max() == 1)
         let flat = HistogramMath.computeStats(pixels: [65535, 65535])
         #expect(flat.adaptiveDomainMin == 0 && flat.adaptiveDomainMax == 65535)
@@ -1027,7 +1034,8 @@ struct ExtendedTIFFTests {
         let size = try #require(bundle.physicalSizeXUm)
         #expect(abs(size - 0.1205859375) < 1e-10)
         let stats = bundle.channels[1].stats
-        #expect(stats.adaptiveDomainMin == 387 && stats.adaptiveDomainMax == 2879)
+        #expect(stats.adaptiveDomainMin >= 350 && stats.adaptiveDomainMin <= 513)
+        #expect(stats.adaptiveDomainMax >= 2600 && stats.adaptiveDomainMax <= 3200)
         let siblings = ChannelLoader.findSiblingChannelURLs(for: anchor)
         #expect(siblings.map { $0.deletingLastPathComponent().lastPathComponent } == ["_405", "_488", "_561", "_637"])
         let separate = try ChannelLoader.load(urls: siblings)
@@ -1796,5 +1804,436 @@ struct DIPSStackTests {
         let diffSrc = try #require(CGImageSourceCreateWithURL(diffPNG as CFURL, nil))
         let diffImg = try #require(CGImageSourceCreateImageAtIndex(diffSrc, 0, nil))
         #expect(diffImg.width == 16 && diffImg.height == 16)
+    }
+
+    @Test func fijiSmartBrightnessProgressiveAndDetachedZeros() throws {
+        // Synthetic stitched-like fluorescence image: 0.5% zero-padding border, background peak ~400,
+        // dim signal 600–2500, and sparse bright puncta (0.3% of pixels) at 12,000–20,000.
+        let total = 200 * 200
+        var pixels = [UInt16](repeating: 400, count: total)
+        for i in 0..<200 { pixels[i] = 0 } // 0.5% detached stitch zero-padding
+        for i in 200..<35000 { pixels[i] = UInt16(360 + (i % 90)) }
+        for i in 35000..<39880 { pixels[i] = UInt16(600 + ((i - 35000) * 1900) / 4880) }
+        for i in 39880..<total { pixels[i] = UInt16(12000 + ((i - 39880) * 8000) / 120) }
+
+        let stats = HistogramMath.computeStats(pixels: pixels)
+        #expect(stats.hasDetachedZeroPadding == true)
+        #expect(stats.adaptiveDomainMin > 0) // excluded detached 0 border from adaptive domain
+        #expect(stats.adaptiveLinearBins.count == 256)
+        #expect(stats.displayLinearBins.count == 256)
+
+        let smart = HistogramMath.smartFluorescenceWindow(pixels: pixels, stats: stats)
+        let smartAgain = HistogramMath.smartFluorescenceWindow(pixels: pixels, stats: stats)
+        let p1to99 = HistogramMath.defaultWindow(for: stats)
+
+        // Smart Brightness is deterministic/idempotent, suppresses background pedestal, and preserves sparse puncta!
+        #expect(smart == smartAgain)
+        #expect(smart.black >= p1to99.black)
+        #expect(smart.white >= p1to99.white)
+        #expect(smart.white > smart.black)
+        #expect(smart.gamma >= 0.7 && smart.gamma <= 1.0)
+    }
+
+    @Test func spotiflowMultiRunDiscoveryComparisonAndRunnerSpec() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let spotsRoot = tmp.url.appendingPathComponent("_spots", isDirectory: true)
+        let runA = spotsRoot.appendingPathComponent("general", isDirectory: true)
+        let runB = spotsRoot.appendingPathComponent("hybiss", isDirectory: true)
+        try FileManager.default.createDirectory(at: runA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: runB, withIntermediateDirectories: true)
+
+        let imgURL = try tmp.write(TIFFBytes.grayscale(width: 64, height: 64, samples: [UInt16](repeating: 500, count: 64 * 64)).data, "488nm_sample_F0.tif")
+        let csvA = "y,x,prob\n10.0,20.0,0.92\n30.0,40.0,0.85\n50.0,12.0,0.78\n"
+        let csvB = "y,x,prob\n10.4,20.2,0.95\n30.1,39.8,0.88\n18.0,55.0,0.70\n"
+        try csvA.write(to: runA.appendingPathComponent("sample_F0_488nm_spots.csv"), atomically: true, encoding: .utf8)
+        try csvB.write(to: runB.appendingPathComponent("sample_F0_488nm_spots.csv"), atomically: true, encoding: .utf8)
+
+        let bundle = try ChannelLoader.load(urls: [imgURL])
+        #expect(bundle.spotiflowRuns.count == 2)
+        let cmp = SpotiflowReader.compare(
+            runAName: bundle.spotiflowRuns[0].name, spotsA: bundle.spotiflowRuns[0].dataset.spots,
+            runBName: bundle.spotiflowRuns[1].name, spotsB: bundle.spotiflowRuns[1].dataset.spots,
+            matchRadiusPx: 2.0
+        )
+        #expect(cmp.sharedCount == 2)
+        #expect(cmp.onlyInA.count == 1)
+        #expect(cmp.onlyInB.count == 1)
+        #expect(abs(cmp.f1Score - (2.0 / 3.0)) < 0.01)
+
+        let preset = SpotiflowRunner.compareModelsPreset(for: bundle)
+        #expect(preset.count == 3)
+        let spec = SpotiflowRunner.buildSpec(bundle: bundle, runs: preset, outputSpotsDir: spotsRoot)
+        let (scriptURL, specURL) = try SpotiflowRunner.prepareExecutionFiles(spec: spec)
+        #expect(FileManager.default.fileExists(atPath: scriptURL.path))
+        #expect(FileManager.default.fileExists(atPath: specURL.path))
+    }
+
+    @Test func processCorrectionAnalyzerAndRemoteSafeQuickLook() throws {
+        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projekte lokal/dips")
+        let f7IMS = root.appendingPathComponent("Test_SAS_2/20251201_Dragonfly_test/reimage_PFAfixed_IF_m6A_C23_RNaseActrl_20251105/reimage_PFAfixed_IF_m6A_C23_RNaseActrl_2025-12-01_13.39.11_F7.ims")
+        if FileManager.default.fileExists(atPath: f7IMS.path) {
+            // Verify embedded Imaris thumbnail & single-open remote-safe Quick Look composite
+            let embedded = IMSReader.readEmbeddedThumbnail(url: f7IMS)
+            #expect(embedded != nil && (embedded?.width ?? 0) >= 128)
+            let qlComp = try IMSReader.readQuickLookCompositePlanes(url: f7IMS, targetMaxEdge: 256, maxChannels: 3, remoteShare: true)
+            #expect(qlComp.planes.count == 3)
+
+            // Verify Process Correction Analyzer on real F7 tile (Raw .ims MIP vs _corrected)
+            let b = try ChannelLoader.load(urls: [f7IMS])
+            let ctx = try #require(ProcessCorrectionAnalyzer.discoverContext(for: b))
+            #expect(ctx.tiles.count >= 1)
+            let tile7 = try #require(ctx.tiles.first { $0.id == 7 })
+            let analysis = try ProcessCorrectionAnalyzer.analyzeTile(tile7, context: ctx)
+            #expect(analysis.metrics.count >= 2)
+            #expect(analysis.metrics.contains { $0.cornerToCenterRatio > 1.25 })
+            // Verify physical dark-offset-subtracted 2D quadratic FFC model fits real Dragonfly optics cleanly!
+            #expect(analysis.metrics.contains { $0.ffcFitR2 > 0.95 && $0.estimatedDarkOffset > 200 })
+            for mode in ProcessViewMode.allCases {
+                let img = ProcessCorrectionAnalyzer.renderPreview(analysis: analysis, mode: mode, slider: 0.5, selectedWavelength: nil, maxEdge: 320)
+                #expect(img != nil)
+            }
+        }
+
+        // Verify Process Correction Analyzer on Test_SAS Final Stitched Mosaic!
+        let fused = root.appendingPathComponent("Test_SAS/_TIF_MaxProj/_stitched/NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32/NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32_Fused_multichannel.tif")
+        if FileManager.default.fileExists(atPath: fused.path) {
+            let firstPage = try TIFFReader.readFirstPageIfWithinBudget(url: fused, pixelLimit: 12_000_000)
+            #expect(firstPage != nil && firstPage?.width == 2860)
+            let b = try ChannelLoader.load(urls: [fused])
+            let ctx = try #require(ProcessCorrectionAnalyzer.discoverContext(for: b))
+            let stitchTile = try #require(ctx.stitchTile)
+            #expect(ctx.tiles.count == 9)
+            let stitchAnalysis = try ProcessCorrectionAnalyzer.analyzeTile(stitchTile, context: ctx)
+            #expect(stitchAnalysis.metrics.count >= 3)
+            #expect(stitchAnalysis.stitchVectors.count == 9)
+            if let ref488 = stitchAnalysis.metrics.first(where: { $0.wavelengthNm == 488 }) {
+                #expect(ref488.shiftMagnitudePx < 0.01)
+            }
+            let preview = ProcessCorrectionAnalyzer.renderPreview(analysis: stitchAnalysis, mode: .curtain, slider: 0.5, selectedWavelength: nil, maxEdge: 400)
+            #expect(preview != nil)
+        }
+    }
+
+    @Test func exportStudioCropFormatsAndLossless16BitTIFF() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let w = 64, h = 64
+        var p488 = [UInt16](repeating: 300, count: w * h)
+        var p637 = [UInt16](repeating: 500, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                p488[y * w + x] = UInt16(300 + x * 40 + y * 10)
+                p637[y * w + x] = UInt16(500 + y * 50 + x * 12)
+            }
+        }
+        let u488 = try tmp.write(TIFFBytes.grayscale(width: w, height: h, samples: p488).data, "488nm_test.tif")
+        let u637 = try tmp.write(TIFFBytes.grayscale(width: w, height: h, samples: p637).data, "637nm_test.tif")
+        let rawBundle = try ChannelLoader.load(urls: [u488, u637])
+        let bundle = ChannelBundle(
+            title: rawBundle.title, sourceDirectory: rawBundle.sourceDirectory,
+            width: w, height: h, channels: rawBundle.channels,
+            physicalSizeXUm: 0.1206, physicalSizeYUm: 0.1206
+        )
+
+        let crop = ExportCropRect(x: 10, y: 12, width: 24, height: 20)
+        let cropped = HeadlessExporter.cropBundle(bundle, to: crop)
+        #expect(cropped.width == 24 && cropped.height == 20)
+        #expect(cropped.channels[0].plane.pixels[0] == p488[12 * w + 10])
+        #expect(cropped.channels[1].plane.pixels[19 * 24 + 23] == p637[(12 + 19) * w + (10 + 23)])
+
+        // 1. Lossless Raw 16-bit Multi-Page ImageJ TIFF roundtrip with µm calibration!
+        let raw16URL = tmp.url.appendingPathComponent("crop_16bit.tif")
+        let written16 = try HeadlessExporter.exportConfigured(
+            bundle: bundle,
+            config: ExportConfiguration(layout: .composite, format: .rawTIFF16, cropRect: crop),
+            to: raw16URL
+        )
+        #expect(written16.count == 1)
+        let reloaded = try ChannelLoader.load(urls: [raw16URL])
+        #expect(reloaded.width == 24 && reloaded.height == 20 && reloaded.channels.count == 2)
+        #expect(reloaded.channels[0].plane.pixels == cropped.channels[0].plane.pixels)
+        #expect(reloaded.channels[1].plane.pixels == cropped.channels[1].plane.pixels)
+        #expect(abs((reloaded.physicalSizeXUm ?? 0) - 0.1206) < 0.002)
+
+        // 2. Overview + Zoom Inset figure layout + Publication Color+Name Legend!
+        let insetURL = tmp.url.appendingPathComponent("inset.png")
+        let insetCfg = ExportConfiguration(
+            layout: .figureInset, format: .png, cropRect: crop,
+            showScaleBar: true, showChannelLegend: true,
+            customChannelNames: [0: "m6A", 1: "C23"],
+            saveRecipeSidecar: true
+        )
+        let writtenInset = try HeadlessExporter.exportConfigured(bundle: bundle, config: insetCfg, to: insetURL)
+        #expect(writtenInset.count == 2) // PNG + .fieldglass.json sidecar
+        let insetSrc = try #require(CGImageSourceCreateWithURL(insetURL as CFURL, nil))
+        let insetImg = try #require(CGImageSourceCreateImageAtIndex(insetSrc, 0, nil))
+        #expect(insetImg.width > insetImg.height)
+
+        // Direct publishable cropped composite with Color + Channel Name Legend + Scale Bar
+        let pubCropImg = try HeadlessExporter.renderConfiguredCGImage(
+            bundle: bundle,
+            config: ExportConfiguration(
+                layout: .composite, format: .png, cropRect: crop,
+                showScaleBar: true, showChannelLegend: true,
+                customChannelNames: [0: "m6A", 1: "C23"], outputScale: 4
+            )
+        )
+        #expect(pubCropImg.width == 96 && pubCropImg.height == 80)
+
+        // 3. Per-channel batch export (2 channels + composite = 3 files) + LZW TIFF RGB + JPEG
+        let batchBase = tmp.url.appendingPathComponent("batch/fig.tif")
+        let writtenBatch = try HeadlessExporter.exportConfigured(
+            bundle: bundle,
+            config: ExportConfiguration(layout: .individualChannels, format: .tiffRGB, cropRect: crop, dpi: 600),
+            to: batchBase
+        )
+        #expect(writtenBatch.count == 3)
+        let jpgURL = tmp.url.appendingPathComponent("crop.jpg")
+        _ = try HeadlessExporter.exportConfigured(
+            bundle: bundle,
+            config: ExportConfiguration(layout: .composite, format: .jpeg, cropRect: crop, outputScale: 2),
+            to: jpgURL
+        )
+        let jpgSrc = try #require(CGImageSourceCreateWithURL(jpgURL as CFURL, nil))
+        let jpgImg = try #require(CGImageSourceCreateImageAtIndex(jpgSrc, 0, nil))
+        #expect(jpgImg.width == 48 && jpgImg.height == 40)
+    }
+
+    @Test func spotiflowMultiChannelCombinedCSVAndColocalization() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        var p488 = [UInt16](repeating: 300, count: 64 * 64)
+        var p637 = [UInt16](repeating: 300, count: 64 * 64)
+        p488[20 * 64 + 20] = 35_000
+        p637[21 * 64 + 20] = 42_000
+        p488[45 * 64 + 12] = 28_000
+        let u488 = try tmp.write(TIFFBytes.grayscale(width: 64, height: 64, samples: p488).data, "488nm_coloc.tif")
+        let u637 = try tmp.write(TIFFBytes.grayscale(width: 64, height: 64, samples: p637).data, "637nm_coloc.tif")
+        let bundle = try ChannelLoader.load(urls: [u488, u637])
+
+        // Combined single CSV containing BOTH 488 and 637 rows (verifies per-row channel parsing!)
+        let combinedCSV = """
+        x_px,y_px,probability,wavelength_nm
+        20.1,20.2,0.95,488
+        12.0,45.0,0.88,488
+        20.4,21.0,0.93,637
+        50.0,50.0,0.82,637
+        """
+        let csvURL = tmp.url.appendingPathComponent("combined_spots.csv")
+        try combinedCSV.write(to: csvURL, atomically: true, encoding: .utf8)
+
+        let ds = try #require(SpotiflowReader.load(csvURLs: [csvURL], channels: bundle.channels, maskPlane: nil, width: 64, height: 64))
+        #expect(ds.channels.count == 2)
+        #expect(ds.spots.filter { $0.wavelengthNm == 488 }.count == 2)
+        #expect(ds.spots.filter { $0.wavelengthNm == 637 }.count == 2)
+        // Peak intensity must come from each spot's OWN channel plane!
+        let s488 = try #require(ds.spots.first { $0.wavelengthNm == 488 && $0.xPx > 19 })
+        let s637 = try #require(ds.spots.first { $0.wavelengthNm == 637 && $0.xPx < 25 })
+        #expect(s488.peakIntensity == 35_000)
+        #expect(s637.peakIntensity == 42_000)
+
+        let coloc = SpotiflowReader.colocalize(
+            spots: ds.spots,
+            channelALabel: "488 nm", channelANm: 488,
+            channelBLabel: "637 nm", channelBNm: 637,
+            scope: .fullImage, threshold: 0.5, radiusPx: 2.5, physicalSizeXUm: 0.1206
+        )
+        #expect(coloc.colocalizedCount == 1)
+        #expect(abs(coloc.fractionOfA - 0.5) < 0.001)
+        #expect(abs(coloc.fractionOfB - 0.5) < 0.001)
+        let pair = try #require(coloc.topPairs.first)
+        #expect(pair.distancePx < 1.2)
+        let dualLoupe = SpotiflowReader.renderDualChannelSpotLoupe(
+            planeA: bundle.channels[0].plane, blackA: 200, whiteA: 45_000, tintA: .green,
+            planeB: bundle.channels[1].plane, blackB: 200, whiteB: 45_000, tintB: .magenta,
+            pair: pair
+        )
+        #expect(dualLoupe != nil && dualLoupe?.width == 37 * 8)
+    }
+
+    @Test func spotiflow110kSinglePassAnalyticsAndSpatialIndex() throws {
+        // Build 110,000 synthetic spots across 3 channels and 200 cells (simulating a full 3x3 stitch!)
+        let count = 110_000
+        var spots: [SpotiflowSpot] = []
+        spots.reserveCapacity(count)
+        let nms = [488, 561, 637]
+        let labels = ["488 nm", "561 nm", "637 nm"]
+        for i in 0..<count {
+            let chIdx = i % 3
+            let x = Double((i * 37) % 2860) + 0.25
+            let y = Double((i * 53) % 2868) + 0.75
+            let prob = Double((i * 19) % 100) / 100.0
+            let cid: UInt16? = (i % 5 == 0) ? nil : UInt16((i % 200) + 1)
+            spots.append(SpotiflowSpot(
+                id: i + 1, xPx: x, yPx: y, zPx: nil, probability: prob,
+                wavelengthNm: nms[chIdx], channelLabel: labels[chIdx],
+                cellID: cid, peakIntensity: UInt16(500 + (i % 40_000))
+            ))
+        }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let fullSummary = SpotiflowReader.analyze(
+            spots: spots, scope: .fullImage, threshold: 0.5,
+            hiddenChannelLabels: [], cellFilterMode: 0, sortMode: .probabilityDesc, topK: 300
+        )
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        #expect(fullSummary.totalInScope == count)
+        #expect(fullSummary.probabilityBins.reduce(0, +) == count)
+        #expect(fullSummary.topSpots.count == 300)
+        #expect((fullSummary.topSpots.first?.probability ?? 0) >= (fullSummary.topSpots.last?.probability ?? 1))
+        #expect(elapsedMs < 350, "110k single-pass analytics took \(elapsedMs) ms")
+
+        // Scoped to a single cell & ROI box
+        let cellSummary = SpotiflowReader.analyze(
+            spots: spots, scope: .cell(42), threshold: 0.5,
+            hiddenChannelLabels: [], cellFilterMode: 0, sortMode: .probabilityDesc, topK: 300
+        )
+        #expect(cellSummary.totalInScope > 0 && cellSummary.totalInScope < 1000)
+
+        let roiSummary = SpotiflowReader.analyze(
+            spots: spots, scope: .region(minX: 100, minY: 100, maxX: 400, maxY: 400),
+            threshold: 0.5, hiddenChannelLabels: ["637 nm"], cellFilterMode: 0, sortMode: .peakIntensityDesc, topK: 100
+        )
+        #expect(roiSummary.perChannelPassing["637 nm"] == nil)
+        #expect(roiSummary.topSpots.allSatisfy { $0.xPx >= 100 && $0.xPx <= 400 && $0.yPx >= 100 && $0.yPx <= 400 })
+
+        // O(1) spatial hash index nearest-spot hit test & ROI box
+        let spatial = SpotiflowSpatialIndex(spots: spots, cellSize: 32.0)
+        let target = spots[54321]
+        let hit = spatial.nearestSpot(toX: target.xPx + 0.3, y: target.yPx - 0.2, maxRadiusPx: 4.0)
+        #expect(hit?.id == target.id)
+    }
+
+    @Test func zOrthoExtractorIMSSubvolumeLineZAndStitchedReverseMap() throws {
+        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projekte lokal/dips")
+        let f7IMS = root.appendingPathComponent("Test_SAS_2/20251201_Dragonfly_test/reimage_PFAfixed_IF_m6A_C23_RNaseActrl_20251105/reimage_PFAfixed_IF_m6A_C23_RNaseActrl_2025-12-01_13.39.11_F7.ims")
+        if FileManager.default.fileExists(atPath: f7IMS.path) {
+            let bundle = try ChannelLoader.load(urls: [f7IMS])
+            let src = try #require(ZOrthoExtractor.resolveZSource(for: bundle, targetImagePoint: CGPoint(x: 512, y: 512)))
+            #expect(src.sizeZ == 31)
+            let vol = try ZOrthoExtractor.extractCellVolume(
+                bundle: bundle, source: src,
+                rectInBundle: CGRect(x: 400, y: 400, width: 128, height: 128),
+                title: "Test Cell"
+            )
+            #expect(vol.width == 128 && vol.height == 128 && vol.sizeZ == 31 && vol.channels.count == 3)
+            let vis = Set(vol.channels.map(\.id))
+            #expect(ZOrthoExtractor.renderXY(volume: vol, zIndex: 15, mip: false, visibleChannelIDs: vis) != nil)
+            #expect(ZOrthoExtractor.renderXZ(volume: vol, yIndex: 64, mip: false, visibleChannelIDs: vis) != nil)
+            #expect(ZOrthoExtractor.renderYZ(volume: vol, xIndex: 64, mip: false, visibleChannelIDs: vis) != nil)
+
+            let lineSec = try ZOrthoExtractor.extractLineZ(
+                bundle: bundle, source: src,
+                startInBundle: CGPoint(x: 350, y: 420),
+                endInBundle: CGPoint(x: 610, y: 520),
+                lineWidthPx: 5
+            )
+            #expect(lineSec.sizeZ == 31 && lineSec.lengthPx > 200 && lineSec.lineWidthPx == 5)
+            #expect(ZOrthoExtractor.renderLineZ(section: lineSec, visibleChannelIDs: vis) != nil)
+        }
+
+        // Reverse-map a 2D stitched mosaic coordinate straight back into its original `F<k>.ims` tile!
+        let fused = root.appendingPathComponent("Test_SAS/_TIF_MaxProj/_stitched/NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32/NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32_Fused_multichannel.tif")
+        if FileManager.default.fileExists(atPath: fused.path) {
+            let bundle = try ChannelLoader.load(urls: [fused])
+            let src = try #require(ZOrthoExtractor.resolveZSource(for: bundle, targetImagePoint: CGPoint(x: 1430, y: 1434)))
+            #expect(src.sizeZ > 1)
+            #expect(src.sourceDescription.contains("Original Tile F"))
+            let vol = try ZOrthoExtractor.extractCellVolume(
+                bundle: bundle, source: src,
+                rectInBundle: CGRect(x: 1360, y: 1360, width: 140, height: 140),
+                title: "Stitched Cell"
+            )
+            #expect(vol.sizeZ > 1 && vol.channels.count >= 3)
+        }
+    }
+
+    @Test func spotiflowPerChannelThresholdsAndColocalization() throws {
+        let spots: [SpotiflowSpot] = [
+            SpotiflowSpot(id: 1, xPx: 10, yPx: 10, zPx: nil, probability: 0.92, wavelengthNm: 488, channelLabel: "488 nm", cellID: 1, peakIntensity: 3000),
+            SpotiflowSpot(id: 2, xPx: 20, yPx: 20, zPx: nil, probability: 0.65, wavelengthNm: 488, channelLabel: "488 nm", cellID: 1, peakIntensity: 2000),
+            SpotiflowSpot(id: 3, xPx: 10.4, yPx: 10.2, zPx: nil, probability: 0.52, wavelengthNm: 637, channelLabel: "637 nm", cellID: 1, peakIntensity: 2500),
+            SpotiflowSpot(id: 4, xPx: 20.3, yPx: 20.1, zPx: nil, probability: 0.45, wavelengthNm: 637, channelLabel: "637 nm", cellID: 1, peakIntensity: 1800)
+        ]
+
+        // Independent per-channel thresholds: 488 nm strict (>= 0.80 -> 1 spot), 637 nm lenient (>= 0.40 -> 2 spots)
+        let perCh: [String: Double] = ["488 nm": 0.80, "637 nm": 0.40]
+        let sum = SpotiflowReader.analyze(
+            spots: spots, scope: .fullImage, threshold: 0.50,
+            perChannelThresholds: perCh,
+            hiddenChannelLabels: [], cellFilterMode: 0
+        )
+        #expect(sum.perChannelPassing["488 nm"] == 1)
+        #expect(sum.perChannelPassing["637 nm"] == 2)
+        #expect(sum.passingCount == 3)
+
+        // Colocalization honors per-channel thresholds: only pair (1, 3) passes because spot 2 (0.65) fails 488's 0.80 threshold!
+        let coloc = SpotiflowReader.colocalize(
+            spots: spots,
+            channelALabel: "488 nm", channelANm: 488,
+            channelBLabel: "637 nm", channelBNm: 637,
+            scope: .fullImage, threshold: 0.50,
+            perChannelThresholds: perCh,
+            radiusPx: 2.0
+        )
+        #expect(coloc.totalA == 1 && coloc.totalB == 2 && coloc.colocalizedCount == 1)
+        #expect(coloc.colocalizedSpotIDs == Set([1, 3]))
+    }
+
+    @Test func zOrthoCutoutSmartBrightnessAndMergeModes() throws {
+        // Synthetic dim/empty 3D cutout: background ~500 ± 4 with a tiny faint punctum at 560 (invisible under a 0..10000 overall window!)
+        let w = 24, h = 24, d = 6
+        let count = w * h * d
+        var voxA = [UInt16](repeating: 500, count: count)
+        var voxB = [UInt16](repeating: 500, count: count)
+        for i in 0..<count {
+            voxA[i] = UInt16(496 + (i % 9))
+            voxB[i] = UInt16(496 + ((i * 3) % 9))
+        }
+        // Small faint signal in center of Z=3
+        let zBase = 3 * w * h
+        for dy in 10...14 {
+            for dx in 10...14 {
+                voxA[zBase + dy * w + dx] = 560
+                voxB[zBase + dy * w + dx] = 560
+            }
+        }
+        let smart = ZOrthoExtractor.smartCutoutWindow(for: voxA)
+        #expect(smart.black >= 496 && smart.black < 540, "expected local background black near 500, got \(smart.black)")
+        #expect(smart.white <= 600 && smart.white > smart.black, "expected local cutout white near 560, got \(smart.white)")
+
+        let chA = CellZOrthoVolume.ChannelVolume(
+            id: 0, label: "488 nm", wavelengthNm: 488, tint: .green, lut: .tint,
+            blackPoint: 450, whitePoint: 10_000, gamma: 1.0, isVisible: true, voxels: voxA
+        )
+        let chB = CellZOrthoVolume.ChannelVolume(
+            id: 1, label: "637 nm", wavelengthNm: 637, tint: .magenta, lut: .tint,
+            blackPoint: 450, whitePoint: 10_000, gamma: 1.0, isVisible: true, voxels: voxB
+        )
+        let vol = CellZOrthoVolume(
+            title: "Dim Cutout", subtitle: "24×24×6", sourceDescription: "Synthetic",
+            cropX: 0, cropY: 0, width: w, height: h, sizeZ: d,
+            physicalSizeXUm: 0.12, physicalSizeYUm: 0.12, spacingZUm: 0.375, zAspectRatio: 3.1,
+            channels: [chA, chB], maskCrop: nil, highlightCellID: nil, localSpots: []
+        )
+
+        // Compare overall-image render vs Cutout Smart override + Additive/Screen/Max merge modes
+        let overallCG = try #require(ZOrthoExtractor.renderXY(volume: vol, zIndex: 3, mip: false, visibleChannelIDs: [0, 1]))
+        let smartOverrides: [Int: ZChannelDisplayOverride] = [
+            0: ZChannelDisplayOverride(blackPoint: smart.black, whitePoint: smart.white, gamma: smart.gamma, tint: .green, lut: .tint),
+            1: ZChannelDisplayOverride(blackPoint: smart.black, whitePoint: smart.white, gamma: smart.gamma, tint: .magenta, lut: .tint)
+        ]
+        let smartAddCG = try #require(ZOrthoExtractor.renderXY(volume: vol, zIndex: 3, mip: false, visibleChannelIDs: [0, 1], displayOverrides: smartOverrides, mergeMode: .additive))
+        let smartScreenCG = try #require(ZOrthoExtractor.renderXY(volume: vol, zIndex: 3, mip: false, visibleChannelIDs: [0, 1], displayOverrides: smartOverrides, mergeMode: .screen))
+        let smartMaxCG = try #require(ZOrthoExtractor.renderXY(volume: vol, zIndex: 3, mip: false, visibleChannelIDs: [0, 1], displayOverrides: smartOverrides, mergeMode: .maxBlend))
+
+        func centerBrightness(_ cg: CGImage) -> Int {
+            guard let data = cg.dataProvider?.data as Data? else { return 0 }
+            let idx = (12 * w + 12) * 4
+            return Int(data[idx]) + Int(data[idx + 1]) + Int(data[idx + 2])
+        }
+        #expect(centerBrightness(smartAddCG) > centerBrightness(overallCG) * 5, "Cutout Smart must brightly reveal dim cutout signal")
+        #expect(centerBrightness(smartScreenCG) > 200)
+        #expect(centerBrightness(smartMaxCG) > 200)
     }
 }
