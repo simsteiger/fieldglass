@@ -21,11 +21,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Provision relocatable arm64 HDF5 dylibs via h5py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Provision relocatable arm64 HDF5 dylibs via h5py wheel
         run: |
-          python3 -m venv /tmp/fg-h5
-          /tmp/fg-h5/bin/pip install --quiet h5py
-          HDF5_DIR="$(/tmp/fg-h5/bin/python -c 'import h5py, os; print(os.path.join(os.path.dirname(h5py.__file__), ".dylibs"))')"
+          python -m pip install --quiet --only-binary=:all: "h5py==3.12.1"
+          HDF5_DIR="$(python -c 'import h5py, os; print(os.path.join(os.path.dirname(h5py.__file__), ".dylibs"))')"
+          ls -la "${HDF5_DIR}"
           echo "FIELDGLASS_HDF5_DIR=${HDF5_DIR}" >> "$GITHUB_ENV"
 
       - name: Determine version
