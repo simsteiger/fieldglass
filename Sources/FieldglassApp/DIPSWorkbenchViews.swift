@@ -672,13 +672,55 @@ struct CellInspectorCard: View {
                     Button {
                         model.presentExportPanel(scope: .cell)
                     } label: {
-                        Label("Crop & Export", systemImage: "crop")
+                        Label("Export", systemImage: "crop")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .help("Crop & Export Cell #\(id) (PNG, Overview+Inset, or Raw 16-bit TIFF)")
                     Spacer(minLength: 0)
                 }
                 .padding(.top, 2)
+            }
+
+            // Smart 1-click QC curation strip for this segmented cell
+            let cid32 = UInt32(id)
+            let isFlagged = model.isMaskCellFlagged(cid32)
+            Divider().overlay(Darkroom.hairline.opacity(0.6))
+            HStack(spacing: 5) {
+                Button {
+                    model.toggleFlagMaskCell(cid32)
+                } label: {
+                    Label(isFlagged ? "Flagged" : "Flag", systemImage: isFlagged ? "flag.fill" : "flag")
+                        .foregroundStyle(isFlagged ? Darkroom.amber : Darkroom.secondary)
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: isFlagged))
+                .help("Mark Cell #\(id) for review or batch hiding")
+
+                Button {
+                    model.toggleExcludeMaskCell(cid32)
+                } label: {
+                    Label("Hide", systemImage: "eye.slash")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Hide & exclude Cell #\(id) from overlay, stats, and exports (reversible in Masks Manager)")
+
+                Button {
+                    model.eraseMaskCellPermanently(cid32)
+                } label: {
+                    Image(systemName: "trash")
+                        .foregroundStyle(Darkroom.clipRed.opacity(0.9))
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Erase Cell #\(id) from the active mask layer")
+
+                Spacer(minLength: 2)
+
+                Button {
+                    model.promoteMaskCellToROI(cellID: cid32)
+                } label: {
+                    Label("→ ROI", systemImage: "selection.pin.in.out")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Trace exact contour of Cell #\(id) into ROI Manager")
             }
         }
         .padding(10)
@@ -1247,7 +1289,7 @@ struct DIPSRunnerSheet: View {
         let resolvedROIs = model.resolveROIGeometries(for: session.cellposeConfig.roiScope)
         let cfgBinding = Binding(get: { session.cellposeConfig }, set: { session.cellposeConfig = $0 })
         let isCustomModel = !CellposeRunConfig.builtinModels.contains(session.cellposeConfig.modelNameOrPath)
-        let isFociPreset = session.cellposeConfig.modelNameOrPath == "cpsam" && session.cellposeConfig.diameterPx == 12
+        let isFociPreset = session.cellposeConfig.modelNameOrPath == "cpsam" && session.cellposeConfig.intensityScaling == .log
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -1277,7 +1319,7 @@ struct DIPSRunnerSheet: View {
                     .help("Cellpose v3 Cyto3 (Membrane + Nuclear channels)")
                 Button("Foci / Small") { session.applyCellposePreset("foci", bundle: model.bundle) }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: isFociPreset))
-                    .help("CellposeSAM tuned for small intranuclear foci / chromocenters (diam 12 px, cellprob -1.0, min 5 px)")
+                    .help("CellposeSAM with Log (log1p) intensity compression for bright foci / puncta (prevents saturated hotspots from hiding dimmer spots)")
                 Spacer(minLength: 4)
                 Button { chooseCustomCellposeModel() } label: {
                     Label("Custom Model…", systemImage: "folder.badge.plus")
@@ -1366,6 +1408,18 @@ struct DIPSRunnerSheet: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 10.5, design: .monospaced))
                         .frame(width: 48)
+                }
+                HStack(spacing: 4) {
+                    Text("Scaling").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
+                    Picker("", selection: cfgBinding.intensityScaling) {
+                        ForEach(CellposeIntensityScaling.allCases) { sc in
+                            Text(verbatim: sc.displayName).tag(sc)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 126)
+                    .help("Linear: standard 1–99% scaling. Log (log1p): compresses extreme bright spikes so dim foci/puncta segment cleanly. Display (B/W/γ): matches your active sidebar windowing.")
                 }
                 Spacer()
             }
@@ -1839,6 +1893,7 @@ struct DIPSRunnerSheet: View {
                 field("--registration", o.stitchRegistration)
                 toggle("--gpu", o.stitchUseGPU)
                 toggle("diagnostics", o.stitchDiagnostics)
+                toggle("trim borders", o.stitchCropBlackBorders)
             }
         case .segment:
             HStack(spacing: 12) {
@@ -2144,8 +2199,46 @@ struct DIPSRunnerSheet: View {
         rsInstalled = FijiRSFishLauncher.isRSFishInstalled()
         let stem = DIPSInspector.tiffStem(of: firstURL)
         let outCSV = b.sourceDirectory.appendingPathComponent("\(stem)_rsfish_spots.csv")
+
+        // Fiji RS-FISH expects a single-channel image. When the active file is a multi-channel stack,
+        // stage the target channel (sole visible channel, else first selected spot channel) as a lossless 16-bit 2D TIFF.
+        var launchURL = firstURL
+        let uniqueFiles = Set(b.channels.map { $0.plane.url.standardizedFileURL.path })
+        if b.channels.count > 1 && uniqueFiles.count == 1 {
+            let visible = b.channels.filter(\.display.isVisible)
+            let targetCh: LoadedChannel = {
+                if visible.count == 1 { return visible[0] }
+                let configuredNms = Set(session.spotiflowRuns.filter(\.enabled).flatMap(\.channels))
+                if !configuredNms.isEmpty,
+                   let match = visible.first(where: { ch in ch.wavelengthNm.map { configuredNms.contains($0) } ?? false })
+                    ?? b.channels.first(where: { ch in ch.wavelengthNm.map { configuredNms.contains($0) } ?? false }) {
+                    return match
+                }
+                return visible.first(where: { $0.wavelengthNm != 405 })
+                    ?? visible.first
+                    ?? b.channels.first(where: { $0.wavelengthNm != 405 })
+                    ?? b.channels[0]
+            }()
+            let handoffDir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Caches/Fieldglass/FijiHandoff", isDirectory: true)
+            let safeCh = targetCh.label.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+            let stagedURL = handoffDir.appendingPathComponent("\(stem)_\(safeCh)_rsfish_input.tif")
+            var single = b
+            var chCopy = targetCh
+            chCopy.display.isVisible = true
+            single.channels = [chCopy]
+            if (try? HeadlessExporter.writeRaw16BitTIFF(bundle: single, to: stagedURL, showRaw: model.showRaw, preserveAllChannels: true)) != nil {
+                launchURL = stagedURL
+            }
+        } else if b.channels.count > 1 {
+            let visible = b.channels.filter(\.display.isVisible)
+            if visible.count == 1 {
+                launchURL = visible[0].plane.url
+            }
+        }
+
         FijiRSFishLauncher.launch(
-            imageURL: firstURL,
+            imageURL: launchURL,
             outputCSVURL: outCSV,
             sigma: min(max(rsSigma, 0.8), 5.0),
             threshold: 0.007

@@ -16,6 +16,13 @@ private enum MaskObjectSortKey: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum MaskCurationFilter: String, CaseIterable, Identifiable {
+    case active = "Active"
+    case flagged = "Flagged"
+    case hidden = "Hidden"
+    var id: String { rawValue }
+}
+
 struct MaskManagerView: View {
     let model: AppModel
     @ViewState private var editingLayerID: UUID?
@@ -24,6 +31,7 @@ struct MaskManagerView: View {
     @ViewState private var colorPickerLayerID: UUID?
     @ViewState private var objectFilterText = ""
     @ViewState private var sortKey: MaskObjectSortKey = .id
+    @ViewState private var curationFilter: MaskCurationFilter = .active
     @ViewState private var selectedObjectID: UInt32?
 
     var body: some View {
@@ -425,9 +433,10 @@ struct MaskManagerView: View {
     private var filteredObjects: [MaskObjectStat] {
         guard let stats = model.lastMaskStats else { return [] }
         let q = objectFilterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let base = q.isEmpty ? stats.objects : stats.objects.filter { obj in
-            "\(obj.id)".contains(q)
-            || (obj.roiName?.lowercased().contains(q) == true)
+        let base = stats.objects.filter { obj in
+            if curationFilter == .flagged && !obj.isFlagged { return false }
+            guard !q.isEmpty else { return true }
+            return "\(obj.id)".contains(q) || (obj.roiName?.lowercased().contains(q) == true)
         }
         switch sortKey {
         case .id: return base.sorted { $0.id < $1.id }
@@ -444,19 +453,20 @@ struct MaskManagerView: View {
         let chLabels = stats?.channelLabels ?? (model.bundle?.channels.map(\.label) ?? [])
         let hasROI = objects.contains { $0.roiName != nil }
         let hasSpots = objects.contains { $0.spotCount != nil }
+        let flaggedCount = model.activeMaskFlaggedCount
+        let hiddenIDs = (model.activeMaskLayer?.excludedCellIDs ?? []).sorted()
 
         return VStack(spacing: 0) {
             // Row 1: Title + count pill + Extract / Copy TSV / CSV
             HStack(spacing: 6) {
-                Text("OBJECT STATS")
-                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                    .tracking(0.6)
-                    .foregroundStyle(Darkroom.secondary)
+                Text("Objects")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
                     .lineLimit(1)
 
                 if let s = stats {
-                    Text(verbatim: "\(Fmt.grouped(s.objectCount)) objs · \(String(format: "%.0f ms", s.elapsedMs))")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    Text(verbatim: "\(Fmt.grouped(s.objectCount)) active · \(String(format: "%.0f ms", s.elapsedMs))")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                         .padding(.horizontal, 6.5).padding(.vertical, 2)
                         .foregroundStyle(WorkbenchPalette.emerald)
                         .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
@@ -464,6 +474,26 @@ struct MaskManagerView: View {
                 }
 
                 Spacer(minLength: 4)
+
+                if flaggedCount > 0 {
+                    Button {
+                        model.hideFlaggedMaskCells()
+                    } label: {
+                        Label("Hide Flagged (\(flaggedCount))", systemImage: "eye.slash")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Move all flagged objects into the Hidden/Excluded list")
+                }
+
+                if !hiddenIDs.isEmpty {
+                    Button {
+                        model.bakeCleanMaskLayer()
+                    } label: {
+                        Label("Clean Layer", systemImage: "sparkles.rectangle.stack")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Create a new mask layer with all hidden objects permanently removed")
+                }
 
                 Button {
                     model.extractActiveMaskStats()
@@ -492,8 +522,17 @@ struct MaskManagerView: View {
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(Darkroom.sidebar.opacity(0.6))
 
-            // Row 2: Scope + Filter + compact Sort Picker + conditional Promote
+            // Row 2: Curation Filter Pills + Scope + Search + Sort + Promote
             HStack(spacing: 6) {
+                HStack(spacing: 3) {
+                    Button("Active") { curationFilter = .active }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: curationFilter == .active))
+                    Button("Flagged\(flaggedCount > 0 ? " (\(flaggedCount))" : "")") { curationFilter = .flagged }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: curationFilter == .flagged))
+                    Button("Hidden\(hiddenIDs.isEmpty ? "" : " (\(hiddenIDs.count))")") { curationFilter = .hidden }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: curationFilter == .hidden))
+                }
+
                 Picker("", selection: Binding(
                     get: { model.maskStatsScope },
                     set: { model.extractActiveMaskStats(scope: $0) }
@@ -504,7 +543,7 @@ struct MaskManagerView: View {
                 }
                 .labelsHidden()
                 .controlSize(.small)
-                .frame(width: 126)
+                .frame(width: 118)
 
                 HStack(spacing: 4) {
                     Image(systemName: "magnifyingglass").font(.system(size: 9.5)).foregroundStyle(Darkroom.tertiary)
@@ -520,7 +559,7 @@ struct MaskManagerView: View {
                     }
                 }
                 .padding(.horizontal, 7).padding(.vertical, 3.5)
-                .frame(minWidth: 96, maxWidth: 180)
+                .frame(minWidth: 90, maxWidth: 160)
                 .background(RoundedRectangle(cornerRadius: 5).fill(Color.black.opacity(0.28)))
                 .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Darkroom.hairline))
 
@@ -531,7 +570,7 @@ struct MaskManagerView: View {
                 }
                 .labelsHidden()
                 .controlSize(.small)
-                .frame(width: 104)
+                .frame(width: 98)
                 .help("Sort mask objects")
 
                 Spacer(minLength: 4)
@@ -543,7 +582,7 @@ struct MaskManagerView: View {
                         Label("#\(obj.id) → ROI", systemImage: "selection.pin.in.out")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Convert just Object #\(obj.id) into an editable Polygon ROI")
+                    .help("Trace exact contour of Object #\(obj.id) into ROI Manager")
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
@@ -551,7 +590,66 @@ struct MaskManagerView: View {
 
             Divider().overlay(Darkroom.hairline)
 
-            if objects.isEmpty {
+            if curationFilter == .hidden {
+                if hiddenIDs.isEmpty {
+                    VStack(spacing: 8) {
+                        Text("No hidden objects in the active mask layer.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Darkroom.secondary)
+                        Text("Click the Hide button on any object row or cell card to exclude bad segmentations non-destructively.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text(verbatim: "\(hiddenIDs.count) hidden object\(hiddenIDs.count == 1 ? "" : "s") excluded from overlay, stats, and exports")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Darkroom.secondary)
+                            Spacer()
+                            Button("Restore All") {
+                                model.unhideAllMaskCells()
+                                curationFilter = .active
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        Divider().overlay(Darkroom.hairline)
+                        ScrollView {
+                            LazyVStack(spacing: 4) {
+                                ForEach(hiddenIDs, id: \.self) { cid in
+                                    HStack(spacing: 8) {
+                                        Text(verbatim: "Cell #\(cid)")
+                                            .font(Darkroom.mono)
+                                            .foregroundStyle(Darkroom.text)
+                                        if model.isMaskCellFlagged(cid) {
+                                            Image(systemName: "flag.fill")
+                                                .font(.system(size: 9.5))
+                                                .foregroundStyle(Darkroom.amber)
+                                        }
+                                        Spacer()
+                                        Button("Restore") { model.toggleExcludeMaskCell(cid) }
+                                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                                        Button {
+                                            model.eraseMaskCellPermanently(cid)
+                                        } label: {
+                                            Image(systemName: "trash").foregroundStyle(Darkroom.clipRed)
+                                        }
+                                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                                        .help("Permanently erase Cell #\(cid) from mask")
+                                    }
+                                    .padding(.horizontal, 12).padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(Darkroom.card))
+                                }
+                            }
+                            .padding(10)
+                        }
+                    }
+                }
+            } else if objects.isEmpty {
                 VStack(spacing: 8) {
                     Text(stats == nil
                          ? "Click Extract to measure segmented objects across all channels."
@@ -587,6 +685,7 @@ struct MaskManagerView: View {
 
     private func objectTableHeader(chLabels: [String], hasROI: Bool, hasSpots: Bool) -> some View {
         HStack(spacing: 8) {
+            Text("QC").frame(width: 56, alignment: .leading)
             Text("Object").frame(width: 64, alignment: .leading)
             if hasROI { Text("ROI").frame(width: 82, alignment: .leading) }
             Text("Area").frame(width: 74, alignment: .trailing)
@@ -613,9 +712,36 @@ struct MaskManagerView: View {
         let isSel = (selectedObjectID == obj.id) || (model.selectedCellID.map(UInt32.init) == obj.id)
         let areaStr = obj.areaUm2.map { String(format: "%.1f µm²", $0) } ?? "\(obj.areaPx) px"
         return HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Button { model.toggleFlagMaskCell(obj.id) } label: {
+                    Image(systemName: obj.isFlagged ? "flag.fill" : "flag")
+                        .font(.system(size: 10))
+                        .foregroundStyle(obj.isFlagged ? Darkroom.amber : Darkroom.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help(obj.isFlagged ? "Unflag Object #\(obj.id)" : "Flag Object #\(obj.id)")
+
+                Button { model.toggleExcludeMaskCell(obj.id) } label: {
+                    Image(systemName: "eye.slash")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Darkroom.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help("Hide & exclude Object #\(obj.id) from overlay, stats, and exports")
+
+                Button { model.eraseMaskCellPermanently(obj.id) } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Darkroom.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help("Erase Object #\(obj.id) from mask")
+            }
+            .frame(width: 56, alignment: .leading)
+
             Text(verbatim: "#\(obj.id)")
-                .foregroundStyle(isSel ? WorkbenchPalette.emerald : Darkroom.text)
-                .fontWeight(isSel ? .bold : .medium)
+                .foregroundStyle(isSel ? WorkbenchPalette.emerald : (obj.isFlagged ? Darkroom.amber : Darkroom.text))
+                .fontWeight(isSel || obj.isFlagged ? .bold : .medium)
                 .frame(width: 64, alignment: .leading)
             if hasROI {
                 Text(verbatim: obj.roiName ?? "—")
@@ -640,7 +766,7 @@ struct MaskManagerView: View {
         .monospacedDigit()
         .foregroundStyle(Darkroom.secondary)
         .padding(.horizontal, 12).padding(.vertical, 5)
-        .background(isSel ? Color.white.opacity(0.08) : Color.clear)
+        .background(isSel ? Color.white.opacity(0.08) : (obj.isFlagged ? Darkroom.amber.opacity(0.06) : Color.clear))
         .contentShape(Rectangle())
         .onTapGesture {
             selectedObjectID = obj.id
@@ -648,13 +774,21 @@ struct MaskManagerView: View {
         }
         .contextMenu {
             Button("Zoom to Object #\(obj.id)") { selectedObjectID = obj.id; model.zoomToMaskObject(obj) }
+            Button(obj.isFlagged ? "Unflag Object #\(obj.id)" : "Flag Object #\(obj.id)") { model.toggleFlagMaskCell(obj.id) }
+            Button("Hide / Exclude Object #\(obj.id)") { model.toggleExcludeMaskCell(obj.id) }
+            Divider()
+            Button("Open Object #\(obj.id) in New Window") {
+                model.openCropInNewWindow(obj.bbox.insetBy(dx: -24, dy: -24), title: "Cell-\(obj.id)")
+            }
             if model.canOpenZOrtho {
                 Button("3D Orthogonal Z-View of Object #\(obj.id)") {
                     model.openZOrthoForRect(obj.bbox.insetBy(dx: -36, dy: -36), title: "Object #\(obj.id)")
                 }
             }
-            Button("Promote Object #\(obj.id) → Polygon ROI") { model.promoteMaskCellToROI(cellID: obj.id) }
+            Button("Promote Object #\(obj.id) → Contour ROI") { model.promoteMaskCellToROI(cellID: obj.id) }
             Button("Copy Cropped PNG") { model.copyCroppedImageToClipboard(obj.bbox.insetBy(dx: -20, dy: -20), title: "Obj-\(obj.id)") }
+            Divider()
+            Button("Erase Object #\(obj.id) from Mask", role: .destructive) { model.eraseMaskCellPermanently(obj.id) }
         }
     }
 }

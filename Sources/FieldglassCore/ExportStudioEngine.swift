@@ -1937,7 +1937,22 @@ extension HeadlessExporter {
             descLines.append("slices=1")
             descLines.append("frames=1")
             descLines.append("hyperstack=true")
-            descLines.append("mode=composite")
+            let visibleChs = channelsToWrite.filter(\.display.isVisible)
+            if visibleChs.count == 1 {
+                let sole = visibleChs[0].display
+                if sole.customLUTName == nil && sole.lut == .grayscale {
+                    descLines.append("mode=gray")
+                } else {
+                    descLines.append("mode=color")
+                }
+            } else {
+                descLines.append("mode=composite")
+            }
+        } else if let sole = channelsToWrite.first {
+            let lo = Double(sole.display.blackPoint)
+            let hi = Double(max(sole.display.whitePoint, sole.display.blackPoint &+ 1))
+            descLines.append(String(format: "min=%.1f", lo))
+            descLines.append(String(format: "max=%.1f", hi))
         }
         if let um = bundle.physicalSizeXUm, um.isFinite, um > 0 {
             descLines.append("unit=um")

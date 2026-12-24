@@ -39,6 +39,23 @@ private enum ROISortOrder: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum ROICurationFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case visible = "Visible"
+    case flagged = "Flagged"
+    case hidden = "Hidden"
+    var id: String { rawValue }
+
+    func matches(_ roi: ImageJROI) -> Bool {
+        switch self {
+        case .all: return true
+        case .visible: return roi.isVisible
+        case .flagged: return roi.isFlagged
+        case .hidden: return !roi.isVisible
+        }
+    }
+}
+
 struct ROIManagerView: View {
     let model: AppModel
     @ViewState private var editingROIID: UUID?
@@ -48,6 +65,7 @@ struct ROIManagerView: View {
     @ViewState private var batchColorPopover = false
     @ViewState private var searchQuery = ""
     @ViewState private var shapeFilter: ROIShapeFilter = .all
+    @ViewState private var curationFilter: ROICurationFilter = .all
     @ViewState private var sortOrder: ROISortOrder = .order
     @ViewState private var showSelectedROIOnly = false
     @ViewState private var channelFilter: Int = 0 // 0 = All, 1 = Primary, 2 = Partner
@@ -55,7 +73,9 @@ struct ROIManagerView: View {
     private var visibleROIs: [ImageJROI] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = model.managedROIs.filter { roi in
-            shapeFilter.matches(roi) && (q.isEmpty || roi.name.lowercased().contains(q) || roi.type.displayName.lowercased().contains(q))
+            shapeFilter.matches(roi)
+                && curationFilter.matches(roi)
+                && (q.isEmpty || roi.name.lowercased().contains(q) || roi.type.displayName.lowercased().contains(q))
         }
         let measByID = Dictionary(uniqueKeysWithValues: model.roiMeasurements.map { ($0.roiID, $0) })
         switch sortOrder {
@@ -291,7 +311,24 @@ struct ROIManagerView: View {
                     Spacer(minLength: 0)
                 }
 
-                // Multi-selection & batch removal strip (shown when ≥ 1 ROI exists)
+                // Curation status filter pills (All | Visible | Flagged | Hidden)
+                let flaggedROICount = model.managedROIs.filter(\.isFlagged).count
+                let hiddenROICount = model.managedROIs.filter { !$0.isVisible }.count
+                if !model.managedROIs.isEmpty {
+                    HStack(spacing: 3) {
+                        Button("All") { curationFilter = .all }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: curationFilter == .all))
+                        Button("Visible") { curationFilter = .visible }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: curationFilter == .visible))
+                        Button("Flagged\(flaggedROICount > 0 ? " (\(flaggedROICount))" : "")") { curationFilter = .flagged }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: curationFilter == .flagged))
+                        Button("Hidden\(hiddenROICount > 0 ? " (\(hiddenROICount))" : "")") { curationFilter = .hidden }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: curationFilter == .hidden))
+                        Spacer(minLength: 0)
+                    }
+                }
+
+                // Multi-selection & batch curation strip (shown when ≥ 1 ROI exists)
                 if !model.managedROIs.isEmpty {
                     HStack(spacing: 4) {
                         Button("All") { model.selectAllROIs(filtered) }
@@ -313,6 +350,15 @@ struct ROIManagerView: View {
                                 }
                             }
                             Button {
+                                let anyUnflagged = model.managedROIs.contains { selIDs.contains($0.id) && !$0.isFlagged }
+                                model.flagSelectedManagedROIs(anyUnflagged)
+                            } label: {
+                                Image(systemName: "flag").font(.system(size: 9.5))
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .help("Flag / unflag \(multiCount) selected ROI(s)")
+
+                            Button {
                                 let anyHidden = model.managedROIs.contains { selIDs.contains($0.id) && !$0.isVisible }
                                 model.setSelectedROIsVisible(anyHidden)
                             } label: {
@@ -329,9 +375,15 @@ struct ROIManagerView: View {
                             }
                             .buttonStyle(DarkroomButtonStyle(compact: true))
                             .help("Delete \(multiCount) selected ROI(s) (⌘Z to undo)")
+                        } else if flaggedROICount > 0 {
+                            Button("Hide Flagged") { model.hideFlaggedManagedROIs() }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                        } else if hiddenROICount > 0 {
+                            Button("Del Hidden") { model.deleteHiddenManagedROIs() }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
                         }
                         Spacer(minLength: 0)
-                        Button("Clear All") { model.clearAllManagedROIs() }
+                        Button("Clear") { model.clearAllManagedROIs() }
                             .buttonStyle(DarkroomButtonStyle(compact: true))
                             .help("Clear all ROIs (⌘Z to undo)")
                     }
@@ -636,19 +688,26 @@ struct ROIManagerView: View {
 
             Spacer(minLength: 4)
 
+            Button { model.toggleFlagManagedROI(roi.id) } label: {
+                Image(systemName: roi.isFlagged ? "flag.fill" : "flag").font(.system(size: 10))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(roi.isFlagged ? Darkroom.amber : Darkroom.tertiary)
+            .help(roi.isFlagged ? "Unflag \(roi.name)" : "Flag \(roi.name)")
+
+            Button { model.openCropInNewWindow(roi.bounds, title: roi.name) } label: {
+                Image(systemName: "macwindow.badge.plus").font(.system(size: 10))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Darkroom.secondary)
+            .help("Open \(roi.name) in a new darkroom window")
+
             Button { model.duplicateManagedROI(roi.id) } label: {
                 Image(systemName: "plus.square.on.square").font(.system(size: 10))
             }
             .buttonStyle(.plain)
             .foregroundStyle(Darkroom.secondary)
             .help("Duplicate \(roi.name)")
-
-            Button { model.zoomToManagedROI(roi.id) } label: {
-                Image(systemName: "scope").font(.system(size: 10.5))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Darkroom.secondary)
-            .help("Center & zoom canvas on \(roi.name)")
 
             Button { model.toggleManagedROIVisibility(roi.id) } label: {
                 Image(systemName: roi.isVisible ? "eye" : "eye.slash").font(.system(size: 10.5))
@@ -684,7 +743,10 @@ struct ROIManagerView: View {
                 renameFieldFocused = true
             }
             Button("Duplicate") { model.duplicateManagedROI(roi.id) }
+            Button(roi.isFlagged ? "Unflag ROI" : "Flag ROI") { model.toggleFlagManagedROI(roi.id) }
+            Button(roi.isVisible ? "Hide ROI" : "Show ROI") { model.toggleManagedROIVisibility(roi.id) }
             Divider()
+            Button("Open in New Window") { model.openCropInNewWindow(roi.bounds, title: roi.name) }
             Button("Copy Cropped PNG") { model.copyCroppedImageToClipboard(roi.bounds, title: roi.name) }
             Button("Crop & Export…") { model.openExportForRect(roi.bounds) }
             if model.canOpenZOrtho {
@@ -721,7 +783,7 @@ struct ROIManagerView: View {
 
     private var isMeasurementFilterActive: Bool {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !q.isEmpty || shapeFilter != .all || showSelectedROIOnly || channelFilter != 0
+        return !q.isEmpty || shapeFilter != .all || curationFilter != .all || showSelectedROIOnly || channelFilter != 0
     }
 
     /// Exact measurements currently displayed in the table — respects search query, shape filter,

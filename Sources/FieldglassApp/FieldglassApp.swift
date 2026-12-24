@@ -258,6 +258,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var hotKey: GlobalHotKey?
     private var mainKeyMonitor: Any?
     private var keyUpMonitor: Any?
+    private var pointerZoomMonitor: Any?
+    private weak var activeScrollCanvas: CompositorMTKView?
     private var openRecentMenu: NSMenu?
     private let initialURLs: [URL]
     private let quickViewURLs: [URL]
@@ -291,12 +293,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         model.windowManager = workbenchWindows
+        model.onOpenBundleInNewWindow = { [weak self] bundle, masks, rois, spots, title in
+            self?.openWorkspaceInNewWindow(bundle: bundle, maskLayers: masks, rois: rois, spotRuns: spots, windowTitle: title)
+        }
         WindowSyncManager.shared.register(model)
         NSApp.mainMenu = buildMainMenu()
         installStatusItem()
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
         applyHotKeyPreset(QuickViewHotKeyPreset.stored, announceConflict: false)
+        // Pointer-targeted zoom & pan monitor:
+        // AppKit routes trackpad pinch (.magnify) and two-finger double-tap (.smartMagnify) only to `keyWindow`,
+        // so hovering over a background darkroom window while another image window or floating inspector is key
+        // previously zoomed the wrong window or did nothing. Hit-test the topmost visible window under the pointer
+        // in true Z-order so pinch, double-tap, and scroll zoom always act on the canvas directly under the cursor.
+        pointerZoomMonitor = NSEvent.addLocalMonitorForEvents(matching: [.magnify, .smartMagnify, .scrollWheel]) { [weak self] event in
+            guard let self, NSApp.modalWindow == nil else { return event }
+            let screenPt = NSEvent.mouseLocation
+            switch event.type {
+            case .magnify:
+                guard let (_, canvas) = self.canvasUnderPointer(for: screenPt), canvas.hasModelBundle else { return event }
+                canvas.handleMagnify(magnification: Double(event.magnification), screenPoint: screenPt)
+                return nil
+            case .smartMagnify:
+                guard let (_, canvas) = self.canvasUnderPointer(for: screenPt), canvas.hasModelBundle else { return event }
+                canvas.handleSmartMagnify(screenPoint: screenPt)
+                return nil
+            case .scrollWheel:
+                if !event.hasPreciseScrollingDeltas {
+                    self.activeScrollCanvas = nil
+                    guard let (win, canvas) = self.canvasUnderPointer(for: screenPt),
+                          canvas.hasModelBundle,
+                          !self.isInsideScrollView(screenPoint: screenPt, in: win) else { return event }
+                    canvas.handleScrollWheel(event, screenPoint: screenPt)
+                    return nil
+                }
+                if event.phase == .began || (event.phase == [] && event.momentumPhase == []) {
+                    if let (win, canvas) = self.canvasUnderPointer(for: screenPt),
+                       canvas.hasModelBundle,
+                       !self.isInsideScrollView(screenPoint: screenPt, in: win) {
+                        self.activeScrollCanvas = canvas
+                    } else {
+                        self.activeScrollCanvas = nil
+                        return event
+                    }
+                }
+                guard let canvas = self.activeScrollCanvas else { return event }
+                canvas.handleScrollWheel(event, screenPoint: screenPt)
+                if event.phase == .cancelled || event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+                    self.activeScrollCanvas = nil
+                }
+                return nil
+            default:
+                return event
+            }
+        }
         // Clear temporary Space-pan state cleanly on keyUp across all windows (including QuickView).
         keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
             guard let self, event.keyCode == 49 else { return event }
@@ -542,8 +593,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// The menu bar companion keeps Services/QuickView alive after the last window closes; quit via ⌘Q or the menu bar.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { statusItem == nil }
 
+    /// Returns the Fieldglass window and live Metal canvas directly beneath `screenPoint` (respecting true Z-order).
+    private func canvasUnderPointer(for screenPoint: NSPoint) -> (window: NSWindow, canvas: CompositorMTKView)? {
+        let winNum = NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0)
+        guard winNum > 0, let targetWin = NSApp.window(withWindowNumber: winNum) else { return nil }
+        guard targetWin.isVisible, targetWin.attachedSheet == nil else { return nil }
+        let candidateCanvas: CompositorMTKView? = {
+            if targetWin === self.window { return self.model.canvas }
+            if targetWin === self.quickView.hudPanel { return self.quickView.model.canvas }
+            if let extra = self.extraDarkroomWindows.first(where: { $0.window === targetWin }) {
+                return extra.model.canvas
+            }
+            return nil
+        }()
+        guard let canvas = candidateCanvas,
+              canvas.window === targetWin,
+              !canvas.isHiddenOrHasHiddenAncestor else { return nil }
+        let winPt = targetWin.convertPoint(fromScreen: screenPoint)
+        let canvasPt = canvas.convert(winPt, from: nil)
+        guard canvas.bounds.contains(canvasPt) else { return nil }
+        return (targetWin, canvas)
+    }
+
+    /// True if `screenPoint` sits inside an embedded scrollable overlay (e.g. tall cell forensics card) above the canvas.
+    private func isInsideScrollView(screenPoint: NSPoint, in window: NSWindow) -> Bool {
+        guard let content = window.contentView else { return false }
+        let pt = content.convert(window.convertPoint(fromScreen: screenPoint), from: nil)
+        var v = content.hitTest(pt)
+        while let cur = v {
+            if cur is NSScrollView { return true }
+            v = cur.superview
+        }
+        return false
+    }
+
     /// ⌘Q / Quit Fieldglass: ALWAYS terminates immediately even when workbench subwindows or QuickView are open.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let m = pointerZoomMonitor { NSEvent.removeMonitor(m); pointerZoomMonitor = nil }
+        if let m = mainKeyMonitor { NSEvent.removeMonitor(m); mainKeyMonitor = nil }
+        if let m = keyUpMonitor { NSEvent.removeMonitor(m); keyUpMonitor = nil }
         workbenchWindows.closeAll()
         quickView.close()
         return .terminateNow
@@ -637,6 +725,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let m = AppModel()
         let wm = WorkbenchWindowManager(model: m, isSecondaryWindow: true)
         m.windowManager = wm
+        m.onOpenBundleInNewWindow = { [weak self] bundle, masks, rois, spots, title in
+            self?.openWorkspaceInNewWindow(bundle: bundle, maskLayers: masks, rois: rois, spotRuns: spots, windowTitle: title)
+        }
         WindowSyncManager.shared.register(m)
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
@@ -661,6 +752,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         m.window = win
         extraDarkroomWindows.append((win, m, wm))
+        NSApp.activate()
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    /// Spawns a fresh independent darkroom window pre-loaded with a cropped lossless 16-bit workspace
+    /// (including cropped mask layers, translated ROIs, translated spots, active LUTs, and calibration).
+    func openWorkspaceInNewWindow(
+        bundle: ChannelBundle,
+        maskLayers: [SegmentationMaskLayer],
+        rois: [ImageJROI],
+        spotRuns: [SpotiflowRun],
+        windowTitle: String
+    ) {
+        let m = AppModel()
+        let wm = WorkbenchWindowManager(model: m, isSecondaryWindow: true)
+        m.windowManager = wm
+        m.onOpenBundleInNewWindow = { [weak self] b2, m2, r2, s2, t2 in
+            self?.openWorkspaceInNewWindow(bundle: b2, maskLayers: m2, rois: r2, spotRuns: s2, windowTitle: t2)
+        }
+        WindowSyncManager.shared.register(m)
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1240, height: 800),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = windowTitle
+        win.titlebarAppearsTransparent = true
+        win.titleVisibility = .hidden
+        win.backgroundColor = NSColor(srgbRed: 0x0B / 255, green: 0x0E / 255, blue: 0x13 / 255, alpha: 1)
+        win.minSize = NSSize(width: 960, height: 620)
+        win.isReleasedWhenClosed = false
+        win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        win.delegate = self
+        win.contentView = NSHostingView(rootView: ContentView(model: m))
+        let offset = CGFloat((extraDarkroomWindows.count + 1) * 30)
+        if let base = NSApp.keyWindow?.frame ?? window?.frame {
+            win.setFrameOrigin(NSPoint(x: base.minX + offset, y: max(40, base.minY - offset)))
+        } else {
+            win.center()
+        }
+        m.window = win
+        extraDarkroomWindows.append((win, m, wm))
+        m.installCroppedWorkspace(
+            bundle: bundle,
+            maskLayers: maskLayers,
+            rois: rois,
+            spotRuns: spotRuns,
+            title: windowTitle
+        )
         NSApp.activate()
         win.makeKeyAndOrderFront(nil)
     }
@@ -901,6 +1042,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // File
         let file = NSMenu(title: "File")
         add(file, "New Darkroom Window", #selector(menuNewWindow), "n")
+        add(file, "Open Active Region in New Window", #selector(menuOpenRegionInNewWindow), "n", [.command, .shift])
         add(file, "Open…", #selector(menuOpen), "o")
         let recentSub = NSMenu(title: "Open Recent")
         recentSub.delegate = self
@@ -1041,6 +1183,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(analyze, "Run Cellpose / SAM…", #selector(menuRunCellpose), "c", [.command, .option])
         add(analyze, "Toggle Live GPU Threshold Overlay", #selector(menuToggleThreshold), "", [])
         add(analyze, "9×9 Raw Pixel Matrix Inspector", #selector(menuPixelMatrix), "", [])
+        analyze.addItem(.separator())
+        add(analyze, "Preview Black Stitch Border Trim", #selector(menuPreviewBlackBorderTrim), "", [])
+        add(analyze, "Trim Black Stitch Borders in New Window", #selector(menuTrimBlackBordersInNewWindow), "", [])
         let zProjSub = NSMenu(title: "Z-Projection Mode")
         for kind in ZProjectionKind.allCases {
             let mi = add(zProjSub, kind.rawValue, #selector(menuSelectZProjection(_:)), "", [])
@@ -1310,6 +1455,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
     @objc private func menuToggleThreshold() { activeModel.toggleThresholdOverlay() }
     @objc private func menuPixelMatrix() { activeModel.togglePixelMatrix() }
+    @objc private func menuOpenRegionInNewWindow() { activeModel.openActiveRegionInNewWindow() }
+    @objc private func menuPreviewBlackBorderTrim() { activeModel.previewBlackBorderTrim() }
+    @objc private func menuTrimBlackBordersInNewWindow() { activeModel.trimBlackBordersIntoNewWindow() }
     @objc private func menuSelectZProjection(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let kind = ZProjectionKind(rawValue: raw) else { return }
         activeModel.setZProjectionMode(kind)
@@ -1458,6 +1606,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(menuPixelMatrix):
             item.state = model.showPixelMatrix ? .on : .off
             return !inQuickView && hasBundle
+        case #selector(menuOpenRegionInNewWindow):
+            return !inQuickView && hasBundle && model.activeRegionContext != nil
+        case #selector(menuPreviewBlackBorderTrim), #selector(menuTrimBlackBordersInNewWindow):
+            return !inQuickView && hasBundle && !isLabelMask
         case #selector(menuSelectZProjection(_:)):
             if let raw = item.representedObject as? String {
                 item.state = (model.isMIP && model.zProjectionMode.rawValue == raw) ? .on : .off

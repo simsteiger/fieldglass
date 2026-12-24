@@ -446,6 +446,23 @@ struct ExportStudioView: View {
                     }
                 }
 
+                if !bundle.isLabelMask {
+                    Button {
+                        let analysis = StitchBorderCropper.analyze(bundle: bundle, showRaw: model.showRaw)
+                        if analysis.hasBlackBorders {
+                            let r = analysis.cropRect
+                            snapCrop(to: CGRect(x: r.x, y: r.y, width: r.width, height: r.height), bundle: bundle)
+                            model.flashStatus("Auto-trimmed black borders: \(analysis.summaryText)")
+                        } else {
+                            model.flashStatus("No black stitch borders detected")
+                        }
+                    } label: {
+                        Label("Trim Borders", systemImage: "crop.rotate")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Detect and snap export crop to the largest interior rectangle with no black stitched border pixels")
+                }
+
                 if model.canOpenZOrtho {
                     Button {
                         if isCropped(bundle: bundle) {
@@ -1830,7 +1847,7 @@ struct ExportStudioView: View {
         }
         return chosen.map { layer in
             ExportMaskLayerSpec(
-                plane: layer.plane,
+                plane: layer.effectivePlane(),
                 colorARGB: layer.colorARGB,
                 opacity: model.maskOpacity,
                 style: maskRenderStyle

@@ -29,7 +29,15 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
     public var colorARGB: UInt32
     public var roiScopeLabel: String?
     public var modelLabel: String?
+    /// Non-destructively hidden/excluded object IDs (omitted from display, stats, and exports until restored).
+    public var excludedCellIDs: Set<UInt32>
+    /// Flagged object IDs marked for review or downstream QC.
+    public var flaggedCellIDs: Set<UInt32>
     public let createdAt: Date
+
+    public var activeObjectCount: Int {
+        max(0, objectCount - excludedCellIDs.count)
+    }
 
     public init(
         id: UUID = UUID(),
@@ -42,6 +50,8 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
         colorARGB: UInt32 = 0xFF34D399,
         roiScopeLabel: String? = nil,
         modelLabel: String? = nil,
+        excludedCellIDs: Set<UInt32> = [],
+        flaggedCellIDs: Set<UInt32> = [],
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -54,7 +64,27 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
         self.colorARGB = colorARGB
         self.roiScopeLabel = roiScopeLabel
         self.modelLabel = modelLabel
+        self.excludedCellIDs = excludedCellIDs
+        self.flaggedCellIDs = flaggedCellIDs
         self.createdAt = createdAt
+    }
+
+    /// Returns `plane` directly in O(1) when no cells are excluded, or a copy with excluded IDs zeroed out.
+    public func effectivePlane() -> TIFFPlane {
+        guard !excludedCellIDs.isEmpty else { return plane }
+        var filtered = plane.pixels
+        let excluded16 = Set(excludedCellIDs.compactMap { $0 <= UInt32(UInt16.max) ? UInt16($0) : nil })
+        guard !excluded16.isEmpty else { return plane }
+        filtered.withUnsafeMutableBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            for i in 0..<buf.count {
+                let v = ptr[i]
+                if v > 0 && excluded16.contains(v) {
+                    ptr[i] = 0
+                }
+            }
+        }
+        return TIFFPlane(url: plane.url, metadata: plane.metadata, pixels: filtered)
     }
 
     public static let defaultPaletteARGB: [UInt32] = [
@@ -137,6 +167,37 @@ public struct MaskObjectStat: Identifiable, Sendable, Equatable {
     public let circularity: Double
     public let spotCount: Int?
     public let channels: [MaskObjectChannelStat]
+    public let isFlagged: Bool
+
+    public init(
+        id: UInt32,
+        layerName: String,
+        roiName: String?,
+        areaPx: Int,
+        areaUm2: Double?,
+        centroidX: Double,
+        centroidY: Double,
+        bbox: CGRect,
+        perimeterPx: Double,
+        circularity: Double,
+        spotCount: Int?,
+        channels: [MaskObjectChannelStat],
+        isFlagged: Bool = false
+    ) {
+        self.id = id
+        self.layerName = layerName
+        self.roiName = roiName
+        self.areaPx = areaPx
+        self.areaUm2 = areaUm2
+        self.centroidX = centroidX
+        self.centroidY = centroidY
+        self.bbox = bbox
+        self.perimeterPx = perimeterPx
+        self.circularity = circularity
+        self.spotCount = spotCount
+        self.channels = channels
+        self.isFlagged = isFlagged
+    }
 }
 
 public struct MaskStatsSummary: Sendable, Equatable {
@@ -148,6 +209,26 @@ public struct MaskStatsSummary: Sendable, Equatable {
     public let objects: [MaskObjectStat]
     public let channelLabels: [String]
     public let elapsedMs: Double
+
+    public init(
+        layerName: String,
+        scopeLabel: String,
+        objectCount: Int,
+        totalAreaPx: Int,
+        totalAreaUm2: Double?,
+        objects: [MaskObjectStat],
+        channelLabels: [String],
+        elapsedMs: Double
+    ) {
+        self.layerName = layerName
+        self.scopeLabel = scopeLabel
+        self.objectCount = objectCount
+        self.totalAreaPx = totalAreaPx
+        self.totalAreaUm2 = totalAreaUm2
+        self.objects = objects
+        self.channelLabels = channelLabels
+        self.elapsedMs = elapsedMs
+    }
 }
 
 public enum MaskStatsEngine {
@@ -162,7 +243,9 @@ public enum MaskStatsEngine {
         showRaw: Bool = false,
         scopeROIs: [ImageJROI] = [],
         scopeLabel: String = "Full Image",
-        spots: [SpotiflowSpot]? = nil
+        spots: [SpotiflowSpot]? = nil,
+        excludedIDs: Set<UInt32> = [],
+        flaggedIDs: Set<UInt32> = []
     ) -> MaskStatsSummary {
         let t0 = Date()
         let w = maskPlane.width
@@ -254,7 +337,7 @@ public enum MaskStatsEngine {
             }
         }
 
-        let sortedLabels = geomByLabel.keys.sorted()
+        let sortedLabels = geomByLabel.keys.filter { !excludedIDs.contains(UInt32($0)) }.sorted()
         guard !sortedLabels.isEmpty else {
             return MaskStatsSummary(
                 layerName: layerName, scopeLabel: scopeLabel, objectCount: 0,
@@ -414,7 +497,8 @@ public enum MaskStatsEngine {
                 perimeterPx: perim,
                 circularity: circ,
                 spotCount: spotCounts?[slot],
-                channels: chStatsByObj[slot]
+                channels: chStatsByObj[slot],
+                isFlagged: flaggedIDs.contains(UInt32(lbl))
             ))
         }
 
@@ -440,9 +524,11 @@ public enum MaskStatsEngine {
         }
         let hasROI = summary.objects.contains { $0.roiName != nil }
         let hasSpots = summary.objects.contains { $0.spotCount != nil }
+        let hasFlagged = summary.objects.contains { $0.isFlagged }
 
         var header = ["Object_ID", "Mask_Layer"]
         if hasROI { header.append("ROI") }
+        if hasFlagged { header.append("Flagged") }
         header += ["Area_px", "Area_um2", "Centroid_X", "Centroid_Y", "Circularity"]
         if hasSpots { header.append("Spot_Count") }
         for lbl in summary.channelLabels {
@@ -455,6 +541,7 @@ public enum MaskStatsEngine {
         for obj in summary.objects {
             var cols: [String] = ["\(obj.id)", obj.layerName]
             if hasROI { cols.append(obj.roiName ?? "") }
+            if hasFlagged { cols.append(obj.isFlagged ? "1" : "0") }
             cols += [
                 "\(obj.areaPx)",
                 obj.areaUm2.map { String(format: "%.3f", $0) } ?? "",

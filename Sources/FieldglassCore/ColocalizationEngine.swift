@@ -30,6 +30,77 @@ public struct ColocalizationResult: Sendable, Equatable {
     public let axisAMax: UInt16
     public let axisBMin: UInt16
     public let axisBMax: UInt16
+    /// Quadrant pixel counts relative to `(thresholdA, thresholdB)`.
+    public let doublePositivePixels: Int
+    public let aOnlyPixels: Int
+    public let bOnlyPixels: Int
+    public let doubleNegativePixels: Int
+
+    public init(
+        channelALabel: String,
+        channelBLabel: String,
+        pixelCount: Int,
+        pearsonR: Double,
+        pearsonAboveThreshold: Double,
+        mandersM1: Double,
+        mandersM2: Double,
+        liICQ: Double,
+        thresholdA: UInt16,
+        thresholdB: UInt16,
+        regressionSlope: Double,
+        regressionIntercept: Double,
+        gridSize: Int,
+        cytofluorogram: [Float],
+        axisAMin: UInt16,
+        axisAMax: UInt16,
+        axisBMin: UInt16,
+        axisBMax: UInt16,
+        doublePositivePixels: Int = 0,
+        aOnlyPixels: Int = 0,
+        bOnlyPixels: Int = 0,
+        doubleNegativePixels: Int = 0
+    ) {
+        self.channelALabel = channelALabel
+        self.channelBLabel = channelBLabel
+        self.pixelCount = pixelCount
+        self.pearsonR = pearsonR
+        self.pearsonAboveThreshold = pearsonAboveThreshold
+        self.mandersM1 = mandersM1
+        self.mandersM2 = mandersM2
+        self.liICQ = liICQ
+        self.thresholdA = thresholdA
+        self.thresholdB = thresholdB
+        self.regressionSlope = regressionSlope
+        self.regressionIntercept = regressionIntercept
+        self.gridSize = gridSize
+        self.cytofluorogram = cytofluorogram
+        self.axisAMin = axisAMin
+        self.axisAMax = axisAMax
+        self.axisBMin = axisBMin
+        self.axisBMax = axisBMax
+        self.doublePositivePixels = doublePositivePixels
+        self.aOnlyPixels = aOnlyPixels
+        self.bOnlyPixels = bOnlyPixels
+        self.doubleNegativePixels = doubleNegativePixels
+    }
+
+    public var doublePositivePercent: Double {
+        pixelCount > 0 ? (Double(doublePositivePixels) / Double(pixelCount)) * 100.0 : 0
+    }
+
+    public var aOnlyPercent: Double {
+        pixelCount > 0 ? (Double(aOnlyPixels) / Double(pixelCount)) * 100.0 : 0
+    }
+
+    public var bOnlyPercent: Double {
+        pixelCount > 0 ? (Double(bOnlyPixels) / Double(pixelCount)) * 100.0 : 0
+    }
+
+    /// Fraction of above-threshold pixels (A+ or B+) that are double-positive (Jaccard / IoU overlap in %).
+    public var jaccardOverlapPercent: Double {
+        let unionCount = doublePositivePixels + aOnlyPixels + bOnlyPixels
+        return unionCount > 0 ? (Double(doublePositivePixels) / Double(unionCount)) * 100.0 : 0
+    }
 }
 
 public enum ColocalizationEngine {
@@ -143,10 +214,13 @@ public enum ColocalizationEngine {
             threshB = manualThresholdB ?? costes.1
         }
 
-        // Pass 2: Manders M1 / M2 + above-threshold Pearson r
+        // Pass 2: Manders M1 / M2 + above-threshold Pearson r + quadrant pixel counts
         var sumAAll = 0.0, sumAColoc = 0.0
         var sumBAll = 0.0, sumBColoc = 0.0
         var thrCount = 0
+        var aOnlyCount = 0
+        var bOnlyCount = 0
+        var doubleNegCount = 0
         var thrSumA = 0.0, thrSumB = 0.0, thrSumAA = 0.0, thrSumBB = 0.0, thrSumAB = 0.0
 
         planeA.pixels.withUnsafeBufferPointer { bufA in
@@ -156,12 +230,20 @@ public enum ColocalizationEngine {
                     let da = Double(a), db = Double(b)
                     sumAAll += da
                     sumBAll += db
-                    if b >= threshB { sumAColoc += da }
-                    if a >= threshA { sumBColoc += db }
-                    if a >= threshA && b >= threshB {
+                    let aboveA = a >= threshA
+                    let aboveB = b >= threshB
+                    if aboveB { sumAColoc += da }
+                    if aboveA { sumBColoc += db }
+                    if aboveA && aboveB {
                         thrCount += 1
                         thrSumA += da; thrSumB += db
                         thrSumAA += da * da; thrSumBB += db * db; thrSumAB += da * db
+                    } else if aboveA {
+                        aOnlyCount += 1
+                    } else if aboveB {
+                        bOnlyCount += 1
+                    } else {
+                        doubleNegCount += 1
                     }
                 }
                 if let indices {
@@ -209,7 +291,11 @@ public enum ColocalizationEngine {
             axisAMin: minA,
             axisAMax: maxA,
             axisBMin: minB,
-            axisBMax: maxB
+            axisBMax: maxB,
+            doublePositivePixels: thrCount,
+            aOnlyPixels: aOnlyCount,
+            bOnlyPixels: bOnlyCount,
+            doubleNegativePixels: doubleNegCount
         )
     }
 

@@ -1,9 +1,11 @@
 import AppKit
+import CoreGraphics
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 import FieldglassCore
 
-// MARK: - Analysis Studio (Unified Scope + Live 16-bit Histogram GPU Thresholding + Auto-Live 2D Colocalization)
+// MARK: - Analysis Studio (Threshold & Particles + 2D Colocalization)
 
 enum AnalysisStudioTab: String, CaseIterable, Identifiable {
     case threshold = "Threshold & Particles"
@@ -11,34 +13,77 @@ enum AnalysisStudioTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum ParticleSortOrder: String, CaseIterable, Identifiable {
+    case areaDesc = "Area ↓"
+    case areaAsc = "Area ↑"
+    case meanDesc = "Mean ↓"
+    case maxDesc = "Max ↓"
+    case idAsc = "ID ↑"
+    var id: String { rawValue }
+}
+
 struct AnalysisToolsView: View {
     let model: AppModel
+
+    // Threshold & Particle controls
     @ViewState private var minParticleAreaPx: Int = 8
+    @ViewState private var maxParticleAreaText: String = ""
+    @ViewState private var excludeEdgeParticles: Bool = false
+    @ViewState private var liveAutoCount: Bool = true
+    @ViewState private var didInitLiveAutoCount: Bool = false
+    @ViewState private var lowerText: String = "500"
+    @ViewState private var upperText: String = "65535"
+    @ViewState private var particleSort: ParticleSortOrder = .areaDesc
+    @ViewState private var selectedParticleID: Int? = nil
+    @ViewState private var isCountingParticles: Bool = false
+    @ViewState private var liveCountTask: Task<Void, Never>? = nil
+
+    // 2D Colocalization controls
     @ViewState private var colocChannelA: Int = 0
     @ViewState private var colocChannelB: Int = 1
-    @ViewState private var colocUsePartnerB = false
-    @ViewState private var didInitColocDefaults = false
-    @ViewState private var showROIScopePopover = false
+    @ViewState private var colocUsePartnerB: Bool = false
+    @ViewState private var didInitColocDefaults: Bool = false
+    @ViewState private var colocManualThresholds: Bool = false
+    @ViewState private var manualThreshAText: String = ""
+    @ViewState private var manualThreshBText: String = ""
+    @ViewState private var isComputingColoc: Bool = false
+
+    // Chrome popovers
+    @ViewState private var showROIScopePopover: Bool = false
+    @ViewState private var showToolsPopover: Bool = false
+
+    private static let liveCountPixelLimit = 4_500_000
+    private static let maxDisplayedParticles = 250
+
+    private var effectiveMaxAreaPx: Int {
+        let trimmed = maxParticleAreaText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let parsed = Int(trimmed), parsed > 0 else { return Int.max }
+        return max(minParticleAreaPx, parsed)
+    }
+
+    private var activeScopePixelCount: Int {
+        guard let b = model.bundle else { return 0 }
+        if let r = model.resolvedAnalysisROIRect {
+            return max(1, Int(r.width.rounded()) * Int(r.height.rounded()))
+        }
+        return b.width * b.height
+    }
+
+    private var activeScopeSummaryText: String {
+        guard let b = model.bundle else { return "" }
+        if let r = model.resolvedAnalysisROIRect {
+            let w = Int(r.width.rounded()), h = Int(r.height.rounded())
+            return "\(model.analysisScopeDisplayLabel) · \(w) × \(h) px"
+        }
+        return "\(b.width) × \(b.height) px · \(b.channels.count) ch"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             topTabBar
             Divider().overlay(Darkroom.hairline)
             if model.bundle == nil {
-                VStack(spacing: 10) {
-                    Image(systemName: "waveform.path.ecg.rectangle")
-                        .font(.system(size: 30, weight: .light))
-                        .foregroundStyle(Darkroom.tertiary)
-                    Text("No image loaded")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Darkroom.secondary)
-                    Text("Open a fluorescence stack or TIFF image to run GPU Thresholding, Particle Counting, or 2D Colocalization.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Darkroom.tertiary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 420)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                emptyState
             } else {
                 unifiedScopeBar
                 Divider().overlay(Darkroom.hairline)
@@ -52,60 +97,77 @@ struct AnalysisToolsView: View {
         .frame(minWidth: 860, maxWidth: .infinity, minHeight: 580, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .onAppear {
-            initializeSmartColocChannelsIfNeeded()
+            syncThresholdTextFields()
+            initializeSmartDefaults()
             if model.analysisStudioTab == .colocalization {
                 recomputeColocalization()
+            } else if liveAutoCount && model.lastParticleSummary == nil && activeScopePixelCount <= Self.liveCountPixelLimit {
+                scheduleLiveParticleCount(immediate: true)
             }
+        }
+        .onDisappear {
+            liveCountTask?.cancel()
+            liveCountTask = nil
         }
         .onChange(of: model.analysisStudioTab) { _, tab in
             if tab == .colocalization {
-                initializeSmartColocChannelsIfNeeded()
+                initializeSmartDefaults()
                 recomputeColocalization()
+            } else if liveAutoCount && model.lastParticleSummary == nil && activeScopePixelCount <= Self.liveCountPixelLimit {
+                scheduleLiveParticleCount(immediate: true)
+            }
+        }
+        .onChange(of: model.thresholdLower) { _, _ in
+            syncThresholdTextFields()
+            if model.analysisStudioTab == .threshold {
+                scheduleLiveParticleCount(immediate: false)
+            }
+        }
+        .onChange(of: model.thresholdUpper) { _, _ in
+            syncThresholdTextFields()
+            if model.analysisStudioTab == .threshold {
+                scheduleLiveParticleCount(immediate: false)
             }
         }
         .onChange(of: model.analysisScope) { _, _ in
             invalidateThresholdCache()
             if model.analysisStudioTab == .colocalization {
                 recomputeColocalization()
+            } else {
+                scheduleLiveParticleCount(immediate: true)
             }
         }
         .onChange(of: model.textureGeneration) { _, _ in
             invalidateThresholdCache()
-            if colocUsePartnerB && (model.compareBundle?.channels.isEmpty ?? true) {
-                colocUsePartnerB = false
-            }
-            if let b = model.bundle, !b.channels.isEmpty {
-                if colocChannelA >= b.channels.count { colocChannelA = 0 }
-                if !colocUsePartnerB && colocChannelB >= b.channels.count {
-                    colocChannelB = min(1, b.channels.count - 1)
-                }
+            reconcileChannelIndices()
+            if activeScopePixelCount > Self.liveCountPixelLimit {
+                liveAutoCount = false
             }
             if model.analysisStudioTab == .colocalization {
                 recomputeColocalization()
+            } else {
+                scheduleLiveParticleCount(immediate: true)
             }
         }
         .onChange(of: model.showRaw) { _, _ in
             invalidateThresholdCache()
             if model.analysisStudioTab == .colocalization {
                 recomputeColocalization()
+            } else {
+                scheduleLiveParticleCount(immediate: true)
             }
         }
         .onChange(of: model.compareGeneration) { _, _ in
-            if colocUsePartnerB {
-                let pCount = model.compareBundle?.channels.count ?? 0
-                if pCount == 0 {
-                    colocUsePartnerB = false
-                    colocChannelB = min(1, max(0, (model.bundle?.channels.count ?? 1) - 1))
-                } else if colocChannelB >= pCount {
-                    colocChannelB = 0
-                }
-            }
+            reconcilePartnerChannelIndices()
             if model.analysisStudioTab == .colocalization {
                 recomputeColocalization()
             }
         }
         .onChange(of: model.thresholdChannelIndex) { _, _ in
             invalidateThresholdCache()
+            if model.analysisStudioTab == .threshold {
+                scheduleLiveParticleCount(immediate: true)
+            }
         }
         .onChange(of: model.managedROIs.count) { _, _ in
             invalidateThresholdCache()
@@ -128,26 +190,121 @@ struct AnalysisToolsView: View {
         }
     }
 
+    // MARK: State Synchronization & Async Compute
+
+    private func syncThresholdTextFields() {
+        let lo = "\(model.thresholdLower)"
+        let hi = "\(model.thresholdUpper)"
+        if lowerText != lo { lowerText = lo }
+        if upperText != hi { upperText = hi }
+    }
+
+    private func commitLowerField() {
+        let digits = lowerText.filter(\.isNumber)
+        if let parsed = Int(digits) {
+            let clamped = UInt16(clamping: min(max(0, parsed), 65535))
+            model.setManualThreshold(lower: clamped, upper: max(clamped, model.thresholdUpper))
+        }
+        syncThresholdTextFields()
+    }
+
+    private func commitUpperField() {
+        let digits = upperText.filter(\.isNumber)
+        if let parsed = Int(digits) {
+            let clamped = UInt16(clamping: min(max(0, parsed), 65535))
+            model.setManualThreshold(lower: min(clamped, model.thresholdLower), upper: clamped)
+        }
+        syncThresholdTextFields()
+    }
+
     private func invalidateThresholdCache() {
-        model.lastParticleSummary = nil
         model.thresholdPrefixCache = nil
+        selectedParticleID = nil
+        if !liveAutoCount {
+            model.lastParticleSummary = nil
+        }
         model.activeAutoThresholdMethod = nil
     }
 
-    private func initializeSmartColocChannelsIfNeeded() {
-        guard !didInitColocDefaults, let b = model.bundle else { return }
-        didInitColocDefaults = true
-        colocChannelA = 0
-        if b.channels.count >= 2 {
+    private func initializeSmartDefaults() {
+        guard let b = model.bundle else { return }
+        if !didInitLiveAutoCount {
+            didInitLiveAutoCount = true
+            liveAutoCount = activeScopePixelCount <= Self.liveCountPixelLimit
+        }
+        if !didInitColocDefaults {
+            didInitColocDefaults = true
+            colocChannelA = 0
+            if b.channels.count >= 2 {
+                colocUsePartnerB = false
+                colocChannelB = 1
+            } else if let p = model.compareBundle, !p.channels.isEmpty {
+                colocUsePartnerB = true
+                colocChannelB = 0
+            } else {
+                colocUsePartnerB = false
+                colocChannelB = 0
+            }
+        }
+    }
+
+    private func reconcileChannelIndices() {
+        if colocUsePartnerB && (model.compareBundle?.channels.isEmpty ?? true) {
             colocUsePartnerB = false
-            colocChannelB = 1
-        } else if let p = model.compareBundle, !p.channels.isEmpty {
-            // Single-channel primary + partner loaded -> default cleanly to Primary Ch 1 vs Partner Ch 1!
-            colocUsePartnerB = true
-            colocChannelB = 0
-        } else {
-            colocUsePartnerB = false
-            colocChannelB = 0
+        }
+        if let b = model.bundle, !b.channels.isEmpty {
+            if colocChannelA >= b.channels.count { colocChannelA = 0 }
+            if !colocUsePartnerB && colocChannelB >= b.channels.count {
+                colocChannelB = min(1, b.channels.count - 1)
+            }
+        }
+    }
+
+    private func reconcilePartnerChannelIndices() {
+        if colocUsePartnerB {
+            let pCount = model.compareBundle?.channels.count ?? 0
+            if pCount == 0 {
+                colocUsePartnerB = false
+                colocChannelB = min(1, max(0, (model.bundle?.channels.count ?? 1) - 1))
+            } else if colocChannelB >= pCount {
+                colocChannelB = 0
+            }
+        }
+    }
+
+    private func scheduleLiveParticleCount(immediate: Bool) {
+        liveCountTask?.cancel()
+        guard liveAutoCount, model.bundle != nil else { return }
+        let minPx = max(1, minParticleAreaPx)
+        let maxPx = effectiveMaxAreaPx
+        let excl = excludeEdgeParticles
+        liveCountTask = Task {
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(140))
+            }
+            guard !Task.isCancelled else { return }
+            isCountingParticles = true
+            model.runParticleAnalysisAsync(
+                minAreaPx: minPx,
+                maxAreaPx: maxPx,
+                excludeEdges: excl,
+                silent: true
+            ) {
+                isCountingParticles = false
+            }
+        }
+    }
+
+    private func runManualParticleCount() {
+        liveCountTask?.cancel()
+        isCountingParticles = true
+        model.runParticleAnalysisAsync(
+            minAreaPx: max(1, minParticleAreaPx),
+            maxAreaPx: effectiveMaxAreaPx,
+            excludeEdges: excludeEdgeParticles,
+            silent: false
+        ) {
+            isCountingParticles = false
         }
     }
 
@@ -159,84 +316,155 @@ struct AnalysisToolsView: View {
             return
         }
         let safeA = min(colocChannelA, b.channels.count - 1)
-        let maxB = colocUsePartnerB ? max(0, (model.compareBundle?.channels.count ?? 1) - 1) : max(0, b.channels.count - 1)
+        let maxB = colocUsePartnerB
+            ? max(0, (model.compareBundle?.channels.count ?? 1) - 1)
+            : max(0, b.channels.count - 1)
         let safeB = min(colocChannelB, maxB)
-        model.runColocalization(channelA: safeA, channelB: safeB, usePartnerB: colocUsePartnerB, roiID: nil)
+
+        let manualA: UInt16? = colocManualThresholds ? UInt16(manualThreshAText.filter(\.isNumber)) : nil
+        let manualB: UInt16? = colocManualThresholds ? UInt16(manualThreshBText.filter(\.isNumber)) : nil
+
+        isComputingColoc = true
+        model.runColocalizationAsync(
+            channelA: safeA,
+            channelB: safeB,
+            usePartnerB: colocUsePartnerB,
+            roiID: nil,
+            manualThresholdA: manualA,
+            manualThresholdB: manualB
+        ) { res in
+            isComputingColoc = false
+            if let res, !colocManualThresholds {
+                manualThreshAText = "\(res.thresholdA)"
+                manualThreshBText = "\(res.thresholdB)"
+            }
+        }
     }
 
-    // MARK: Header & Unified Analysis Scope Bar
+    // MARK: Empty State, Header & Scope Bar
+
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "waveform.path.ecg.rectangle")
+                .font(.system(size: 30, weight: .light))
+                .foregroundStyle(Darkroom.tertiary)
+            Text("No image open")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(Darkroom.secondary)
+            Text("Open a fluorescence image or stack to measure thresholds, objects, or 2D colocalization.")
+                .font(.system(size: 12))
+                .foregroundStyle(Darkroom.tertiary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 400)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 
     private var topTabBar: some View {
         let isPinned = model.isSubwindowFloating(.analysisStudio)
-        return HStack(spacing: 7) {
-            Image(systemName: "waveform.path.ecg.rectangle")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
-            Text("Analysis Studio")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Darkroom.text)
+        return HStack(spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "waveform.path.ecg.rectangle")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Darkroom.secondary)
+                Text("Analysis")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+            }
 
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 ForEach(AnalysisStudioTab.allCases) { tab in
                     Button(tab.rawValue) { model.analysisStudioTab = tab }
                         .buttonStyle(DarkroomButtonStyle(compact: true, active: model.analysisStudioTab == tab))
                 }
             }
+            .padding(2)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.28)))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
 
-            Spacer(minLength: 4)
-
-            Button {
-                model.openCellposeForActiveRegion(restrictToROI: model.analysisScope != .fullImage)
-            } label: {
-                Label("Cellpose…", systemImage: "brain.head.profile")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .help("Run Cellpose neural segmentation on this image or active ROI (⌥⌘C)")
+            Spacer(minLength: 8)
 
             Button {
-                model.openMaskManager()
+                showToolsPopover.toggle()
             } label: {
-                Label("Masks…", systemImage: "circle.hexagongrid")
+                HStack(spacing: 4) {
+                    Text("Tools")
+                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+                }
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMaskManager))
-            .help("Open Multi-Layer Masks & Bulk Object Stats Manager (⇧⌘M)")
-
-            Button {
-                model.togglePixelMatrix()
-            } label: {
-                Label("9×9 Matrix", systemImage: "grid")
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: showToolsPopover || model.showPixelMatrix))
+            .popover(isPresented: $showToolsPopover, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 4) {
+                    popoverToolRow(title: "Masks Manager", shortcut: "⇧⌘M", symbol: "circle.hexagongrid", active: model.showMaskManager) {
+                        showToolsPopover = false
+                        model.openMaskManager()
+                    }
+                    popoverToolRow(title: "Cellpose Segmentation…", shortcut: "⌥⌘C", symbol: "brain.head.profile", active: false) {
+                        showToolsPopover = false
+                        model.openCellposeForActiveRegion(restrictToROI: model.analysisScope != .fullImage)
+                    }
+                    popoverToolRow(title: "9×9 Pixel Matrix", shortcut: "", symbol: "grid", active: model.showPixelMatrix) {
+                        showToolsPopover = false
+                        model.togglePixelMatrix()
+                    }
+                }
+                .padding(8)
+                .frame(width: 220)
+                .background(Darkroom.card)
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showPixelMatrix))
-            .help("Toggle floating 9×9 raw uint16 pixel matrix around cursor on canvas")
 
             Button {
                 model.toggleSubwindowFloating(.analysisStudio)
             } label: {
                 Image(systemName: isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 11))
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, active: isPinned))
-            .help(isPinned ? "Pinned above canvas (always visible while inspecting image)" : "Pin Analysis Studio above canvas")
+            .help(isPinned ? "Unpin window" : "Keep window above canvas")
 
             Button("Done") {
                 model.closeSubwindow(.analysisStudio)
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
             .keyboardShortcut(.cancelAction)
-            .help("Close Analysis Studio (Esc)")
+            .help("Close Analysis (Esc)")
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .background(Darkroom.sidebar)
+    }
+
+    private func popoverToolRow(title: String, shortcut: String, symbol: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11))
+                    .foregroundStyle(active ? WorkbenchPalette.emerald : Darkroom.secondary)
+                    .frame(width: 16)
+                Text(verbatim: title)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Darkroom.text)
+                Spacer()
+                if !shortcut.isEmpty {
+                    Text(verbatim: shortcut)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Darkroom.tertiary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 5).fill(active ? Color.white.opacity(0.08) : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var unifiedScopeBar: some View {
         let hasCrop = (model.spotROIRect?.width ?? 0) >= AppModel.minROISizePx
         return HStack(spacing: 8) {
-            Text("ANALYSIS SCOPE")
-                .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                .tracking(0.6)
-                .foregroundStyle(Darkroom.tertiary)
+            Text("Scope")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Darkroom.secondary)
 
             Button("Full Image") {
                 model.setAnalysisScope(.fullImage)
@@ -251,356 +479,567 @@ struct AnalysisToolsView: View {
             }
 
             if !model.managedROIs.isEmpty {
-                let isROIScope: Bool = {
-                    if case .roi = model.analysisScope { return true }
-                    return false
-                }()
-                Button {
-                    showROIScopePopover.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "selection.pin.in.out").font(.system(size: 9.5))
-                        Text(verbatim: isROIScope ? model.analysisScopeDisplayLabel : "Pick ROI (\(model.managedROIs.count))")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .bold))
-                    }
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: isROIScope || showROIScopePopover))
-                .popover(isPresented: $showROIScopePopover, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("ANALYSIS ROI SCOPE")
-                            .font(.system(size: 9, weight: .bold, design: .rounded))
-                            .tracking(0.6)
-                            .foregroundStyle(Darkroom.tertiary)
-                            .padding(.bottom, 2)
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 3) {
-                                ForEach(model.managedROIs) { roi in
-                                    let isSelected: Bool = {
-                                        if case .roi(let cur) = model.analysisScope { return cur == roi.id }
-                                        return false
-                                    }()
-                                    Button {
-                                        model.setAnalysisScope(.roi(roi.id))
-                                        showROIScopePopover = false
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(isSelected ? WorkbenchPalette.emerald : Darkroom.tertiary)
-                                            Text(verbatim: roi.name)
-                                                .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
-                                                .foregroundStyle(Darkroom.text)
-                                                .lineLimit(1)
-                                            Spacer(minLength: 8)
-                                            Text(verbatim: roi.type.displayName)
-                                                .font(.system(size: 9.5, design: .monospaced))
-                                                .foregroundStyle(Darkroom.tertiary)
-                                        }
-                                        .padding(.horizontal, 7).padding(.vertical, 4)
-                                        .background(RoundedRectangle(cornerRadius: 5).fill(isSelected ? Color.white.opacity(0.10) : Color.clear))
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                        .frame(maxHeight: 220)
-                    }
-                    .padding(10)
-                    .frame(width: 240)
-                    .background(Darkroom.card)
-                }
+                roiScopePickerButton
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            Text(verbatim: model.analysisScope == .fullImage
-                 ? "GPU Threshold, Particles & Coloc run on entire image"
-                 : "Scoped to \(model.analysisScopeDisplayLabel) (GPU overlay clipped to region)")
-                .font(.system(size: 10))
+            Text(verbatim: activeScopeSummaryText)
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(model.analysisScope == .fullImage ? Darkroom.tertiary : WorkbenchPalette.emerald)
+                .lineLimit(1)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Darkroom.sidebar.opacity(0.45))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(Darkroom.sidebar.opacity(0.42))
     }
 
-    // MARK: Tab 1 — Live 16-bit Histogram GPU Interactive Thresholding & Connected-Component Particles
+    private var roiScopePickerButton: some View {
+        let isROIScope: Bool = {
+            if case .roi = model.analysisScope { return true }
+            return false
+        }()
+        return Button {
+            showROIScopePopover.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "selection.pin.in.out").font(.system(size: 10))
+                Text(verbatim: isROIScope ? model.analysisScopeDisplayLabel : "ROI (\(model.managedROIs.count))")
+                    .font(.system(size: 11.5, weight: .medium))
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+            }
+        }
+        .buttonStyle(DarkroomButtonStyle(compact: true, active: isROIScope || showROIScopePopover))
+        .popover(isPresented: $showROIScopePopover, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Select ROI")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Darkroom.secondary)
+                    .padding(.bottom, 2)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(model.managedROIs) { roi in
+                            let isSelected: Bool = {
+                                if case .roi(let cur) = model.analysisScope { return cur == roi.id }
+                                return false
+                            }()
+                            Button {
+                                model.setAnalysisScope(.roi(roi.id))
+                                showROIScopePopover = false
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(isSelected ? WorkbenchPalette.emerald : Darkroom.tertiary)
+                                    Text(verbatim: roi.name)
+                                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                        .foregroundStyle(Darkroom.text)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 8)
+                                    Text(verbatim: roi.type.displayName)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(Darkroom.tertiary)
+                                }
+                                .padding(.horizontal, 7).padding(.vertical, 4)
+                                .background(RoundedRectangle(cornerRadius: 5).fill(isSelected ? Color.white.opacity(0.09) : Color.clear))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+            }
+            .padding(10)
+            .frame(width: 248)
+            .background(Darkroom.card)
+        }
+    }
+
+    // MARK: Tab 1 — Threshold & Particles
 
     private var thresholdPane: some View {
         let channels = model.bundle?.channels ?? []
         let safeIdx = channels.indices.contains(model.thresholdChannelIndex) ? model.thresholdChannelIndex : 0
         let activeCh = channels.indices.contains(safeIdx) ? channels[safeIdx] : nil
-        let domainMin = Double(activeCh?.stats.adaptiveDomainMin ?? 0)
-        let domainMax = Double(max(Int(activeCh?.stats.maxValue ?? 65535), Int(activeCh?.stats.adaptiveDomainMax ?? 1000) + 1))
         let cov = model.liveThresholdCoverage()
 
         return HStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 11) {
-                    // Live GPU Overlay toggle + channel selector
-                    HStack(spacing: 8) {
-                        Button {
-                            model.toggleThresholdOverlay()
-                        } label: {
-                            Label(model.thresholdEnabled ? "GPU Overlay ON" : "Enable GPU Overlay",
-                                  systemImage: model.thresholdEnabled ? "eye.fill" : "eye")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: !model.thresholdEnabled, active: model.thresholdEnabled))
-
-                        Picker("Channel", selection: Binding(
-                            get: { model.thresholdChannelIndex },
-                            set: {
-                                model.thresholdChannelIndex = $0
-                                model.thresholdPrefixCache = nil
-                                model.requestRedraw()
-                            }
-                        )) {
-                            ForEach(channels) { ch in
-                                Text(verbatim: "Ch \(ch.index + 1) · \(ch.label)").tag(ch.index)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .frame(maxWidth: 205)
-                    }
-
-                    // Overlay visual style & opacity
-                    HStack(spacing: 6) {
-                        Text("Style").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Darkroom.secondary)
-                        ForEach([(0, "Red Fill"), (1, "Over/Under"), (2, "Cyan Outline")], id: \.0) { code, title in
-                            Button(title) {
-                                model.thresholdOverlayMode = code
-                                model.requestRedraw()
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.thresholdOverlayMode == code))
-                        }
-                        Spacer()
-                        Text(verbatim: "\(Int((model.thresholdOpacity * 100).rounded()))%")
-                            .font(Darkroom.mono).foregroundStyle(Darkroom.secondary)
-                    }
-
-                    HStack(spacing: 8) {
-                        Text("Opacity").font(.system(size: 10.5)).foregroundStyle(Darkroom.secondary)
-                        Slider(value: Binding(
-                            get: { Double(model.thresholdOpacity) },
-                            set: { model.thresholdOpacity = Float($0); model.requestRedraw() }
-                        ), in: 0.1...0.95)
-                        .controlSize(.mini)
-                    }
-
-                    // Live 16-bit Channel Histogram with Shaded Threshold Band + Auto-Threshold Method Pills
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("AUTO-THRESHOLD (16-BIT)")
-                                .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                                .tracking(0.6)
-                                .foregroundStyle(Darkroom.secondary)
-                            Spacer()
-                            Text(verbatim: model.activeAutoThresholdMethod?.rawValue ?? "Manual")
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 6).padding(.vertical, 1.5)
-                                .foregroundStyle(model.activeAutoThresholdMethod != nil ? WorkbenchPalette.emerald : Darkroom.amber)
-                                .background(Capsule().fill((model.activeAutoThresholdMethod != nil ? WorkbenchPalette.emerald : Darkroom.amber).opacity(0.15)))
-                        }
-
-                        HStack(spacing: 4) {
-                            ForEach(AutoThresholdMethod.allCases) { method in
-                                Button(method.rawValue) {
-                                    model.applyAutoThreshold(method)
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.activeAutoThresholdMethod == method))
-                                .help(method.summary)
-                            }
-                        }
-
-                        if let stats = activeCh?.stats {
-                            ThresholdHistogramView(
-                                stats: stats,
-                                lower: model.thresholdLower,
-                                upper: model.thresholdUpper,
-                                overlayMode: model.thresholdOverlayMode,
-                                onDragRange: { lo, hi in model.setManualThreshold(lower: lo, upper: hi) }
-                            )
-                            .frame(height: 82)
-                        }
-
-                        // Instant O(1) live coverage readout as you drag!
-                        HStack(spacing: 10) {
-                            Text(verbatim: String(format: "Live Area: %.2f%%", cov.percent))
-                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
-                            Text(verbatim: "(\(Fmt.grouped(cov.foreground)) / \(Fmt.grouped(cov.total)) px)")
-                                .font(.system(size: 9.5, design: .monospaced))
-                                .foregroundStyle(Darkroom.tertiary)
-                            Spacer()
-                        }
-
-                        // Fine lower/upper uint16 sliders
-                        HStack {
-                            Text("Lower").font(.system(size: 10.5)).foregroundStyle(Darkroom.secondary)
-                            Spacer()
-                            Text(verbatim: Fmt.grouped(model.thresholdLower)).font(Darkroom.mono).foregroundStyle(Darkroom.text)
-                        }
-                        Slider(value: Binding(
-                            get: { Double(model.thresholdLower) },
-                            set: {
-                                let lo = UInt16(clamping: Int($0.rounded()))
-                                model.setManualThreshold(lower: lo, upper: max(lo, model.thresholdUpper))
-                            }
-                        ), in: domainMin...max(domainMin + 1, domainMax))
-                        .controlSize(.mini)
-
-                        HStack {
-                            Text("Upper").font(.system(size: 10.5)).foregroundStyle(Darkroom.secondary)
-                            Spacer()
-                            Text(verbatim: Fmt.grouped(model.thresholdUpper)).font(Darkroom.mono).foregroundStyle(Darkroom.text)
-                        }
-                        Slider(value: Binding(
-                            get: { Double(model.thresholdUpper) },
-                            set: {
-                                let hi = UInt16(clamping: Int($0.rounded()))
-                                model.setManualThreshold(lower: min(hi, model.thresholdLower), upper: hi)
-                            }
-                        ), in: domainMin...max(domainMax, 65535))
-                        .controlSize(.mini)
-                    }
-                    .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 9).fill(Darkroom.card))
-                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Darkroom.hairline))
-
-                    // Particle analysis controls
-                    HStack(spacing: 8) {
-                        Text("Min Size").font(.system(size: 10.5)).foregroundStyle(Darkroom.secondary)
-                        Stepper(value: $minParticleAreaPx, in: 1...5000, step: 2) {
-                            Text(verbatim: "\(minParticleAreaPx) px").font(Darkroom.mono)
-                        }
-                        Spacer()
-                        Button {
-                            model.runParticleAnalysis(minAreaPx: minParticleAreaPx)
-                        } label: {
-                            Label("Count Particles", systemImage: "sparkle.magnifyingglass")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                    }
-
+                VStack(alignment: .leading, spacing: 12) {
+                    thresholdOverlayCard(channels: channels)
+                    thresholdRangeCard(activeCh: activeCh, cov: cov)
+                    particleFilterCard
                     if let s = model.lastParticleSummary, !s.particles.isEmpty {
-                        HStack(spacing: 6) {
-                            Button {
-                                model.addDetectedParticlesToROIManager()
-                            } label: {
-                                Label("Add \(min(200, s.particles.count)) to ROIs", systemImage: "plus.rectangle.on.rectangle")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-
-                            Button {
-                                model.convertThresholdToMaskOverlay(minAreaPx: minParticleAreaPx)
-                            } label: {
-                                Label("Make Cell Mask", systemImage: "hexagon.fill")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                            .help("Convert these connected threshold objects directly into a live interactive Segmentation Mask overlay on canvas (zero Python needed!)")
-                        }
+                        particleOutputActions(count: s.particles.count)
                     }
                 }
                 .padding(14)
             }
-            .frame(width: 420)
+            .frame(width: 396)
 
             Divider().overlay(Darkroom.hairline)
 
-            // Right side: Live Coverage + Particle summary & clickable object list
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("PARTICLE SUMMARY")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .tracking(0.6)
-                        .foregroundStyle(Darkroom.secondary)
-                        .lineLimit(1)
-                    Spacer()
-                    if let s = model.lastParticleSummary, !s.particles.isEmpty {
-                        HStack(spacing: 5) {
-                            Button {
-                                var lines = ["ID\tArea_px\tArea_um2\tMean_uint16\tCentroid_X\tCentroid_Y\tBBox_X\tBBox_Y\tBBox_W\tBBox_H"]
-                                for p in s.particles {
-                                    let um = p.areaUm2.map { String(format: "%.4f", $0) } ?? ""
-                                    lines.append(String(format: "%d\t%d\t%@\t%.2f\t%.2f\t%.2f\t%.0f\t%.0f\t%.0f\t%.0f",
-                                                        p.id, p.pixelCount, um, p.meanIntensity,
-                                                        p.centroid.x, p.centroid.y,
-                                                        p.bounds.minX, p.bounds.minY, p.bounds.width, p.bounds.height))
-                                }
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(lines.joined(separator: "\n") + "\n", forType: .string)
-                                model.flashStatus("Copied \(Fmt.grouped(s.particles.count)) particles (TSV) to clipboard")
-                            } label: {
-                                Label("Copy TSV", systemImage: "doc.on.doc")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("Copy all detected particles as TSV (paste into Excel / Prism / R)")
+            particleResultsColumn(cov: cov)
+        }
+    }
 
-                            Button {
-                                exportParticlesCSV(s)
-                            } label: {
-                                Label("Export CSV…", systemImage: "square.and.arrow.up")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("Save all detected particles to a CSV file")
-                        }
+    private func thresholdOverlayCard(channels: [LoadedChannel]) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Button {
+                    model.toggleThresholdOverlay()
+                } label: {
+                    Label(model.thresholdEnabled ? "Overlay On" : "Show Overlay",
+                          systemImage: model.thresholdEnabled ? "eye.fill" : "eye")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: !model.thresholdEnabled, active: model.thresholdEnabled))
+
+                Picker("", selection: Binding(
+                    get: { model.thresholdChannelIndex },
+                    set: {
+                        model.thresholdChannelIndex = $0
+                        model.thresholdPrefixCache = nil
+                        model.requestRedraw()
+                    }
+                )) {
+                    ForEach(channels) { ch in
+                        Text(verbatim: "Ch \(ch.index + 1) · \(ch.label)").tag(ch.index)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity)
+            }
+
+            HStack(spacing: 6) {
+                Text("Style")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Darkroom.secondary)
+                ForEach([(0, "Red Fill"), (1, "Over/Under"), (2, "Outline")], id: \.0) { code, title in
+                    Button(title) {
+                        model.thresholdOverlayMode = code
+                        model.requestRedraw()
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.thresholdOverlayMode == code))
+                }
+                Spacer(minLength: 4)
+                Text(verbatim: "\(Int((model.thresholdOpacity * 100).rounded()))%")
+                    .font(Darkroom.mono)
+                    .foregroundStyle(Darkroom.secondary)
+                    .monospacedDigit()
+            }
+
+            HStack(spacing: 8) {
+                Text("Opacity")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Darkroom.secondary)
+                    .frame(width: 48, alignment: .leading)
+                Slider(value: Binding(
+                    get: { Double(model.thresholdOpacity) },
+                    set: { model.thresholdOpacity = Float($0); model.requestRedraw() }
+                ), in: 0.1...0.95)
+                .controlSize(.mini)
+            }
+        }
+        .padding(11)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+    }
+
+    private func thresholdRangeCard(activeCh: LoadedChannel?, cov: (foreground: Int, total: Int, percent: Double)) -> some View {
+        let domainMin = Double(activeCh?.stats.adaptiveDomainMin ?? 0)
+        let domainMax = Double(max(Int(activeCh?.stats.maxValue ?? 65535), Int(activeCh?.stats.adaptiveDomainMax ?? 1000) + 1))
+
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Text("Threshold (16-bit)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+                Spacer()
+                Text(verbatim: model.activeAutoThresholdMethod?.rawValue ?? "Manual")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(model.activeAutoThresholdMethod != nil ? WorkbenchPalette.emerald : Darkroom.secondary)
+                Button("Reset") {
+                    model.applyAutoThreshold(.otsu)
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Reset to Otsu auto-threshold")
+            }
+
+            HStack(spacing: 4) {
+                ForEach(AutoThresholdMethod.allCases) { method in
+                    Button(method.rawValue) {
+                        model.applyAutoThreshold(method)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.activeAutoThresholdMethod == method))
+                    .help(method.summary)
+                }
+            }
+
+            if let stats = activeCh?.stats {
+                ThresholdHistogramView(
+                    stats: stats,
+                    lower: model.thresholdLower,
+                    upper: model.thresholdUpper,
+                    overlayMode: model.thresholdOverlayMode,
+                    onDragRange: { lo, hi in model.setManualThreshold(lower: lo, upper: hi) }
+                )
+                .frame(height: 86)
+
+                HStack {
+                    Text(verbatim: Fmt.grouped(stats.adaptiveDomainMin))
+                    Spacer()
+                    let mid = (Int(stats.adaptiveDomainMin) + Int(stats.adaptiveDomainMax)) / 2
+                    Text(verbatim: Fmt.grouped(mid))
+                    Spacer()
+                    Text(verbatim: Fmt.grouped(stats.adaptiveDomainMax))
+                }
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(Darkroom.tertiary)
+            }
+
+            // Lower slider + exact uint16 numeric field
+            HStack(spacing: 8) {
+                Text("Lower")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Darkroom.secondary)
+                    .frame(width: 42, alignment: .leading)
+                Slider(value: Binding(
+                    get: { Double(model.thresholdLower) },
+                    set: {
+                        let lo = UInt16(clamping: Int($0.rounded()))
+                        model.setManualThreshold(lower: lo, upper: max(lo, model.thresholdUpper))
+                    }
+                ), in: domainMin...max(domainMin + 1, domainMax))
+                .controlSize(.mini)
+                TextField("0", text: $lowerText, onCommit: commitLowerField)
+                    .textFieldStyle(.roundedBorder)
+                    .font(Darkroom.mono)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 68)
+            }
+
+            // Upper slider + exact uint16 numeric field
+            HStack(spacing: 8) {
+                Text("Upper")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Darkroom.secondary)
+                    .frame(width: 42, alignment: .leading)
+                Slider(value: Binding(
+                    get: { Double(model.thresholdUpper) },
+                    set: {
+                        let hi = UInt16(clamping: Int($0.rounded()))
+                        model.setManualThreshold(lower: min(hi, model.thresholdLower), upper: hi)
+                    }
+                ), in: domainMin...max(domainMax, 65535))
+                .controlSize(.mini)
+                TextField("65535", text: $upperText, onCommit: commitUpperField)
+                    .textFieldStyle(.roundedBorder)
+                    .font(Darkroom.mono)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 68)
+            }
+
+            HStack(spacing: 6) {
+                Text(verbatim: String(format: "Area %.2f%%", cov.percent))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color(red: 0.22, green: 0.86, blue: 0.98))
+                Text(verbatim: "· \(Fmt.grouped(cov.foreground)) / \(Fmt.grouped(cov.total)) px")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Darkroom.tertiary)
+                Spacer()
+            }
+        }
+        .padding(11)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+    }
+
+    private var particleFilterCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("Object Filters")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+                Spacer()
+                if isCountingParticles {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.7)
+                }
+            }
+
+            HStack(spacing: 10) {
+                HStack(spacing: 5) {
+                    Text("Min px")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Darkroom.secondary)
+                    Stepper(value: $minParticleAreaPx, in: 1...50_000, step: 2) {
+                        Text(verbatim: "\(minParticleAreaPx)")
+                            .font(Darkroom.mono)
+                            .monospacedDigit()
+                            .frame(minWidth: 34, alignment: .trailing)
+                    }
+                    .onChange(of: minParticleAreaPx) { _, _ in
+                        scheduleLiveParticleCount(immediate: false)
                     }
                 }
 
-                HStack(spacing: 8) {
-                    metricCard("Live % Area", value: String(format: "%.2f%%", cov.percent), accent: Color(red: 0.14, green: 0.92, blue: 1.0))
-                    metricCard("Particles", value: model.lastParticleSummary.map { Fmt.grouped($0.particleCount) } ?? "—", accent: WorkbenchPalette.emerald)
-                    let meanStr: String = {
-                        guard let s = model.lastParticleSummary else { return "—" }
-                        return s.meanParticleAreaUm2.map { String(format: "%.2f µm²", $0) } ?? String(format: "%.1f px", s.meanParticleAreaPx)
-                    }()
-                    metricCard("Mean Size", value: meanStr, accent: Darkroom.amber)
-                }
+                Spacer(minLength: 6)
 
-                if let s = model.lastParticleSummary {
-                    Text(verbatim: "Click any detected object to zoom its centroid on the canvas:")
-                        .font(.system(size: 10))
+                HStack(spacing: 5) {
+                    Text("Max px")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Darkroom.secondary)
+                    TextField("∞", text: $maxParticleAreaText, onCommit: {
+                        scheduleLiveParticleCount(immediate: true)
+                    })
+                    .textFieldStyle(.roundedBorder)
+                    .font(Darkroom.mono)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 68)
+                }
+            }
+
+            HStack(spacing: 12) {
+                Toggle("Exclude edges", isOn: $excludeEdgeParticles)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Darkroom.secondary)
+                    .onChange(of: excludeEdgeParticles) { _, _ in
+                        scheduleLiveParticleCount(immediate: true)
+                    }
+                    .help("Skip objects touching the image or ROI border")
+
+                Toggle("Live count", isOn: $liveAutoCount)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Darkroom.secondary)
+                    .onChange(of: liveAutoCount) { _, on in
+                        if on { scheduleLiveParticleCount(immediate: true) }
+                    }
+                    .help("Automatically recount objects as you adjust threshold or filters")
+
+                Spacer(minLength: 4)
+
+                Button {
+                    runManualParticleCount()
+                } label: {
+                    Label("Count", systemImage: "sparkle.magnifyingglass")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: !liveAutoCount))
+            }
+        }
+        .padding(11)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+    }
+
+    private func particleOutputActions(count: Int) -> some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Button {
+                    model.convertThresholdToMaskOverlay(
+                        minAreaPx: minParticleAreaPx,
+                        maxAreaPx: effectiveMaxAreaPx,
+                        excludeEdges: excludeEdgeParticles
+                    )
+                } label: {
+                    Label("Create Mask Layer", systemImage: "hexagon.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .help("Convert these filtered objects into a segmentation mask layer")
+
+                Button {
+                    model.saveThresholdMaskTIFF(
+                        minAreaPx: minParticleAreaPx,
+                        maxAreaPx: effectiveMaxAreaPx,
+                        excludeEdges: excludeEdgeParticles
+                    )
+                } label: {
+                    Label("Save Mask…", systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Save filtered objects as a 16-bit label TIFF")
+            }
+
+            Button {
+                model.addDetectedParticlesToROIManager()
+            } label: {
+                Label("Add \(min(200, count)) Objects to ROI Manager", systemImage: "plus.rectangle.on.rectangle")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+        }
+    }
+
+    private func sortedParticles(from summary: ParticleAnalysisSummary) -> [DetectedParticle] {
+        switch particleSort {
+        case .areaDesc: return summary.particles.sorted { $0.pixelCount > $1.pixelCount }
+        case .areaAsc:  return summary.particles.sorted { $0.pixelCount < $1.pixelCount }
+        case .meanDesc: return summary.particles.sorted { $0.meanIntensity > $1.meanIntensity }
+        case .maxDesc:  return summary.particles.sorted { $0.maxIntensity > $1.maxIntensity }
+        case .idAsc:    return summary.particles
+        }
+    }
+
+    private func particleResultsColumn(cov: (foreground: Int, total: Int, percent: Double)) -> some View {
+        let summary = model.lastParticleSummary
+        let meanAreaStr: String = {
+            guard let s = summary, s.particleCount > 0 else { return "—" }
+            return s.meanParticleAreaUm2.map { String(format: "%.2f µm²", $0) }
+                ?? String(format: "%.1f px", s.meanParticleAreaPx)
+        }()
+        let meanIntensityStr: String = {
+            guard let s = summary, !s.particles.isEmpty else { return "—" }
+            let avg = s.particles.reduce(0.0) { $0 + $1.meanIntensity } / Double(s.particles.count)
+            return Fmt.grouped(Int(avg.rounded()))
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Objects")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+                if let s = summary, s.excludedEdgeCount > 0 {
+                    Text(verbatim: "(\(Fmt.grouped(s.excludedEdgeCount)) edge excluded)")
+                        .font(.system(size: 11))
                         .foregroundStyle(Darkroom.tertiary)
+                }
+                Spacer()
+                if let s = summary, !s.particles.isEmpty {
+                    Picker("", selection: $particleSort) {
+                        ForEach(ParticleSortOrder.allCases) { order in
+                            Text(verbatim: order.rawValue).tag(order)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .frame(width: 96)
+
+                    Button("Copy TSV") {
+                        copyParticlesTSV(s)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Copy all detected objects as tab-separated values")
+
+                    Button("CSV…") {
+                        exportParticlesCSV(s)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Save all detected objects as CSV")
+                }
+            }
+
+            HStack(spacing: 8) {
+                metricCard("Area", value: String(format: "%.2f%%", cov.percent), accent: Color(red: 0.22, green: 0.86, blue: 0.98))
+                metricCard("Objects", value: summary.map { Fmt.grouped($0.particleCount) } ?? "—", accent: WorkbenchPalette.emerald)
+                metricCard("Mean Area", value: meanAreaStr, accent: Darkroom.text)
+                metricCard("Mean Int.", value: meanIntensityStr, accent: Darkroom.amber)
+            }
+
+            if let s = summary {
+                if s.particles.isEmpty {
+                    VStack(spacing: 6) {
+                        Text("No objects match the current threshold and size filters.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Darkroom.secondary)
+                        Text("Lower the threshold, decrease Min px, or disable Exclude edges.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    let ordered = sortedParticles(from: s)
+                    let shown = Array(ordered.prefix(Self.maxDisplayedParticles))
+
+                    // Column headers
+                    HStack(spacing: 8) {
+                        Text("#").frame(width: 44, alignment: .leading)
+                        Text("Area").frame(width: 82, alignment: .trailing)
+                        Text("Mean").frame(width: 68, alignment: .trailing)
+                        Text("Max").frame(width: 64, alignment: .trailing)
+                        Text("Center").frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .padding(.horizontal, 9)
+
                     ScrollView {
-                        LazyVStack(spacing: 4) {
-                            ForEach(s.particles.prefix(150)) { p in
+                        LazyVStack(spacing: 3) {
+                            ForEach(shown) { p in
+                                let isSelected = selectedParticleID == p.id
                                 HStack(spacing: 8) {
-                                    Text(verbatim: "#\(p.id)").font(Darkroom.mono).foregroundStyle(Darkroom.tertiary).frame(width: 40, alignment: .leading)
-                                    Text(verbatim: p.areaUm2.map { String(format: "%.2f µm²", $0) } ?? "\(p.pixelCount) px")
-                                        .font(Darkroom.mono).foregroundStyle(Darkroom.text).frame(width: 78, alignment: .trailing)
-                                    Text(verbatim: String(format: "mean %.0f", p.meanIntensity))
-                                        .font(Darkroom.mono).foregroundStyle(Darkroom.secondary).frame(width: 78, alignment: .trailing)
+                                    Text(verbatim: "#\(p.id)")
+                                        .foregroundStyle(isSelected ? WorkbenchPalette.emerald : Darkroom.tertiary)
+                                        .frame(width: 44, alignment: .leading)
+                                    Text(verbatim: p.areaUm2.map { String(format: "%.2f µm²", $0) } ?? "\(Fmt.grouped(p.pixelCount)) px")
+                                        .foregroundStyle(Darkroom.text)
+                                        .frame(width: 82, alignment: .trailing)
+                                    Text(verbatim: Fmt.grouped(Int(p.meanIntensity.rounded())))
+                                        .foregroundStyle(Darkroom.secondary)
+                                        .frame(width: 68, alignment: .trailing)
+                                    Text(verbatim: Fmt.grouped(Int(p.maxIntensity)))
+                                        .foregroundStyle(Darkroom.secondary)
+                                        .frame(width: 64, alignment: .trailing)
                                     Text(verbatim: String(format: "(%.0f, %.0f)", p.centroid.x, p.centroid.y))
-                                        .font(Darkroom.mono).foregroundStyle(Darkroom.tertiary)
-                                    Spacer()
+                                        .foregroundStyle(Darkroom.tertiary)
+                                        .frame(maxWidth: .infinity, alignment: .trailing)
                                 }
-                                .padding(.horizontal, 8).padding(.vertical, 4)
-                                .background(RoundedRectangle(cornerRadius: 5).fill(Darkroom.card))
+                                .font(Darkroom.mono)
+                                .monospacedDigit()
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .fill(isSelected ? WorkbenchPalette.emerald.opacity(0.14) : Darkroom.card)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .strokeBorder(isSelected ? WorkbenchPalette.emerald.opacity(0.45) : Color.clear)
+                                )
                                 .contentShape(Rectangle())
                                 .onTapGesture {
+                                    selectedParticleID = p.id
                                     model.focus(onImage: p.centroid, atScale: max(model.scale, 4.0))
                                 }
                             }
                         }
                     }
-                } else {
-                    Text("Pick an Auto-Threshold method (Otsu, Triangle, Yen, Li, Moments) or drag the histogram range — then click Count Particles to segment & inspect individual objects.")
+
+                    HStack {
+                        if s.particleCount > shown.count {
+                            Text(verbatim: "Showing \(shown.count) of \(Fmt.grouped(s.particleCount)) objects · TSV and CSV export all \(Fmt.grouped(s.particles.count)).")
+                        } else {
+                            Text("Click any row to center and zoom on that object.")
+                        }
+                        Spacer()
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(Darkroom.tertiary)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    Text("Pick an auto-threshold method or drag the histogram markers.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Darkroom.secondary)
+                    Text(activeScopePixelCount > Self.liveCountPixelLimit
+                         ? "Large image — click Count when ready to segment individual objects."
+                         : "Enable Live count or click Count to inspect individual objects.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Darkroom.tertiary)
-                        .padding(.top, 16)
-                    Spacer()
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    // MARK: Tab 2 — Auto-Live 2D Colocalization & Cytofluorogram
+    // MARK: Tab 2 — 2D Colocalization & Publication Cytofluorogram
 
     private var colocalizationPane: some View {
         let channels = model.bundle?.channels ?? []
@@ -610,183 +1049,315 @@ struct AnalysisToolsView: View {
             if channels.count < 2 && partnerChannels.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "circle.lefthalf.filled.righthalf.striped.horizontal")
-                        .font(.system(size: 32, weight: .light))
+                        .font(.system(size: 30, weight: .light))
                         .foregroundStyle(Darkroom.tertiary)
-                    Text("2D Colocalization requires at least 2 channels")
-                        .font(.system(size: 14, weight: .semibold))
+                    Text("Colocalization requires at least two channels")
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(Darkroom.text)
-                    Text("This image has only 1 channel (comparing a channel against itself always produces r = 1.000). Open a multi-channel stack, load sibling wavelength channels (⌘L), or load a Partner Image (⌘D) for cross-modality colocalization.")
-                        .font(.system(size: 11.5))
+                    Text("Open a multi-channel stack, load sibling channel files (⌘L), or compare with a partner image (⌘D).")
+                        .font(.system(size: 12))
                         .foregroundStyle(Darkroom.secondary)
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 460)
-                    HStack(spacing: 8) {
-                        Button {
-                            model.presentComparePartnerPanel()
-                        } label: {
-                            Label("Load Partner Image… (⌘D)", systemImage: "doc.badge.plus")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true))
+                        .frame(maxWidth: 420)
+                    Button {
+                        model.presentComparePartnerPanel()
+                    } label: {
+                        Label("Compare with… (⌘D)", systemImage: "doc.badge.plus")
                     }
+                    .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true))
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HStack(spacing: 0) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 8) {
-                            Text("CHANNELS & SCOPE")
-                                .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                                .tracking(0.6)
-                                .foregroundStyle(Darkroom.tertiary)
-                            Spacer()
-                            Button {
-                                recomputeColocalization()
-                            } label: {
-                                Label("Refresh", systemImage: "arrow.clockwise")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .disabled(channels.isEmpty)
-                            .help("Recompute 2D colocalization for current Z/T slice, raw toggle, and scope")
-                        }
-
-                        HStack(spacing: 8) {
-                            Text("X-Axis (A)").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Darkroom.secondary).frame(width: 68, alignment: .leading)
-                            Picker("", selection: $colocChannelA) {
-                                ForEach(channels) { ch in
-                                    Text(verbatim: "Ch \(ch.index + 1) · \(ch.label)").tag(ch.index)
-                                }
-                            }
-                            .labelsHidden()
-                            .onChange(of: colocChannelA) { _, _ in recomputeColocalization() }
-                        }
-
-                        HStack(spacing: 8) {
-                            Text("Y-Axis (B)").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Darkroom.secondary).frame(width: 68, alignment: .leading)
-                            Picker("", selection: $colocChannelB) {
-                                if colocUsePartnerB && !partnerChannels.isEmpty {
-                                    ForEach(partnerChannels) { ch in
-                                        Text(verbatim: "Partner \(ch.index + 1) · \(ch.label)").tag(ch.index)
-                                    }
-                                } else {
-                                    ForEach(channels) { ch in
-                                        Text(verbatim: "Ch \(ch.index + 1) · \(ch.label)").tag(ch.index)
-                                    }
-                                }
-                            }
-                            .labelsHidden()
-                            .onChange(of: colocChannelB) { _, _ in recomputeColocalization() }
-                        }
-
-                        if !partnerChannels.isEmpty {
-                            Toggle("Use Partner / Confocal channel for Y-Axis (Cross-Modality)", isOn: $colocUsePartnerB)
-                                .toggleStyle(.checkbox)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
-                                .onChange(of: colocUsePartnerB) { _, _ in
-                                    colocChannelB = 0
-                                    recomputeColocalization()
-                                }
-                        }
-
-                        if let r = model.lastColocalization {
-                            let interp = colocalizationInterpretation(r)
-                            HStack(spacing: 6) {
-                                Circle().fill(interp.color).frame(width: 7, height: 7)
-                                Text(verbatim: interp.text)
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(interp.color)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                                Spacer(minLength: 4)
-                                Button("Copy TSV") {
-                                    let tsv = "Scope\tChA\tChB\tPixels\tPearson_r\tPearson_thr\tManders_M1\tManders_M2\tLi_ICQ\tCostes_tA\tCostes_tB\n" +
-                                        String(format: "%@\t%@\t%@\t%d\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%u\t%u\n",
-                                               model.analysisScopeDisplayLabel, r.channelALabel, r.channelBLabel, r.pixelCount,
-                                               r.pearsonR, r.pearsonAboveThreshold, r.mandersM1, r.mandersM2, r.liICQ, r.thresholdA, r.thresholdB)
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(tsv, forType: .string)
-                                    model.flashStatus("Copied colocalization metrics (TSV)")
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
-
-                                Button("CSV…") {
-                                    exportColocalizationCSV(r)
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
-                                .help("Save colocalization metrics to a CSV file")
-                            }
-                            .padding(.horizontal, 9).padding(.vertical, 6)
-                            .background(RoundedRectangle(cornerRadius: 7).fill(interp.color.opacity(0.11)))
-                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(interp.color.opacity(0.35)))
-
-                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                                metricCard("Pearson r", value: String(format: "%.3f", r.pearsonR), accent: WorkbenchPalette.emerald)
-                                metricCard("Pearson (>Costes)", value: String(format: "%.3f", r.pearsonAboveThreshold), accent: Color(red: 0.14, green: 0.92, blue: 1.0))
-                                metricCard("Manders M1 (A in B)", value: String(format: "%.3f", r.mandersM1), accent: Darkroom.amber)
-                                metricCard("Manders M2 (B in A)", value: String(format: "%.3f", r.mandersM2), accent: Color(red: 0.98, green: 0.42, blue: 0.78))
-                                metricCard("Li's ICQ", value: String(format: "%+.3f", r.liICQ), accent: Color(red: 0.64, green: 0.56, blue: 1.0))
-                                metricCard("Costes tA / tB", value: "\(r.thresholdA) / \(r.thresholdB)", accent: Darkroom.secondary)
-                            }
-
-                            Text(verbatim: "Sampled \(Fmt.grouped(r.pixelCount)) px · Scope: \(model.analysisScopeDisplayLabel)")
-                                .font(.system(size: 9.5, design: .monospaced))
-                                .foregroundStyle(Darkroom.tertiary)
-                        }
-                        Spacer()
-                    }
-                    .padding(14)
-                    .frame(width: 410)
-
+                    colocControlsColumn(channels: channels, partnerChannels: partnerChannels)
                     Divider().overlay(Darkroom.hairline)
-
-                    // Right side: Live 2D Cytofluorogram Canvas (with regression line + Costes crosshairs)
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("2D CYTOFLUOROGRAM")
-                                .font(.system(size: 10, weight: .bold, design: .rounded))
-                                .tracking(0.6)
-                                .foregroundStyle(Darkroom.secondary)
-                                .lineLimit(1)
-                            Spacer()
-                            HStack(spacing: 8) {
-                                Text("— Regression").foregroundStyle(Darkroom.amber)
-                                Text("┄ Costes Thr").foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
-                            }
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        }
-
-                        if let r = model.lastColocalization {
-                            CytofluorogramCanvas(result: r)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.68)))
-                                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Darkroom.hairline))
-                            HStack {
-                                Text(verbatim: "X: \(r.channelALabel) [\(r.axisAMin)–\(r.axisAMax)]")
-                                Spacer()
-                                Text(verbatim: "Y: \(r.channelBLabel) [\(r.axisBMin)–\(r.axisBMax)]")
-                            }
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(Darkroom.secondary)
-                        } else {
-                            Text("Open a multi-channel image or partner modality to compute live 2D colocalization.")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(Darkroom.tertiary)
-                            Spacer()
-                        }
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    colocPlotColumn(channels: channels, partnerChannels: partnerChannels)
                 }
             }
         }
     }
 
+    private func channelDotColor(for ch: LoadedChannel?) -> Color {
+        guard let ch else { return Darkroom.secondary }
+        let rgb = ch.display.representativeRGB()
+        return Color(red: Double(rgb.r), green: Double(rgb.g), blue: Double(rgb.b))
+    }
+
+    private func colocControlsColumn(channels: [LoadedChannel], partnerChannels: [LoadedChannel]) -> some View {
+        let isSameChannel = !colocUsePartnerB && colocChannelA == colocChannelB
+        let chA = channels.indices.contains(colocChannelA) ? channels[colocChannelA] : nil
+        let chB: LoadedChannel? = colocUsePartnerB
+            ? (partnerChannels.indices.contains(colocChannelB) ? partnerChannels[colocChannelB] : nil)
+            : (channels.indices.contains(colocChannelB) ? channels[colocChannelB] : nil)
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 11) {
+                // Channel selectors + Swap button
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Channels")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Darkroom.text)
+                        Spacer()
+                        if isComputingColoc {
+                            ProgressView().controlSize(.small).scaleEffect(0.68)
+                        }
+                        if !colocUsePartnerB && channels.count >= 2 {
+                            Button {
+                                let tmp = colocChannelA
+                                colocChannelA = colocChannelB
+                                colocChannelB = tmp
+                                recomputeColocalization()
+                            } label: {
+                                Label("Swap", systemImage: "arrow.up.arrow.down")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .help("Swap X and Y channels")
+                        }
+                        Button {
+                            recomputeColocalization()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Recompute colocalization")
+                    }
+
+                    HStack(spacing: 7) {
+                        Circle().fill(channelDotColor(for: chA)).frame(width: 8, height: 8)
+                        Text("X (A)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.secondary)
+                            .frame(width: 36, alignment: .leading)
+                        Picker("", selection: $colocChannelA) {
+                            ForEach(channels) { ch in
+                                Text(verbatim: "Ch \(ch.index + 1) · \(ch.label)").tag(ch.index)
+                            }
+                        }
+                        .labelsHidden()
+                        .onChange(of: colocChannelA) { _, _ in recomputeColocalization() }
+                    }
+
+                    HStack(spacing: 7) {
+                        Circle().fill(channelDotColor(for: chB)).frame(width: 8, height: 8)
+                        Text("Y (B)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.secondary)
+                            .frame(width: 36, alignment: .leading)
+                        Picker("", selection: $colocChannelB) {
+                            if colocUsePartnerB && !partnerChannels.isEmpty {
+                                ForEach(partnerChannels) { ch in
+                                    Text(verbatim: "Partner \(ch.index + 1) · \(ch.label)").tag(ch.index)
+                                }
+                            } else {
+                                ForEach(channels) { ch in
+                                    Text(verbatim: "Ch \(ch.index + 1) · \(ch.label)").tag(ch.index)
+                                }
+                            }
+                        }
+                        .labelsHidden()
+                        .onChange(of: colocChannelB) { _, _ in recomputeColocalization() }
+                    }
+
+                    if !partnerChannels.isEmpty {
+                        Toggle("Use partner channel for Y", isOn: $colocUsePartnerB)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Darkroom.secondary)
+                            .onChange(of: colocUsePartnerB) { _, _ in
+                                colocChannelB = 0
+                                recomputeColocalization()
+                            }
+                    }
+
+                    if isSameChannel {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Darkroom.amber)
+                            Text("Select two different channels — self-comparison is always r = 1.000.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Darkroom.amber)
+                        }
+                        .padding(7)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Darkroom.amber.opacity(0.10)))
+                    }
+                }
+                .padding(11)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+
+                // Costes vs Manual threshold selector
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Thresholds")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Darkroom.text)
+                        Spacer()
+                        HStack(spacing: 3) {
+                            Button("Costes Auto") {
+                                colocManualThresholds = false
+                                recomputeColocalization()
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: !colocManualThresholds))
+                            Button("Manual") {
+                                if let r = model.lastColocalization {
+                                    manualThreshAText = "\(r.thresholdA)"
+                                    manualThreshBText = "\(r.thresholdB)"
+                                }
+                                colocManualThresholds = true
+                                recomputeColocalization()
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: colocManualThresholds))
+                        }
+                    }
+
+                    if colocManualThresholds {
+                        HStack(spacing: 10) {
+                            HStack(spacing: 5) {
+                                Text("tA").font(Darkroom.mono).foregroundStyle(Darkroom.secondary)
+                                TextField("0", text: $manualThreshAText, onCommit: recomputeColocalization)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(Darkroom.mono)
+                                    .multilineTextAlignment(.trailing)
+                            }
+                            HStack(spacing: 5) {
+                                Text("tB").font(Darkroom.mono).foregroundStyle(Darkroom.secondary)
+                                TextField("0", text: $manualThreshBText, onCommit: recomputeColocalization)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(Darkroom.mono)
+                                    .multilineTextAlignment(.trailing)
+                            }
+                            Button("Apply") { recomputeColocalization() }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                        }
+                    } else if let r = model.lastColocalization {
+                        HStack {
+                            Text(verbatim: "Costes tA = \(Fmt.grouped(r.thresholdA))   ·   tB = \(Fmt.grouped(r.thresholdB))")
+                                .font(Darkroom.mono)
+                                .foregroundStyle(Darkroom.secondary)
+                            Spacer()
+                        }
+                    }
+                }
+                .padding(11)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+
+                // Metrics
+                if let r = model.lastColocalization {
+                    let interp = colocalizationInterpretation(r)
+                    HStack(spacing: 6) {
+                        Circle().fill(interp.color).frame(width: 7, height: 7)
+                        Text(verbatim: interp.text)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(interp.color)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Spacer(minLength: 4)
+                        Button("Copy TSV") { copyColocalizationTSV(r) }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                        Button("CSV…") { exportColocalizationCSV(r) }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(interp.color.opacity(0.10)))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(interp.color.opacity(0.32)))
+
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        metricCard("Pearson r", value: String(format: "%.3f", r.pearsonR), accent: WorkbenchPalette.emerald)
+                        metricCard("Pearson (>Thr)", value: String(format: "%.3f", r.pearsonAboveThreshold), accent: Color(red: 0.22, green: 0.86, blue: 0.98))
+                        metricCard("Manders M1 (A in B)", value: String(format: "%.3f", r.mandersM1), accent: Darkroom.amber)
+                        metricCard("Manders M2 (B in A)", value: String(format: "%.3f", r.mandersM2), accent: Color(red: 0.96, green: 0.45, blue: 0.78))
+                        metricCard("Li's ICQ", value: String(format: "%+.3f", r.liICQ), accent: Color(red: 0.66, green: 0.58, blue: 1.0))
+                        metricCard("A+B+ Overlap", value: String(format: "%.1f%%", r.doublePositivePercent), accent: Darkroom.text)
+                            .help(String(format: "Double-positive pixels: %.2f%% of total · %.1f%% Jaccard IoU among above-threshold pixels",
+                                         r.doublePositivePercent, r.jaccardOverlapPercent))
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: String(format: "Quadrants · A+B+ %.1f%%  ·  A+B− %.1f%%  ·  A−B+ %.1f%%  (IoU %.1f%%)",
+                                              r.doublePositivePercent, r.aOnlyPercent, r.bOnlyPercent, r.jaccardOverlapPercent))
+                        Text(verbatim: String(format: "Regression · B = %.3f·A %@ %.1f   ·   %@",
+                                              r.regressionSlope,
+                                              r.regressionIntercept >= 0 ? "+" : "−",
+                                              abs(r.regressionIntercept),
+                                              "\(Fmt.grouped(r.pixelCount)) px"))
+                    }
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Darkroom.tertiary)
+                }
+            }
+            .padding(14)
+        }
+        .frame(width: 390)
+    }
+
+    private func colocPlotColumn(channels: [LoadedChannel], partnerChannels: [LoadedChannel]) -> some View {
+        let chA = channels.indices.contains(colocChannelA) ? channels[colocChannelA] : nil
+        let chB: LoadedChannel? = colocUsePartnerB
+            ? (partnerChannels.indices.contains(colocChannelB) ? partnerChannels[colocChannelB] : nil)
+            : (channels.indices.contains(colocChannelB) ? channels[colocChannelB] : nil)
+
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Text("2D Cytofluorogram")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+                Spacer()
+                HStack(spacing: 10) {
+                    Text("— Regression").foregroundStyle(Darkroom.amber)
+                    Text("┄ Threshold").foregroundStyle(Color(red: 0.22, green: 0.86, blue: 0.98))
+                }
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+
+                if let r = model.lastColocalization {
+                    Button {
+                        copyCytofluorogramPNG(r)
+                    } label: {
+                        Label("Copy Plot", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Copy publication-ready PNG cytofluorogram to clipboard")
+
+                    Button {
+                        exportCytofluorogramPNG(r)
+                    } label: {
+                        Label("PNG…", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Save publication-ready PNG cytofluorogram")
+                }
+            }
+
+            if let r = model.lastColocalization {
+                CytofluorogramCanvas(
+                    result: r,
+                    colorA: channelDotColor(for: chA),
+                    colorB: channelDotColor(for: chB)
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.65)))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Darkroom.hairline))
+            } else {
+                Text("Open a multi-channel image or partner image to compute 2D colocalization.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: Formatting, Export & Helpers
+
     private func colocalizationInterpretation(_ r: ColocalizationResult) -> (text: String, color: Color) {
-        if r.pearsonR >= 0.70 { return ("Strong positive colocalization", WorkbenchPalette.emerald) }
-        if r.pearsonR >= 0.35 { return ("Moderate positive overlap", Color(red: 0.14, green: 0.92, blue: 1.0)) }
-        if r.pearsonR >= -0.15 { return ("Weak / independent distribution", Darkroom.amber) }
-        return ("Mutually exclusive / segregated", Color(red: 0.98, green: 0.42, blue: 0.62))
+        if r.pearsonR >= 0.70 { return ("Strong positive correlation", WorkbenchPalette.emerald) }
+        if r.pearsonR >= 0.35 { return ("Moderate positive overlap", Color(red: 0.22, green: 0.86, blue: 0.98)) }
+        if r.pearsonR >= -0.15 { return ("Weak or independent distribution", Darkroom.amber) }
+        return ("Mutually exclusive distribution", Color(red: 0.98, green: 0.44, blue: 0.62))
     }
 
     private func csvEscape(_ raw: String) -> String {
@@ -796,20 +1367,37 @@ struct AnalysisToolsView: View {
         return raw
     }
 
+    private func copyParticlesTSV(_ s: ParticleAnalysisSummary) {
+        var lines = ["ID\tArea_px\tArea_um2\tMean_uint16\tMax_uint16\tIntDen\tCentroid_X\tCentroid_Y\tBBox_X\tBBox_Y\tBBox_W\tBBox_H"]
+        lines.reserveCapacity(s.particles.count + 1)
+        for p in s.particles {
+            let um = p.areaUm2.map { String(format: "%.4f", $0) } ?? ""
+            lines.append(String(
+                format: "%d\t%d\t%@\t%.2f\t%u\t%.0f\t%.2f\t%.2f\t%.0f\t%.0f\t%.0f\t%.0f",
+                p.id, p.pixelCount, um, p.meanIntensity, p.maxIntensity, p.integratedDensity,
+                p.centroid.x, p.centroid.y,
+                p.bounds.minX, p.bounds.minY, p.bounds.width, p.bounds.height
+            ))
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n") + "\n", forType: .string)
+        model.flashStatus("Copied \(Fmt.grouped(s.particles.count)) objects (TSV)")
+    }
+
     private func exportParticlesCSV(_ summary: ParticleAnalysisSummary) {
         let panel = NSSavePanel()
-        panel.title = "Export Threshold Particles CSV"
+        panel.title = "Export Threshold Objects (CSV)"
         panel.allowedContentTypes = [.commaSeparatedText]
         let stem = model.bundle?.title.replacingOccurrences(of: " ", with: "_") ?? "fieldglass"
-        panel.nameFieldStringValue = "\(stem)_particles.csv"
+        panel.nameFieldStringValue = "\(stem)_objects.csv"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        var lines = ["ID,Area_px,Area_um2,Mean_uint16,Centroid_X,Centroid_Y,BBox_X,BBox_Y,BBox_W,BBox_H"]
+        var lines = ["ID,Area_px,Area_um2,Mean_uint16,Max_uint16,IntDen,Centroid_X,Centroid_Y,BBox_X,BBox_Y,BBox_W,BBox_H"]
         lines.reserveCapacity(summary.particles.count + 1)
         for p in summary.particles {
             let um = p.areaUm2.map { String(format: "%.4f", $0) } ?? ""
             lines.append(String(
-                format: "%d,%d,%@,%.2f,%.2f,%.2f,%.0f,%.0f,%.0f,%.0f",
-                p.id, p.pixelCount, um, p.meanIntensity,
+                format: "%d,%d,%@,%.2f,%u,%.0f,%.2f,%.2f,%.0f,%.0f,%.0f,%.0f",
+                p.id, p.pixelCount, um, p.meanIntensity, p.maxIntensity, p.integratedDensity,
                 p.centroid.x, p.centroid.y,
                 p.bounds.minX, p.bounds.minY, p.bounds.width, p.bounds.height
             ))
@@ -817,20 +1405,34 @@ struct AnalysisToolsView: View {
         let csv = lines.joined(separator: "\n") + "\n"
         do {
             try csv.write(to: url, atomically: true, encoding: .utf8)
-            model.flashStatus("Exported \(Fmt.grouped(summary.particles.count)) particles to \(url.lastPathComponent)")
+            model.flashStatus("Exported \(Fmt.grouped(summary.particles.count)) objects to \(url.lastPathComponent)")
         } catch {
             model.errorMessage = "Failed to export CSV: \(error.localizedDescription)"
         }
     }
 
+    private func copyColocalizationTSV(_ r: ColocalizationResult) {
+        let header = "Scope\tChA\tChB\tPixels\tPearson_r\tPearson_thr\tManders_M1\tManders_M2\tLi_ICQ\tCostes_tA\tCostes_tB\tOverlap_Pct\tJaccard_IoU_Pct\tSlope\tIntercept"
+        let row = String(
+            format: "%@\t%@\t%@\t%d\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%u\t%u\t%.2f\t%.2f\t%.4f\t%.2f",
+            model.analysisScopeDisplayLabel, r.channelALabel, r.channelBLabel, r.pixelCount,
+            r.pearsonR, r.pearsonAboveThreshold, r.mandersM1, r.mandersM2, r.liICQ,
+            r.thresholdA, r.thresholdB, r.doublePositivePercent, r.jaccardOverlapPercent,
+            r.regressionSlope, r.regressionIntercept
+        )
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(header + "\n" + row + "\n", forType: .string)
+        model.flashStatus("Copied colocalization metrics (TSV)")
+    }
+
     private func exportColocalizationCSV(_ r: ColocalizationResult) {
         let panel = NSSavePanel()
-        panel.title = "Export 2D Colocalization CSV"
+        panel.title = "Export 2D Colocalization (CSV)"
         panel.allowedContentTypes = [.commaSeparatedText]
         let stem = model.bundle?.title.replacingOccurrences(of: " ", with: "_") ?? "fieldglass"
         panel.nameFieldStringValue = "\(stem)_colocalization.csv"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let header = "Scope,ChA,ChB,Pixels,Pearson_r,Pearson_thr,Manders_M1,Manders_M2,Li_ICQ,Costes_tA,Costes_tB"
+        let header = "Scope,ChA,ChB,Pixels,Pearson_r,Pearson_thr,Manders_M1,Manders_M2,Li_ICQ,Costes_tA,Costes_tB,Overlap_Pct,Jaccard_IoU_Pct,Slope,Intercept"
         let row = [
             csvEscape(model.analysisScopeDisplayLabel),
             csvEscape(r.channelALabel),
@@ -843,6 +1445,10 @@ struct AnalysisToolsView: View {
             String(format: "%.4f", r.liICQ),
             "\(r.thresholdA)",
             "\(r.thresholdB)",
+            String(format: "%.2f", r.doublePositivePercent),
+            String(format: "%.2f", r.jaccardOverlapPercent),
+            String(format: "%.4f", r.regressionSlope),
+            String(format: "%.2f", r.regressionIntercept),
         ].joined(separator: ",")
         let csv = header + "\n" + row + "\n"
         do {
@@ -853,27 +1459,58 @@ struct AnalysisToolsView: View {
         }
     }
 
+    private func copyCytofluorogramPNG(_ r: ColocalizationResult) {
+        guard let png = CytofluorogramPNGExporter.renderPNGData(result: r, scopeLabel: model.analysisScopeDisplayLabel) else {
+            model.errorMessage = "Could not render cytofluorogram PNG."
+            return
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setData(png, forType: .png)
+        model.flashStatus("Copied cytofluorogram PNG to clipboard")
+    }
+
+    private func exportCytofluorogramPNG(_ r: ColocalizationResult) {
+        guard let png = CytofluorogramPNGExporter.renderPNGData(result: r, scopeLabel: model.analysisScopeDisplayLabel) else {
+            model.errorMessage = "Could not render cytofluorogram PNG."
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Save 2D Cytofluorogram (PNG)"
+        panel.allowedContentTypes = [.png]
+        let stem = model.bundle?.title.replacingOccurrences(of: " ", with: "_") ?? "fieldglass"
+        panel.nameFieldStringValue = "\(stem)_cytofluorogram.png"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try png.write(to: url, options: .atomic)
+            model.flashStatus("Saved cytofluorogram to \(url.lastPathComponent)")
+        } catch {
+            model.errorMessage = "Failed to save PNG: \(error.localizedDescription)"
+        }
+    }
+
     private func metricCard(_ title: String, value: String, accent: Color) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(verbatim: title)
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Darkroom.secondary)
                 .lineLimit(1)
             Text(verbatim: value)
-                .font(.system(size: 14, weight: .bold, design: .monospaced))
+                .font(.system(size: 14, weight: .semibold, design: .monospaced))
                 .foregroundStyle(accent)
                 .monospacedDigit()
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.82)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(9)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
     }
 }
 
-// MARK: - Live Interactive 16-bit Threshold Histogram (Fiji-Style Direct Dragging)
+// MARK: - Interactive 16-bit Threshold Histogram
 
 private struct ThresholdHistogramView: View {
     let stats: ChannelStats
@@ -889,8 +1526,8 @@ private struct ThresholdHistogramView: View {
         let bins = stats.adaptiveBins
         let linBins = stats.adaptiveLinearBins
         let accent: Color = overlayMode == 2
-            ? Color(red: 0.10, green: 0.94, blue: 0.96)
-            : Color(red: 1.0, green: 0.28, blue: 0.28)
+            ? Color(red: 0.16, green: 0.90, blue: 0.96)
+            : Color(red: 1.0, green: 0.30, blue: 0.28)
 
         GeometryReader { geo in
             let w = max(1, geo.size.width)
@@ -909,29 +1546,39 @@ private struct ThresholdHistogramView: View {
                     let bw = size.width / CGFloat(n)
                     for i in 0..<n {
                         let x = CGFloat(i) * bw
-                        let logH = CGFloat(bins[i]) * (size.height - 6)
+                        let logH = CGFloat(bins[i]) * (size.height - 8)
                         if logH > 0.5 {
                             ctx.fill(Path(CGRect(x: x, y: size.height - logH, width: ceil(bw), height: logH)),
                                      with: .color(Color.white.opacity(0.14)))
                         }
-                        let linH = CGFloat(i < linBins.count ? linBins[i] : 0) * (size.height - 6)
+                        let linH = CGFloat(i < linBins.count ? linBins[i] : 0) * (size.height - 8)
                         if linH > 0.5 {
                             let inside = (x >= xLo && x <= xHi)
                             ctx.fill(Path(CGRect(x: x, y: size.height - linH, width: ceil(bw), height: linH)),
-                                     with: .color(inside ? accent.opacity(0.75) : Color.white.opacity(0.32)))
+                                     with: .color(inside ? accent.opacity(0.72) : Color.white.opacity(0.30)))
                         }
                     }
 
-                    // Shaded active threshold region
                     if xHi > xLo {
                         ctx.fill(Path(CGRect(x: xLo, y: 0, width: xHi - xLo, height: size.height)),
                                  with: .color(accent.opacity(0.14)))
                     }
-                    // Lower & Upper vertical markers
-                    var loLine = Path(); loLine.move(to: CGPoint(x: xLo, y: 0)); loLine.addLine(to: CGPoint(x: xLo, y: size.height))
+
+                    var loLine = Path()
+                    loLine.move(to: CGPoint(x: xLo, y: 0))
+                    loLine.addLine(to: CGPoint(x: xLo, y: size.height))
                     ctx.stroke(loLine, with: .color(accent), lineWidth: 1.8)
-                    var hiLine = Path(); hiLine.move(to: CGPoint(x: xHi, y: 0)); hiLine.addLine(to: CGPoint(x: xHi, y: size.height))
-                    ctx.stroke(hiLine, with: .color(Color.white.opacity(0.65)), lineWidth: 1.2)
+
+                    var hiLine = Path()
+                    hiLine.move(to: CGPoint(x: xHi, y: 0))
+                    hiLine.addLine(to: CGPoint(x: xHi, y: size.height))
+                    ctx.stroke(hiLine, with: .color(Color.white.opacity(0.72)), lineWidth: 1.4)
+
+                    // Subtle top handle grips indicating direct dragging
+                    let loGrip = CGRect(x: max(1, min(size.width - 9, xLo - 4)), y: 2, width: 8, height: 10)
+                    ctx.fill(Path(roundedRect: loGrip, cornerRadius: 2), with: .color(accent))
+                    let hiGrip = CGRect(x: max(1, min(size.width - 9, xHi - 4)), y: 2, width: 8, height: 10)
+                    ctx.fill(Path(roundedRect: hiGrip, cornerRadius: 2), with: .color(Color.white.opacity(0.85)))
                 }
             }
             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
@@ -956,56 +1603,376 @@ private struct ThresholdHistogramView: View {
     }
 }
 
+// MARK: - Interactive Publication-Grade 2D Cytofluorogram
+
 private struct CytofluorogramCanvas: View {
     let result: ColocalizationResult
+    let colorA: Color
+    let colorB: Color
+    @ViewState private var hoverNorm: CGPoint? = nil
+
+    private let leftPad: CGFloat = 50
+    private let rightPad: CGFloat = 40
+    private let topPad: CGFloat = 14
+    private let bottomPad: CGFloat = 34
 
     var body: some View {
-        Canvas { ctx, size in
-            let pad: CGFloat = 18
-            let plotW = max(20, size.width - pad * 2)
-            let plotH = max(20, size.height - pad * 2)
-            let n = result.gridSize
-            let cw = plotW / CGFloat(n)
-            let ch = plotH / CGFloat(n)
-
-            for gy in 0..<n {
-                let row = gy * n
-                let y = pad + plotH - CGFloat(gy + 1) * ch
-                for gx in 0..<n {
-                    let v = result.cytofluorogram[row + gx]
-                    if v <= 0.001 { continue }
-                    let rgb = ChannelLUT.evaluateFire(v)
-                    let rect = CGRect(x: pad + CGFloat(gx) * cw, y: y, width: ceil(cw + 0.5), height: ceil(ch + 0.5))
-                    ctx.fill(Path(rect), with: .color(Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z))))
+        VStack(spacing: 0) {
+            GeometryReader { geo in
+                let plotRect = CGRect(
+                    x: leftPad,
+                    y: topPad,
+                    width: max(40, geo.size.width - leftPad - rightPad),
+                    height: max(40, geo.size.height - topPad - bottomPad)
+                )
+                Canvas { ctx, size in
+                    drawPlot(ctx: ctx, size: size, plotRect: plotRect)
+                }
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let pt):
+                        if plotRect.contains(pt) {
+                            let nx = (pt.x - plotRect.minX) / max(1, plotRect.width)
+                            let ny = 1.0 - (pt.y - plotRect.minY) / max(1, plotRect.height)
+                            hoverNorm = CGPoint(x: min(1, max(0, nx)), y: min(1, max(0, ny)))
+                        } else {
+                            hoverNorm = nil
+                        }
+                    case .ended:
+                        hoverNorm = nil
+                    }
                 }
             }
 
-            let spanA = max(1.0, Double(Int(result.axisAMax) - Int(result.axisAMin)))
-            let spanB = max(1.0, Double(Int(result.axisBMax) - Int(result.axisBMin)))
+            Divider().overlay(Darkroom.hairline)
 
-            // Linear regression line (amber)
-            if result.regressionSlope.isFinite && result.regressionIntercept.isFinite {
-                let yAtMinA = result.regressionSlope * Double(result.axisAMin) + result.regressionIntercept
-                let yAtMaxA = result.regressionSlope * Double(result.axisAMax) + result.regressionIntercept
-                let f0 = min(1, max(0, (yAtMinA - Double(result.axisBMin)) / spanB))
-                let f1 = min(1, max(0, (yAtMaxA - Double(result.axisBMin)) / spanB))
-                var regPath = Path()
-                regPath.move(to: CGPoint(x: pad, y: pad + plotH - CGFloat(f0) * plotH))
-                regPath.addLine(to: CGPoint(x: pad + plotW, y: pad + plotH - CGFloat(f1) * plotH))
-                ctx.stroke(regPath, with: .color(Darkroom.amber.opacity(0.85)), lineWidth: 1.5)
+            HStack(spacing: 10) {
+                if let h = hoverNorm {
+                    let spanA = Double(max(1, Int(result.axisAMax) - Int(result.axisAMin)))
+                    let spanB = Double(max(1, Int(result.axisBMax) - Int(result.axisBMin)))
+                    let valA = Int((Double(result.axisAMin) + Double(h.x) * spanA).rounded())
+                    let valB = Int((Double(result.axisBMin) + Double(h.y) * spanB).rounded())
+                    let gx = min(result.gridSize - 1, max(0, Int((Double(h.x) * Double(result.gridSize - 1)).rounded())))
+                    let gy = min(result.gridSize - 1, max(0, Int((Double(h.y) * Double(result.gridSize - 1)).rounded())))
+                    let dens = result.cytofluorogram[gy * result.gridSize + gx]
+                    Text(verbatim: "\(result.channelALabel): \(Fmt.grouped(valA))   ·   \(result.channelBLabel): \(Fmt.grouped(valB))   ·   log density \(String(format: "%.2f", dens))")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Darkroom.text)
+                } else {
+                    HStack(spacing: 5) {
+                        Circle().fill(colorA).frame(width: 6, height: 6)
+                        Text(verbatim: "X: \(result.channelALabel) [\(Fmt.grouped(result.axisAMin))–\(Fmt.grouped(result.axisAMax))]")
+                    }
+                    Spacer()
+                    HStack(spacing: 5) {
+                        Circle().fill(colorB).frame(width: 6, height: 6)
+                        Text(verbatim: "Y: \(result.channelBLabel) [\(Fmt.grouped(result.axisBMin))–\(Fmt.grouped(result.axisBMax))]")
+                    }
+                }
             }
-
-            // Costes threshold crosshairs (cyan dashed)
-            let tx = pad + CGFloat(min(1, max(0, Double(Int(result.thresholdA) - Int(result.axisAMin)) / spanA))) * plotW
-            let ty = pad + plotH - CGFloat(min(1, max(0, Double(Int(result.thresholdB) - Int(result.axisBMin)) / spanB))) * plotH
-
-            var cross = Path()
-            cross.move(to: CGPoint(x: tx, y: pad))
-            cross.addLine(to: CGPoint(x: tx, y: pad + plotH))
-            cross.move(to: CGPoint(x: pad, y: ty))
-            cross.addLine(to: CGPoint(x: pad + plotW, y: ty))
-            ctx.stroke(cross, with: .color(Color(red: 0.14, green: 0.92, blue: 1.0).opacity(0.85)),
-                       style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+            .font(.system(size: 10.5, design: .monospaced))
+            .foregroundStyle(Darkroom.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.black.opacity(0.28))
         }
+    }
+
+    private func drawPlot(ctx: GraphicsContext, size: CGSize, plotRect: CGRect) {
+        let n = result.gridSize
+        let cw = plotRect.width / CGFloat(n)
+        let ch = plotRect.height / CGFloat(n)
+
+        // Plot frame background & subtle gridlines
+        ctx.fill(Path(plotRect), with: .color(Color.black.opacity(0.55)))
+        var grid = Path()
+        for frac in [0.25, 0.5, 0.75] {
+            let x = plotRect.minX + plotRect.width * frac
+            let y = plotRect.minY + plotRect.height * frac
+            grid.move(to: CGPoint(x: x, y: plotRect.minY))
+            grid.addLine(to: CGPoint(x: x, y: plotRect.maxY))
+            grid.move(to: CGPoint(x: plotRect.minX, y: y))
+            grid.addLine(to: CGPoint(x: plotRect.maxX, y: y))
+        }
+        ctx.stroke(grid, with: .color(Color.white.opacity(0.07)), lineWidth: 0.75)
+
+        // Fire log-density heatmap
+        for gy in 0..<n {
+            let row = gy * n
+            let y = plotRect.maxY - CGFloat(gy + 1) * ch
+            for gx in 0..<n {
+                let v = result.cytofluorogram[row + gx]
+                if v <= 0.001 { continue }
+                let rgb = ChannelLUT.evaluateFire(v)
+                let rect = CGRect(x: plotRect.minX + CGFloat(gx) * cw, y: y, width: ceil(cw + 0.5), height: ceil(ch + 0.5))
+                ctx.fill(Path(rect), with: .color(Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z))))
+            }
+        }
+
+        let spanA = max(1.0, Double(Int(result.axisAMax) - Int(result.axisAMin)))
+        let spanB = max(1.0, Double(Int(result.axisBMax) - Int(result.axisBMin)))
+
+        // Linear regression line (amber)
+        if result.regressionSlope.isFinite && result.regressionIntercept.isFinite {
+            let yAtMinA = result.regressionSlope * Double(result.axisAMin) + result.regressionIntercept
+            let yAtMaxA = result.regressionSlope * Double(result.axisAMax) + result.regressionIntercept
+            let f0 = min(1, max(0, (yAtMinA - Double(result.axisBMin)) / spanB))
+            let f1 = min(1, max(0, (yAtMaxA - Double(result.axisBMin)) / spanB))
+            var regPath = Path()
+            regPath.move(to: CGPoint(x: plotRect.minX, y: plotRect.maxY - CGFloat(f0) * plotRect.height))
+            regPath.addLine(to: CGPoint(x: plotRect.maxX, y: plotRect.maxY - CGFloat(f1) * plotRect.height))
+            ctx.stroke(regPath, with: .color(Darkroom.amber.opacity(0.9)), lineWidth: 1.6)
+        }
+
+        // Costes / Manual threshold crosshairs (cyan dashed)
+        let tx = plotRect.minX + CGFloat(min(1, max(0, Double(Int(result.thresholdA) - Int(result.axisAMin)) / spanA))) * plotRect.width
+        let ty = plotRect.maxY - CGFloat(min(1, max(0, Double(Int(result.thresholdB) - Int(result.axisBMin)) / spanB))) * plotRect.height
+        var cross = Path()
+        cross.move(to: CGPoint(x: tx, y: plotRect.minY))
+        cross.addLine(to: CGPoint(x: tx, y: plotRect.maxY))
+        cross.move(to: CGPoint(x: plotRect.minX, y: ty))
+        cross.addLine(to: CGPoint(x: plotRect.maxX, y: ty))
+        ctx.stroke(cross, with: .color(Color(red: 0.22, green: 0.86, blue: 0.98).opacity(0.85)),
+                   style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+
+        // Quadrant A+B+ badge in upper-right corner of plot
+        let badgeText = Text(verbatim: String(format: "A+B+ %.1f%%", result.doublePositivePercent))
+            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            .foregroundColor(Color.white.opacity(0.78))
+        ctx.draw(badgeText, at: CGPoint(x: plotRect.maxX - 6, y: plotRect.minY + 6), anchor: .topTrailing)
+
+        // Plot border
+        ctx.stroke(Path(plotRect), with: .color(Color.white.opacity(0.22)), lineWidth: 1)
+
+        // Axis ticks (min, mid, max)
+        let tickFont = Font.system(size: 9.5, design: .monospaced)
+        let midA = (Int(result.axisAMin) + Int(result.axisAMax)) / 2
+        let midB = (Int(result.axisBMin) + Int(result.axisBMax)) / 2
+        let xTicks: [(CGFloat, String)] = [
+            (0.0, compactTick(Int(result.axisAMin))),
+            (0.5, compactTick(midA)),
+            (1.0, compactTick(Int(result.axisAMax))),
+        ]
+        for (frac, label) in xTicks {
+            let x = plotRect.minX + plotRect.width * frac
+            let anchor: UnitPoint = frac == 0 ? .topLeading : (frac == 1 ? .topTrailing : .top)
+            ctx.draw(Text(verbatim: label).font(tickFont).foregroundColor(Darkroom.tertiary),
+                     at: CGPoint(x: x, y: plotRect.maxY + 5), anchor: anchor)
+        }
+        let yTicks: [(CGFloat, String)] = [
+            (0.0, compactTick(Int(result.axisBMin))),
+            (0.5, compactTick(midB)),
+            (1.0, compactTick(Int(result.axisBMax))),
+        ]
+        for (frac, label) in yTicks {
+            let y = plotRect.maxY - plotRect.height * frac
+            let anchor: UnitPoint = frac == 0 ? .bottomTrailing : (frac == 1 ? .topTrailing : .trailing)
+            ctx.draw(Text(verbatim: label).font(tickFont).foregroundColor(Darkroom.tertiary),
+                     at: CGPoint(x: plotRect.minX - 6, y: y), anchor: anchor)
+        }
+
+        // Right-edge compact Fire log-density colorbar
+        let barRect = CGRect(x: plotRect.maxX + 10, y: plotRect.minY + 14, width: 10, height: max(24, plotRect.height - 28))
+        let steps = 48
+        let stepH = barRect.height / CGFloat(steps)
+        for i in 0..<steps {
+            let t = Float(steps - 1 - i) / Float(max(1, steps - 1))
+            let rgb = ChannelLUT.evaluateFire(t)
+            let r = CGRect(x: barRect.minX, y: barRect.minY + CGFloat(i) * stepH, width: barRect.width, height: ceil(stepH + 0.5))
+            ctx.fill(Path(r), with: .color(Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z))))
+        }
+        ctx.stroke(Path(barRect), with: .color(Color.white.opacity(0.22)), lineWidth: 0.8)
+        ctx.draw(Text("Hi").font(.system(size: 8.5, design: .monospaced)).foregroundColor(Darkroom.tertiary),
+                 at: CGPoint(x: barRect.midX, y: barRect.minY - 3), anchor: .bottom)
+        ctx.draw(Text("Lo").font(.system(size: 8.5, design: .monospaced)).foregroundColor(Darkroom.tertiary),
+                 at: CGPoint(x: barRect.midX, y: barRect.maxY + 3), anchor: .top)
+
+        // Interactive hover crosshair
+        if let h = hoverNorm {
+            let hx = plotRect.minX + h.x * plotRect.width
+            let hy = plotRect.maxY - h.y * plotRect.height
+            var hc = Path()
+            hc.move(to: CGPoint(x: hx, y: plotRect.minY))
+            hc.addLine(to: CGPoint(x: hx, y: plotRect.maxY))
+            hc.move(to: CGPoint(x: plotRect.minX, y: hy))
+            hc.addLine(to: CGPoint(x: plotRect.maxX, y: hy))
+            ctx.stroke(hc, with: .color(Color.white.opacity(0.45)), lineWidth: 0.9)
+        }
+    }
+
+    private func compactTick(_ value: Int) -> String {
+        if value >= 10_000 { return String(format: "%.1fk", Double(value) / 1000.0) }
+        return "\(value)"
+    }
+}
+
+// MARK: - Publication-Grade PNG Renderer for Cytofluorogram
+
+private enum CytofluorogramPNGExporter {
+    @MainActor
+    static func renderPNGData(result: ColocalizationResult, scopeLabel: String) -> Data? {
+        let width = 1040
+        let height = 860
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
+
+        // Flip to top-left origin for crisp text + layout math
+        ctx.setFillColor(red: 0.043, green: 0.055, blue: 0.075, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        let plot = CGRect(x: 112, y: 92, width: 790, height: 640)
+
+        // Draw heatmap (CoreGraphics y=0 is bottom, so gy=0 maps directly to plot.minY!)
+        let n = result.gridSize
+        let cw = plot.width / CGFloat(n)
+        let ch = plot.height / CGFloat(n)
+        ctx.setFillColor(red: 0.02, green: 0.025, blue: 0.035, alpha: 1)
+        ctx.fill(plot)
+
+        // Subtle gridlines
+        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.08)
+        ctx.setLineWidth(1)
+        for frac in [0.25, 0.5, 0.75] {
+            let x = plot.minX + plot.width * frac
+            let y = plot.minY + plot.height * frac
+            ctx.move(to: CGPoint(x: x, y: plot.minY)); ctx.addLine(to: CGPoint(x: x, y: plot.maxY))
+            ctx.move(to: CGPoint(x: plot.minX, y: y)); ctx.addLine(to: CGPoint(x: plot.maxX, y: y))
+        }
+        ctx.strokePath()
+
+        for gy in 0..<n {
+            let row = gy * n
+            let y = plot.minY + CGFloat(gy) * ch
+            for gx in 0..<n {
+                let v = result.cytofluorogram[row + gx]
+                if v <= 0.001 { continue }
+                let rgb = ChannelLUT.evaluateFire(v)
+                ctx.setFillColor(red: CGFloat(rgb.x), green: CGFloat(rgb.y), blue: CGFloat(rgb.z), alpha: 1)
+                ctx.fill(CGRect(x: plot.minX + CGFloat(gx) * cw, y: y, width: ceil(cw + 0.5), height: ceil(ch + 0.5)))
+            }
+        }
+
+        let spanA = max(1.0, Double(Int(result.axisAMax) - Int(result.axisAMin)))
+        let spanB = max(1.0, Double(Int(result.axisBMax) - Int(result.axisBMin)))
+
+        // Regression line
+        if result.regressionSlope.isFinite && result.regressionIntercept.isFinite {
+            let y0 = result.regressionSlope * Double(result.axisAMin) + result.regressionIntercept
+            let y1 = result.regressionSlope * Double(result.axisAMax) + result.regressionIntercept
+            let f0 = min(1, max(0, (y0 - Double(result.axisBMin)) / spanB))
+            let f1 = min(1, max(0, (y1 - Double(result.axisBMin)) / spanB))
+            ctx.setStrokeColor(red: 1.0, green: 0.71, blue: 0.20, alpha: 0.92)
+            ctx.setLineWidth(2.4)
+            ctx.move(to: CGPoint(x: plot.minX, y: plot.minY + CGFloat(f0) * plot.height))
+            ctx.addLine(to: CGPoint(x: plot.maxX, y: plot.minY + CGFloat(f1) * plot.height))
+            ctx.strokePath()
+        }
+
+        // Threshold crosshairs
+        let tx = plot.minX + CGFloat(min(1, max(0, Double(Int(result.thresholdA) - Int(result.axisAMin)) / spanA))) * plot.width
+        let ty = plot.minY + CGFloat(min(1, max(0, Double(Int(result.thresholdB) - Int(result.axisBMin)) / spanB))) * plot.height
+        ctx.saveGState()
+        ctx.setStrokeColor(red: 0.22, green: 0.86, blue: 0.98, alpha: 0.9)
+        ctx.setLineWidth(1.8)
+        ctx.setLineDash(phase: 0, lengths: [8, 6])
+        ctx.move(to: CGPoint(x: tx, y: plot.minY)); ctx.addLine(to: CGPoint(x: tx, y: plot.maxY))
+        ctx.move(to: CGPoint(x: plot.minX, y: ty)); ctx.addLine(to: CGPoint(x: plot.maxX, y: ty))
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // Plot border
+        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.32)
+        ctx.setLineWidth(1.5)
+        ctx.stroke(plot)
+
+        // Colorbar
+        let bar = CGRect(x: plot.maxX + 26, y: plot.minY + 36, width: 22, height: plot.height - 72)
+        let steps = 64
+        let sh = bar.height / CGFloat(steps)
+        for i in 0..<steps {
+            let t = Float(i) / Float(max(1, steps - 1))
+            let rgb = ChannelLUT.evaluateFire(t)
+            ctx.setFillColor(red: CGFloat(rgb.x), green: CGFloat(rgb.y), blue: CGFloat(rgb.z), alpha: 1)
+            ctx.fill(CGRect(x: bar.minX, y: bar.minY + CGFloat(i) * sh, width: bar.width, height: ceil(sh + 0.5)))
+        }
+        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.3)
+        ctx.stroke(bar)
+
+        // Draw crisp AppKit text labels
+        let prevGfx = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        defer { NSGraphicsContext.current = prevGfx }
+
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 22, weight: .semibold),
+            .foregroundColor: NSColor(white: 0.94, alpha: 1),
+        ]
+        let subAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 15, weight: .regular),
+            .foregroundColor: NSColor(white: 0.72, alpha: 1),
+        ]
+        let tickAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 14, weight: .regular),
+            .foregroundColor: NSColor(white: 0.65, alpha: 1),
+        ]
+        let axisAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 16, weight: .medium),
+            .foregroundColor: NSColor(white: 0.86, alpha: 1),
+        ]
+
+        let titleStr = "2D Colocalization — \(result.channelALabel) vs \(result.channelBLabel) (\(scopeLabel))" as NSString
+        titleStr.draw(at: NSPoint(x: plot.minX, y: CGFloat(height) - 46), withAttributes: titleAttrs)
+
+        let metricsStr = String(
+            format: "r = %.3f   r(>thr) = %.3f   M1 = %.3f   M2 = %.3f   ICQ = %+.3f   A+B+ = %.1f%%",
+            result.pearsonR, result.pearsonAboveThreshold, result.mandersM1, result.mandersM2, result.liICQ, result.doublePositivePercent
+        ) as NSString
+        metricsStr.draw(at: NSPoint(x: plot.minX, y: CGFloat(height) - 74), withAttributes: subAttrs)
+
+        // X ticks & axis title
+        let midA = (Int(result.axisAMin) + Int(result.axisAMax)) / 2
+        let midB = (Int(result.axisBMin) + Int(result.axisBMax)) / 2
+        for (frac, val) in [(0.0, Int(result.axisAMin)), (0.5, midA), (1.0, Int(result.axisAMax))] {
+            let s = "\(val)" as NSString
+            let sz = s.size(withAttributes: tickAttrs)
+            let x = plot.minX + plot.width * frac - sz.width * frac
+            s.draw(at: NSPoint(x: x, y: plot.minY - 26), withAttributes: tickAttrs)
+        }
+        let xTitle = "\(result.channelALabel) (uint16)" as NSString
+        let xSz = xTitle.size(withAttributes: axisAttrs)
+        xTitle.draw(at: NSPoint(x: plot.midX - xSz.width * 0.5, y: 24), withAttributes: axisAttrs)
+
+        // Y ticks & rotated Y title
+        for (frac, val) in [(0.0, Int(result.axisBMin)), (0.5, midB), (1.0, Int(result.axisBMax))] {
+            let s = "\(val)" as NSString
+            let sz = s.size(withAttributes: tickAttrs)
+            let y = plot.minY + plot.height * frac - sz.height * 0.5
+            s.draw(at: NSPoint(x: plot.minX - sz.width - 10, y: y), withAttributes: tickAttrs)
+        }
+        ctx.saveGState()
+        ctx.translateBy(x: 34, y: plot.midY)
+        ctx.rotate(by: .pi / 2)
+        let yTitle = "\(result.channelBLabel) (uint16)" as NSString
+        let ySz = yTitle.size(withAttributes: axisAttrs)
+        yTitle.draw(at: NSPoint(x: -ySz.width * 0.5, y: -ySz.height * 0.5), withAttributes: axisAttrs)
+        ctx.restoreGState()
+
+        // Colorbar labels
+        ("High" as NSString).draw(at: NSPoint(x: bar.minX - 4, y: bar.maxY + 8), withAttributes: tickAttrs)
+        ("Low" as NSString).draw(at: NSPoint(x: bar.minX - 2, y: bar.minY - 22), withAttributes: tickAttrs)
+
+        guard let cgImg = ctx.makeImage() else { return nil }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImg, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
     }
 }

@@ -1042,6 +1042,7 @@ final class MetalCompositor {
     private struct MultiMaskLayerKey: Equatable {
         let id: UUID
         let objectCount: Int
+        let excludedCount: Int
         let colorARGB: UInt32
         let urlPath: String?
     }
@@ -1508,7 +1509,13 @@ final class MetalCompositor {
             style: model.maskRenderStyle,
             opacityStep: Int((model.maskOpacity * 100.0).rounded()),
             layers: layers.map {
-                MultiMaskLayerKey(id: $0.id, objectCount: $0.objectCount, colorARGB: $0.colorARGB, urlPath: $0.url?.path)
+                MultiMaskLayerKey(
+                    id: $0.id,
+                    objectCount: $0.objectCount,
+                    excludedCount: $0.excludedCellIDs.count,
+                    colorARGB: $0.colorARGB,
+                    urlPath: $0.url?.path
+                )
             }
         )
         guard key != multiMaskKey else { return }
@@ -1531,7 +1538,7 @@ final class MetalCompositor {
         var alphaBuf = [Float](repeating: 0, count: dstW * dstH)
 
         for layer in layers {
-            let pixels = layer.plane.pixels
+            let pixels = layer.effectivePlane().pixels
             guard pixels.count >= srcW * srcH else { continue }
             let tr = Float((layer.colorARGB >> 16) & 0xFF) / 255.0
             let tg = Float((layer.colorARGB >> 8) & 0xFF) / 255.0
@@ -2013,9 +2020,28 @@ final class CompositorMTKView: MTKView {
         window?.makeFirstResponder(self)
     }
 
+    /// True when the attached model currently holds a loaded image bundle.
+    var hasModelBundle: Bool { model?.bundle != nil }
+
+    /// Screen point (AppKit, bottom-left origin) → drawable pixel (top-left origin).
+    private func devicePoint(screenPoint: NSPoint) -> CGPoint {
+        guard let win = window else { return .zero }
+        let p = convert(win.convertPoint(fromScreen: screenPoint), from: nil)
+        let s = backingScale
+        return CGPoint(x: p.x * s, y: (bounds.height - p.y) * s)
+    }
+
     /// View point (AppKit, bottom-left origin) → drawable pixel (top-left origin).
     private func devicePoint(_ event: NSEvent) -> CGPoint {
-        let p = convert(event.locationInWindow, from: nil)
+        let winPt: NSPoint
+        if event.window === self.window {
+            winPt = event.locationInWindow
+        } else if let win = self.window {
+            winPt = win.convertPoint(fromScreen: NSEvent.mouseLocation)
+        } else {
+            winPt = event.locationInWindow
+        }
+        let p = convert(winPt, from: nil)
         let s = backingScale
         return CGPoint(x: p.x * s, y: (bounds.height - p.y) * s)
     }
@@ -2026,7 +2052,7 @@ final class CompositorMTKView: MTKView {
         super.updateTrackingAreas()
         if let trackingAreaRef { removeTrackingArea(trackingAreaRef) }
         let area = NSTrackingArea(rect: .zero,
-                                  options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect, .cursorUpdate],
+                                  options: [.mouseMoved, .mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect, .cursorUpdate],
                                   owner: self, userInfo: nil)
         addTrackingArea(area)
         trackingAreaRef = area
@@ -2323,18 +2349,18 @@ final class CompositorMTKView: MTKView {
         pendingClickDevice = nil
     }
 
-    // MARK: Zoom
+    // MARK: Zoom (works both in key windows and background/inactive windows under pointer)
 
-    override func magnify(with event: NSEvent) {
-        let dp = devicePoint(event)
+    func handleMagnify(magnification: Double, screenPoint: NSPoint) {
+        let dp = devicePoint(screenPoint: screenPoint)
         lastMouseDevicePoint = dp
-        model?.zoom(by: exp(Double(event.magnification)), anchor: dp)
+        model?.zoom(by: exp(magnification), anchor: dp)
         model?.updateCursor(device: dp)
     }
 
-    override func smartMagnify(with event: NSEvent) {
+    func handleSmartMagnify(screenPoint: NSPoint) {
         guard let model else { return }
-        let dp = devicePoint(event)
+        let dp = devicePoint(screenPoint: screenPoint)
         lastMouseDevicePoint = dp
         if model.isFitMode {
             // On small images where Fit is already >= 100%, zoom IN to 2x Fit rather than zooming out to 100%!
@@ -2346,9 +2372,9 @@ final class CompositorMTKView: MTKView {
         model.updateCursor(device: dp)
     }
 
-    override func scrollWheel(with event: NSEvent) {
+    func handleScrollWheel(_ event: NSEvent, screenPoint: NSPoint? = nil) {
         guard let model else { return }
-        let dp = devicePoint(event)
+        let dp = screenPoint.map { devicePoint(screenPoint: $0) } ?? devicePoint(event)
         lastMouseDevicePoint = dp
         let zoomModifier = !event.modifierFlags.intersection([.command, .option]).isEmpty
         if !event.hasPreciseScrollingDeltas {
@@ -2380,6 +2406,31 @@ final class CompositorMTKView: MTKView {
         if event.phase == .cancelled || event.momentumPhase == .ended || event.momentumPhase == .cancelled {
             lockedScrollMode = nil
         }
+    }
+
+    override func magnify(with event: NSEvent) {
+        let dp = devicePoint(event)
+        lastMouseDevicePoint = dp
+        model?.zoom(by: exp(Double(event.magnification)), anchor: dp)
+        model?.updateCursor(device: dp)
+    }
+
+    override func smartMagnify(with event: NSEvent) {
+        guard let model else { return }
+        let dp = devicePoint(event)
+        lastMouseDevicePoint = dp
+        if model.isFitMode {
+            // On small images where Fit is already >= 100%, zoom IN to 2x Fit rather than zooming out to 100%!
+            let target = max(1.0, model.scale >= 1.0 ? model.scale * 2.0 : 1.0)
+            model.zoom(by: target / max(model.scale, 0.0001), anchor: dp)
+        } else {
+            model.fit()
+        }
+        model.updateCursor(device: dp)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        handleScrollWheel(event)
     }
 
     // MARK: Keyboard fallbacks (menu key equivalents handle the rest)

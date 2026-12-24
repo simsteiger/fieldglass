@@ -323,7 +323,8 @@ enum FijiBridge {
                 lines.append("}")
             }
             lines.append("if (fg_ch > 1) {")
-            lines.append("    Stack.setDisplayMode(\"composite\");")
+            let visibleIndices = request.channels.indices.filter { request.channels[$0].isVisible }
+            let singleVisibleIndex: Int? = (visibleIndices.count == 1) ? visibleIndices[0] : nil
             for (i, ch) in request.channels.enumerated() {
                 let c1 = i + 1
                 let safeLUT = safeFijiLUTCommand(ch.lutName, fijiAppURL: fijiAppURL)
@@ -338,14 +339,21 @@ enum FijiBridge {
                 lines.append("        setMinAndMax(\(ch.black), \(ch.white));")
                 lines.append("    }")
             }
-            let hasVisible = request.channels.contains(where: \.isVisible)
-            let hasHidden = request.channels.contains(where: { !$0.isVisible })
-            if hasVisible && hasHidden {
-                let bits = request.channels.map { $0.isVisible ? "1" : "0" }.joined()
-                lines.append("    Stack.setActiveChannels(\"\(bits)\");")
+            if let soloIdx = singleVisibleIndex {
+                let solo = request.channels[soloIdx]
+                let safeLUT = safeFijiLUTCommand(solo.lutName, fijiAppURL: fijiAppURL)
+                let mode = (safeLUT == "Grays" && !solo.invertLUT) ? "grayscale" : "color"
+                lines.append("    Stack.setDisplayMode(\"\(mode)\");")
+                lines.append("    Stack.setChannel(\(soloIdx + 1));")
+            } else {
+                lines.append("    Stack.setDisplayMode(\"composite\");")
+                if !visibleIndices.isEmpty && visibleIndices.count < request.channels.count {
+                    let bits = request.channels.map { $0.isVisible ? "1" : "0" }.joined()
+                    lines.append("    Stack.setActiveChannels(\"\(bits)\");")
+                }
+                let focusCh = (visibleIndices.first ?? 0) + 1
+                lines.append("    Stack.setChannel(\(focusCh));")
             }
-            let focusCh = (request.channels.firstIndex(where: \.isVisible) ?? 0) + 1
-            lines.append("    Stack.setChannel(\(focusCh));")
             lines.append("} else {")
             let first = request.channels[0]
             if !preserveMergedLUTs {

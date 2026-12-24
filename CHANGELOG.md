@@ -17,6 +17,14 @@ All notable changes to Fieldglass are documented in this file.
 - **Self-Contained `.fgproject` Packages (`⌃⌘S` / `⌃⌘O`)**: Saves `.fgproject` directory packages (`com.apple.package`) with `project.json`, optional embedded calibrated 16-bit TIFFs (`images/`), `rois.zip`, `masks/`, and `spots/`, while remaining backward-compatible with legacy single-file `.fgproject` JSON sessions.
 - **Shortcut Reorganization**: Moved `.fgproject` Save/Open to `⌃⌘S` / `⌃⌘O` (freeing `⌥⌘S` for Stitch Graph and `⌥⌘O` for Spotiflow & PSF Investigator) and moved Measure ROIs to `⌥⌘M` (freeing `⇧⌘M` for Masks & Cellpose/SAM Manager).
 
+### Analysis, Curation, Stitch Border Trim & Fiji Polish
+- **Analysis Studio (`⇧⌘T`)**: Added live debounced particle counting, editable 16-bit threshold bounds, max-area and border-exclusion filters, sortable object tables, Save Mask `.tif…`, manual or Costes thresholds, channel swap, interactive hover Cytofluorogram with colorbar and `A+B+` overlap stats, and PNG plot export.
+- **Mask Cell & ROI Curation**: Flag, non-destructively hide/exclude, or erase individual mask cells and ROIs with `Active | Flagged | Hidden` filters, `Hide Flagged`, `Clean Layer`, and `.fgproject` persistence.
+- **Exact Cell Contours & Independent Region Windows (`⇧⌘N`)**: Promoting mask cells to ROIs traces exact Moore-neighbor boundaries (preserving concave shapes) instead of oval or convex-hull approximations. Any ROI, crop box, or cell opens in an independent window (`⇧⌘N`) with cropped 16-bit channels, masks, ROIs, and spots.
+- **Black Stitch Border Remover**: Finds the largest zero-free interior rectangle outside boundary-connected black stitch wedges (ignoring interior dead pixels) in Tools, Export Studio, and the DIPS Stitch runner (`--crop-black-borders`).
+- **CellposeSAM Intensity Scaling**: Added `Linear`, `Log (log1p)`, and `Display (B/W/γ)` scaling (auto-Log for the `Foci / Small` preset) plus peak cell-probability diagnostics on 0-object runs.
+- **Background-Window Zoom & Quiet Fiji Interop**: Trackpad pinch, smart-zoom, and Option+scroll zoom work smoothly on background windows under the cursor; single-channel crops open in Fiji grayscale/color mode rather than composite; removed the noisy startup log window from the Fiji bridge; refined the app icon and version-independent HDF5 bundling.
+
 ## [1.3.0] — Multimodal Microscopy, Large-Stitch Scale & Native Fiji Companion
 
 ### Performance & Scale Engine

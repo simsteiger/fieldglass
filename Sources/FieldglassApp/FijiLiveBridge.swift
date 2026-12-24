@@ -146,15 +146,13 @@ enum FijiAutoRunInstaller {
 
     @MainActor
     static func isInstalled() -> Bool {
-        guard let a = autoRunURL(), let p = pluginURL() else { return false }
-        let fm = FileManager.default
-        return fm.fileExists(atPath: a.path) && fm.fileExists(atPath: p.path)
+        guard let p = pluginURL() else { return false }
+        return FileManager.default.fileExists(atPath: p.path)
     }
 
+    /// Silent no-op marker kept empty so Fiji never pops open the Log window on startup.
     static let autoRunScript = """
-    // Fieldglass Companion Bridge (installed via Fieldglass -> File -> Fiji Companion)
-    // Keeps single-instance interoperability tidy and provides Plugins -> Fieldglass -> Send to Fieldglass.
-    print("[Fieldglass Bridge] Ready — use Plugins > Fieldglass > Send to Fieldglass to inspect results on Metal.");
+    // Fieldglass Companion Bridge (silent; menu action lives in Plugins > Fieldglass > Send to Fieldglass)
     """
 
     static let sendToFieldglassScript = """
@@ -191,14 +189,16 @@ enum FijiAutoRunInstaller {
 
     @MainActor
     static func install() throws -> String {
-        guard let autoURL = autoRunURL(), let plugURL = pluginURL() else {
+        guard let plugURL = pluginURL() else {
             throw FieldglassError.exportFailed("Fiji.app was not found in /Applications/Fiji.app.")
         }
         let fm = FileManager.default
-        try fm.createDirectory(at: autoURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fm.createDirectory(at: plugURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try autoRunScript.write(to: autoURL, atomically: true, encoding: .utf8)
         try sendToFieldglassScript.write(to: plugURL, atomically: true, encoding: .utf8)
+        // Remove any legacy noisy AutoRun script so Fiji never pops open a Log window on startup.
+        if let a = autoRunURL(), fm.fileExists(atPath: a.path) {
+            try? fm.removeItem(at: a)
+        }
         return "Installed Fieldglass Bridge in Fiji (restart Fiji once to see Plugins › Fieldglass › Send to Fieldglass)"
     }
 

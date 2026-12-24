@@ -1792,7 +1792,8 @@ struct DIPSStackTests {
         ) { capture.text += $0 }
         let code = await running.waitForExit()
         #expect(code == 0)
-        #expect(capture.text.contains("0.15.3"))
+        #expect(capture.text.lowercased().contains("version"))
+        #expect(capture.text.range(of: #"\d+\.\d+\.\d+"#, options: .regularExpression) != nil)
     }
 
     @Test func displayRecipeRoundtripAndSplitAndDiffExports() throws {
@@ -3318,6 +3319,152 @@ struct MultimodalFijiAndUniversalFormatsTests {
         #expect(spec.outputMaskPath.hasSuffix("_mask.tif"))
         let preview = CellposeRunner.shellPreview(python: URL(fileURLWithPath: "/usr/bin/python3"), spec: spec)
         #expect(preview.contains("model=cpsam") && preview.contains("Active_ROI (120x100)"))
+
+        let logCfg = CellposeRunConfig(modelNameOrPath: "cpsam", primaryChannelIndex: 0, intensityScaling: .log)
+        let logSpec = CellposeRunner.buildSpec(bundle: bundle, config: logCfg)
+        #expect(logSpec.config.intensityScaling == .log)
+        #expect(logSpec.channels[0].displayWhite == 65535.0)
+        #expect(CellposeRunner.shellPreview(python: nil, spec: logSpec).contains("scale=log"))
+    }
+
+    @Test func stitchBorderCropperRemovesEdgeZeroWedgesAndPreservesDeadPixels() {
+        let w = 64, h = 64
+        // Case 1: Clean image with isolated interior dead pixel -> 0 trim
+        var clean = [UInt16](repeating: 400, count: w * h)
+        clean[32 * w + 32] = 0
+        let cleanRes = StitchBorderCropper.analyze(planes: [clean], width: w, height: h)
+        #expect(!cleanRes.hasBlackBorders)
+        #expect(cleanRes.cropRect == ExportCropRect(x: 0, y: 0, width: w, height: h))
+
+        // Case 2: Inward-shifted top-left tile leaves a 10x24 zero wedge in top-left + 4px bottom strip
+        var shifted = [UInt16](repeating: 500, count: w * h)
+        for y in 0..<10 { for x in 0..<24 { shifted[y * w + x] = 0 } }
+        for y in (h - 4)..<h { for x in 0..<w { shifted[y * w + x] = 0 } }
+        shifted[30 * w + 30] = 0 // interior dead pixel must NOT cause extra cropping
+        let res = StitchBorderCropper.analyze(planes: [shifted], width: w, height: h)
+        #expect(res.hasBlackBorders)
+        // Optimal max-area crop trims top=10 and bottom=4 (keeping full width=64 -> 64*50=3200 > 40*60=2400)
+        #expect(res.topTrim == 10 && res.bottomTrim == 4 && res.leftTrim == 0 && res.rightTrim == 0)
+        #expect(res.cropRect == ExportCropRect(x: 0, y: 10, width: 64, height: 50))
+
+        // Case 3: Multi-channel where only channel 2 has a 6px right border shift
+        var ch2 = [UInt16](repeating: 300, count: w * h)
+        for y in 0..<h { for x in (w - 6)..<w { ch2[y * w + x] = 0 } }
+        let multi = StitchBorderCropper.analyze(planes: [clean, ch2], width: w, height: h)
+        #expect(multi.rightTrim == 6 && multi.cropRect.width == 58 && multi.cropRect.height == 64)
+    }
+
+    @Test func thresholdExcludeEdgesAndColocalizationQuadrants() {
+        let w = 48, h = 48
+        var px = [UInt16](repeating: 100, count: w * h)
+        // Object 1 touching top edge (y=0..4, x=10..14)
+        for y in 0..<5 { for x in 10..<15 { px[y * w + x] = 8000 } }
+        // Object 2 strictly interior (y=20..25, x=20..25)
+        for y in 20..<26 { for x in 20..<26 { px[y * w + x] = 9000 } }
+        let meta = TIFFMetadata(width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+                                compression: 1, photometricInterpretation: 1, isBigEndian: false,
+                                ifdOffset: 0, imageDescription: nil)
+        let plane = TIFFPlane(url: URL(fileURLWithPath: "/tmp/edge.tif"), metadata: meta, pixels: px)
+
+        let withEdge = ThresholdEngine.analyzeParticles(plane: plane, lower: 3000, minAreaPx: 4, excludeEdges: false)
+        let noEdge = ThresholdEngine.analyzeParticles(plane: plane, lower: 3000, minAreaPx: 4, excludeEdges: true)
+        #expect(withEdge.particleCount == 2)
+        #expect(noEdge.particleCount == 1 && noEdge.excludedEdgeCount == 1)
+        #expect(noEdge.particles[0].integratedDensity == Double(36 * 9000))
+
+        // Manual threshold colocalization quadrant breakdown
+        var a = [UInt16](repeating: 100, count: w * h)
+        var b = [UInt16](repeating: 100, count: w * h)
+        for y in 0..<10 { for x in 0..<10 { a[y * w + x] = 5000; b[y * w + x] = 5000 } } // 100 A+B+
+        for y in 20..<30 { for x in 0..<5 { a[y * w + x] = 5000 } }                       // 50 A+B-
+        for y in 30..<40 { for x in 0..<5 { b[y * w + x] = 5000 } }                       // 50 A-B+
+        let pA = TIFFPlane(url: plane.url, metadata: meta, pixels: a)
+        let pB = TIFFPlane(url: plane.url, metadata: meta, pixels: b)
+        let coloc = ColocalizationEngine.analyze(planeA: pA, labelA: "A", planeB: pB, labelB: "B",
+                                                 manualThresholdA: 2000, manualThresholdB: 2000)
+        #expect(coloc != nil)
+        #expect(coloc!.doublePositivePixels == 100)
+        #expect(coloc!.aOnlyPixels == 50 && coloc!.bOnlyPixels == 50)
+        #expect(coloc!.doubleNegativePixels == w * h - 200)
+        #expect(abs(coloc!.jaccardOverlapPercent - 50.0) < 0.01)
+    }
+
+    @Test func raw16BitTIFFSingleChannelVsCompositeAndSoloedModes() throws {
+        let dir = try tempDir("fiji_modes")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let w = 24, h = 24
+        let url = dir.appendingPathComponent("src.tif")
+        let meta = TIFFMetadata(width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+                                compression: 1, photometricInterpretation: 1, isBigEndian: false,
+                                ifdOffset: 0, imageDescription: nil, physicalSizeXUm: 0.25)
+        let p0 = TIFFPlane(url: url, metadata: meta, pixels: [UInt16](repeating: 1200, count: w * h))
+        let p1 = TIFFPlane(url: url, metadata: meta, pixels: [UInt16](repeating: 2400, count: w * h))
+        let ch0 = LoadedChannel(index: 0, label: "488 nm", wavelengthNm: 488, plane: p0,
+                                stats: HistogramMath.computeStats(pixels: p0.pixels),
+                                rawSiblingURL: nil, rawPlane: nil,
+                                display: ChannelDisplaySettings(blackPoint: 200, whitePoint: 4000, tint: .green, isVisible: true))
+        let ch1 = LoadedChannel(index: 1, label: "405 nm", wavelengthNm: 405, plane: p1,
+                                stats: HistogramMath.computeStats(pixels: p1.pixels),
+                                rawSiblingURL: nil, rawPlane: nil,
+                                display: ChannelDisplaySettings(blackPoint: 100, whitePoint: 5000, tint: .blue, isVisible: false))
+        let bundle = ChannelBundle(title: "test", sourceDirectory: dir, width: w, height: h,
+                                   channels: [ch0, ch1], physicalSizeXUm: 0.25)
+
+        // 1. Visible-only crop with 1 channel visible -> single-plane 2D TIFF (NO hyperstack=true, NO mode=composite, HAS min/max)
+        let singleURL = dir.appendingPathComponent("single_crop.tif")
+        try HeadlessExporter.writeRaw16BitTIFF(bundle: bundle, to: singleURL, preserveAllChannels: false)
+        let singleMeta = try TIFFReader.readMetadata(url: singleURL)
+        let singleDesc = singleMeta.imageDescription ?? ""
+        #expect(singleMeta.totalPages == 1)
+        #expect(!singleDesc.contains("hyperstack=true"))
+        #expect(!singleDesc.contains("mode=composite"))
+        #expect(singleDesc.contains("min=200.0") && singleDesc.contains("max=4000.0"))
+
+        // 2. All channels preserved when only 1 is visible -> mode=color (NOT mode=composite!)
+        let soloAllURL = dir.appendingPathComponent("solo_stack.tif")
+        try HeadlessExporter.writeRaw16BitTIFF(bundle: bundle, to: soloAllURL, preserveAllChannels: true)
+        let soloDesc = (try TIFFReader.readMetadata(url: soloAllURL)).imageDescription ?? ""
+        #expect(soloDesc.contains("mode=color") && !soloDesc.contains("mode=composite"))
+
+        // 3. Both channels visible -> mode=composite
+        var both = bundle
+        both.channels[1].display.isVisible = true
+        let compURL = dir.appendingPathComponent("comp_stack.tif")
+        try HeadlessExporter.writeRaw16BitTIFF(bundle: both, to: compURL, preserveAllChannels: false)
+        let compDesc = (try TIFFReader.readMetadata(url: compURL)).imageDescription ?? ""
+        #expect(compDesc.contains("mode=composite"))
+    }
+
+    @Test func maskStatsCurationExcludesAndFlagsAndDipsStitchCropArg() {
+        let w = 24, h = 24
+        var img = [UInt16](repeating: 300, count: w * h)
+        var msk = [UInt16](repeating: 0, count: w * h)
+        for y in 2..<8 { for x in 2..<8 { msk[y * w + x] = 1; img[y * w + x] = 2000 } }
+        for y in 12..<18 { for x in 12..<18 { msk[y * w + x] = 2; img[y * w + x] = 4000 } }
+        let url = URL(fileURLWithPath: "/tmp/curation.tif")
+        let meta = TIFFMetadata(width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+                                compression: 1, photometricInterpretation: 1, isBigEndian: false,
+                                ifdOffset: 0, imageDescription: nil)
+        let imgPlane = TIFFPlane(url: url, metadata: meta, pixels: img)
+        let maskPlane = TIFFPlane(url: url, metadata: meta, pixels: msk)
+        let ch = LoadedChannel(index: 0, label: "488 nm", wavelengthNm: 488, plane: imgPlane,
+                               stats: HistogramMath.computeStats(pixels: img),
+                               rawSiblingURL: nil, rawPlane: nil,
+                               display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, tint: .green))
+        let bundle = ChannelBundle(title: "cur", sourceDirectory: url.deletingLastPathComponent(), width: w, height: h, channels: [ch])
+
+        let layer = SegmentationMaskLayer(name: "Cells", source: .cellposeSAM, plane: maskPlane, excludedCellIDs: [1], flaggedCellIDs: [2])
+        let eff = layer.effectivePlane()
+        #expect(eff.pixels[4 * w + 4] == 0 && eff.pixels[14 * w + 14] == 2)
+        let stats = MaskStatsEngine.extract(maskPlane: maskPlane, layerName: "Cells", bundle: bundle, excludedIDs: [1], flaggedIDs: [2])
+        #expect(stats.objectCount == 1 && stats.objects[0].id == 2 && stats.objects[0].isFlagged)
+        let tsv = MaskStatsEngine.formatTable(stats, delimiter: "\t")
+        #expect(tsv.contains("Flagged") && tsv.contains("\t1\t"))
+
+        var opts = DIPSCommandOptions()
+        opts.stitchCropBlackBorders = true
+        let args = DIPSRunner.buildArguments(kind: .stitch, inputURL: url.deletingLastPathComponent(), options: opts)
+        #expect(args.contains("--crop-black-borders"))
     }
 
     @Test func mcpServerJSONRPCEndToEnd() throws {

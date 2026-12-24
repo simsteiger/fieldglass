@@ -134,70 +134,75 @@ func renderIcon(pixels: Int) throws -> CGImage {
     }
 
     let center = CGPoint(x: s * 0.5, y: s * 0.5)
-    let ring = hairline(s * 0.034)
-    let emerald = srgb(0x1EF56B)
-    let magenta = srgb(0xFA38C7)
-    let cyan = srgb(0x24E0FA)
+    let isTiny = pixels <= 32
+    let ring = isTiny ? max(1.35, s * 0.068) : hairline(s * 0.032)
+    let emerald = srgb(0x22EB6F)
+    let magenta = srgb(0xF23EC2)
+    let cyan = srgb(0x28DAF5)
 
+    // Three overlapping fluorescence rings with generous obsidian breathing room and restrained optical glow (~25% softer)
     ctx.saveGState()
     ctx.setBlendMode(.plusLighter)
     let rings: [(CGPoint, CGFloat, CGColor)] = [
-        (CGPoint(x: s * 0.40, y: s * 0.60), s * 0.205, emerald),
-        (CGPoint(x: s * 0.62, y: s * 0.40), s * 0.190, magenta),
-        (CGPoint(x: s * 0.50, y: s * 0.49), s * 0.150, cyan),
+        (CGPoint(x: s * 0.39, y: s * 0.595), s * 0.186, emerald),
+        (CGPoint(x: s * 0.615, y: s * 0.405), s * 0.172, magenta),
+        (CGPoint(x: s * 0.50, y: s * 0.495), s * 0.136, cyan),
     ]
     for (origin, radius, color) in rings {
-        guard let glow = color.copy(alpha: 0.28), let core = color.copy(alpha: 0.92) else { continue }
-        strokeEllipse(ctx, center: origin, radius: radius, width: hairline(ring * 2.6), color: glow)
-        strokeEllipse(ctx, center: origin, radius: radius, width: ring, color: core)
+        if !isTiny, let glow = color.copy(alpha: 0.20) {
+            strokeEllipse(ctx, center: origin, radius: radius, width: hairline(ring * 2.1), color: glow)
+        }
+        if let core = color.copy(alpha: isTiny ? 0.94 : 0.88) {
+            strokeEllipse(ctx, center: origin, radius: radius, width: ring, color: core)
+        }
     }
     ctx.restoreGState()
 
+    // Subtle glass rim bezel (outer grey arc removed for visual calm)
     ctx.addPath(plate)
-    ctx.setStrokeColor(srgb(0xF4F7FB, 0.16))
-    ctx.setLineWidth(hairline(s * 0.018))
+    ctx.setStrokeColor(srgb(0xF4F7FB, 0.13))
+    ctx.setLineWidth(hairline(s * 0.015))
     ctx.strokePath()
 
-    ctx.beginPath()
-    ctx.addArc(center: center, radius: s * 0.40, startAngle: .pi * 0.20, endAngle: .pi * 0.80, clockwise: false)
-    ctx.setStrokeColor(srgb(0xFFFFFF, pixels < 32 ? 0.35 : 0.55))
-    ctx.setLineWidth(hairline(s * 0.016))
-    ctx.strokePath()
-
-    let arm = s * 0.30
-    let gap = s * 0.055
-    let tick = hairline(s * 0.010)
-    ctx.setStrokeColor(srgb(0xF7FBFF, 0.92))
-    ctx.setLineWidth(tick)
-    let spokes: [(CGPoint, CGPoint)] = [
-        (CGPoint(x: center.x - arm, y: center.y), CGPoint(x: center.x - gap, y: center.y)),
-        (CGPoint(x: center.x + gap, y: center.y), CGPoint(x: center.x + arm, y: center.y)),
-        (CGPoint(x: center.x, y: center.y - arm), CGPoint(x: center.x, y: center.y - gap)),
-        (CGPoint(x: center.x, y: center.y + gap), CGPoint(x: center.x, y: center.y + arm)),
-    ]
-    for (a, b) in spokes {
-        ctx.move(to: a)
-        ctx.addLine(to: b)
-    }
-    ctx.strokePath()
-
-    if pixels >= 128 {
-        let mark = s * 0.028
-        ctx.setLineWidth(hairline(s * 0.008))
-        for end in [CGPoint(x: center.x - arm, y: center.y), CGPoint(x: center.x + arm, y: center.y)] {
-            ctx.move(to: CGPoint(x: end.x, y: end.y - mark))
-            ctx.addLine(to: CGPoint(x: end.x, y: end.y + mark))
-        }
-        for end in [CGPoint(x: center.x, y: center.y - arm), CGPoint(x: center.x, y: center.y + arm)] {
-            ctx.move(to: CGPoint(x: end.x - mark, y: end.y))
-            ctx.addLine(to: CGPoint(x: end.x + mark, y: end.y))
+    // Delicate optical crosshair reticle
+    if pixels >= 32 {
+        let arm = s * 0.275
+        let gap = s * 0.058
+        let tick = pixels < 64 ? 1.0 : max(1.0, (s * 0.0072).rounded())
+        ctx.setStrokeColor(srgb(0xF7FBFF, pixels < 64 ? 0.72 : 0.80))
+        ctx.setLineWidth(tick)
+        let spokes: [(CGPoint, CGPoint)] = [
+            (CGPoint(x: center.x - arm, y: center.y), CGPoint(x: center.x - gap, y: center.y)),
+            (CGPoint(x: center.x + gap, y: center.y), CGPoint(x: center.x + arm, y: center.y)),
+            (CGPoint(x: center.x, y: center.y - arm), CGPoint(x: center.x, y: center.y - gap)),
+            (CGPoint(x: center.x, y: center.y + gap), CGPoint(x: center.x, y: center.y + arm)),
+        ]
+        for (a, b) in spokes {
+            ctx.move(to: a)
+            ctx.addLine(to: b)
         }
         ctx.strokePath()
+
+        if pixels >= 128 {
+            let mark = s * 0.020
+            ctx.setStrokeColor(srgb(0xF7FBFF, 0.68))
+            ctx.setLineWidth(max(1.0, (s * 0.0062).rounded()))
+            for end in [CGPoint(x: center.x - arm, y: center.y), CGPoint(x: center.x + arm, y: center.y)] {
+                ctx.move(to: CGPoint(x: end.x, y: end.y - mark))
+                ctx.addLine(to: CGPoint(x: end.x, y: end.y + mark))
+            }
+            for end in [CGPoint(x: center.x, y: center.y - arm), CGPoint(x: center.x, y: center.y + arm)] {
+                ctx.move(to: CGPoint(x: end.x - mark, y: end.y))
+                ctx.addLine(to: CGPoint(x: end.x + mark, y: end.y))
+            }
+            ctx.strokePath()
+        }
     }
 
-    strokeEllipse(ctx, center: center, radius: max(1.5, s * 0.042), width: hairline(s * 0.010), color: srgb(0xF7FBFF, 0.95))
-    ctx.setFillColor(srgb(0xF7FBFF))
-    let dot = max(0.6, s * 0.012)
+    let reticleLine = pixels <= 32 ? 1.0 : max(1.0, (s * 0.0075).rounded())
+    strokeEllipse(ctx, center: center, radius: max(1.6, s * 0.040), width: reticleLine, color: srgb(0xF7FBFF, 0.84))
+    ctx.setFillColor(srgb(0xF7FBFF, 0.92))
+    let dot = max(0.6, s * 0.010)
     ctx.fillEllipse(in: CGRect(x: center.x - dot, y: center.y - dot, width: dot * 2, height: dot * 2))
 
     ctx.restoreGState()

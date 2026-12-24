@@ -14,7 +14,14 @@ For the full version history, see [`CHANGELOG.md`](https://github.com/simsteiger
 - **Spots & RS-FISH Manager (`⇧⌘O`)**: Native ~50 ms 2D DoG + Radial Symmetry spot calling on 16-bit planes, RS-FISH CSV export, and universal CSV import (Spotiflow, RS-FISH, TrackMate, Big-FISH `axis-0,axis-1`, AirLocalize).
 - **Unified `~/.fieldglass/env` Python Suite**: Managed virtual environment (shared with DIPSStudio) installed and updated from `⌘,` → **Python & GPU**.
 - **Self-Contained `.fgproject` Packages (`⌃⌘S` / `⌃⌘O`)**: `com.apple.package` bundles storing `project.json`, optional embedded calibrated 16-bit TIFFs, `rois.zip`, `masks/`, and `spots/`.
-- **Shortcut Updates**: `.fgproject` Save/Open moved to `⌃⌘S` / `⌃⌘O`, Measure ROIs moved to `⌥⌘M`, and Masks Manager assigned to `⇧⌘M`.
+- **Shortcut Updates**: `.fgproject` Save/Open moved to `⌃⌘S` / `⌃⌘O`, Measure ROIs moved to `⌥⌘M`, Masks Manager assigned to `⇧⌘M`, and Open Region in New Window assigned to `⇧⌘N`.
+
+### Analysis, Curation, Stitch Border Trim & Fiji Polish
+- **Analysis Studio (`⇧⌘T`)**: Live debounced particle counting, editable 16-bit bounds, max-area and edge-exclusion filters, sortable tables, Costes/Manual colocalization, interactive hover Cytofluorogram with colorbar and `A+B+` stats, and PNG plot export.
+- **Mask Cell & ROI Curation**: Flag, non-destructively hide/exclude, or erase cells and ROIs with `Active | Flagged | Hidden` filters, `Hide Flagged`, `Clean Layer`, and `.fgproject` persistence.
+- **Exact Cell Contours & Region Windows (`⇧⌘N`)**: Exact Moore-neighbor boundary tracing for cell-to-ROI promotion; open any ROI, crop, or cell in an independent darkroom window (`⇧⌘N`).
+- **Black Stitch Border Remover**: Boundary-connected zero flood-fill + largest zero-free interior rectangle in Tools, Export Studio, and DIPS Stitch (`--crop-black-borders`).
+- **CellposeSAM Intensity Scaling & Background Zoom**: `Linear`, `Log (log1p)`, and `Display (B/W/γ)` scaling for puncta/foci channels; background-window pinch/scroll zoom under the pointer; single-channel Fiji crops without forced composite mode; quiet Fiji bridge without startup Log popups; refined app icon and version-independent HDF5 bundling.
 
 ---
 

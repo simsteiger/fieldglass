@@ -31,6 +31,27 @@ public struct DetectedParticle: Identifiable, Sendable, Equatable {
     public let centroid: CGPoint
     public let meanIntensity: Double
     public let maxIntensity: UInt16
+    public let integratedDensity: Double
+
+    public init(
+        id: Int,
+        pixelCount: Int,
+        areaUm2: Double?,
+        bounds: CGRect,
+        centroid: CGPoint,
+        meanIntensity: Double,
+        maxIntensity: UInt16,
+        integratedDensity: Double = 0
+    ) {
+        self.id = id
+        self.pixelCount = pixelCount
+        self.areaUm2 = areaUm2
+        self.bounds = bounds
+        self.centroid = centroid
+        self.meanIntensity = meanIntensity
+        self.maxIntensity = maxIntensity
+        self.integratedDensity = integratedDensity
+    }
 }
 
 public struct ParticleAnalysisSummary: Sendable, Equatable {
@@ -40,9 +61,34 @@ public struct ParticleAnalysisSummary: Sendable, Equatable {
     public let totalPixels: Int
     public let areaFractionPercent: Double
     public let particleCount: Int
+    public let excludedEdgeCount: Int
     public let meanParticleAreaPx: Double
     public let meanParticleAreaUm2: Double?
     public let particles: [DetectedParticle]
+
+    public init(
+        lowerThreshold: UInt16,
+        upperThreshold: UInt16,
+        foregroundPixels: Int,
+        totalPixels: Int,
+        areaFractionPercent: Double,
+        particleCount: Int,
+        excludedEdgeCount: Int = 0,
+        meanParticleAreaPx: Double,
+        meanParticleAreaUm2: Double?,
+        particles: [DetectedParticle]
+    ) {
+        self.lowerThreshold = lowerThreshold
+        self.upperThreshold = upperThreshold
+        self.foregroundPixels = foregroundPixels
+        self.totalPixels = totalPixels
+        self.areaFractionPercent = areaFractionPercent
+        self.particleCount = particleCount
+        self.excludedEdgeCount = excludedEdgeCount
+        self.meanParticleAreaPx = meanParticleAreaPx
+        self.meanParticleAreaUm2 = meanParticleAreaUm2
+        self.particles = particles
+    }
 }
 
 public enum ThresholdEngine {
@@ -260,6 +306,7 @@ public enum ThresholdEngine {
         upper: UInt16 = 65535,
         minAreaPx: Int = 4,
         maxAreaPx: Int = Int.max,
+        excludeEdges: Bool = false,
         roi: CGRect? = nil,
         physicalSizeXUm: Double? = nil,
         maxReportedParticles: Int = 2000
@@ -276,7 +323,7 @@ public enum ThresholdEngine {
         guard rw > 0, rh > 0 else {
             return ParticleAnalysisSummary(
                 lowerThreshold: lower, upperThreshold: upper, foregroundPixels: 0, totalPixels: 0,
-                areaFractionPercent: 0, particleCount: 0, meanParticleAreaPx: 0,
+                areaFractionPercent: 0, particleCount: 0, excludedEdgeCount: 0, meanParticleAreaPx: 0,
                 meanParticleAreaUm2: nil, particles: []
             )
         }
@@ -305,6 +352,7 @@ public enum ThresholdEngine {
         queue.reserveCapacity(1024)
         var particles: [DetectedParticle] = []
         var totalParticleCount = 0
+        var excludedEdgeCount = 0
         var totalParticlePx = 0
         let pxAreaUm2 = physicalSizeXUm.flatMap { $0 > 0 ? ($0 * $0) : nil }
         let neighbors = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
@@ -319,11 +367,15 @@ public enum ThresholdEngine {
                 var minX = rw, maxX = 0, minY = rh, maxY = 0
                 var sumX = 0.0, sumY = 0.0, sumVal = 0.0
                 var maxVal: UInt16 = 0
+                var touchesEdge = false
                 while head < queue.count {
                     let cur = queue[head]
                     head += 1
                     let cx = cur % rw
                     let cy = cur / rw
+                    if cx == 0 || cx == rw - 1 || cy == 0 || cy == rh - 1 {
+                        touchesEdge = true
+                    }
                     if cx < minX { minX = cx }
                     if cx > maxX { maxX = cx }
                     if cy < minY { minY = cy }
@@ -348,6 +400,10 @@ public enum ThresholdEngine {
                 }
                 let area = queue.count
                 guard area >= minAreaPx && area <= maxAreaPx else { continue }
+                if excludeEdges && touchesEdge {
+                    excludedEdgeCount += 1
+                    continue
+                }
                 totalParticleCount += 1
                 totalParticlePx += area
                 if particles.count < maxReportedParticles {
@@ -358,7 +414,8 @@ public enum ThresholdEngine {
                         bounds: CGRect(x: x0 + minX, y: y0 + minY, width: maxX - minX + 1, height: maxY - minY + 1),
                         centroid: CGPoint(x: sumX / Double(area), y: sumY / Double(area)),
                         meanIntensity: sumVal / Double(area),
-                        maxIntensity: maxVal
+                        maxIntensity: maxVal,
+                        integratedDensity: sumVal
                     ))
                 }
             }
@@ -372,6 +429,7 @@ public enum ThresholdEngine {
             totalPixels: totalPx,
             areaFractionPercent: totalPx > 0 ? (Double(fgCount) / Double(totalPx)) * 100.0 : 0,
             particleCount: totalParticleCount,
+            excludedEdgeCount: excludedEdgeCount,
             meanParticleAreaPx: meanPx,
             meanParticleAreaUm2: pxAreaUm2.map { meanPx * $0 },
             particles: particles

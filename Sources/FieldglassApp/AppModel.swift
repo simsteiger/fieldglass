@@ -802,6 +802,7 @@ final class AppModel {
     @ObservationIgnored var draggingRulerDidMutate = false
     @ObservationIgnored var lastCoalescedUndo: (actionName: String, timestamp: Date)?
     @ObservationIgnored var roiMeasureDebounceTask: Task<Void, Never>?
+    @ObservationIgnored var onOpenBundleInNewWindow: ((ChannelBundle, [SegmentationMaskLayer], [ImageJROI], [SpotiflowRun], String) -> Void)?
     @ObservationIgnored var pendingRestoredROIs: [ImageJROI]?
     @ObservationIgnored var pendingRestoredMaskLayers: [SegmentationMaskLayer]?
     @ObservationIgnored var pendingDroppedLUTs: [URL] = []
@@ -1976,6 +1977,56 @@ final class AppModel {
             }
             self.requestRedraw()
         }
+    }
+
+    /// Installs an already-cropped lossless 16-bit workspace (channels, cropped masks, translated ROIs, translated spots)
+    /// directly into this darkroom window without touching disk.
+    func installCroppedWorkspace(
+        bundle cropped: ChannelBundle,
+        maskLayers croppedMasks: [SegmentationMaskLayer],
+        rois translatedROIs: [ImageJROI],
+        spotRuns translatedSpots: [SpotiflowRun],
+        title windowTitle: String
+    ) {
+        loadToken += 1
+        stageHUDToken += 1
+        stageHUD = nil
+        isLoading = false
+        errorMessage = nil
+        lastRequestedPaths = []
+        cleanView = false
+        finishLoad(.success(cropped), token: loadToken, preserveExistingDisplay: true)
+        window?.title = windowTitle
+        if !croppedMasks.isEmpty {
+            maskLayers = croppedMasks
+            activeMaskLayerID = croppedMasks.first?.id
+            if let first = croppedMasks.first {
+                let eff = first.effectivePlane()
+                attachMaskPlane(eff, url: first.url ?? eff.url, cellCount: first.activeObjectCount)
+            }
+            showMasks = croppedMasks.contains(where: \.isVisible)
+        }
+        if !translatedROIs.isEmpty {
+            managedROIs = translatedROIs
+            showManagedROIs = true
+            selectedROIID = translatedROIs.first?.id
+            selectedROIIDs = selectedROIID.map { [$0] } ?? []
+            measureManagedROIs()
+        }
+        if !translatedSpots.isEmpty {
+            customSpotiflowRuns = translatedSpots
+            activeSpotiflowRunID = translatedSpots.first?.id
+            showSpotiflowOverlay = true
+            invalidateSpotCaches()
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.bundle != nil else { return }
+            self.canvas?.reportViewportNow()
+            self.fit()
+            self.bumpDisplayRevision()
+            self.requestRedraw()
+        }
+        flashStatus("Opened \(cropped.width)×\(cropped.height) workspace (\(cropped.channels.count) ch)")
     }
 
     /// Forces a reload even if the same paths were opened before.
@@ -3507,7 +3558,7 @@ final class AppModel {
             let visible = maskLayers.filter(\.isVisible)
             let chosen = visible.isEmpty ? (activeMaskLayer.map { [$0] } ?? []) : visible
             return chosen.map {
-                ExportMaskLayerSpec(plane: $0.plane, colorARGB: $0.colorARGB, opacity: maskOpacity, style: maskRenderStyle)
+                ExportMaskLayerSpec(plane: $0.effectivePlane(), colorARGB: $0.colorARGB, opacity: maskOpacity, style: maskRenderStyle)
             }
         }()
 

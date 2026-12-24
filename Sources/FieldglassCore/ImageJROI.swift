@@ -62,6 +62,8 @@ public struct ImageJROI: Identifiable, Sendable, Equatable, Codable {
     public var zPosition: Int
     public var tPosition: Int
     public var isVisible: Bool
+    /// Non-destructive QC flag (highlighted in ROI Manager & included in exports when any ROI is flagged).
+    public var isFlagged: Bool
 
     public init(
         id: UUID = UUID(),
@@ -76,7 +78,8 @@ public struct ImageJROI: Identifiable, Sendable, Equatable, Codable {
         cPosition: Int = 0,
         zPosition: Int = 0,
         tPosition: Int = 0,
-        isVisible: Bool = true
+        isVisible: Bool = true,
+        isFlagged: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -91,6 +94,25 @@ public struct ImageJROI: Identifiable, Sendable, Equatable, Codable {
         self.zPosition = zPosition
         self.tPosition = tPosition
         self.isVisible = isVisible
+        self.isFlagged = isFlagged
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        type = try c.decode(ShapeType.self, forKey: .type)
+        bounds = try c.decode(CGRect.self, forKey: .bounds)
+        points = try c.decodeIfPresent([CGPoint].self, forKey: .points) ?? []
+        lineStart = try c.decodeIfPresent(CGPoint.self, forKey: .lineStart)
+        lineEnd = try c.decodeIfPresent(CGPoint.self, forKey: .lineEnd)
+        strokeWidth = try c.decodeIfPresent(Double.self, forKey: .strokeWidth) ?? 1.5
+        strokeColorARGB = try c.decodeIfPresent(UInt32.self, forKey: .strokeColorARGB) ?? 0xFF38BDF8
+        cPosition = try c.decodeIfPresent(Int.self, forKey: .cPosition) ?? 0
+        zPosition = try c.decodeIfPresent(Int.self, forKey: .zPosition) ?? 0
+        tPosition = try c.decodeIfPresent(Int.self, forKey: .tPosition) ?? 0
+        isVisible = try c.decodeIfPresent(Bool.self, forKey: .isVisible) ?? true
+        isFlagged = try c.decodeIfPresent(Bool.self, forKey: .isFlagged) ?? false
     }
 
     public static func rectangle(name: String, rect: CGRect, colorARGB: UInt32 = 0xFF34D399) -> ImageJROI {

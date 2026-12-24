@@ -27,7 +27,7 @@ jobs:
 
       - name: Provision relocatable arm64 HDF5 dylibs via h5py wheel
         run: |
-          python -m pip install --quiet --only-binary=:all: "h5py==3.12.1"
+          python -m pip install --quiet --only-binary=:all: "h5py>=3.13,<3.17"
           HDF5_DIR="$(python -c 'import h5py, os; print(os.path.join(os.path.dirname(h5py.__file__), ".dylibs"))')"
           ls -la "${HDF5_DIR}"
           echo "FIELDGLASS_HDF5_DIR=${HDF5_DIR}" >> "$GITHUB_ENV"

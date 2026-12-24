@@ -309,6 +309,7 @@ final class DIPSRunnerSession {
             cellposeConfig.flowThreshold = 0.4
             cellposeConfig.cellprobThreshold = 0.0
             cellposeConfig.minSizePx = 15
+            cellposeConfig.intensityScaling = .linear
             cellposeConfig.layerName = "CellposeSAM"
             if bundle != nil { cellposePrimaryChannelInitialized = true }
         case "nuclei":
@@ -319,6 +320,7 @@ final class DIPSRunnerSession {
             cellposeConfig.flowThreshold = 0.4
             cellposeConfig.cellprobThreshold = 0.0
             cellposeConfig.minSizePx = 15
+            cellposeConfig.intensityScaling = .linear
             cellposeConfig.layerName = "Nuclei"
             if bundle != nil { cellposePrimaryChannelInitialized = true }
         case "cyto3":
@@ -329,16 +331,18 @@ final class DIPSRunnerSession {
             cellposeConfig.flowThreshold = 0.4
             cellposeConfig.cellprobThreshold = 0.0
             cellposeConfig.minSizePx = 15
+            cellposeConfig.intensityScaling = .linear
             cellposeConfig.layerName = "Cyto3"
             if bundle != nil { cellposePrimaryChannelInitialized = true }
         case "foci":
             cellposeConfig.modelNameOrPath = "cpsam"
             cellposeConfig.secondaryChannelIndex = nil
-            cellposeConfig.diameterPx = 12
-            cellposeConfig.cellprobThreshold = -1.0
-            cellposeConfig.flowThreshold = 0.6
+            cellposeConfig.diameterPx = 0
+            cellposeConfig.cellprobThreshold = 0.0
+            cellposeConfig.flowThreshold = 0.4
             cellposeConfig.minSizePx = 5
-            cellposeConfig.layerName = "Chromocenters / Foci"
+            cellposeConfig.intensityScaling = .log
+            cellposeConfig.layerName = "Foci"
         default:
             cellposeConfig.modelNameOrPath = preset
         }

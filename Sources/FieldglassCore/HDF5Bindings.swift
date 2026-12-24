@@ -46,38 +46,61 @@ struct HDF5Bindings: Sendable {
         var errorDescription: String? { "HDF5 initialization failed (\(detail))." }
     }
 
+    private static func findHDF5Dylib(in directory: String) -> String? {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return nil }
+        let candidates = entries
+            .filter { $0.hasPrefix("libhdf5") && $0.hasSuffix(".dylib") && !$0.contains("_hl") }
+            .sorted { a, b in
+                // Prefer exact libhdf5.310 / versioned dylibs deterministically (newest version first).
+                if a == "libhdf5.310.dylib" { return true }
+                if b == "libhdf5.310.dylib" { return false }
+                return a > b
+            }
+        guard let first = candidates.first else { return nil }
+        return (directory as NSString).appendingPathComponent(first)
+    }
+
     private init() throws {
-        let name = "libhdf5.310.dylib"
-        // Also check parent app's Contents/Frameworks when loaded from Contents/PlugIns/*.appex.
-        let parentFrameworks = Bundle.main.bundleURL
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Frameworks/" + name).path
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        var paths: [String?] = [
-            Bundle.main.privateFrameworksURL?.appendingPathComponent(name).path,
-            Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks/" + name).path,
-            parentFrameworks,
-            "/Applications/Fieldglass.app/Contents/Frameworks/" + name,
+        var candidateDirs: [String] = []
+        if let fw = Bundle.main.privateFrameworksURL?.path { candidateDirs.append(fw) }
+        candidateDirs.append(Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks").path)
+        // Also check parent app's Contents/Frameworks when loaded from Contents/PlugIns/*.appex.
+        candidateDirs.append(
+            Bundle.main.bundleURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Frameworks").path
+        )
+        candidateDirs.append("/Applications/Fieldglass.app/Contents/Frameworks")
+        let fgLibDir = "\(home)/.fieldglass/env/lib"
+        if let pyDirs = try? FileManager.default.contentsOfDirectory(atPath: fgLibDir) {
+            for pyDir in pyDirs where pyDir.hasPrefix("python") {
+                candidateDirs.append("\(fgLibDir)/\(pyDir)/site-packages/h5py/.dylibs")
+            }
+        }
+        var paths: [String] = []
+        var seen = Set<String>()
+        for dir in candidateDirs {
+            if let found = Self.findHDF5Dylib(in: dir), seen.insert(found).inserted {
+                paths.append(found)
+            }
+        }
+        for fallback in [
             "/opt/homebrew/opt/hdf5/lib/libhdf5.dylib",
             "/opt/homebrew/lib/libhdf5.dylib",
             "/usr/local/opt/hdf5/lib/libhdf5.dylib",
             "/usr/local/lib/libhdf5.dylib",
-        ]
-        // Also discover h5py's bundled libhdf5 inside the unified ~/.fieldglass/env suite if Homebrew/app-bundle libhdf5 isn't loaded
-        let fgLibDir = "\(home)/.fieldglass/env/lib"
-        if let pyDirs = try? FileManager.default.contentsOfDirectory(atPath: fgLibDir) {
-            for pyDir in pyDirs where pyDir.hasPrefix("python") {
-                paths.append("\(fgLibDir)/\(pyDir)/site-packages/h5py/.dylibs/\(name)")
-            }
+        ] where seen.insert(fallback).inserted {
+            paths.append(fallback)
         }
         // Keep the library loaded for the process lifetime, as its function pointers are cached.
         var libraryHandle: UnsafeMutableRawPointer?
-        for case let path? in paths where libraryHandle == nil {
+        for path in paths where libraryHandle == nil {
             libraryHandle = dlopen(path, RTLD_NOW | RTLD_LOCAL)
         }
         guard let handle = libraryHandle else {
-            throw Unavailable(detail: "missing " + name)
+            throw Unavailable(detail: "missing libhdf5 dylib")
         }
         func symbol<T>(_ name: String) throws -> T {
             guard let pointer = dlsym(handle, name) else { throw Unavailable(detail: name) }

@@ -308,27 +308,49 @@ extension AppModel {
             .appendingPathComponent("Library/Caches/Fieldglass/FijiHandoff", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: handoffDir, withIntermediateDirectories: true)
+            let visible = b.channels.filter(\.display.isVisible)
+            let channelsToSend = visible.isEmpty ? b.channels : visible
             let baseTitle = (b.title as NSString).deletingPathExtension
             let cleanTitle = baseTitle.isEmpty ? b.title : baseTitle
-            let stem = "\(cleanTitle)_\(label)"
+            let channelSuffix: String = {
+                if channelsToSend.count == 1 && b.channels.count > 1 {
+                    let safeCh = channelsToSend[0].label
+                        .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+                    return safeCh.isEmpty ? "_C\(channelsToSend[0].index + 1)" : "_\(safeCh)"
+                }
+                return ""
+            }()
+            let stem = "\(cleanTitle)_\(label)\(channelSuffix)"
                 .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
             let dest = handoffDir.appendingPathComponent("\(stem)_\(cropRect.width)x\(cropRect.height).tif")
             let cropped = HeadlessExporter.cropBundle(b, to: cropRect)
-            try HeadlessExporter.writeRaw16BitTIFF(bundle: cropped, to: dest, showRaw: showRaw, preserveAllChannels: true)
+            try HeadlessExporter.writeRaw16BitTIFF(
+                bundle: cropped,
+                to: dest,
+                showRaw: showRaw,
+                preserveAllChannels: visible.isEmpty
+            )
 
-            let specs = b.channels.map { ch -> FijiOpenRequest.ChannelSpec in
+            let specs = channelsToSend.map { ch -> FijiOpenRequest.ChannelSpec in
                 let info = FijiOpenRequest.lutInfo(for: ch.display)
                 return FijiOpenRequest.ChannelSpec(
-                    black: ch.display.blackPoint, white: ch.display.whitePoint,
-                    lutName: info.name, mergeSlot: info.mergeSlot, isVisible: ch.display.isVisible
+                    black: ch.display.blackPoint,
+                    white: ch.display.whitePoint,
+                    lutName: info.name,
+                    mergeSlot: info.mergeSlot,
+                    isVisible: true,
+                    invertLUT: ch.display.lut == .invertedGray
                 )
             }
             armRoundTripWatcher(urls: [dest], kind: .imageEdited, label: dest.lastPathComponent)
+            let chDesc = channelsToSend.count == 1 ? channelsToSend[0].label : "\(channelsToSend.count) ch"
             FijiBridge.open(request: FijiOpenRequest(
                 urls: [dest], title: dest.lastPathComponent, channels: specs,
                 physicalSizeXUm: b.physicalSizeXUm, isLabelMask: b.isLabelMask
             )) { [weak self] msg, isErr in
-                if isErr { self?.errorMessage = msg } else { self?.flashStatus("Sent 16-bit crop (\(label)) to Fiji · live watch active") }
+                if isErr { self?.errorMessage = msg } else {
+                    self?.flashStatus("Sent 16-bit crop (\(label) · \(chDesc)) to Fiji · live watch active")
+                }
             }
         } catch {
             errorMessage = "Crop handoff to Fiji failed: \(error.localizedDescription)"
@@ -859,10 +881,32 @@ extension AppModel {
 
     func duplicateManagedROI(_ id: UUID) {
         guard let src = managedROIs.first(where: { $0.id == id }), let b = bundle else { return }
-        let dx = min(16.0, max(0.0, Double(b.width) - Double(src.bounds.maxX)))
-        let dy = min(16.0, max(0.0, Double(b.height) - Double(src.bounds.maxY)))
+        // Pick a clear visible offset scaled to current zoom and flip inward when near right/bottom image borders
+        // so duplicates never land invisibly stacked directly on top of the original!
+        let step = max(12.0, min(48.0, 24.0 / max(scale, 0.25)))
+        let roomRight = Double(b.width) - Double(src.bounds.maxX)
+        let roomLeft = Double(src.bounds.minX)
+        let dx: Double = roomRight >= step ? step : (roomLeft >= step ? -step : (roomRight >= roomLeft ? max(0, roomRight) : -max(0, roomLeft)))
+
+        let roomDown = Double(b.height) - Double(src.bounds.maxY)
+        let roomUp = Double(src.bounds.minY)
+        let dy: Double = roomDown >= step ? step : (roomUp >= step ? -step : (roomDown >= roomUp ? max(0, roomDown) : -max(0, roomUp)))
+
+        // Clean incremental numbering ("Cell-25 #2", "Cell-25 #3") instead of "Cell-25 copy copy"
+        var baseName = src.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        while baseName.hasSuffix(" copy") {
+            baseName = String(baseName.dropLast(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let hashRange = baseName.range(of: #" #\d+$"#, options: .regularExpression) {
+            baseName = String(baseName[..<hashRange.lowerBound])
+        }
+        if baseName.isEmpty { baseName = "ROI" }
+        let existingNames = Set(managedROIs.map(\.name))
+        var suffix = 2
+        while existingNames.contains("\(baseName) #\(suffix)") { suffix += 1 }
+
         let copy = ImageJROI(
-            name: "\(src.name) copy",
+            name: "\(baseName) #\(suffix)",
             type: src.type,
             bounds: src.bounds.offsetBy(dx: dx, dy: dy),
             points: src.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) },
@@ -873,9 +917,292 @@ extension AppModel {
             cPosition: src.cPosition,
             zPosition: src.zPosition,
             tPosition: src.tPosition,
-            isVisible: true
+            isVisible: true,
+            isFlagged: false
         )
         addManagedROI(copy)
+    }
+
+    // MARK: Smart ROI Curation (Flag, Hide, Bulk Clean)
+
+    func toggleFlagManagedROI(_ id: UUID) {
+        guard let i = managedROIs.firstIndex(where: { $0.id == id }) else { return }
+        recordUndo(managedROIs[i].isFlagged ? "Unflag ROI" : "Flag ROI")
+        managedROIs[i].isFlagged.toggle()
+        scheduleAutoSaveSidecarIfEnabled()
+        requestRedraw()
+        flashStatus(managedROIs[i].isFlagged ? "Flagged \(managedROIs[i].name)" : "Unflagged \(managedROIs[i].name)")
+    }
+
+    func flagSelectedManagedROIs(_ flagged: Bool) {
+        let ids = effectiveSelectedROIIDs
+        guard !ids.isEmpty else { return }
+        recordUndo(flagged ? "Flag Selected ROIs" : "Unflag Selected ROIs")
+        for i in managedROIs.indices where ids.contains(managedROIs[i].id) {
+            managedROIs[i].isFlagged = flagged
+        }
+        scheduleAutoSaveSidecarIfEnabled()
+        requestRedraw()
+        flashStatus("\(flagged ? "Flagged" : "Unflagged") \(ids.count) ROI\(ids.count == 1 ? "" : "s")")
+    }
+
+    func hideFlaggedManagedROIs() {
+        let count = managedROIs.filter { $0.isFlagged && $0.isVisible }.count
+        guard count > 0 else {
+            flashStatus("No visible flagged ROIs")
+            return
+        }
+        recordUndo("Hide Flagged ROIs")
+        for i in managedROIs.indices where managedROIs[i].isFlagged {
+            managedROIs[i].isVisible = false
+        }
+        scheduleAutoSaveSidecarIfEnabled()
+        requestRedraw()
+        flashStatus("Hidden \(count) flagged ROI\(count == 1 ? "" : "s")")
+    }
+
+    func deleteHiddenManagedROIs() {
+        let hiddenIDs = Set(managedROIs.filter { !$0.isVisible }.map(\.id))
+        guard !hiddenIDs.isEmpty else {
+            flashStatus("No hidden ROIs to delete")
+            return
+        }
+        recordUndo("Delete Hidden ROIs")
+        managedROIs.removeAll { hiddenIDs.contains($0.id) }
+        selectedROIIDs.subtract(hiddenIDs)
+        if let sel = selectedROIID, hiddenIDs.contains(sel) {
+            selectedROIID = managedROIs.first?.id
+        }
+        roiMeasurements.removeAll { hiddenIDs.contains($0.roiID) }
+        scheduleAutoSaveSidecarIfEnabled()
+        requestRedraw()
+        flashStatus("Deleted \(hiddenIDs.count) hidden ROI\(hiddenIDs.count == 1 ? "" : "s")")
+    }
+
+    // MARK: Open Crop / ROI / Cell in Independent Darkroom Window (⇧⌘N) + Black Border Trim
+
+    func openActiveRegionInNewWindow() {
+        guard let ctx = activeRegionContext else {
+            flashStatus("Draw a Crop Box (X) or select an ROI first")
+            return
+        }
+        openCropInNewWindow(ctx.rect, title: ctx.title)
+    }
+
+    func openCropInNewWindow(_ rect: CGRect, title: String) {
+        guard let b = bundle else { return }
+        let cropRect = ExportCropRect(
+            x: max(0, Int(rect.minX.rounded(.down))),
+            y: max(0, Int(rect.minY.rounded(.down))),
+            width: max(1, min(b.width, Int(rect.width.rounded()))),
+            height: max(1, min(b.height, Int(rect.height.rounded())))
+        ).clamped(toWidth: b.width, height: b.height)
+        guard cropRect.width >= 2, cropRect.height >= 2 else { return }
+
+        var croppedBundle = HeadlessExporter.cropBundle(b, to: cropRect)
+        croppedBundle = ChannelBundle(
+            title: "\(b.title) · \(title)",
+            sourceDirectory: b.sourceDirectory,
+            width: croppedBundle.width,
+            height: croppedBundle.height,
+            channels: croppedBundle.channels,
+            isStandardRGB: croppedBundle.isStandardRGB,
+            physicalSizeXUm: croppedBundle.physicalSizeXUm,
+            physicalSizeYUm: croppedBundle.physicalSizeYUm,
+            fileFormat: croppedBundle.fileFormat,
+            isLabelMask: croppedBundle.isLabelMask,
+            maskPlane: croppedBundle.maskPlane,
+            maskCellCount: croppedBundle.maskCellCount,
+            sourceURLs: []
+        )
+
+        // Crop every loaded mask layer (applying active cell exclusions cleanly)
+        let ox = cropRect.x, oy = cropRect.y, cw = cropRect.width, ch = cropRect.height
+        var croppedMasks: [SegmentationMaskLayer] = []
+        for layer in maskLayers where layer.plane.width == b.width && layer.plane.height == b.height {
+            let eff = layer.effectivePlane()
+            var sub = [UInt16](repeating: 0, count: cw * ch)
+            eff.pixels.withUnsafeBufferPointer { src in
+                sub.withUnsafeMutableBufferPointer { dst in
+                    guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                    for y in 0..<ch {
+                        let sOff = (oy + y) * b.width + ox
+                        let dOff = y * cw
+                        d.advanced(by: dOff).update(from: s.advanced(by: sOff), count: cw)
+                    }
+                }
+            }
+            let count = DIPSInspector.countUniqueLabels(in: sub)
+            let subMeta = TIFFMetadata(
+                width: cw, height: ch, bitsPerSample: 16, samplesPerPixel: 1,
+                compression: 1, photometricInterpretation: 1, isBigEndian: false,
+                ifdOffset: 0, imageDescription: nil,
+                physicalSizeXUm: b.physicalSizeXUm, physicalSizeYUm: b.physicalSizeYUm
+            )
+            let subPlane = TIFFPlane(url: eff.url, metadata: subMeta, pixels: sub)
+            croppedMasks.append(SegmentationMaskLayer(
+                name: layer.name,
+                source: layer.source,
+                url: nil,
+                plane: subPlane,
+                objectCount: count,
+                isVisible: layer.isVisible,
+                colorARGB: layer.colorARGB,
+                roiScopeLabel: title,
+                modelLabel: layer.modelLabel
+            ))
+        }
+
+        // Translate overlapping managed ROIs into the crop's coordinate frame
+        let cropCG = CGRect(x: Double(ox), y: Double(oy), width: Double(cw), height: Double(ch))
+        let translatedROIs: [ImageJROI] = managedROIs.compactMap { roi in
+            guard roi.bounds.intersects(cropCG) else { return nil }
+            let dx = -Double(ox), dy = -Double(oy)
+            let shiftedBounds = roi.bounds.offsetBy(dx: dx, dy: dy)
+                .intersection(CGRect(x: 0, y: 0, width: Double(cw), height: Double(ch)))
+            guard !shiftedBounds.isNull, shiftedBounds.width >= 1 || shiftedBounds.height >= 1 else { return nil }
+            return ImageJROI(
+                name: roi.name,
+                type: roi.type,
+                bounds: shiftedBounds,
+                points: roi.points.map { CGPoint(x: min(Double(cw), max(0, $0.x + dx)), y: min(Double(ch), max(0, $0.y + dy))) },
+                lineStart: roi.lineStart.map { CGPoint(x: min(Double(cw), max(0, $0.x + dx)), y: min(Double(ch), max(0, $0.y + dy))) },
+                lineEnd: roi.lineEnd.map { CGPoint(x: min(Double(cw), max(0, $0.x + dx)), y: min(Double(ch), max(0, $0.y + dy))) },
+                strokeWidth: roi.strokeWidth,
+                strokeColorARGB: roi.strokeColorARGB,
+                cPosition: roi.cPosition,
+                zPosition: roi.zPosition,
+                tPosition: roi.tPosition,
+                isVisible: roi.isVisible,
+                isFlagged: roi.isFlagged
+            )
+        }
+
+        // Filter & translate Spotiflow / RS-FISH spots inside the crop
+        var translatedRuns: [SpotiflowRun] = []
+        for run in allSpotiflowRuns {
+            let localSpots: [SpotiflowSpot] = run.dataset.spots.compactMap { sp in
+                let nx = sp.xPx - Double(ox)
+                let ny = sp.yPx - Double(oy)
+                guard nx >= 0, ny >= 0, nx <= Double(cw), ny <= Double(ch) else { return nil }
+                return SpotiflowSpot(
+                    id: sp.id,
+                    xPx: nx,
+                    yPx: ny,
+                    zPx: sp.zPx,
+                    probability: sp.probability,
+                    wavelengthNm: sp.wavelengthNm,
+                    channelLabel: sp.channelLabel,
+                    cellID: sp.cellID,
+                    peakIntensity: sp.peakIntensity
+                )
+            }
+            guard !localSpots.isEmpty else { continue }
+            var byLabel: [String: [SpotiflowSpot]] = [:]
+            var spotsPerCell: [UInt16: [Int: Int]] = [:]
+            var totalSpotsPerCell: [UInt16: Int] = [:]
+            for sp in localSpots {
+                byLabel[sp.channelLabel, default: []].append(sp)
+                if let cid = sp.cellID {
+                    totalSpotsPerCell[cid, default: 0] += 1
+                    if let wl = sp.wavelengthNm {
+                        spotsPerCell[cid, default: [:]][wl, default: 0] += 1
+                    }
+                }
+            }
+            let chSummaries = byLabel.keys.sorted().map { lbl -> SpotiflowChannelSummary in
+                let list = byLabel[lbl] ?? []
+                let probs = list.map(\.probability).sorted()
+                let meanP = probs.isEmpty ? 0 : probs.reduce(0, +) / Double(probs.count)
+                let medP = probs.isEmpty ? 0 : probs[probs.count / 2]
+                let inCells = list.filter { $0.cellID != nil }.count
+                return SpotiflowChannelSummary(
+                    id: lbl,
+                    wavelengthNm: list.first?.wavelengthNm,
+                    label: lbl,
+                    csvURL: run.dataset.sourceDirectory,
+                    heatmapURL: nil,
+                    totalSpots: list.count,
+                    medianProbability: medP,
+                    meanProbability: meanP,
+                    spotsInCells: inCells,
+                    spotsOutsideCells: list.count - inCells
+                )
+            }
+            let subDS = SpotiflowDataset(
+                sourceDirectory: run.dataset.sourceDirectory,
+                channels: chSummaries,
+                spots: localSpots,
+                defaultThreshold: run.dataset.defaultThreshold,
+                spotsPerCell: spotsPerCell,
+                totalSpotsPerCell: totalSpotsPerCell,
+                denseCluster: nil,
+                modelName: run.dataset.modelName
+            )
+            translatedRuns.append(SpotiflowRun(
+                id: run.id + "-crop",
+                name: spotLayerDisplayName(run),
+                modelName: run.modelName,
+                directory: run.directory,
+                dataset: subDS
+            ))
+        }
+
+        let winTitle = "\(b.title) — \(title) (\(cw)×\(ch))"
+        if let openWin = onOpenBundleInNewWindow {
+            openWin(croppedBundle, croppedMasks, translatedROIs, translatedRuns, winTitle)
+        } else {
+            flashStatus("New window handler unavailable")
+        }
+    }
+
+    func previewBlackBorderTrim() {
+        guard let b = bundle, !b.isLabelMask else { return }
+        let useRaw = showRaw
+        let token = loadToken
+        flashStatus("Scanning stitched edges for black borders…")
+        Task { [weak self] in
+            let analysis = await Task.detached(priority: .userInitiated) {
+                StitchBorderCropper.analyze(bundle: b, showRaw: useRaw)
+            }.value
+            await MainActor.run {
+                guard let self, self.loadToken == token else { return }
+                guard analysis.hasBlackBorders else {
+                    self.flashStatus("No black stitch borders detected")
+                    return
+                }
+                let r = analysis.cropRect
+                self.spotROIRect = CGRect(x: r.x, y: r.y, width: r.width, height: r.height)
+                self.spotROIMode = false
+                self.requestRedraw()
+                self.flashStatus("Black border trim ready: \(analysis.summaryText) — press ⇧⌘N to open trimmed in new window or Export")
+            }
+        }
+    }
+
+    func trimBlackBordersIntoNewWindow() {
+        guard let b = bundle, !b.isLabelMask else { return }
+        let useRaw = showRaw
+        let token = loadToken
+        flashStatus("Trimming black stitch borders…")
+        Task { [weak self] in
+            let analysis = await Task.detached(priority: .userInitiated) {
+                StitchBorderCropper.analyze(bundle: b, showRaw: useRaw)
+            }.value
+            await MainActor.run {
+                guard let self, self.loadToken == token else { return }
+                guard analysis.hasBlackBorders else {
+                    self.flashStatus("No black stitch borders detected")
+                    return
+                }
+                let r = analysis.cropRect
+                self.openCropInNewWindow(
+                    CGRect(x: r.x, y: r.y, width: r.width, height: r.height),
+                    title: "Trimmed"
+                )
+                self.flashStatus("Trimmed black borders: \(analysis.summaryText)")
+            }
+        }
     }
 
     func promptRenameManagedROI(_ id: UUID) {
@@ -1187,79 +1514,31 @@ extension AppModel {
         return b.isLabelMask || b.maskPlane != nil
     }
 
-    /// Promotes a segmented Cellpose or Spatial mask cell into a tight Polygon Managed ROI (exports natively to ImageJ!).
+    /// Promotes a segmented Cellpose or Spatial mask cell into an exact-contour Polygon Managed ROI (preserves concavities!).
     @discardableResult
     func promoteMaskCellToROI(cellID: UInt32) -> ImageJROI? {
         guard cellID > 0, let b = bundle else { return nil }
-        var boundaryPts: [CGPoint] = []
-        var minX = Int.max, minY = Int.max, maxX = Int.min, maxY = Int.min
-        var pixelCount = 0
-
-        if let m32 = spatialMaskA, m32.width == b.width, m32.height == b.height {
-            let w = m32.width, h = m32.height
-            m32.labels.withUnsafeBufferPointer { buf in
-                let base = buf.baseAddress!
-                for y in 0..<h {
-                    let row = y * w
-                    for x in 0..<w where base[row + x] == cellID {
-                        pixelCount += 1
-                        if x < minX { minX = x }; if x > maxX { maxX = x }
-                        if y < minY { minY = y }; if y > maxY { maxY = y }
-                        let isEdge = (x == 0 || x == w - 1 || y == 0 || y == h - 1
-                                      || base[row + x - 1] != cellID || base[row + x + 1] != cellID
-                                      || base[(y - 1) * w + x] != cellID || base[(y + 1) * w + x] != cellID)
-                        if isEdge { boundaryPts.append(CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5)) }
-                    }
-                }
-            }
-        } else if let m16 = (b.isLabelMask ? b.channels.first?.plane : b.maskPlane),
-                  m16.width == b.width, m16.height == b.height,
-                  cellID <= UInt32(UInt16.max) {
-            let target = UInt16(cellID)
-            let w = m16.width, h = m16.height
-            m16.pixels.withUnsafeBufferPointer { buf in
-                let base = buf.baseAddress!
-                for y in 0..<h {
-                    let row = y * w
-                    for x in 0..<w where base[row + x] == target {
-                        pixelCount += 1
-                        if x < minX { minX = x }; if x > maxX { maxX = x }
-                        if y < minY { minY = y }; if y > maxY { maxY = y }
-                        let isEdge = (x == 0 || x == w - 1 || y == 0 || y == h - 1
-                                      || base[row + x - 1] != target || base[row + x + 1] != target
-                                      || base[(y - 1) * w + x] != target || base[(y + 1) * w + x] != target)
-                        if isEdge { boundaryPts.append(CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5)) }
-                    }
-                }
-            }
-        }
-
-        guard pixelCount > 0, minX <= maxX, minY <= maxY else {
+        guard let roi = buildExactContourROI(
+            forCellID: cellID,
+            bundle: b,
+            colorARGB: Self.roiPaletteARGB[managedROIs.count % Self.roiPaletteARGB.count]
+        ) else {
             flashStatus("Cell #\(cellID) not found in active mask")
             return nil
-        }
-
-        let hull = Self.convexHull(of: boundaryPts)
-        let color = Self.roiPaletteARGB[managedROIs.count % Self.roiPaletteARGB.count]
-        let roi: ImageJROI
-        if hull.count >= 3 {
-            roi = ImageJROI.polygon(name: "Cell-\(cellID)", points: hull, closed: true, colorARGB: color)
-        } else {
-            let rect = CGRect(x: minX, y: minY, width: max(2, maxX - minX + 1), height: max(2, maxY - minY + 1))
-            roi = ImageJROI.rectangle(name: "Cell-\(cellID)", rect: rect, colorARGB: color)
         }
         addManagedROI(roi)
         return roi
     }
 
-    /// Scans `rect` in the active mask and promotes up to `limit` unique segmented cells into tight Managed ROIs!
+    /// Scans `rect` in the active mask and promotes up to `limit` unique segmented cells into exact-contour Polygon ROIs!
     func promoteMaskCellsInRect(_ rect: CGRect, limit: Int = 40) {
         guard let b = bundle else { return }
         let x0 = max(0, min(b.width - 1, Int(floor(rect.minX))))
         let y0 = max(0, min(b.height - 1, Int(floor(rect.minY))))
         let x1 = max(x0, min(b.width - 1, Int(ceil(rect.maxX))))
         let y1 = max(y0, min(b.height - 1, Int(ceil(rect.maxY))))
-        var cellBounds: [UInt32: (minX: Int, minY: Int, maxX: Int, maxY: Int)] = [:]
+        let excluded = activeMaskLayer?.excludedCellIDs ?? []
+        var foundIDs = Set<UInt32>()
 
         if let m32 = spatialMaskA, m32.width == b.width, m32.height == b.height {
             let w = m32.width
@@ -1269,18 +1548,11 @@ extension AppModel {
                     let row = y * w
                     for x in x0...x1 {
                         let cid = base[row + x]
-                        guard cid > 0 else { continue }
-                        if var cur = cellBounds[cid] {
-                            if x < cur.minX { cur.minX = x }; if x > cur.maxX { cur.maxX = x }
-                            if y < cur.minY { cur.minY = y }; if y > cur.maxY { cur.maxY = y }
-                            cellBounds[cid] = cur
-                        } else {
-                            cellBounds[cid] = (x, y, x, y)
-                        }
+                        if cid > 0 && !excluded.contains(cid) { foundIDs.insert(cid) }
                     }
                 }
             }
-        } else if let m16 = (b.isLabelMask ? b.channels.first?.plane : b.maskPlane),
+        } else if let m16 = activeMaskLayer?.effectivePlane() ?? (b.isLabelMask ? b.channels.first?.plane : b.maskPlane),
                   m16.width == b.width, m16.height == b.height {
             let w = m16.width
             m16.pixels.withUnsafeBufferPointer { buf in
@@ -1289,20 +1561,13 @@ extension AppModel {
                     let row = y * w
                     for x in x0...x1 {
                         let cid = UInt32(base[row + x])
-                        guard cid > 0 else { continue }
-                        if var cur = cellBounds[cid] {
-                            if x < cur.minX { cur.minX = x }; if x > cur.maxX { cur.maxX = x }
-                            if y < cur.minY { cur.minY = y }; if y > cur.maxY { cur.maxY = y }
-                            cellBounds[cid] = cur
-                        } else {
-                            cellBounds[cid] = (x, y, x, y)
-                        }
+                        if cid > 0 && !excluded.contains(cid) { foundIDs.insert(cid) }
                     }
                 }
             }
         }
 
-        let sortedIDs = cellBounds.keys.sorted().prefix(limit)
+        let sortedIDs = foundIDs.sorted().prefix(limit)
         guard !sortedIDs.isEmpty else {
             flashStatus("No segmented mask cells found inside this region")
             return
@@ -1312,21 +1577,243 @@ extension AppModel {
         if !newIDs.isEmpty {
             recordUndo("Promote Mask Cells to ROIs")
         }
+        // Precompute FULL bounding boxes across the entire mask so cells touching the rect border are traced cleanly.
+        let targetSet = Set(newIDs)
+        var fullBounds: [UInt32: (minX: Int, minY: Int, maxX: Int, maxY: Int)] = [:]
+        if let m32 = spatialMaskA, m32.width == b.width, m32.height == b.height {
+            let w = m32.width, h = m32.height
+            m32.labels.withUnsafeBufferPointer { buf in
+                let base = buf.baseAddress!
+                for y in 0..<h {
+                    let row = y * w
+                    for x in 0..<w {
+                        let cid = base[row + x]
+                        guard cid > 0, targetSet.contains(cid) else { continue }
+                        if var cur = fullBounds[cid] {
+                            if x < cur.minX { cur.minX = x }; if x > cur.maxX { cur.maxX = x }
+                            if y < cur.minY { cur.minY = y }; if y > cur.maxY { cur.maxY = y }
+                            fullBounds[cid] = cur
+                        } else {
+                            fullBounds[cid] = (x, y, x, y)
+                        }
+                    }
+                }
+            }
+        } else if let m16 = activeMaskLayer?.effectivePlane() ?? (b.isLabelMask ? b.channels.first?.plane : b.maskPlane),
+                  m16.width == b.width, m16.height == b.height {
+            let w = m16.width, h = m16.height
+            m16.pixels.withUnsafeBufferPointer { buf in
+                let base = buf.baseAddress!
+                for y in 0..<h {
+                    let row = y * w
+                    for x in 0..<w {
+                        let cid = UInt32(base[row + x])
+                        guard cid > 0, targetSet.contains(cid) else { continue }
+                        if var cur = fullBounds[cid] {
+                            if x < cur.minX { cur.minX = x }; if x > cur.maxX { cur.maxX = x }
+                            if y < cur.minY { cur.minY = y }; if y > cur.maxY { cur.maxY = y }
+                            fullBounds[cid] = cur
+                        } else {
+                            fullBounds[cid] = (x, y, x, y)
+                        }
+                    }
+                }
+            }
+        }
+
         var added = 0
         for cid in newIDs {
-            let name = "Cell-\(cid)"
-            guard let bb = cellBounds[cid] else { continue }
-            let r = CGRect(x: bb.minX, y: bb.minY, width: max(2, bb.maxX - bb.minX + 1), height: max(2, bb.maxY - bb.minY + 1))
             let color = Self.roiPaletteARGB[managedROIs.count % Self.roiPaletteARGB.count]
-            managedROIs.append(ImageJROI.oval(name: name, rect: r, colorARGB: color))
-            added += 1
+            if let roi = buildExactContourROI(forCellID: cid, bundle: b, precomputedBounds: fullBounds[cid], colorARGB: color) {
+                managedROIs.append(roi)
+                added += 1
+            }
         }
         showManagedROIs = true
-        if let last = managedROIs.last { selectedROIID = last.id }
+        if let last = managedROIs.last {
+            selectedROIID = last.id
+            selectedROIIDs = [last.id]
+        }
         measureManagedROIs()
         scheduleAutoSaveSidecarIfEnabled()
-        flashStatus("Promoted \(added) mask cell\(added == 1 ? "" : "s") into ROI Manager\(cellBounds.count > limit ? " (first \(limit) of \(cellBounds.count))" : "")")
+        flashStatus("Promoted \(added) mask cell contour\(added == 1 ? "" : "s") into ROI Manager\(foundIDs.count > limit ? " (first \(limit) of \(foundIDs.count))" : "")")
         requestRedraw()
+    }
+
+    private func buildExactContourROI(
+        forCellID cellID: UInt32,
+        bundle b: ChannelBundle,
+        precomputedBounds: (minX: Int, minY: Int, maxX: Int, maxY: Int)? = nil,
+        colorARGB: UInt32
+    ) -> ImageJROI? {
+        let w = b.width, h = b.height
+        let m32: MaskPlane? = (spatialMaskA?.width == w && spatialMaskA?.height == h) ? spatialMaskA : nil
+        let m16: TIFFPlane? = (m32 == nil) ? (activeMaskLayer?.effectivePlane() ?? (b.isLabelMask ? b.channels.first?.plane : b.maskPlane)) : nil
+        guard m32 != nil || (m16 != nil && m16!.width == w && m16!.height == h && cellID <= UInt32(UInt16.max)) else {
+            return nil
+        }
+
+        var minX = precomputedBounds?.minX ?? Int.max
+        var minY = precomputedBounds?.minY ?? Int.max
+        var maxX = precomputedBounds?.maxX ?? Int.min
+        var maxY = precomputedBounds?.maxY ?? Int.min
+
+        if precomputedBounds == nil {
+            if let m32 {
+                m32.labels.withUnsafeBufferPointer { buf in
+                    let base = buf.baseAddress!
+                    for y in 0..<h {
+                        let row = y * w
+                        for x in 0..<w where base[row + x] == cellID {
+                            if x < minX { minX = x }; if x > maxX { maxX = x }
+                            if y < minY { minY = y }; if y > maxY { maxY = y }
+                        }
+                    }
+                }
+            } else if let m16 {
+                let target = UInt16(cellID)
+                m16.pixels.withUnsafeBufferPointer { buf in
+                    let base = buf.baseAddress!
+                    for y in 0..<h {
+                        let row = y * w
+                        for x in 0..<w where base[row + x] == target {
+                            if x < minX { minX = x }; if x > maxX { maxX = x }
+                            if y < minY { minY = y }; if y > maxY { maxY = y }
+                        }
+                    }
+                }
+            }
+        }
+
+        guard minX <= maxX, minY <= maxY else { return nil }
+        let bw = maxX - minX + 1
+        let bh = maxY - minY + 1
+        let pw = bw + 2
+        let ph = bh + 2
+        var grid = [UInt8](repeating: 0, count: pw * ph)
+
+        var startX = -1, startY = -1
+        if let m32 {
+            m32.labels.withUnsafeBufferPointer { buf in
+                let base = buf.baseAddress!
+                for ly in 0..<bh {
+                    let sRow = (minY + ly) * w + minX
+                    let dRow = (ly + 1) * pw + 1
+                    for lx in 0..<bw where base[sRow + lx] == cellID {
+                        grid[dRow + lx] = 1
+                        if startX < 0 { startX = lx + 1; startY = ly + 1 }
+                    }
+                }
+            }
+        } else if let m16 {
+            let target = UInt16(cellID)
+            m16.pixels.withUnsafeBufferPointer { buf in
+                let base = buf.baseAddress!
+                for ly in 0..<bh {
+                    let sRow = (minY + ly) * w + minX
+                    let dRow = (ly + 1) * pw + 1
+                    for lx in 0..<bw where base[sRow + lx] == target {
+                        grid[dRow + lx] = 1
+                        if startX < 0 { startX = lx + 1; startY = ly + 1 }
+                    }
+                }
+            }
+        }
+
+        guard startX >= 1, startY >= 1 else { return nil }
+        let traced = Self.traceMooreBoundary(grid: grid, width: pw, height: ph, startX: startX, startY: startY)
+            .map { CGPoint(x: Double(minX + $0.x - 1) + 0.5, y: Double(minY + $0.y - 1) + 0.5) }
+        let simplified = Self.simplifyClosedPolygon(traced, tolerance: 0.75, maxVertices: 256)
+        if simplified.count >= 3 {
+            return ImageJROI.polygon(name: "Cell-\(cellID)", points: simplified, closed: true, colorARGB: colorARGB)
+        }
+        let rect = CGRect(x: minX, y: minY, width: max(2, bw), height: max(2, bh))
+        return ImageJROI.rectangle(name: "Cell-\(cellID)", rect: rect, colorARGB: colorARGB)
+    }
+
+    /// Exact 8-connected Moore-neighbor outer contour trace on a 1-pixel zero-padded binary grid (preserves concavities!).
+    private static func traceMooreBoundary(grid: [UInt8], width: Int, height: Int, startX: Int, startY: Int) -> [(x: Int, y: Int)] {
+        // Clockwise neighbor offsets starting from West (index 0): W, NW, N, NE, E, SE, S, SW
+        let dirs: [(dx: Int, dy: Int)] = [(-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1)]
+        var contour: [(x: Int, y: Int)] = [(startX, startY)]
+        var cx = startX, cy = startY
+        // Entered start pixel from West (since start is topmost-leftmost, W is guaranteed 0)
+        var backDir = 0
+        let maxSteps = max(32, width * height * 4)
+        var steps = 0
+
+        while steps < maxSteps {
+            steps += 1
+            var foundNext = false
+            // Search clockwise starting immediately after backDir
+            for offset in 1...8 {
+                let d = (backDir + offset) & 7
+                let nx = cx + dirs[d].dx
+                let ny = cy + dirs[d].dy
+                if nx >= 0, nx < width, ny >= 0, ny < height, grid[ny * width + nx] == 1 {
+                    let prevDir = (d + 7) & 7 // last empty neighbor before (nx, ny)
+                    let nextBackDir = (prevDir + 4) & 7 // direction from (nx, ny) looking back toward empty cell
+                    if nx == startX && ny == startY && contour.count > 2 {
+                        return contour
+                    }
+                    contour.append((nx, ny))
+                    cx = nx
+                    cy = ny
+                    backDir = nextBackDir
+                    foundNext = true
+                    break
+                }
+            }
+            if !foundNext { break }
+        }
+        return contour
+    }
+
+    /// Ramer–Douglas–Peucker simplification for closed polygon contours (collapses pixel staircases while preserving concavities).
+    private static func simplifyClosedPolygon(_ pts: [CGPoint], tolerance: Double, maxVertices: Int) -> [CGPoint] {
+        guard pts.count > 4 else { return pts }
+        func rdp(_ slice: ArraySlice<CGPoint>, eps: Double) -> [CGPoint] {
+            guard slice.count > 2 else { return Array(slice) }
+            let a = slice.first!, b = slice.last!
+            let dx = Double(b.x - a.x), dy = Double(b.y - a.y)
+            let lenSq = dx * dx + dy * dy
+            var maxDist = -1.0
+            var splitIdx = slice.startIndex
+            for i in (slice.startIndex + 1)..<(slice.endIndex - 1) {
+                let p = slice[i]
+                let dist: Double
+                if lenSq < 1e-12 {
+                    dist = hypot(Double(p.x - a.x), Double(p.y - a.y))
+                } else {
+                    dist = abs(dy * Double(p.x - a.x) - dx * Double(p.y - a.y)) / lenSq.squareRoot()
+                }
+                if dist > maxDist {
+                    maxDist = dist
+                    splitIdx = i
+                }
+            }
+            if maxDist > eps {
+                let left = rdp(slice[slice.startIndex...splitIdx], eps: eps)
+                let right = rdp(slice[splitIdx..<slice.endIndex], eps: eps)
+                return Array(left.dropLast()) + right
+            }
+            return [a, b]
+        }
+
+        // Split closed ring at the two farthest opposite points for symmetric RDP simplification
+        let half = pts.count / 2
+        var eps = tolerance
+        var result: [CGPoint] = pts
+        for _ in 0..<5 {
+            let p1 = rdp(pts[0...half], eps: eps)
+            var secondHalf = Array(pts[half..<pts.count])
+            secondHalf.append(pts[0])
+            let p2 = rdp(secondHalf[0..<secondHalf.count], eps: eps)
+            result = Array(p1.dropLast()) + Array(p2.dropLast())
+            if result.count <= maxVertices { break }
+            eps *= 1.6
+        }
+        return result
     }
 
     /// Creates a crisp centered ROI box around a Spotiflow spot for immediate intensity/colocalization analysis.
@@ -1366,9 +1853,13 @@ extension AppModel {
         return lower + upper
     }
 
-    /// Converts the active GPU Threshold's 8-connected components directly into a live uint16 segmentation mask overlay!
-    func convertThresholdToMaskOverlay(minAreaPx: Int = 8) {
-        guard let b = bundle, b.channels.indices.contains(thresholdChannelIndex) else { return }
+    /// Builds a 16-bit connected-component label plane from the current threshold range and particle filters.
+    private func buildThresholdLabelPlane(
+        minAreaPx: Int = 8,
+        maxAreaPx: Int = Int.max,
+        excludeEdges: Bool = false
+    ) -> (plane: TIFFPlane, keptObjects: Int, channelLabel: String)? {
+        guard let b = bundle, b.channels.indices.contains(thresholdChannelIndex) else { return nil }
         let ch = b.channels[thresholdChannelIndex]
         let plane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
         let w = plane.width, h = plane.height
@@ -1387,6 +1878,8 @@ extension AppModel {
         var component: [Int] = []
         stack.reserveCapacity(256)
         component.reserveCapacity(256)
+        let minA = max(1, minAreaPx)
+        let maxA = max(minA, maxAreaPx)
 
         plane.pixels.withUnsafeBufferPointer { buf in
             let base = buf.baseAddress!
@@ -1401,9 +1894,11 @@ extension AppModel {
                     stack.removeAll(keepingCapacity: true)
                     component.removeAll(keepingCapacity: true)
                     stack.append(start)
+                    var touchesEdge = false
                     while let idx = stack.popLast() {
                         component.append(idx)
                         let cx = idx % w, cy = idx / w
+                        if cx == x0 || cx == x1 || cy == y0 || cy == y1 { touchesEdge = true }
                         for ny in max(y0, cy - 1)...min(y1, cy + 1) {
                             let nrow = ny * w
                             for nx in max(x0, cx - 1)...min(x1, cx + 1) {
@@ -1418,7 +1913,7 @@ extension AppModel {
                             }
                         }
                     }
-                    if component.count >= max(1, minAreaPx) {
+                    if component.count >= minA && component.count <= maxA && !(excludeEdges && touchesEdge) {
                         let lbl = nextLabel
                         for idx in component { labels[idx] = lbl }
                         keptObjects += 1
@@ -1428,28 +1923,57 @@ extension AppModel {
             }
         }
 
-        guard keptObjects > 0 else {
-            flashStatus("No objects ≥ \(minAreaPx) px found inside threshold range")
-            return
-        }
         let maskURL = b.sourceDirectory.appendingPathComponent("\(b.title)_threshold_mask.tif")
         let maskMeta = TIFFMetadata(width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
                                     compression: 1, photometricInterpretation: 1, isBigEndian: false,
                                     ifdOffset: 0, imageDescription: nil)
-        let maskPlane = TIFFPlane(url: maskURL, metadata: maskMeta, pixels: labels)
-        let chName = b.channels[thresholdChannelIndex].label
+        return (TIFFPlane(url: maskURL, metadata: maskMeta, pixels: labels), keptObjects, ch.label)
+    }
+
+    func convertThresholdToMaskOverlay(minAreaPx: Int = 8, maxAreaPx: Int = Int.max, excludeEdges: Bool = false) {
+        guard let built = buildThresholdLabelPlane(minAreaPx: minAreaPx, maxAreaPx: maxAreaPx, excludeEdges: excludeEdges) else { return }
+        guard built.keptObjects > 0 else {
+            flashStatus("No objects match current threshold and size filters")
+            return
+        }
         addMaskLayer(
-            plane: maskPlane,
-            name: "Threshold (\(chName))",
+            plane: built.plane,
+            name: "Threshold (\(built.channelLabel))",
             source: .threshold,
             url: nil,
-            objectCount: keptObjects,
+            objectCount: built.keptObjects,
             roiScopeLabel: analysisScopeDisplayLabel,
             modelLabel: activeAutoThresholdMethod?.rawValue ?? "Manual",
             mode: .addNewLayer
         )
         thresholdEnabled = false
-        flashStatus("Added mask layer “Threshold (\(chName))” (\(Fmt.grouped(keptObjects)) objects) — open Masks Manager (⇧⌘M) for instant stats!")
+        flashStatus("Added mask layer “Threshold (\(built.channelLabel))” (\(Fmt.grouped(built.keptObjects)) objects)")
+    }
+
+    func saveThresholdMaskTIFF(minAreaPx: Int = 8, maxAreaPx: Int = Int.max, excludeEdges: Bool = false) {
+        guard let b = bundle,
+              let built = buildThresholdLabelPlane(minAreaPx: minAreaPx, maxAreaPx: maxAreaPx, excludeEdges: excludeEdges) else { return }
+        guard built.keptObjects > 0 else {
+            flashStatus("No objects match current threshold and size filters")
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Save Threshold Label Mask (.tif)"
+        panel.allowedContentTypes = [.tiff]
+        let stem = (b.title as NSString).deletingPathExtension
+        let safeCh = built.channelLabel.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+        panel.nameFieldStringValue = "\(stem.isEmpty ? b.title : stem)_\(safeCh)_threshold_mask.tif"
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        do {
+            try Self.writeUint16LabelTIFF(
+                plane: built.plane,
+                physicalSizeXUm: b.hasValidCalibration ? b.physicalSizeXUm : nil,
+                to: dest
+            )
+            flashStatus("Saved \(Fmt.grouped(built.keptObjects))-object mask to \(dest.lastPathComponent)")
+        } catch {
+            errorMessage = "Failed to save mask TIFF: \(error.localizedDescription)"
+        }
     }
 
     /// Loads any saved uint16 label mask TIFF (e.g. from Cellpose / SAM) into Fieldglass's multi-layer mask stack!
@@ -1600,6 +2124,9 @@ extension AppModel {
             })
             menu.addItem(target.makeItem(title: "Rename ROI…", symbol: "pencil") { [weak self] in self?.promptRenameManagedROI(roiID) })
             menu.addItem(target.makeItem(title: "Duplicate ROI", symbol: "plus.square.on.square") { [weak self] in self?.duplicateManagedROI(roiID) })
+            menu.addItem(target.makeItem(title: roi.isFlagged ? "Unflag ROI" : "Flag ROI", symbol: roi.isFlagged ? "flag.slash" : "flag") { [weak self] in self?.toggleFlagManagedROI(roiID) })
+            menu.addItem(target.makeItem(title: "Hide ROI", symbol: "eye.slash") { [weak self] in self?.toggleManagedROIVisibility(roiID) })
+            menu.addItem(target.makeItem(title: "Open ROI in New Window (⇧⌘N)", symbol: "macwindow.badge.plus") { [weak self] in self?.openCropInNewWindow(roi.bounds, title: roi.name) })
 
             let colorSub = NSMenu(title: "Color")
             for swatch in Self.roiPaletteNamed {
@@ -1662,6 +2189,7 @@ extension AppModel {
             menu.addItem(header)
             menu.addItem(.separator())
             menu.addItem(target.makeItem(title: "Save as Managed ROI (T)", symbol: "plus") { [weak self] in self?.addCurrentSelectionToROIManager() })
+            menu.addItem(target.makeItem(title: "Open Crop in New Window (⇧⌘N)", symbol: "macwindow.badge.plus") { [weak self] in self?.openCropInNewWindow(crop, title: "Crop") })
             menu.addItem(target.makeItem(title: "Copy Cropped PNG to Clipboard", symbol: "doc.on.doc") { [weak self] in self?.copyCroppedImageToClipboard(crop, title: "Crop") })
             menu.addItem(target.makeItem(title: "Crop & Export…", symbol: "square.and.arrow.up") { [weak self] in self?.openExportForRect(crop) })
             if canOpenZOrtho {
@@ -1745,7 +2273,24 @@ extension AppModel {
                 menu.addItem(target.makeItem(title: "Select & Inspect Cell #\(cid)", symbol: "scope") { [weak self] in
                     self?.selectCell(atDevice: device)
                 })
-                menu.addItem(target.makeItem(title: "Promote Cell #\(cid) → Polygon ROI", symbol: "selection.pin.in.out") { [weak self] in
+                menu.addItem(target.makeItem(
+                    title: isMaskCellFlagged(cid) ? "Unflag Cell #\(cid)" : "Flag Cell #\(cid)",
+                    symbol: isMaskCellFlagged(cid) ? "flag.slash" : "flag"
+                ) { [weak self] in
+                    self?.toggleFlagMaskCell(cid)
+                })
+                menu.addItem(target.makeItem(title: "Hide / Exclude Cell #\(cid)", symbol: "eye.slash") { [weak self] in
+                    self?.toggleExcludeMaskCell(cid)
+                })
+                menu.addItem(target.makeItem(title: "Erase Cell #\(cid) from Mask", symbol: "trash") { [weak self] in
+                    self?.eraseMaskCellPermanently(cid)
+                })
+                if activeMaskExcludedCount > 0 {
+                    menu.addItem(target.makeItem(title: "Restore Hidden Cells (\(activeMaskExcludedCount))", symbol: "arrow.uturn.backward") { [weak self] in
+                        self?.unhideAllMaskCells()
+                    })
+                }
+                menu.addItem(target.makeItem(title: "Promote Cell #\(cid) → Contour ROI", symbol: "selection.pin.in.out") { [weak self] in
                     self?.promoteMaskCellToROI(cellID: cid)
                 })
                 let cellRect: CGRect? = {
@@ -1781,6 +2326,9 @@ extension AppModel {
                     return nil
                 }()
                 if let cellRect {
+                    menu.addItem(target.makeItem(title: "Open Cell #\(cid) in New Window", symbol: "macwindow.badge.plus") { [weak self] in
+                        self?.openCropInNewWindow(cellRect, title: "Cell-\(cid)")
+                    })
                     if canOpenZOrtho {
                         menu.addItem(target.makeItem(title: "3D Orthogonal Z-View of Cell #\(cid)", symbol: "cube") { [weak self] in
                             self?.openZOrthoForRect(cellRect, title: "Cell #\(cid)")
@@ -2022,7 +2570,13 @@ extension AppModel {
         requestRedraw()
     }
 
-    func runParticleAnalysis(minAreaPx: Int = 4, maxAreaPx: Int = Int.max, restrictToROI: Bool? = nil) {
+    func runParticleAnalysis(
+        minAreaPx: Int = 4,
+        maxAreaPx: Int = Int.max,
+        excludeEdges: Bool = false,
+        restrictToROI: Bool? = nil,
+        silent: Bool = false
+    ) {
         guard let b = bundle, b.channels.indices.contains(thresholdChannelIndex) else { return }
         let ch = b.channels[thresholdChannelIndex]
         let plane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
@@ -2034,11 +2588,66 @@ extension AppModel {
             upper: thresholdUpper,
             minAreaPx: max(1, minAreaPx),
             maxAreaPx: maxAreaPx,
+            excludeEdges: excludeEdges,
             roi: roiRect,
             physicalSizeXUm: b.hasValidCalibration ? b.physicalSizeXUm : nil
         )
         lastParticleSummary = summary
-        flashStatus("Found \(Fmt.grouped(summary.particleCount)) particles · \(String(format: "%.2f%%", summary.areaFractionPercent)) area")
+        if !silent {
+            flashStatus("Found \(Fmt.grouped(summary.particleCount)) objects · \(String(format: "%.2f%%", summary.areaFractionPercent)) area")
+        }
+    }
+
+    func runParticleAnalysisAsync(
+        minAreaPx: Int = 4,
+        maxAreaPx: Int = Int.max,
+        excludeEdges: Bool = false,
+        restrictToROI: Bool? = nil,
+        silent: Bool = true,
+        onComplete: (@MainActor () -> Void)? = nil
+    ) {
+        guard let b = bundle, b.channels.indices.contains(thresholdChannelIndex) else {
+            onComplete?()
+            return
+        }
+        let ch = b.channels[thresholdChannelIndex]
+        let plane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
+        let useROI = restrictToROI ?? (analysisScope != .fullImage)
+        let roiRect: CGRect? = useROI ? (resolvedAnalysisROIRect ?? activeRegionContext?.rect) : nil
+        let lower = thresholdLower
+        let upper = thresholdUpper
+        let physX = b.hasValidCalibration ? b.physicalSizeXUm : nil
+        let token = loadToken
+        let gen = textureGeneration
+        let chIdx = thresholdChannelIndex
+
+        Task { [weak self] in
+            let summary = await Task.detached(priority: .userInitiated) {
+                ThresholdEngine.analyzeParticles(
+                    plane: plane,
+                    lower: lower,
+                    upper: upper,
+                    minAreaPx: max(1, minAreaPx),
+                    maxAreaPx: maxAreaPx,
+                    excludeEdges: excludeEdges,
+                    roi: roiRect,
+                    physicalSizeXUm: physX
+                )
+            }.value
+            await MainActor.run {
+                guard let self, self.loadToken == token, self.textureGeneration == gen,
+                      self.thresholdChannelIndex == chIdx,
+                      self.thresholdLower == lower, self.thresholdUpper == upper else {
+                    onComplete?()
+                    return
+                }
+                self.lastParticleSummary = summary
+                if !silent {
+                    self.flashStatus("Found \(Fmt.grouped(summary.particleCount)) objects · \(String(format: "%.2f%%", summary.areaFractionPercent)) area")
+                }
+                onComplete?()
+            }
+        }
     }
 
     func addDetectedParticlesToROIManager(limit: Int = 200) {
@@ -2047,7 +2656,7 @@ extension AppModel {
         let slice = summary.particles.prefix(limit)
         for p in slice {
             managedROIs.append(ImageJROI.rectangle(
-                name: String(format: "Particle-%03d", p.id),
+                name: String(format: "Object-%03d", p.id),
                 rect: p.bounds,
                 colorARGB: 0xFF22D3EE
             ))
@@ -2055,13 +2664,20 @@ extension AppModel {
         showManagedROIs = true
         measureManagedROIs()
         scheduleAutoSaveSidecarIfEnabled()
-        flashStatus("Added \(slice.count) particle ROIs to ROI Manager")
+        flashStatus("Added \(slice.count) object ROIs to ROI Manager")
         requestRedraw()
     }
 
     // MARK: Real-Time 2-Channel Colocalization
 
-    func runColocalization(channelA: Int, channelB: Int, usePartnerB: Bool, roiID: UUID? = nil) {
+    func runColocalization(
+        channelA: Int,
+        channelB: Int,
+        usePartnerB: Bool,
+        roiID: UUID? = nil,
+        manualThresholdA: UInt16? = nil,
+        manualThresholdB: UInt16? = nil
+    ) {
         guard let b = bundle, b.channels.indices.contains(channelA) else { return }
         let chA = b.channels[channelA]
         let planeA = showRaw ? (chA.rawPlane ?? chA.plane) : chA.plane
@@ -2083,12 +2699,74 @@ extension AppModel {
         guard let result = ColocalizationEngine.analyze(
             planeA: planeA, labelA: chA.label,
             planeB: planeB, labelB: labelB,
-            roi: roi
+            roi: roi,
+            manualThresholdA: manualThresholdA,
+            manualThresholdB: manualThresholdB
         ) else {
             flashStatus("Colocalization requires matching pixel dimensions")
             return
         }
         lastColocalization = result
+    }
+
+    func runColocalizationAsync(
+        channelA: Int,
+        channelB: Int,
+        usePartnerB: Bool,
+        roiID: UUID? = nil,
+        manualThresholdA: UInt16? = nil,
+        manualThresholdB: UInt16? = nil,
+        onComplete: (@MainActor (ColocalizationResult?) -> Void)? = nil
+    ) {
+        guard let b = bundle, b.channels.indices.contains(channelA) else {
+            onComplete?(nil)
+            return
+        }
+        let chA = b.channels[channelA]
+        let planeA = showRaw ? (chA.rawPlane ?? chA.plane) : chA.plane
+
+        let planeB: TIFFPlane
+        let labelB: String
+        if usePartnerB, let p = compareBundle, p.channels.indices.contains(channelB) {
+            planeB = p.channels[channelB].plane
+            labelB = "Partner: \(p.channels[channelB].label)"
+        } else if b.channels.indices.contains(channelB) {
+            let chB = b.channels[channelB]
+            planeB = showRaw ? (chB.rawPlane ?? chB.plane) : chB.plane
+            labelB = chB.label
+        } else {
+            onComplete?(nil)
+            return
+        }
+
+        let roi: ImageJROI? = roiID.flatMap { id in managedROIs.first(where: { $0.id == id }) } ?? resolvedAnalysisROI
+        let labelA = chA.label
+        let token = loadToken
+        let gen = textureGeneration
+
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                ColocalizationEngine.analyze(
+                    planeA: planeA, labelA: labelA,
+                    planeB: planeB, labelB: labelB,
+                    roi: roi,
+                    manualThresholdA: manualThresholdA,
+                    manualThresholdB: manualThresholdB
+                )
+            }.value
+            await MainActor.run {
+                guard let self, self.loadToken == token, self.textureGeneration == gen else {
+                    onComplete?(nil)
+                    return
+                }
+                if let result {
+                    self.lastColocalization = result
+                } else {
+                    self.flashStatus("Colocalization requires matching pixel dimensions")
+                }
+                onComplete?(result)
+            }
+        }
     }
 
     // MARK: Live 9×9 Raw uint16 Pixel Matrix Inspector (with Pin/Freeze & Copy TSV!)
@@ -2386,7 +3064,9 @@ extension AppModel {
                                     isVisible: rec.isVisible,
                                     colorARGB: rec.colorARGB,
                                     roiScopeLabel: rec.roiScopeLabel,
-                                    modelLabel: rec.modelLabel
+                                    modelLabel: rec.modelLabel,
+                                    excludedCellIDs: Set(rec.excludedCellIDs ?? []),
+                                    flaggedCellIDs: Set(rec.flaggedCellIDs ?? [])
                                 ))
                             }
                         }

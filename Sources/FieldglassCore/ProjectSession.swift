@@ -54,6 +54,8 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
     public let colorARGB: UInt32
     public let roiScopeLabel: String?
     public let modelLabel: String?
+    public let excludedCellIDs: [UInt32]?
+    public let flaggedCellIDs: [UInt32]?
 
     public init(
         name: String,
@@ -64,7 +66,9 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         isVisible: Bool = true,
         colorARGB: UInt32 = 0xFF34D399,
         roiScopeLabel: String? = nil,
-        modelLabel: String? = nil
+        modelLabel: String? = nil,
+        excludedCellIDs: [UInt32]? = nil,
+        flaggedCellIDs: [UInt32]? = nil
     ) {
         self.name = name
         self.source = source
@@ -75,6 +79,8 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         self.colorARGB = colorARGB
         self.roiScopeLabel = roiScopeLabel
         self.modelLabel = modelLabel
+        self.excludedCellIDs = excludedCellIDs
+        self.flaggedCellIDs = flaggedCellIDs
     }
 }
 
@@ -415,7 +421,9 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                         isVisible: layer.isVisible,
                         colorARGB: layer.colorARGB,
                         roiScopeLabel: layer.roiScopeLabel,
-                        modelLabel: layer.modelLabel
+                        modelLabel: layer.modelLabel,
+                        excludedCellIDs: layer.excludedCellIDs.isEmpty ? nil : layer.excludedCellIDs.sorted(),
+                        flaggedCellIDs: layer.flaggedCellIDs.isEmpty ? nil : layer.flaggedCellIDs.sorted()
                     ))
                 }
             }

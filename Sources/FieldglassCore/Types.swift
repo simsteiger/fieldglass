@@ -1384,6 +1384,23 @@ public struct ROIScopeGeometry: Sendable, Codable, Equatable {
     }
 }
 
+/// Intensity normalization applied before Cellpose inference.
+public enum CellposeIntensityScaling: String, CaseIterable, Identifiable, Sendable, Codable {
+    case linear = "linear"
+    case log = "log"
+    case displayWindow = "display"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .linear: return "Linear (1–99%)"
+        case .log: return "Log (log1p)"
+        case .displayWindow: return "Display (B/W/γ)"
+        }
+    }
+}
+
 /// Configuration for running standalone Cellpose (v4 CellposeSAM `cpsam` or v3 `cyto3`/`nuclei`/`cyto2`/custom)
 /// directly on any open Fieldglass image (`.ims`, OME-TIFF, BigTIFF, PNG, `.npy`, `.nrrd`), a single ROI, or batch Multi-ROIs!
 public struct CellposeRunConfig: Sendable, Equatable, Codable {
@@ -1405,6 +1422,8 @@ public struct CellposeRunConfig: Sendable, Equatable, Codable {
     public var roiScope: ROIRunScope
     /// How the resulting mask attaches to Fieldglass's multi-layer mask stack.
     public var outputMode: CellposeOutputMode
+    /// Intensity scaling before Cellpose inference (`.log` prevents single saturated hotspots from crushing dim foci).
+    public var intensityScaling: CellposeIntensityScaling
     /// Legacy convenience alias kept in sync with `roiScope != .fullImage`.
     public var restrictToActiveROI: Bool {
         get { roiScope != .fullImage }
@@ -1432,6 +1451,7 @@ public struct CellposeRunConfig: Sendable, Equatable, Codable {
         device: String = "auto",
         roiScope: ROIRunScope = .fullImage,
         outputMode: CellposeOutputMode = .addNewLayer,
+        intensityScaling: CellposeIntensityScaling = .linear,
         restrictToActiveROI: Bool = false
     ) {
         self.modelNameOrPath = modelNameOrPath
@@ -1445,6 +1465,23 @@ public struct CellposeRunConfig: Sendable, Equatable, Codable {
         self.device = device
         self.roiScope = restrictToActiveROI ? .activeRegion : roiScope
         self.outputMode = outputMode
+        self.intensityScaling = intensityScaling
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        modelNameOrPath = try c.decodeIfPresent(String.self, forKey: .modelNameOrPath) ?? "cpsam"
+        layerName = try c.decodeIfPresent(String.self, forKey: .layerName) ?? ""
+        primaryChannelIndex = try c.decodeIfPresent(Int.self, forKey: .primaryChannelIndex) ?? 0
+        secondaryChannelIndex = try c.decodeIfPresent(Int.self, forKey: .secondaryChannelIndex)
+        diameterPx = try c.decodeIfPresent(Double.self, forKey: .diameterPx) ?? 0
+        flowThreshold = try c.decodeIfPresent(Double.self, forKey: .flowThreshold) ?? 0.4
+        cellprobThreshold = try c.decodeIfPresent(Double.self, forKey: .cellprobThreshold) ?? 0.0
+        minSizePx = try c.decodeIfPresent(Int.self, forKey: .minSizePx) ?? 15
+        device = try c.decodeIfPresent(String.self, forKey: .device) ?? "auto"
+        roiScope = try c.decodeIfPresent(ROIRunScope.self, forKey: .roiScope) ?? .fullImage
+        outputMode = try c.decodeIfPresent(CellposeOutputMode.self, forKey: .outputMode) ?? .addNewLayer
+        intensityScaling = try c.decodeIfPresent(CellposeIntensityScaling.self, forKey: .intensityScaling) ?? .linear
     }
 }
 
@@ -1461,6 +1498,7 @@ public struct DIPSCommandOptions: Sendable, Equatable {
     public var stitchRegistration: String
     public var stitchUseGPU: Bool
     public var stitchDiagnostics: Bool
+    public var stitchCropBlackBorders: Bool
     public var segmentMode: String
     public var segmentChannel: String
     public var segmentModel: String
@@ -1482,6 +1520,7 @@ public struct DIPSCommandOptions: Sendable, Equatable {
         stitchRegistration: String = "fiji",
         stitchUseGPU: Bool = false,
         stitchDiagnostics: Bool = false,
+        stitchCropBlackBorders: Bool = false,
         segmentMode: String = "auto",
         segmentChannel: String = "405",
         segmentModel: String = "nuclei",
@@ -1502,6 +1541,7 @@ public struct DIPSCommandOptions: Sendable, Equatable {
         self.stitchRegistration = stitchRegistration
         self.stitchUseGPU = stitchUseGPU
         self.stitchDiagnostics = stitchDiagnostics
+        self.stitchCropBlackBorders = stitchCropBlackBorders
         self.segmentMode = segmentMode
         self.segmentChannel = segmentChannel
         self.segmentModel = segmentModel

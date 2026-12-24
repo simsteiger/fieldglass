@@ -1020,6 +1020,15 @@ private struct ToolsTabModule: View {
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showAnalysisStudio || model.thresholdEnabled))
                     .help("Threshold and 2D Colocalization (⇧⌘T)")
 
+                    Button {
+                        model.previewBlackBorderTrim()
+                    } label: {
+                        Label("Trim Borders", systemImage: "crop.rotate")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Detect and trim black stitched outer borders until every row and column has complete signal")
+
                     if model.canOpenZOrtho {
                         Button {
                             model.openZOrthoForSelectedCell()

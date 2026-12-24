@@ -19,6 +19,35 @@ public enum CellposeRunner {
         public let isIMS: Bool
         public let zIndex: Int?
         public let useMIP: Bool
+        public let displayBlack: Double?
+        public let displayWhite: Double?
+        public let displayGamma: Double?
+
+        public init(
+            wavelengthNm: Int?,
+            channelIndex: Int,
+            label: String,
+            filePath: String,
+            isMultichannelFile: Bool,
+            isIMS: Bool,
+            zIndex: Int?,
+            useMIP: Bool,
+            displayBlack: Double? = nil,
+            displayWhite: Double? = nil,
+            displayGamma: Double? = nil
+        ) {
+            self.wavelengthNm = wavelengthNm
+            self.channelIndex = channelIndex
+            self.label = label
+            self.filePath = filePath
+            self.isMultichannelFile = isMultichannelFile
+            self.isIMS = isIMS
+            self.zIndex = zIndex
+            self.useMIP = useMIP
+            self.displayBlack = displayBlack
+            self.displayWhite = displayWhite
+            self.displayGamma = displayGamma
+        }
     }
 
     public struct CropRegion: Sendable, Codable, Equatable {
@@ -243,7 +272,10 @@ public enum CellposeRunner {
                 isMultichannelFile: isMultichannelFile,
                 isIMS: url.pathExtension.lowercased() == "ims",
                 zIndex: currentZ,
-                useMIP: useMIP
+                useMIP: useMIP,
+                displayBlack: Double(ch.display.blackPoint),
+                displayWhite: Double(ch.display.whitePoint),
+                displayGamma: Double(ch.display.gamma)
             )
         }
 
@@ -310,7 +342,8 @@ public enum CellposeRunner {
             if let c = spec.crop { return "ROI \(c.width)x\(c.height)@(\(c.x),\(c.y))" }
             return "full \(spec.imageWidth)x\(spec.imageHeight)"
         }()
-        return "\(py) -u fieldglass_cellpose.py  # model=\(c.modelNameOrPath) · gpu=\(c.device) · ch=\(chLabel) · diam=\(diamStr) · \(scopeStr) -> \(URL(fileURLWithPath: spec.outputMaskPath).lastPathComponent)"
+        let scaleTag = c.intensityScaling == .linear ? "" : " · scale=\(c.intensityScaling.rawValue)"
+        return "\(py) -u fieldglass_cellpose.py  # model=\(c.modelNameOrPath) · gpu=\(c.device) · ch=\(chLabel) · diam=\(diamStr)\(scaleTag) · \(scopeStr) -> \(URL(fileURLWithPath: spec.outputMaskPath).lastPathComponent)"
     }
 
     // MARK: - Self-Contained Cellpose v3 & v4 (CellposeSAM) Python Driver
@@ -446,13 +479,14 @@ def main():
     cp_thr = float(cfg.get("cellprobThreshold", 0.0))
     min_size = int(cfg.get("minSizePx", 15))
     device_pref = cfg.get("device", "auto")
+    intensity_scaling = (cfg.get("intensityScaling") or "linear").lower()
     rois = spec.get("rois") or []
     crop = spec.get("crop")
     if not rois and crop:
         rois = [{"name": "Active_ROI", "shape": "rect", **crop}]
 
     t0 = time.time()
-    print(f"[Fieldglass Cellpose] Loading primary channel: {channels[p_idx]['label']}", flush=True)
+    print(f"[Fieldglass Cellpose] Loading primary channel: {channels[p_idx]['label']} (scaling={intensity_scaling})", flush=True)
     im1 = load_plane(channels[p_idx]).astype(np.float32)
     full_h, full_w = im1.shape[:2]
 
@@ -464,6 +498,22 @@ def main():
     else:
         cp_channels = [0, 0]
 
+    def scale_plane(arr, ch_info):
+        if intensity_scaling == "log":
+            p1 = float(np.percentile(arr, 1)) if arr.size else 0.0
+            return np.log1p(np.maximum(0.0, arr - p1)).astype(np.float32)
+        if intensity_scaling == "display":
+            bp = ch_info.get("displayBlack")
+            wp = ch_info.get("displayWhite")
+            gm = ch_info.get("displayGamma")
+            if bp is not None and wp is not None and float(wp) > float(bp):
+                norm = np.clip((arr - float(bp)) / (float(wp) - float(bp)), 0.0, 1.0)
+                g = float(gm) if (gm is not None and float(gm) > 0.05) else 1.0
+                if abs(g - 1.0) > 1e-3:
+                    norm = np.power(norm, g)
+                return norm.astype(np.float32)
+        return arr
+
     import torch
     import cellpose
     from cellpose import models
@@ -471,7 +521,7 @@ def main():
     cp_ver = str(getattr(cellpose, "version", "4.0"))
     is_v4 = cp_ver.startswith("4")
     device_obj, use_gpu = select_best_device(torch, device_pref)
-    print(f"[Fieldglass Cellpose] cellpose v{cp_ver} · device={device_obj} (MPS/GPU={use_gpu}) · model={model_name} · scope={'full' if not rois else f'{len(rois)} ROI(s)'}", flush=True)
+    print(f"[Fieldglass Cellpose] cellpose v{cp_ver} · device={device_obj} (MPS/GPU={use_gpu}) · model={model_name} · scaling={intensity_scaling} · scope={'full' if not rois else f'{len(rois)} ROI(s)'}", flush=True)
 
     t_model = time.time()
     def make_model(dev_obj, gpu_flag):
@@ -498,21 +548,50 @@ def main():
         cellprob_threshold=cp_thr,
         min_size=min_size,
     )
+    if intensity_scaling == "display":
+        eval_kwargs["normalize"] = False
     if not is_v4:
         eval_kwargs["channels"] = cp_channels
 
     def run_eval_safe(arr):
         nonlocal model, device_obj, use_gpu
         try:
-            return np.asarray(model.eval(arr, **eval_kwargs)[0])
+            res = model.eval(arr, **eval_kwargs)
         except RuntimeError as e:
             if use_gpu and device_obj.type == "mps":
                 print(f"[Fieldglass Cellpose] MPS op unsupported ({e}); falling back cleanly to CPU…", flush=True)
                 device_obj = torch.device("cpu")
                 use_gpu = False
                 model = make_model(device_obj, False)
-                return np.asarray(model.eval(arr, **eval_kwargs)[0])
-            raise
+                res = model.eval(arr, **eval_kwargs)
+            else:
+                raise
+        masks_out = np.asarray(res[0])
+        peak_cp = None
+        try:
+            flows = res[1]
+            if flows is not None and len(flows) >= 3 and flows[2] is not None:
+                peak_cp = float(np.nanmax(flows[2]))
+        except Exception:
+            pass
+        return masks_out, peak_cp
+
+    def print_zero_hint(raw_plane, peak_cp):
+        p1, p50, p99, mx = [float(v) for v in np.percentile(raw_plane, [1, 50, 99, 100])]
+        cp_str = f"peak cellprob={peak_cp:.2f} (thr={cp_thr:.2f})" if peak_cp is not None else f"thr={cp_thr:.2f}"
+        skewed = (p99 - p50) > 6.0 * max(1.0, p50 - p1) and mx > p50 * 8.0
+        if intensity_scaling == "linear" and skewed:
+            print(
+                f"[Fieldglass Cellpose]   Hint: 0 objects ({cp_str}; skewed signal p50={p50:.0f}, p99={p99:.0f}, max={mx:.0f}). "
+                f"Bright hotspots compress dimmer foci under Linear 1–99% scaling — try Scaling = Log (log1p), Display (B/W/γ), or the Foci / Small preset (or pick DAPI for nuclei).",
+                flush=True,
+            )
+        else:
+            print(
+                f"[Fieldglass Cellpose]   Hint: 0 objects ({cp_str}; p1={p1:.0f}, p50={p50:.0f}, p99={p99:.0f}). "
+                f"Check Primary Ch (e.g. DAPI for nuclei), try Log (log1p) / Display scaling, or lower Cellprob.",
+                flush=True,
+            )
 
     t_eval = time.time()
     roi_summaries = []
@@ -532,12 +611,15 @@ def main():
             py0 = max(0, y0 - pad_ctx)
             px1 = min(full_w, x0 + cw + pad_ctx)
             py1 = min(full_h, y0 + ch_h + pad_ctx)
+            raw_sub1 = im1[py0:py1, px0:px1]
+            sub1 = scale_plane(raw_sub1, channels[p_idx])
             if im2 is not None:
-                sub_padded = np.stack([im1[py0:py1, px0:px1], im2[py0:py1, px0:px1]], axis=-1)
+                sub2 = scale_plane(im2[py0:py1, px0:px1], channels[int(s_idx)])
+                sub_padded = np.stack([sub1, sub2], axis=-1)
             else:
-                sub_padded = im1[py0:py1, px0:px1]
+                sub_padded = sub1
             print(f"[Fieldglass Cellpose] [{r_i}/{len(rois)}] Segmenting '{r_name}' ({cw}×{ch_h} + {pad_ctx}px context -> {px1-px0}×{py1-py0})…", flush=True)
-            masks_padded = run_eval_safe(sub_padded)
+            masks_padded, peak_cp = run_eval_safe(sub_padded)
             oy = y0 - py0
             ox = x0 - px0
             masks_sub = masks_padded[oy:oy+ch_h, ox:ox+cw].copy()
@@ -556,18 +638,27 @@ def main():
                 full_mask_32[y0:y0+ch_h, x0:x0+cw] = np.where(relabeled > 0, relabeled, target)
             roi_summaries.append({"name": r_name, "shape": roi.get("shape", "rect"), "x": x0, "y": y0, "width": cw, "height": ch_h, "object_count": int(len(uniq))})
             print(f"[Fieldglass Cellpose]   '{r_name}': {len(uniq):,} objects", flush=True)
+            if len(uniq) == 0:
+                print_zero_hint(raw_sub1, peak_cp)
         max_id = int(full_mask_32.max())
         dtype = np.uint16 if max_id <= 65535 else np.uint32
         full_mask = full_mask_32.astype(dtype)
         n_cells = int(len(np.unique(full_mask)) - (1 if 0 in full_mask else 0))
     else:
-        img = np.stack([im1, im2], axis=-1) if im2 is not None else im1
+        scaled1 = scale_plane(im1, channels[p_idx])
+        if im2 is not None:
+            scaled2 = scale_plane(im2, channels[int(s_idx)])
+            img = np.stack([scaled1, scaled2], axis=-1)
+        else:
+            img = scaled1
         print(f"[Fieldglass Cellpose] Running full-image inference on {img.shape}…", flush=True)
-        masks_full = run_eval_safe(img)
+        masks_full, peak_cp = run_eval_safe(img)
         max_id = int(masks_full.max()) if masks_full.size else 0
         dtype = np.uint16 if max_id <= 65535 else np.uint32
         full_mask = masks_full.astype(dtype)
         n_cells = int(len(np.unique(full_mask)) - (1 if 0 in full_mask else 0))
+        if n_cells == 0:
+            print_zero_hint(im1, peak_cp)
     dt_eval = time.time() - t_eval
 
     # Hard safety guard: NEVER overwrite an existing DIPS _masks/ file or non-_fg_ mask file!

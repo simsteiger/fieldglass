@@ -1270,6 +1270,45 @@ enum GUISelfTest {
                 channels: [FijiOpenRequest.ChannelSpec(black: 0, white: 65535, lutName: "HotLUT", mergeSlot: 4, isVisible: true)],
                 roiSetURL: roiZipURL
             ))
+            let macroSoloColor = FijiBridge.buildMacro(for: FijiOpenRequest(
+                urls: [URL(fileURLWithPath: "/tmp/stack4.tif")], title: "Solo488",
+                channels: [
+                    FijiOpenRequest.ChannelSpec(black: 100, white: 4000, lutName: "Green", mergeSlot: 2, isVisible: true),
+                    FijiOpenRequest.ChannelSpec(black: 100, white: 4000, lutName: "Blue", mergeSlot: 3, isVisible: false),
+                ]
+            ))
+            let macroSoloGray = FijiBridge.buildMacro(for: FijiOpenRequest(
+                urls: [URL(fileURLWithPath: "/tmp/stack4.tif")], title: "SoloGray",
+                channels: [
+                    FijiOpenRequest.ChannelSpec(black: 100, white: 4000, lutName: "Grays", mergeSlot: 4, isVisible: true),
+                    FijiOpenRequest.ChannelSpec(black: 100, white: 4000, lutName: "Blue", mergeSlot: 3, isVisible: false),
+                ]
+            ))
+            let macroComposite = FijiBridge.buildMacro(for: FijiOpenRequest(
+                urls: [URL(fileURLWithPath: "/tmp/stack4.tif")], title: "Comp2",
+                channels: [
+                    FijiOpenRequest.ChannelSpec(black: 100, white: 4000, lutName: "Green", mergeSlot: 2, isVisible: true),
+                    FijiOpenRequest.ChannelSpec(black: 100, white: 4000, lutName: "Blue", mergeSlot: 3, isVisible: true),
+                ]
+            ))
+            // Verify ROI duplication produces clean "#2" name and non-zero offset + flag toggle works
+            let preDupCount = delegate.model.managedROIs.count
+            let origROI = delegate.model.managedROIs[0]
+            delegate.model.duplicateManagedROI(origROI.id)
+            let dupROI = delegate.model.managedROIs.last
+            let dupOk = (delegate.model.managedROIs.count == preDupCount + 1)
+                && (dupROI?.name == "\(origROI.name) #2")
+                && (dupROI?.bounds.origin != origROI.bounds.origin)
+            if let dupID = dupROI?.id {
+                delegate.model.toggleFlagManagedROI(dupID)
+                let flaggedOk = delegate.model.managedROIs.first(where: { $0.id == dupID })?.isFlagged == true
+                delegate.model.removeManagedROI(dupID)
+                try check("T16-roi-duplicate-and-flag", dupOk && flaggedOk)
+            }
+            try check("T16-fiji-single-channel-vs-composite-macro",
+                      macroSoloColor.contains("Stack.setDisplayMode(\"color\")") && !macroSoloColor.contains("Stack.setDisplayMode(\"composite\")")
+                      && macroSoloGray.contains("Stack.setDisplayMode(\"grayscale\")") && !macroSoloGray.contains("Stack.setDisplayMode(\"composite\")")
+                      && macroComposite.contains("Stack.setDisplayMode(\"composite\")"))
             try check("T16-roi-manager-measure-and-roiset-zip",
                       delegate.model.managedROIs.count == 3
                       && delegate.model.roiMeasurements.count == 3

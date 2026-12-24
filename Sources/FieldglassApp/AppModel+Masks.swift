@@ -267,11 +267,174 @@ extension AppModel {
         if !layer.isVisible { maskLayers[idx].isVisible = true }
         selectedCellID = nil
         lastMaskStats = nil
-        attachMaskPlane(layer.plane, url: layer.url ?? layer.plane.url, cellCount: layer.objectCount)
+        let eff = layer.effectivePlane()
+        attachMaskPlane(eff, url: layer.url ?? eff.url, cellCount: layer.activeObjectCount)
         if !showMasks { showMasks = true }
         if !managedROIs.isEmpty { measureManagedROIs() }
         bumpDisplayRevision()
         requestRedraw()
+    }
+
+    // MARK: Smart Mask Cell Curation (Non-Destructive Flag & Hide/Exclude + Undoable Erase)
+
+    func isMaskCellFlagged(_ cellID: UInt32) -> Bool {
+        activeMaskLayer?.flaggedCellIDs.contains(cellID) == true
+    }
+
+    func isMaskCellExcluded(_ cellID: UInt32) -> Bool {
+        activeMaskLayer?.excludedCellIDs.contains(cellID) == true
+    }
+
+    var activeMaskFlaggedCount: Int {
+        activeMaskLayer?.flaggedCellIDs.count ?? 0
+    }
+
+    var activeMaskExcludedCount: Int {
+        activeMaskLayer?.excludedCellIDs.count ?? 0
+    }
+
+    private func refreshActiveMaskOverlayAfterCuration(layerIndex idx: Int) {
+        let layer = maskLayers[idx]
+        let eff = layer.effectivePlane()
+        attachMaskPlane(eff, url: layer.url ?? eff.url, cellCount: layer.activeObjectCount)
+        if !managedROIs.isEmpty { measureManagedROIs() }
+        if lastMaskStats != nil { extractActiveMaskStats() }
+        scheduleAutoSaveSidecarIfEnabled()
+        bumpDisplayRevision()
+        requestRedraw()
+    }
+
+    func toggleFlagMaskCell(_ cellID: UInt32) {
+        syncMaskLayersFromBundle()
+        guard let activeID = activeMaskLayer?.id,
+              let idx = maskLayers.firstIndex(where: { $0.id == activeID }) else { return }
+        let nowFlagged: Bool
+        if maskLayers[idx].flaggedCellIDs.contains(cellID) {
+            maskLayers[idx].flaggedCellIDs.remove(cellID)
+            nowFlagged = false
+        } else {
+            maskLayers[idx].flaggedCellIDs.insert(cellID)
+            nowFlagged = true
+        }
+        // Refresh in-memory stats flag immediately without full pixel rescan
+        if let stats = lastMaskStats {
+            let updated = stats.objects.map { obj -> MaskObjectStat in
+                guard obj.id == cellID else { return obj }
+                return MaskObjectStat(
+                    id: obj.id, layerName: obj.layerName, roiName: obj.roiName,
+                    areaPx: obj.areaPx, areaUm2: obj.areaUm2,
+                    centroidX: obj.centroidX, centroidY: obj.centroidY,
+                    bbox: obj.bbox, perimeterPx: obj.perimeterPx,
+                    circularity: obj.circularity, spotCount: obj.spotCount,
+                    channels: obj.channels, isFlagged: nowFlagged
+                )
+            }
+            lastMaskStats = MaskStatsSummary(
+                layerName: stats.layerName, scopeLabel: stats.scopeLabel,
+                objectCount: stats.objectCount, totalAreaPx: stats.totalAreaPx,
+                totalAreaUm2: stats.totalAreaUm2, objects: updated,
+                channelLabels: stats.channelLabels, elapsedMs: stats.elapsedMs
+            )
+        }
+        flashStatus(nowFlagged ? "Flagged Cell #\(cellID)" : "Unflagged Cell #\(cellID)")
+    }
+
+    func toggleExcludeMaskCell(_ cellID: UInt32) {
+        syncMaskLayersFromBundle()
+        guard let activeID = activeMaskLayer?.id,
+              let idx = maskLayers.firstIndex(where: { $0.id == activeID }) else { return }
+        let nowExcluded: Bool
+        if maskLayers[idx].excludedCellIDs.contains(cellID) {
+            maskLayers[idx].excludedCellIDs.remove(cellID)
+            nowExcluded = false
+        } else {
+            maskLayers[idx].excludedCellIDs.insert(cellID)
+            nowExcluded = true
+            if selectedCellID.map(UInt32.init) == cellID {
+                selectedCellID = nil
+            }
+        }
+        refreshActiveMaskOverlayAfterCuration(layerIndex: idx)
+        flashStatus(nowExcluded
+            ? "Hidden Cell #\(cellID) (excluded from overlay, stats & exports — restore anytime)"
+            : "Restored Cell #\(cellID)")
+    }
+
+    func hideFlaggedMaskCells() {
+        syncMaskLayersFromBundle()
+        guard let activeID = activeMaskLayer?.id,
+              let idx = maskLayers.firstIndex(where: { $0.id == activeID }) else { return }
+        let flagged = maskLayers[idx].flaggedCellIDs
+        guard !flagged.isEmpty else {
+            flashStatus("No flagged cells in active mask")
+            return
+        }
+        maskLayers[idx].excludedCellIDs.formUnion(flagged)
+        if let sel = selectedCellID, flagged.contains(UInt32(sel)) {
+            selectedCellID = nil
+        }
+        refreshActiveMaskOverlayAfterCuration(layerIndex: idx)
+        flashStatus("Hidden \(flagged.count) flagged cell\(flagged.count == 1 ? "" : "s")")
+    }
+
+    func unhideAllMaskCells() {
+        syncMaskLayersFromBundle()
+        guard let activeID = activeMaskLayer?.id,
+              let idx = maskLayers.firstIndex(where: { $0.id == activeID }) else { return }
+        let count = maskLayers[idx].excludedCellIDs.count
+        guard count > 0 else { return }
+        maskLayers[idx].excludedCellIDs.removeAll()
+        refreshActiveMaskOverlayAfterCuration(layerIndex: idx)
+        flashStatus("Restored \(count) hidden cell\(count == 1 ? "" : "s")")
+    }
+
+    func eraseMaskCellPermanently(_ cellID: UInt32) {
+        syncMaskLayersFromBundle()
+        guard cellID > 0, cellID <= UInt32(UInt16.max),
+              let activeID = activeMaskLayer?.id,
+              let idx = maskLayers.firstIndex(where: { $0.id == activeID }) else { return }
+        let target = UInt16(cellID)
+        var pixels = maskLayers[idx].plane.pixels
+        var erasedPx = 0
+        pixels.withUnsafeMutableBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            for i in 0..<buf.count where ptr[i] == target {
+                ptr[i] = 0
+                erasedPx += 1
+            }
+        }
+        guard erasedPx > 0 else { return }
+        let updatedPlane = TIFFPlane(url: maskLayers[idx].plane.url, metadata: maskLayers[idx].plane.metadata, pixels: pixels)
+        maskLayers[idx].plane = updatedPlane
+        maskLayers[idx].excludedCellIDs.remove(cellID)
+        maskLayers[idx].flaggedCellIDs.remove(cellID)
+        maskLayers[idx].objectCount = DIPSInspector.countUniqueLabels(in: pixels)
+        if selectedCellID.map(UInt32.init) == cellID {
+            selectedCellID = nil
+        }
+        refreshActiveMaskOverlayAfterCuration(layerIndex: idx)
+        flashStatus("Erased Cell #\(cellID) (\(Fmt.grouped(erasedPx)) px) from “\(maskLayers[idx].name)”")
+    }
+
+    func bakeCleanMaskLayer() {
+        syncMaskLayersFromBundle()
+        guard let active = activeMaskLayer, !active.excludedCellIDs.isEmpty else {
+            flashStatus("No hidden cells to bake into a clean mask layer")
+            return
+        }
+        let cleaned = active.effectivePlane()
+        let count = DIPSInspector.countUniqueLabels(in: cleaned.pixels)
+        addMaskLayer(
+            plane: cleaned,
+            name: "\(active.name) (Cleaned)",
+            source: active.source,
+            url: nil,
+            objectCount: count,
+            roiScopeLabel: active.roiScopeLabel,
+            modelLabel: active.modelLabel,
+            mode: .addNewLayer
+        )
+        flashStatus("Created cleaned mask layer “\(active.name) (Cleaned)” (\(Fmt.grouped(count)) objects)")
     }
 
     func toggleMaskLayerVisibility(_ id: UUID) {
@@ -389,7 +552,7 @@ extension AppModel {
                     to: dest
                 )
             } else {
-                try Self.writeUint16LabelTIFF(plane: layer.plane, physicalSizeXUm: bundle?.physicalSizeXUm, to: dest)
+                try Self.writeUint16LabelTIFF(plane: layer.effectivePlane(), physicalSizeXUm: bundle?.physicalSizeXUm, to: dest)
             }
             if let idx = maskLayers.firstIndex(where: { $0.id == id }) {
                 maskLayers[idx].url = dest
@@ -576,6 +739,8 @@ extension AppModel {
             return
         }
         let layerName = layer?.name ?? "Primary Mask"
+        let excludedIDs = layer?.excludedCellIDs ?? []
+        let flaggedIDs = layer?.flaggedCellIDs ?? []
         let resolved = resolveROIsForScope(activeScope)
         let rawFlag = showRaw
         let spots = effectiveSpotiflow != nil ? filteredSpotiflowSpots() : nil
@@ -591,7 +756,9 @@ extension AppModel {
                     showRaw: rawFlag,
                     scopeROIs: resolved.rois,
                     scopeLabel: resolved.label,
-                    spots: spots
+                    spots: spots,
+                    excludedIDs: excludedIDs,
+                    flaggedIDs: flaggedIDs
                 )
             }.value
             await MainActor.run {

@@ -371,6 +371,12 @@ struct CanvasROIActionRibbon: View {
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .help("Copy cropped publication PNG to clipboard")
 
+            Button { model.openActiveRegionInNewWindow() } label: {
+                Label("New Window", systemImage: "macwindow.badge.plus")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .help("Open this region in an independent Fieldglass darkroom window (⇧⌘N)")
+
             Button { model.openExportForActiveRegion() } label: {
                 Label("Export", systemImage: "square.and.arrow.up")
             }

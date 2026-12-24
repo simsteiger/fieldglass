@@ -27,6 +27,7 @@ Press `?` or ++cmd+slash++ inside Fieldglass at any time to open the searchable 
 | ++i++ | Toggle DIPS Provenance Info |
 | ++cmd+l++ | Load Sibling Channels (stack same-shape wavelength files) |
 | ++cmd+n++ | New Darkroom Window |
+| ++shift+cmd+n++ | Open Active Region in New Window |
 | ++shift+cmd+y++ | Toggle Synchronize All Windows (Pan · Zoom · Z) |
 | ++cmd+comma++ | Open Settings / Preferences |
 | `?` / ++cmd+slash++ | Open Keyboard Shortcuts & Gestures |

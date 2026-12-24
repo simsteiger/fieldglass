@@ -129,6 +129,9 @@ public enum DIPSRunner {
                 args.append("--diagnostics")
                 args.append("--qc")
             }
+            if options.stitchCropBlackBorders {
+                args.append("--crop-black-borders")
+            }
             return args
         case .segment:
             var args = [

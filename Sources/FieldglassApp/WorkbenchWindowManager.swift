@@ -128,7 +128,7 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
         if let existing = windows[kind] {
             // Preserve SwiftUI hosting views for reactive windows so Export Studio settings, 3D Z-View
             // presets, Spatial Workbench state, and Preferences tabs are NEVER wiped on re-open.
-            let preserveHostingView = (kind == .exportStudio || kind == .zOrtho || kind == .spatialCompanion || kind == .preferences)
+            let preserveHostingView = (kind == .exportStudio || kind == .zOrtho || kind == .spatialCompanion || kind == .preferences || kind == .analysisStudio)
             let imsChanged = (kind == .imsTileGrid && model.imsTileGridURLs != lastIMSTileGridURLs)
             let needsFreshContent = !preserveHostingView && (activeRequests[kind] != sheet || imsChanged)
             activeRequests[kind] = sheet

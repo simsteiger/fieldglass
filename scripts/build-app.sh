@@ -20,8 +20,17 @@ require otool
 require lipo
 APP_VERSION="${FIELDGLASS_VERSION:-1.3.1}"
 BUILD_VERSION="$(date +%Y%m%d%H%M%S)"
+has_relocatable_hdf5() {
+  local dir="$1"
+  [[ -d "${dir}" ]] || return 1
+  local h5 z
+  h5="$(find "${dir}" -maxdepth 1 -type f -name 'libhdf5.[0-9]*.dylib' ! -name '*_hl*' 2>/dev/null | LC_ALL=C sort | tail -n 1)"
+  z="$(find "${dir}" -maxdepth 1 -type f -name 'libz.*.dylib' 2>/dev/null | LC_ALL=C sort | tail -n 1)"
+  [[ -n "${h5}" && -n "${z}" ]]
+}
+
 resolve_hdf5_dir() {
-  if [[ -n "${FIELDGLASS_HDF5_DIR:-}" && -d "${FIELDGLASS_HDF5_DIR}" ]]; then
+  if [[ -n "${FIELDGLASS_HDF5_DIR:-}" ]] && has_relocatable_hdf5 "${FIELDGLASS_HDF5_DIR}"; then
     echo "${FIELDGLASS_HDF5_DIR}"
     return 0
   fi
@@ -33,7 +42,7 @@ resolve_hdf5_dir() {
   )
   local c
   for c in "${candidates[@]}"; do
-    if [[ -f "${c}/libhdf5.310.dylib" && -f "${c}/libz.1.3.1.dylib" ]]; then
+    if has_relocatable_hdf5 "${c}"; then
       echo "${c}"
       return 0
     fi
@@ -42,7 +51,7 @@ resolve_hdf5_dir() {
   for pybin in "${HOME}/.fieldglass/env/bin/python" python3; do
     if [[ -x "${pybin}" ]] || command -v "${pybin}" >/dev/null 2>&1; then
       pydir="$("${pybin}" -c 'import h5py, os; print(os.path.join(os.path.dirname(h5py.__file__), ".dylibs"))' 2>/dev/null || true)"
-      if [[ -n "${pydir}" && -f "${pydir}/libhdf5.310.dylib" && -f "${pydir}/libz.1.3.1.dylib" ]]; then
+      if [[ -n "${pydir}" ]] && has_relocatable_hdf5 "${pydir}"; then
         echo "${pydir}"
         return 0
       fi
@@ -53,14 +62,16 @@ resolve_hdf5_dir() {
 DYLIBS="$(resolve_hdf5_dir || true)"
 if [[ -z "${DYLIBS}" ]]; then
   cat >&2 <<'HINT'
-error: could not locate bundled arm64 HDF5 dylibs (libhdf5.310.dylib and libz.1.3.1.dylib).
+error: could not locate bundled arm64 HDF5 dylibs (libhdf5.*.dylib and libz.*.dylib).
 Install h5py or set FIELDGLASS_HDF5_DIR before running build-app.sh, for example:
-  python3 -m venv /tmp/fg-h5 && /tmp/fg-h5/bin/pip install h5py
+  python3 -m venv /tmp/fg-h5 && /tmp/fg-h5/bin/pip install --only-binary=:all: h5py
   FIELDGLASS_HDF5_DIR="$(/tmp/fg-h5/bin/python -c 'import h5py, os; print(os.path.join(os.path.dirname(h5py.__file__), ".dylibs"))')" ./scripts/build-app.sh
 HINT
   exit 1
 fi
-LIBRARIES=(libz.1.3.1.dylib libhdf5.310.dylib)
+HDF5_LIB_NAME="$(basename "$(find "${DYLIBS}" -maxdepth 1 -type f -name 'libhdf5.[0-9]*.dylib' ! -name '*_hl*' | LC_ALL=C sort | tail -n 1)")"
+ZLIB_LIB_NAME="$(basename "$(find "${DYLIBS}" -maxdepth 1 -type f -name 'libz.*.dylib' | LC_ALL=C sort | tail -n 1)")"
+LIBRARIES=("${ZLIB_LIB_NAME}" "${HDF5_LIB_NAME}")
 
 echo "==> swift build -c release"
 swift build -c release
@@ -102,8 +113,8 @@ done
 dependencies() {
   otool -L "$1" | awk 'NR > 2 { print $1 }'
 }
-if [[ "$(dependencies "${FRAMEWORKS}/libhdf5.310.dylib" | LC_ALL=C sort)" != $'/usr/lib/libSystem.B.dylib\n@loader_path/libz.1.3.1.dylib' ||
-      "$(dependencies "${FRAMEWORKS}/libz.1.3.1.dylib")" != /usr/lib/libSystem.B.dylib ]]; then
+if [[ "$(dependencies "${FRAMEWORKS}/${HDF5_LIB_NAME}" | LC_ALL=C sort)" != $'/usr/lib/libSystem.B.dylib\n@loader_path/'"${ZLIB_LIB_NAME}" ||
+      "$(dependencies "${FRAMEWORKS}/${ZLIB_LIB_NAME}")" != /usr/lib/libSystem.B.dylib ]]; then
   echo "error: unexpected HDF5/zlib dependencies. Only bundled zlib and libSystem are allowed." >&2
   otool -L "${FRAMEWORKS}/"*.dylib >&2
   exit 1

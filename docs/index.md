@@ -7,7 +7,7 @@ hide:
 
 # Fieldglass
 
-A fluorescence microscopy viewer for Apple silicon Macs. Inspect a Z-stack, compare a processed image with its source, and measure the same region across channels.
+*Fluorescence microscopy for Mac.* Inspect a Z-stack, compare a processed image with its source, and measure the same region across channels.
 
 [Get Fieldglass](getting-started/installation.md){ .md-button .md-button--primary }
 [First measurement](getting-started/quickstart.md){ .md-button }

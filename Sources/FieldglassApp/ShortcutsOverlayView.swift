@@ -270,6 +270,7 @@ struct ShortcutsOverlayView: View {
             KeyBinding(key: "C", mod: .shiftCmd, caption: "Copy PNG", action: "Copy Composite PNG", detail: "Copy rendered image for slides or notes", category: "Export", accent: exportCyan),
             KeyBinding(key: "B", mod: .shiftCmd, caption: "Spatial", action: "Open Spatial Bundle", detail: "Load .fgspatial transcript & mask bundle", category: "Export", accent: exportCyan),
             KeyBinding(key: "M", mod: .shiftCmd, caption: "Masks Mgr", action: "Masks Manager", detail: "Multi-layer segmentation masks & object stats", category: "ROIs & Masks", accent: Darkroom.amber),
+            KeyBinding(key: "N", mod: .shiftCmd, caption: "Region Win", action: "Open Region in New Window", detail: "Open active ROI, crop, or cell in its own window", category: "Navigation", accent: navBlue),
         ])
 
         // ⌥⌘ (Option-Command)
@@ -386,6 +387,7 @@ struct ShortcutsOverlayView: View {
                 ShortcutItem(["I"], "Provenance Info", detail: "Inspect stage & acquisition metadata"),
                 ShortcutItem(["⌘L"], "Load Sibling Channels", detail: "Stack same-shape wavelength files"),
                 ShortcutItem(["⌘N"], "New Window", detail: "Side-by-side comparison"),
+                ShortcutItem(["⇧⌘N"], "Open Region in New Window", detail: "Inspect active ROI, crop, or cell independently"),
                 ShortcutItem(["⇧⌘Y"], "Sync Windows", detail: "Lock pan, zoom & Z across windows"),
                 ShortcutItem(["⌘,"], "Settings", detail: "Open Fieldglass Preferences"),
                 ShortcutItem(["⌘/", "?"], "Keyboard Shortcuts", detail: "Open interactive Keyboard Map & reference"),
