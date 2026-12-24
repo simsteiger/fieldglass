@@ -73,6 +73,11 @@ struct StitchInspectorView: View {
                 }
             }
         }
+        .onChange(of: model.inspectedSeamID) { _, newID in
+            guard let newID, newID != selectedSeamID, let ov = overlay,
+                  let seam = ov.seams.first(where: { $0.id == newID }) else { return }
+            selectSeam(seam, in: ov)
+        }
     }
 
     // MARK: - Header

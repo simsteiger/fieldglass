@@ -8,6 +8,7 @@ import FieldglassCore
 final class DIPSRunnerSession {
     static let executableKey = "FGDipsExecutablePath"
     static let spotiflowPythonKey = "FGSpotiflowPythonPath"
+    static let cellposePythonKey = "FGCellposePythonPath"
 
     var kind: DIPSCommandKind = .process
     var options = DIPSCommandOptions()
@@ -17,7 +18,18 @@ final class DIPSRunnerSession {
     // MARK: Multi-Run Spotiflow Batch State
     var spotiflowRuns: [SpotiflowRunConfig] = []
     var spotiflowOutputPath = ""
+    var spotiflowROIScope: ROIRunScope = .fullImage
     private(set) var spotiflowPythonOverride = UserDefaults.standard.string(forKey: DIPSRunnerSession.spotiflowPythonKey) ?? ""
+
+    // MARK: Standalone Cellpose (Any Image / Single ROI / Batch Multi-ROI) State
+    var cellposeConfig = CellposeRunConfig()
+    var cellposeOutputMaskPath = ""
+    private(set) var lastCellposeOutputMaskURL: URL?
+    private(set) var lastCellposeOutputMode: CellposeOutputMode = .addNewLayer
+    private(set) var lastCellposeLayerName: String = "CellposeSAM"
+    private(set) var lastCellposeScopeLabel: String = "Full Image"
+    private(set) var cellposePythonOverride = UserDefaults.standard.string(forKey: DIPSRunnerSession.cellposePythonKey) ?? ""
+    @ObservationIgnored private var cellposePrimaryChannelInitialized = false
 
     private(set) var console = ""
     private(set) var isRunning = false
@@ -36,6 +48,9 @@ final class DIPSRunnerSession {
         guard !isRunning else { return }
         spotiflowRuns = []
         spotiflowOutputPath = ""
+        cellposeOutputMaskPath = ""
+        lastCellposeOutputMaskURL = nil
+        cellposePrimaryChannelInitialized = false
         exitCode = nil
         wasCancelled = false
         launchError = nil
@@ -50,6 +65,8 @@ final class DIPSRunnerSession {
     @ObservationIgnored private var cachedExecutableValue: URL?
     @ObservationIgnored private var cachedSpotiflowPythonKey: String?
     @ObservationIgnored private var cachedSpotiflowPythonValue: URL?
+    @ObservationIgnored private var cachedCellposePythonKey: String?
+    @ObservationIgnored private var cachedCellposePythonValue: URL?
 
     func setExecutableOverride(_ path: String) {
         executableOverride = path
@@ -73,6 +90,17 @@ final class DIPSRunnerSession {
         }
     }
 
+    func setCellposePythonOverride(_ path: String) {
+        cellposePythonOverride = path
+        cachedCellposePythonKey = nil
+        let trimmed = path.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.cellposePythonKey)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: Self.cellposePythonKey)
+        }
+    }
+
     var executable: URL? {
         let trimmed = executableOverride.trimmingCharacters(in: .whitespaces)
         if cachedExecutableKey == trimmed { return cachedExecutableValue }
@@ -91,6 +119,19 @@ final class DIPSRunnerSession {
         return resolved
     }
 
+    var cellposePython: URL? {
+        let trimmed = cellposePythonOverride.trimmingCharacters(in: .whitespaces)
+        if cachedCellposePythonKey == trimmed { return cachedCellposePythonValue }
+        let resolved = CellposeRunner.findPythonExecutable(overridePath: trimmed.isEmpty ? nil : (trimmed as NSString).expandingTildeInPath)
+        cachedCellposePythonKey = trimmed
+        cachedCellposePythonValue = resolved
+        return resolved
+    }
+
+    var cellposeOutputMaskURL: URL {
+        URL(fileURLWithPath: (cellposeOutputMaskPath as NSString).expandingTildeInPath)
+    }
+
     var inputURL: URL {
         URL(fileURLWithPath: (inputPath as NSString).expandingTildeInPath)
     }
@@ -107,17 +148,40 @@ final class DIPSRunnerSession {
         spotiflowRuns.filter(\.enabled).count
     }
 
-    func commandPreview(bundle: ChannelBundle? = nil, currentZ: Int? = nil, isMIP: Bool = false) -> String {
+    func commandPreview(
+        bundle: ChannelBundle? = nil,
+        currentZ: Int? = nil,
+        isMIP: Bool = false,
+        activeROIRect: CGRect? = nil,
+        cellposeROIs: [ROIScopeGeometry] = [],
+        spotiflowROIs: [ROIScopeGeometry] = []
+    ) -> String {
         if kind == .spots {
             if let b = bundle {
                 let spec = SpotiflowRunner.buildSpec(
                     bundle: b, runs: spotiflowRuns,
                     outputSpotsDir: spotiflowOutputPath.isEmpty ? nil : spotiflowOutputURL,
+                    roiGeometries: spotiflowROIs,
                     currentZ: currentZ, useMIP: isMIP
                 )
                 return SpotiflowRunner.shellPreview(python: spotiflowPython, spec: spec)
             }
             return "Open an image in Fieldglass to run Spotiflow batch detection."
+        }
+        if kind == .cellpose {
+            if let b = bundle {
+                let spec = CellposeRunner.buildSpec(
+                    bundle: b,
+                    config: cellposeConfig,
+                    outputMaskURL: cellposeOutputMaskPath.isEmpty ? nil : cellposeOutputMaskURL,
+                    activeROIRect: activeROIRect,
+                    roiGeometries: cellposeROIs,
+                    currentZ: currentZ,
+                    useMIP: isMIP
+                )
+                return CellposeRunner.shellPreview(python: cellposePython, spec: spec)
+            }
+            return "Open any image in Fieldglass (.ims, OME-TIFF, BigTIFF, PNG, .npy) to run Cellpose segmentation."
         }
         return DIPSRunner.shellPreview(executable: executable, arguments: arguments)
     }
@@ -178,10 +242,78 @@ final class DIPSRunnerSession {
             }
             lastSuggestedSpotsOut = suggestedOut
         }
+        if newKind == .cellpose {
+            let nucIdx = CellposeRunner.defaultNuclearChannelIndex(in: bundle)
+            if !cellposePrimaryChannelInitialized {
+                cellposeConfig.primaryChannelIndex = nucIdx
+                if bundle != nil {
+                    cellposePrimaryChannelInitialized = true
+                }
+            } else if let b = bundle, !b.channels.indices.contains(cellposeConfig.primaryChannelIndex) {
+                cellposeConfig.primaryChannelIndex = nucIdx
+            }
+            let suggestedMask = CellposeRunner.defaultOutputMaskURL(
+                for: bundle,
+                modelName: cellposeConfig.modelNameOrPath,
+                layerName: cellposeConfig.layerName
+            ).path
+            if cellposeOutputMaskPath.isEmpty || cellposeOutputMaskPath == lastSuggestedCellposeOut {
+                cellposeOutputMaskPath = suggestedMask
+            }
+            lastSuggestedCellposeOut = suggestedMask
+        }
     }
 
     @ObservationIgnored private var lastSuggested = ""
     @ObservationIgnored private var lastSuggestedSpotsOut = ""
+    @ObservationIgnored private var lastSuggestedCellposeOut = ""
+
+    func applyCellposePreset(_ preset: String, bundle: ChannelBundle?) {
+        let nucIdx = CellposeRunner.defaultNuclearChannelIndex(in: bundle)
+        let cytoIdx = CellposeRunner.defaultCytoChannelIndex(in: bundle)
+        switch preset {
+        case "cpsam":
+            cellposeConfig.modelNameOrPath = "cpsam"
+            cellposeConfig.primaryChannelIndex = nucIdx
+            cellposeConfig.secondaryChannelIndex = nil
+            cellposeConfig.diameterPx = 0
+            cellposeConfig.flowThreshold = 0.4
+            cellposeConfig.cellprobThreshold = 0.0
+            cellposeConfig.minSizePx = 15
+            cellposeConfig.layerName = "CellposeSAM"
+            if bundle != nil { cellposePrimaryChannelInitialized = true }
+        case "nuclei":
+            cellposeConfig.modelNameOrPath = "nuclei"
+            cellposeConfig.primaryChannelIndex = nucIdx
+            cellposeConfig.secondaryChannelIndex = nil
+            cellposeConfig.diameterPx = 0
+            cellposeConfig.flowThreshold = 0.4
+            cellposeConfig.cellprobThreshold = 0.0
+            cellposeConfig.minSizePx = 15
+            cellposeConfig.layerName = "Nuclei"
+            if bundle != nil { cellposePrimaryChannelInitialized = true }
+        case "cyto3":
+            cellposeConfig.modelNameOrPath = "cyto3"
+            cellposeConfig.primaryChannelIndex = cytoIdx
+            cellposeConfig.secondaryChannelIndex = (cytoIdx != nucIdx) ? nucIdx : nil
+            cellposeConfig.diameterPx = 0
+            cellposeConfig.flowThreshold = 0.4
+            cellposeConfig.cellprobThreshold = 0.0
+            cellposeConfig.minSizePx = 15
+            cellposeConfig.layerName = "Cyto3"
+            if bundle != nil { cellposePrimaryChannelInitialized = true }
+        case "foci":
+            cellposeConfig.modelNameOrPath = "cpsam"
+            cellposeConfig.secondaryChannelIndex = nil
+            cellposeConfig.diameterPx = 12
+            cellposeConfig.cellprobThreshold = -1.0
+            cellposeConfig.flowThreshold = 0.6
+            cellposeConfig.minSizePx = 5
+            cellposeConfig.layerName = "Chromocenters / Foci"
+        default:
+            cellposeConfig.modelNameOrPath = preset
+        }
+    }
 
     static func defaultInput(for kind: DIPSCommandKind, bundle: ChannelBundle?) -> String? {
         guard let b = bundle else { return nil }
@@ -196,12 +328,23 @@ final class DIPSRunnerSession {
 
     // MARK: Run
 
-    func start(bundle: ChannelBundle? = nil, currentZ: Int? = nil, isMIP: Bool = false) {
+    func start(
+        bundle: ChannelBundle? = nil,
+        currentZ: Int? = nil,
+        isMIP: Bool = false,
+        activeROIRect: CGRect? = nil,
+        cellposeROIs: [ROIScopeGeometry] = [],
+        spotiflowROIs: [ROIScopeGeometry] = []
+    ) {
         guard !isRunning else { return }
         launchError = nil
 
         if kind == .spots {
-            startSpotiflowBatch(bundle: bundle, currentZ: currentZ, isMIP: isMIP)
+            startSpotiflowBatch(bundle: bundle, currentZ: currentZ, isMIP: isMIP, roiGeometries: spotiflowROIs)
+            return
+        }
+        if kind == .cellpose {
+            startCellpose(bundle: bundle, currentZ: currentZ, isMIP: isMIP, activeROIRect: activeROIRect, roiGeometries: cellposeROIs)
             return
         }
 
@@ -225,7 +368,7 @@ final class DIPSRunnerSession {
                       header: "$ \(DIPSRunner.shellPreview(executable: exe, arguments: args))\n")
     }
 
-    private func startSpotiflowBatch(bundle: ChannelBundle?, currentZ: Int?, isMIP: Bool) {
+    private func startSpotiflowBatch(bundle: ChannelBundle?, currentZ: Int?, isMIP: Bool, roiGeometries: [ROIScopeGeometry]) {
         guard let b = bundle else {
             launchError = "Open a fluorescence image in Fieldglass first to run Spotiflow."
             return
@@ -242,7 +385,10 @@ final class DIPSRunnerSession {
         let outDir = spotiflowOutputPath.trimmingCharacters(in: .whitespaces).isEmpty
             ? SpotiflowRunner.defaultSpotsDirectory(for: b, fallbackDirectory: b.sourceDirectory)
             : spotiflowOutputURL
-        let spec = SpotiflowRunner.buildSpec(bundle: b, runs: activeRuns, outputSpotsDir: outDir, currentZ: currentZ, useMIP: isMIP)
+        let spec = SpotiflowRunner.buildSpec(
+            bundle: b, runs: activeRuns, outputSpotsDir: outDir,
+            roiGeometries: roiGeometries, currentZ: currentZ, useMIP: isMIP
+        )
         do {
             let (scriptURL, specURL) = try SpotiflowRunner.prepareExecutionFiles(spec: spec)
             let header = "$ \(SpotiflowRunner.shellPreview(python: py, spec: spec))\n"
@@ -250,6 +396,44 @@ final class DIPSRunnerSession {
                           workingDirectory: b.sourceDirectory, header: header)
         } catch {
             launchError = "Could not prepare Spotiflow batch: \(error.localizedDescription)"
+        }
+    }
+
+    private func startCellpose(bundle: ChannelBundle?, currentZ: Int?, isMIP: Bool, activeROIRect: CGRect?, roiGeometries: [ROIScopeGeometry]) {
+        guard let b = bundle else {
+            launchError = "Open an image in Fieldglass first to run Cellpose."
+            return
+        }
+        guard let py = cellposePython else {
+            launchError = "No Python environment with cellpose found. Point to a conda/venv python3 with cellpose installed."
+            return
+        }
+        let outMask = cellposeOutputMaskPath.trimmingCharacters(in: .whitespaces).isEmpty
+            ? CellposeRunner.defaultOutputMaskURL(for: b, modelName: cellposeConfig.modelNameOrPath, layerName: cellposeConfig.layerName)
+            : cellposeOutputMaskURL
+        lastCellposeOutputMaskURL = outMask
+        lastCellposeOutputMode = cellposeConfig.outputMode
+        let trimmedLayer = cellposeConfig.layerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        lastCellposeLayerName = trimmedLayer.isEmpty
+            ? (cellposeConfig.modelNameOrPath == "cpsam" ? "CellposeSAM" : URL(fileURLWithPath: cellposeConfig.modelNameOrPath).lastPathComponent)
+            : trimmedLayer
+        lastCellposeScopeLabel = roiGeometries.isEmpty ? "Full Image" : (roiGeometries.count == 1 ? roiGeometries[0].name : "\(roiGeometries.count) ROIs")
+        let spec = CellposeRunner.buildSpec(
+            bundle: b,
+            config: cellposeConfig,
+            outputMaskURL: outMask,
+            activeROIRect: activeROIRect,
+            roiGeometries: roiGeometries,
+            currentZ: currentZ,
+            useMIP: isMIP
+        )
+        do {
+            let (scriptURL, specURL) = try CellposeRunner.prepareExecutionFiles(spec: spec)
+            let header = "$ \(CellposeRunner.shellPreview(python: py, spec: spec))\n"
+            launchProcess(executable: py, arguments: ["-u", scriptURL.path, specURL.path],
+                          workingDirectory: b.sourceDirectory, header: header)
+        } catch {
+            launchError = "Could not prepare Cellpose run: \(error.localizedDescription)"
         }
     }
 

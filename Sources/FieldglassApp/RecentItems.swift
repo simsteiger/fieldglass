@@ -41,8 +41,10 @@ struct RecentFolderItem: Codable, Identifiable, Equatable, Sendable {
 enum RecentItemsStore {
     private static let filesKey = "FGRecentOpenItems"
     private static let foldersKey = "FGRecentOpenFolders"
+    private static let projectsKey = "FGRecentProjects"
     static let maxFiles = 12
     static let maxFolders = 8
+    static let maxProjects = 12
 
     /// Set true by automated `--gui-self-test` so test fixtures never overwrite the user's real history.
     @MainActor static var suppressRecording = false
@@ -59,6 +61,12 @@ enum RecentItemsStore {
         return decoded
     }
 
+    static func loadProjects() -> [RecentOpenItem] {
+        guard let data = UserDefaults.standard.data(forKey: projectsKey),
+              let decoded = try? JSONDecoder().decode([RecentOpenItem].self, from: data) else { return [] }
+        return decoded
+    }
+
     static func saveFiles(_ items: [RecentOpenItem]) {
         if let data = try? JSONEncoder().encode(Array(items.prefix(maxFiles))) {
             UserDefaults.standard.set(data, forKey: filesKey)
@@ -71,9 +79,41 @@ enum RecentItemsStore {
         }
     }
 
+    static func saveProjects(_ items: [RecentOpenItem]) {
+        if let data = try? JSONEncoder().encode(Array(items.prefix(maxProjects))) {
+            UserDefaults.standard.set(data, forKey: projectsKey)
+        }
+    }
+
+    static func clearFiles() { UserDefaults.standard.removeObject(forKey: filesKey) }
+    static func clearFolders() { UserDefaults.standard.removeObject(forKey: foldersKey) }
+    static func clearProjects() { UserDefaults.standard.removeObject(forKey: projectsKey) }
+
     static func clearAll() {
         UserDefaults.standard.removeObject(forKey: filesKey)
         UserDefaults.standard.removeObject(forKey: foldersKey)
+        UserDefaults.standard.removeObject(forKey: projectsKey)
+    }
+
+    @MainActor
+    static func recordProject(url: URL, detail: String, projects: inout [RecentOpenItem]) {
+        guard !suppressRecording else { return }
+        let std = url.standardizedFileURL
+        let item = RecentOpenItem(
+            id: std.path,
+            paths: [std.path],
+            title: std.deletingPathExtension().lastPathComponent,
+            parentPath: shortenHome(std.deletingLastPathComponent().path),
+            formatBadge: "PROJECT",
+            detailBadge: detail,
+            isDirectory: std.hasDirectoryPath,
+            isRemoteVolume: looksRemote(std.path),
+            lastOpened: Date()
+        )
+        projects.removeAll { $0.id == item.id }
+        projects.insert(item, at: 0)
+        if projects.count > maxProjects { projects = Array(projects.prefix(maxProjects)) }
+        saveProjects(projects)
     }
 
     static func shortenHome(_ path: String) -> String {
@@ -125,8 +165,11 @@ enum RecentItemsStore {
 
         // Determine format & detail badges cleanly from the loaded bundle (no extra disk I/O!)
         let isDir = canonical.count == 1 && first.hasDirectoryPath
+        let isSpatialBundle = canonical.count == 1 && first.pathExtension.lowercased() == "fgspatial"
         let fmt: String
-        if isDir {
+        if isSpatialBundle {
+            fmt = "FGSPATIAL"
+        } else if isDir {
             fmt = "FOLDER"
         } else if let ff = bundle.fileFormat, !ff.isEmpty {
             fmt = ff.uppercased()

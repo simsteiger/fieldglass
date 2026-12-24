@@ -2,9 +2,10 @@ import CoreGraphics
 import Foundation
 import simd
 
-/// Auto-discovers, parses, enriches, and renders Spotiflow spot detection results produced by
-/// `dips spots` (`_spots/*_ch<nm>_spots.csv`, `*_spots_heatmap.tif`, `summary_spots.json`) or
-/// standalone `spotiflow-predict` (`y,x[,prob]` CSVs).
+/// Auto-discovers, parses, enriches, and renders subpixel spot detection results produced by
+/// `dips spots` (`_spots/*_ch<nm>_spots.csv`, `*_spots_heatmap.tif`, `summary_spots.json`),
+/// standalone `spotiflow-predict` (`y,x[,prob]`), Fiji RS-FISH (`x,y,z,t,c,intensity`),
+/// TrackMate (`POSITION_X, POSITION_Y, QUALITY`), Big-FISH, and AirLocalize CSVs.
 public enum SpotiflowReader {
 
     /// Canonical channel matcher shared by Canvas Overlay, Split-Channel Grid, Investigator,
@@ -52,15 +53,21 @@ public enum SpotiflowReader {
         let fov = fieldToken(in: stem)
         let baseStem = cleanStem(stem)
 
-        var candidateDirs: [URL] = [
+        let localCandidateDirs: [URL] = [
             dir.appendingPathComponent("_spots", isDirectory: true),
             dir.appendingPathComponent("spots", isDirectory: true),
-            parent.appendingPathComponent("_spots", isDirectory: true),
-            grandParent.appendingPathComponent("_spots", isDirectory: true),
             dir
         ]
-        var seenDirs = Set<String>()
-        candidateDirs = candidateDirs.filter { seenDirs.insert($0.standardizedFileURL.path).inserted }
+        let ancestorCandidateDirs: [URL] = [
+            parent.appendingPathComponent("_spots", isDirectory: true),
+            parent.appendingPathComponent("spots", isDirectory: true),
+            grandParent.appendingPathComponent("_spots", isDirectory: true)
+        ]
+
+        func dedupeDirs(_ urls: [URL]) -> [URL] {
+            var seen = Set<String>()
+            return urls.filter { seen.insert($0.standardizedFileURL.path).inserted }
+        }
 
         func matchingCSVs(in searchDir: URL, dedicated: Bool) -> [URL] {
             guard let entries = try? fm.contentsOfDirectory(at: searchDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
@@ -69,29 +76,53 @@ public enum SpotiflowReader {
             return entries.filter { url in
                 let name = url.lastPathComponent.lowercased()
                 guard name.hasSuffix(".csv"), !name.hasPrefix("._") else { return false }
-                guard !name.hasPrefix("summary_"), !name.contains("mask_stats"), !name.contains("combined_stats") else { return false }
-                let isSpotFile = name.contains("_spots") || name.contains("spotiflow") || dedicated
+                guard !name.hasPrefix("summary_"),
+                      !name.contains("mask_stats"),
+                      !name.contains("combined_stats"),
+                      !name.contains("landmarks"),
+                      !name.contains("bigwarp") else { return false }
+                let isSpotFile = isRecognizedSpotFilename(name) || dedicated
                 guard isSpotFile else { return false }
                 return matchesImage(csvName: name, stem: baseStem, fov: fov, inDedicatedSpotsDir: dedicated)
             }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         }
 
-        for searchDir in candidateDirs {
+        func collectRuns(from searchDir: URL) -> [SpotiflowRun] {
             var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: searchDir.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            guard fm.fileExists(atPath: searchDir.path, isDirectory: &isDir), isDir.boolValue else { return [] }
             let isDedicated = searchDir.lastPathComponent.lowercased() == "_spots" || searchDir.lastPathComponent.lowercased() == "spots"
-
             var runs: [SpotiflowRun] = []
 
-            // 1. Direct CSVs in searchDir
+            // 1. Direct CSVs in searchDir — split by tool family (e.g. Spotiflow vs RS-FISH vs TrackMate)
+            // when multiple distinct spot-caller formats coexist in the same directory so A/B comparison stays clean.
             let directCSVs = matchingCSVs(in: searchDir, dedicated: isDedicated)
-            if !directCSVs.isEmpty,
-               let ds = load(csvURLs: directCSVs, sourceDirectory: searchDir, channels: channels, maskPlane: maskPlane, width: width, height: height) {
-                let runName = ds.modelName ?? "default"
-                runs.append(SpotiflowRun(id: "root:\(searchDir.path)", name: runName, modelName: ds.modelName, directory: searchDir, dataset: ds))
+            if !directCSVs.isEmpty {
+                var groupedByFamily: [(family: String, urls: [URL])] = []
+                var familyIndex: [String: Int] = [:]
+                for csvURL in directCSVs {
+                    let fam = spotFileFamily(csvURL.lastPathComponent)
+                    if let idx = familyIndex[fam] {
+                        groupedByFamily[idx].urls.append(csvURL)
+                    } else {
+                        familyIndex[fam] = groupedByFamily.count
+                        groupedByFamily.append((fam, [csvURL]))
+                    }
+                }
+                for group in groupedByFamily {
+                    guard let ds = load(csvURLs: group.urls, sourceDirectory: searchDir, channels: channels, maskPlane: maskPlane, width: width, height: height) else {
+                        continue
+                    }
+                    let isPrimaryFamily = groupedByFamily.count == 1 || group.family == "default"
+                    let runID = isPrimaryFamily ? "root:\(searchDir.path)" : "root:\(searchDir.path):\(group.family)"
+                    let runName: String = {
+                        if let m = ds.modelName, !m.isEmpty { return m }
+                        return group.family == "default" ? "default" : group.family
+                    }()
+                    runs.append(SpotiflowRun(id: runID, name: runName, modelName: ds.modelName ?? (group.family == "default" ? nil : group.family), directory: searchDir, dataset: ds))
+                }
             }
 
-            // 2. Named multi-run subdirectories inside `_spots/` (e.g. `_spots/general/`, `_spots/hybiss/`)
+            // 2. Named multi-run subdirectories inside `_spots/` or `spots/` (e.g. `_spots/general/`, `_spots/rsfish/`)
             if isDedicated,
                let children = try? fm.contentsOfDirectory(at: searchDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
                 let subdirs = children.filter {
@@ -108,7 +139,22 @@ public enum SpotiflowReader {
                     runs.append(SpotiflowRun(id: sub.path, name: label, modelName: ds.modelName ?? sub.lastPathComponent, directory: sub, dataset: ds))
                 }
             }
+            return runs
+        }
 
+        // First collect across local spots folders (`_spots/`, `spots/`) and sibling image directory so
+        // e.g. `_spots/` Spotiflow runs and sibling `*_rsfish.csv` / `*trackmate*.csv` both appear.
+        var localRuns: [SpotiflowRun] = []
+        for searchDir in dedupeDirs(localCandidateDirs) {
+            localRuns.append(contentsOf: collectRuns(from: searchDir))
+        }
+        if !localRuns.isEmpty {
+            return localRuns
+        }
+
+        // Fallback to parent / grandparent `_spots/` folders (standard DIPS wavelength-subfolder layout).
+        for searchDir in dedupeDirs(ancestorCandidateDirs) {
+            let runs = collectRuns(from: searchDir)
             if !runs.isEmpty {
                 return runs
             }
@@ -243,34 +289,85 @@ public enum SpotiflowReader {
         var groupedSummaries: [GroupKey: GroupAccum] = [:]
         var groupOrder: [GroupKey] = []
 
+        var detectedFormatModel: String?
+
         for csvURL in csvURLs {
             guard let parsed = parseCSV(url: csvURL, width: width, height: height) else { continue }
             guard !parsed.rows.isEmpty else { continue }
 
+            if detectedFormatModel == nil {
+                detectedFormatModel = parsed.detectedSourceName ?? inferSourceNameFromFilename(csvURL.lastPathComponent)
+            }
+
             let fileNm = parseChannelFromFilename(csvURL.lastPathComponent)
-                ?? (channels.count == 1 ? channels[0].wavelengthNm : nil)
             let heatmapURL = findHeatmapURL(for: csvURL, fileManager: fm)
+            let isZeroBasedChannelIndex = parsed.minChannelIndex == 0
+            let hasSingleConstantChannelIndex = parsed.distinctChannelIndices.count == 1
 
             for row in parsed.rows {
-                // Honor per-row channel/wavelength columns FIRST (supports multi-channel combined CSVs!),
-                // then filename wavelength, then single-channel image fallback.
-                let inferredNm = row.wavelengthNm
+                // Resolve channel:
+                // 1. Explicit per-row wavelength (`wavelength_nm` or `488nm` label)
+                // 2. Multi-channel RS-FISH / generic `c` index (0-based or 1-based) mapped onto `channels`
+                //    (note: when a single-channel RS-FISH CSV has constant `c=1` AND the filename names a wavelength
+                //    such as `637nm_F0_rsfish.csv`, honor the filename wavelength first so it attaches to 637 nm!)
+                // 3. Per-row channel label string match
+                // 4. Filename wavelength or single-channel bundle fallback.
+                var channelObj: LoadedChannel?
+                var inferredNm: Int? = row.wavelengthNm
                     ?? row.channelRaw.flatMap { ChannelLoader.parseWavelengthNm(from: $0) }
-                    ?? fileNm
-                let channelObj: LoadedChannel? = {
-                    if let nm = inferredNm, let byNm = channels.first(where: { $0.wavelengthNm == nm }) {
-                        return byNm
-                    }
-                    if let raw = row.channelRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                        if let byLabel = channels.first(where: { $0.label.lowercased() == raw.lowercased() }) {
-                            return byLabel
+
+                if let nm = inferredNm {
+                    channelObj = channels.first(where: { $0.wavelengthNm == nm })
+                }
+
+                if channelObj == nil, let cIdx = row.channelIndex {
+                    // Prefer filename wavelength if the entire CSV only reports one constant channel index
+                    // (e.g., Fiji RS-FISH run on a single-channel `637nm.tif` writes `c=1` on every row).
+                    if hasSingleConstantChannelIndex, let fNm = fileNm,
+                       let byFileNm = channels.first(where: { $0.wavelengthNm == fNm }) {
+                        channelObj = byFileNm
+                        inferredNm = fNm
+                    } else {
+                        let resolvedZeroBased: Int? = {
+                            if isZeroBasedChannelIndex {
+                                return (cIdx >= 0 && cIdx < channels.count) ? cIdx : nil
+                            }
+                            if cIdx >= 1 && cIdx <= channels.count {
+                                return cIdx - 1
+                            }
+                            if cIdx >= 0 && cIdx < channels.count {
+                                return cIdx
+                            }
+                            return nil
+                        }()
+                        if let idx = resolvedZeroBased {
+                            channelObj = channels[idx]
+                            inferredNm = channelObj?.wavelengthNm ?? inferredNm
                         }
                     }
-                    return channels.count == 1 ? channels[0] : nil
-                }()
+                }
+
+                if channelObj == nil, let raw = row.channelRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                    channelObj = channels.first(where: { $0.label.lowercased() == raw.lowercased() })
+                    if let ch = channelObj {
+                        inferredNm = inferredNm ?? ch.wavelengthNm
+                    }
+                }
+
+                if channelObj == nil {
+                    if let fNm = fileNm {
+                        inferredNm = inferredNm ?? fNm
+                        channelObj = channels.first(where: { $0.wavelengthNm == fNm })
+                    } else if channels.count == 1 {
+                        channelObj = channels[0]
+                        inferredNm = inferredNm ?? channels[0].wavelengthNm
+                    }
+                }
+
                 let label: String = {
                     if let ch = channelObj { return ch.label }
                     if let nm = inferredNm { return "\(nm) nm" }
+                    if let cIdx = row.channelIndex { return "Ch \(cIdx)" }
                     if let raw = row.channelRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty { return raw }
                     return csvURL.deletingPathExtension().lastPathComponent
                 }()
@@ -279,7 +376,16 @@ public enum SpotiflowReader {
                 let iy = min(max(Int(row.y.rounded()), 0), max(0, height - 1))
                 let rawCell = maskPlane?.sample(x: ix, y: iy)
                 let cellID: UInt16? = (rawCell ?? 0) > 0 ? rawCell : nil
-                let peak = channelObj.map { sampleLocalPeak(plane: $0.plane, cx: ix, cy: iy) }
+                let peak: UInt16? = {
+                    if let intensity = row.intensity, intensity.isFinite, intensity > 0 {
+                        if intensity >= 1.0 {
+                            return UInt16(clamping: Int(intensity.rounded()))
+                        }
+                        return channelObj.map { sampleLocalPeak(plane: $0.plane, cx: ix, cy: iy) }
+                            ?? UInt16(clamping: Int((intensity * 65535.0).rounded()))
+                    }
+                    return channelObj.map { sampleLocalPeak(plane: $0.plane, cx: ix, cy: iy) }
+                }()
 
                 let spot = SpotiflowSpot(
                     id: nextID,
@@ -363,12 +469,15 @@ public enum SpotiflowReader {
             )
         }
 
-        // Optional model name from summary_spots.json
+        // Optional model name from summary_spots.json (falling back to detected RS-FISH / TrackMate / Big-FISH format)
         var modelName: String?
         let summaryJSON = baseDir.appendingPathComponent("summary_spots.json")
         if let data = try? Data(contentsOf: summaryJSON),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             modelName = (obj["model"] as? String) ?? (obj["model_name"] as? String)
+        }
+        if modelName == nil {
+            modelName = detectedFormatModel
         }
 
         return SpotiflowDataset(
@@ -842,19 +951,43 @@ public enum SpotiflowReader {
         try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 
-    // MARK: - CSV Parsing & Helpers
+    // MARK: - Universal Spot CSV Parsing (Spotiflow, RS-FISH, TrackMate, Big-FISH, AirLocalize)
 
     private struct ParsedRow {
         let x: Double
         let y: Double
         let z: Double?
-        let prob: Double
+        var prob: Double
+        let intensity: Double?
+        let qualityScore: Double?
         let wavelengthNm: Int?
+        let channelIndex: Int?
         let channelRaw: String?
     }
 
     private struct ParsedCSV {
         let rows: [ParsedRow]
+        let detectedSourceName: String?
+        let minChannelIndex: Int?
+        let distinctChannelIndices: Set<Int>
+    }
+
+    private static func splitCSVRow(_ line: Substring, delimiter: Character) -> [String] {
+        var fields: [String] = []
+        var current = ""
+        var inQuotes = false
+        for ch in line {
+            if ch == "\"" {
+                inQuotes.toggle()
+            } else if ch == delimiter && !inQuotes {
+                fields.append(current.trimmingCharacters(in: .whitespacesAndNewlines))
+                current.removeAll(keepingCapacity: true)
+            } else {
+                current.append(ch)
+            }
+        }
+        fields.append(current.trimmingCharacters(in: .whitespacesAndNewlines))
+        return fields
     }
 
     private static func parseCSV(url: URL, width: Int, height: Int) -> ParsedCSV? {
@@ -862,55 +995,281 @@ public enum SpotiflowReader {
         let lines = text.split(whereSeparator: \.isNewline)
         guard lines.count >= 2 else { return nil }
 
-        let header = lines[0].split(separator: ",", omittingEmptySubsequences: false).map {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "\"")).lowercased()
+        let firstLine = lines[0]
+        let delimiter: Character = {
+            if firstLine.contains(",") { return "," }
+            if firstLine.contains("\t") { return "\t" }
+            if firstLine.contains(";") { return ";" }
+            return ","
+        }()
+
+        let header = splitCSVRow(firstLine, delimiter: delimiter).enumerated().map { idx, raw -> String in
+            var s = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            if idx == 0 && s.hasPrefix("\u{FEFF}") {
+                s.removeFirst()
+            }
+            return s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
 
-        let xIdx = header.firstIndex { ["x_px", "x", "x_coord", "col", "pos_x"].contains($0) }
-        let yIdx = header.firstIndex { ["y_px", "y", "y_coord", "row", "pos_y"].contains($0) }
-        guard let xCol = xIdx, let yCol = yIdx else { return nil }
+        // Handle Napari / Big-FISH `axis-0,axis-1[,axis-2]` coordinate convention:
+        // - 3D (`axis-0, axis-1, axis-2`): axis-0 = Z, axis-1 = Y, axis-2 = X
+        // - 2D (`axis-0, axis-1`): axis-0 = Y, axis-1 = X
+        let axis0Col = header.firstIndex { $0 == "axis-0" || $0 == "axis_0" }
+        let axis1Col = header.firstIndex { $0 == "axis-1" || $0 == "axis_1" }
+        let axis2Col = header.firstIndex { $0 == "axis-2" || $0 == "axis_2" }
 
-        let zCol = header.firstIndex { ["z_px", "z", "z_coord", "slice"].contains($0) }
+        let xCol: Int?
+        let yCol: Int?
+        let zCol: Int?
+
+        if let explicitX = header.firstIndex(where: {
+            ["x_px", "x", "x_coord", "col", "pos_x", "position_x", "x_pos", "spot_x", "centroid_x"].contains($0)
+        }),
+           let explicitY = header.firstIndex(where: {
+               ["y_px", "y", "y_coord", "row", "pos_y", "position_y", "y_pos", "spot_y", "centroid_y"].contains($0)
+           }) {
+            xCol = explicitX
+            yCol = explicitY
+            zCol = header.firstIndex { ["z_px", "z", "z_coord", "slice", "position_z", "pos_z", "z_pos"].contains($0) }
+        } else if let a0 = axis0Col, let a1 = axis1Col, let a2 = axis2Col {
+            zCol = a0
+            yCol = a1
+            xCol = a2
+        } else if let a0 = axis0Col, let a1 = axis1Col {
+            yCol = a0
+            xCol = a1
+            zCol = header.firstIndex { ["z_px", "z", "z_coord", "slice", "position_z"].contains($0) }
+        } else {
+            return nil
+        }
+
+        guard let xIdx = xCol, let yIdx = yCol else { return nil }
+
         let pCol = header.firstIndex { ["confidence", "prob", "probability", "score", "p"].contains($0) }
+        let qualityCol = header.firstIndex { ["quality", "snr", "snr_ch1"].contains($0) }
+        let intensityCol = header.firstIndex {
+            [
+                "intensity", "peak_intensity", "peak_uint16", "integrated_intensity",
+                "max_intensity_ch1", "mean_intensity_ch1", "total_intensity_ch1",
+                "amplitude", "amp", "flux"
+            ].contains($0)
+        }
         let nmCol = header.firstIndex { ["wavelength_nm", "wavelength", "nm"].contains($0) }
-        let chCol = header.firstIndex { ["channel", "channel_label", "ch"].contains($0) }
+        let chCol = header.firstIndex { ["channel", "channel_label", "ch", "c", "channel_index", "channel_idx"].contains($0) }
+
+        let isTrackMateHeader = header.contains("position_x") && header.contains("position_y")
+        let isRSFishHeader = header.contains("x") && header.contains("y") && header.contains("intensity")
+            && (header.contains("c") || header.contains("t"))
+        let detectedSourceName: String? = {
+            if isTrackMateHeader { return "TrackMate" }
+            if isRSFishHeader { return "RS-FISH" }
+            return nil
+        }()
+
+        // TrackMate exports include up to 3 leading metadata lines (human labels, short labels, units like `(pixel)`).
+        // Skip any leading non-numeric metadata rows cleanly while preserving header-only TrackMate CSVs.
+        var dataStartIndex = 1
+        if isTrackMateHeader {
+            let maxMetaProbe = min(lines.count, 4)
+            while dataStartIndex < maxMetaProbe {
+                let probeFields = splitCSVRow(lines[dataStartIndex], delimiter: delimiter)
+                let xParsable = xIdx < probeFields.count && Double(probeFields[xIdx]) != nil
+                let yParsable = yIdx < probeFields.count && Double(probeFields[yIdx]) != nil
+                if xParsable && yParsable {
+                    break
+                }
+                dataStartIndex += 1
+            }
+        }
 
         var rows: [ParsedRow] = []
-        rows.reserveCapacity(lines.count - 1)
+        rows.reserveCapacity(max(0, lines.count - dataStartIndex))
+        var distinctChannelIndices = Set<Int>()
+        var minChannelIndex: Int?
 
         let maxX = Double(width) + 2.0
         let maxY = Double(height) + 2.0
 
-        for line in lines.dropFirst() {
-            let fields = line.split(separator: ",", omittingEmptySubsequences: false)
-            guard fields.count > max(xCol, yCol) else { continue }
-            guard let x = Double(fields[xCol].trimmingCharacters(in: .whitespaces)),
-                  let y = Double(fields[yCol].trimmingCharacters(in: .whitespaces)),
+        for lineIdx in dataStartIndex..<lines.count {
+            let fields = splitCSVRow(lines[lineIdx], delimiter: delimiter)
+            guard fields.count > max(xIdx, yIdx) else { continue }
+            guard let x = Double(fields[xIdx]),
+                  let y = Double(fields[yIdx]),
                   x.isFinite, y.isFinite,
                   x >= -1, y >= -1, x <= maxX, y <= maxY else { continue }
-            let z = zCol.flatMap { $0 < fields.count ? Double(fields[$0].trimmingCharacters(in: .whitespaces)) : nil }
-            let rawP = pCol.flatMap { $0 < fields.count ? Double(fields[$0].trimmingCharacters(in: .whitespaces)) : nil }
+
+            let z: Double? = zCol.flatMap { c in
+                guard c < fields.count, let v = Double(fields[c]), v.isFinite else { return nil }
+                return v
+            }
+            let rawP: Double? = pCol.flatMap { c in
+                guard c < fields.count, let v = Double(fields[c]), v.isFinite else { return nil }
+                return v
+            }
+            let intensityVal: Double? = intensityCol.flatMap { c in
+                guard c < fields.count, let v = Double(fields[c]), v.isFinite else { return nil }
+                return v
+            }
+            let qualityVal: Double? = qualityCol.flatMap { c in
+                guard c < fields.count, let v = Double(fields[c]), v.isFinite else { return nil }
+                return v
+            }
             let prob = min(1.0, max(0.0, rawP ?? 1.0))
+
             let rawChStr: String? = chCol.flatMap { c in
                 guard c < fields.count else { return nil }
-                let s = String(fields[c]).trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                let s = fields[c].trimmingCharacters(in: .whitespacesAndNewlines)
                 return s.isEmpty ? nil : s
             }
-            let rowNm: Int? = {
-                if let c = nmCol, c < fields.count {
-                    let s = String(fields[c]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if let n = Int(s), n >= 300, n <= 900 { return n }
-                    if let parsed = ChannelLoader.parseWavelengthNm(from: s) { return parsed }
+
+            var rowNm: Int?
+            var rowChannelIndex: Int?
+            if let c = nmCol, c < fields.count {
+                let s = fields[c].trimmingCharacters(in: .whitespacesAndNewlines)
+                if let n = Int(s), n >= 300, n <= 900 {
+                    rowNm = n
+                } else if let parsed = ChannelLoader.parseWavelengthNm(from: s) {
+                    rowNm = parsed
                 }
-                if let rawChStr {
-                    if let n = Int(rawChStr), n >= 300, n <= 900 { return n }
-                    return ChannelLoader.parseWavelengthNm(from: rawChStr)
+            }
+            if let rawChStr {
+                if rowNm == nil {
+                    if let n = Int(rawChStr), n >= 300, n <= 900 {
+                        rowNm = n
+                    } else if let parsed = ChannelLoader.parseWavelengthNm(from: rawChStr) {
+                        rowNm = parsed
+                    }
                 }
-                return nil
-            }()
-            rows.append(ParsedRow(x: x, y: y, z: z, prob: prob, wavelengthNm: rowNm, channelRaw: rawChStr))
+                if rowNm == nil {
+                    // Integer channel index (e.g. RS-FISH `c` column: 0-based or 1-based, or float like `1.0`)
+                    let parsedIdx: Int? = Int(rawChStr) ?? Double(rawChStr).flatMap { d in
+                        guard d.isFinite, abs(d - d.rounded()) < 1e-6 else { return nil }
+                        return Int(d.rounded())
+                    }
+                    if let idx = parsedIdx, idx >= 0, idx < 64 {
+                        rowChannelIndex = idx
+                        distinctChannelIndices.insert(idx)
+                        minChannelIndex = minChannelIndex.map { min($0, idx) } ?? idx
+                    }
+                }
+            }
+
+            rows.append(ParsedRow(
+                x: x,
+                y: y,
+                z: z,
+                prob: prob,
+                intensity: intensityVal,
+                qualityScore: qualityVal,
+                wavelengthNm: rowNm,
+                channelIndex: rowChannelIndex,
+                channelRaw: rawChStr
+            ))
         }
-        return ParsedCSV(rows: rows)
+
+        // When CSV has no explicit probability column (RS-FISH `intensity`, TrackMate `QUALITY`,
+        // Big-FISH/AirLocalize `intensity`), normalize scores per channel into `probability ∈ [0.5, 1.0]`
+        // so Fieldglass's probability threshold slider behaves smoothly & monotonically.
+        if pCol == nil, !rows.isEmpty {
+            let useQuality = qualityCol != nil && rows.contains { $0.qualityScore != nil }
+            let useIntensity = !useQuality && intensityCol != nil && rows.contains { $0.intensity != nil }
+            if useQuality || useIntensity {
+                var scoresByGroup: [String: [Double]] = [:]
+                func groupKey(for r: ParsedRow) -> String {
+                    if let nm = r.wavelengthNm { return "nm:\(nm)" }
+                    if let idx = r.channelIndex { return "idx:\(idx)" }
+                    if let raw = r.channelRaw { return "raw:\(raw)" }
+                    return "all"
+                }
+                for r in rows {
+                    if let v = useQuality ? r.qualityScore : r.intensity, v.isFinite {
+                        scoresByGroup[groupKey(for: r), default: []].append(v)
+                    }
+                }
+                var boundsByGroup: [String: (lo: Double, hi: Double)] = [:]
+                for (k, var vals) in scoresByGroup {
+                    vals.sort()
+                    guard !vals.isEmpty else { continue }
+                    if vals.count >= 20 {
+                        let lo = vals[Int(Double(vals.count - 1) * 0.02)]
+                        let hi = vals[Int(Double(vals.count - 1) * 0.98)]
+                        boundsByGroup[k] = (lo, hi)
+                    } else {
+                        boundsByGroup[k] = (vals[0], vals[vals.count - 1])
+                    }
+                }
+                for i in rows.indices {
+                    guard let v = useQuality ? rows[i].qualityScore : rows[i].intensity, v.isFinite else {
+                        rows[i].prob = 0.75
+                        continue
+                    }
+                    guard let b = boundsByGroup[groupKey(for: rows[i])] else {
+                        rows[i].prob = 0.85
+                        continue
+                    }
+                    if b.hi <= b.lo + 1e-12 {
+                        rows[i].prob = 0.85
+                    } else if b.lo > 0 && b.hi > b.lo {
+                        // Scale-invariant log normalization across dynamic range -> [0.5, 1.0]
+                        let clampedV = max(b.lo, min(b.hi, v))
+                        let t = log(clampedV / b.lo) / log(b.hi / b.lo)
+                        rows[i].prob = min(1.0, max(0.5, 0.5 + 0.5 * t))
+                    } else {
+                        let t = min(1.0, max(0.0, (v - b.lo) / (b.hi - b.lo)))
+                        rows[i].prob = min(1.0, max(0.5, 0.5 + 0.5 * t))
+                    }
+                }
+            }
+        }
+
+        return ParsedCSV(
+            rows: rows,
+            detectedSourceName: detectedSourceName,
+            minChannelIndex: minChannelIndex,
+            distinctChannelIndices: distinctChannelIndices
+        )
+    }
+
+    private static func isRecognizedSpotFilename(_ lowerName: String) -> Bool {
+        lowerName.contains("_spots")
+            || lowerName.hasPrefix("spots_")
+            || lowerName == "spots.csv"
+            || lowerName.contains("spotiflow")
+            || lowerName.contains("_rsfish")
+            || lowerName.hasPrefix("rsfish_")
+            || lowerName.contains("rs-fish")
+            || lowerName.contains("rs_fish")
+            || lowerName == "rsfish.csv"
+            || lowerName.contains("_detections")
+            || lowerName.hasPrefix("detections_")
+            || lowerName == "detections.csv"
+            || lowerName.contains("trackmate")
+            || lowerName.contains("bigfish")
+            || lowerName.contains("big_fish")
+            || lowerName.contains("big-fish")
+            || lowerName.contains("airlocalize")
+    }
+
+    private static func spotFileFamily(_ fileName: String) -> String {
+        let lower = fileName.lowercased()
+        if lower.contains("rsfish") || lower.contains("rs-fish") || lower.contains("rs_fish") {
+            return "RS-FISH"
+        }
+        if lower.contains("trackmate") {
+            return "TrackMate"
+        }
+        if lower.contains("bigfish") || lower.contains("big_fish") || lower.contains("big-fish") {
+            return "Big-FISH"
+        }
+        if lower.contains("airlocalize") {
+            return "AirLocalize"
+        }
+        return "default"
+    }
+
+    private static func inferSourceNameFromFilename(_ fileName: String) -> String? {
+        let fam = spotFileFamily(fileName)
+        return fam == "default" ? nil : fam
     }
 
     private static func sampleLocalPeak(plane: TIFFPlane, cx: Int, cy: Int) -> UInt16 {

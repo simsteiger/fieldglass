@@ -1,0 +1,105 @@
+site_name: Fieldglass
+site_description: Native Apple Silicon Metal GPU darkroom for multimodal fluorescence microscopy, spatial omics, Fiji interoperability, and RippeLab/dips.
+site_url: https://simsteiger.github.io/fieldglass/
+repo_url: https://github.com/simsteiger/fieldglass
+repo_name: simsteiger/fieldglass
+edit_uri: edit/main/docs/
+copyright: Copyright &copy; 2026 Simon Steiger — MIT License
+
+theme:
+  name: material
+  language: en
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Switch to darkroom mode
+  font:
+    text: Inter
+    code: JetBrains Mono
+  icon:
+    repo: fontawesome/brands/github
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+
+extra_css:
+  - stylesheets/extra.css
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.keys
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+plugins:
+  - search
+
+not_in_nav: |
+  USER_GUIDE.md
+  DIPS_WORKFLOW.md
+  RECIPES_AND_CLI.md
+  SIDECAR_AND_ROADMAP.md
+  FIJI_COMPANION.md
+  JUPYTERHUB_AGENT_DEPLOYMENT.md
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: getting-started/installation.md
+      - 5-Minute Quickstart: getting-started/quickstart.md
+      - Supported Formats & Workspaces: guides/formats-and-workspaces.md
+  - User Guides:
+      - Darkroom & Large-Stitch Scale: guides/darkroom-and-scale.md
+      - Native Analysis (ROI, Threshold, Coloc): guides/analysis-tools.md
+      - Fiji / ImageJ Companion: guides/fiji-companion.md
+      - DIPS & Spotiflow Workbench: guides/dips-workbench.md
+      - Cross-Modality Spatial Companion: guides/spatial-companion.md
+      - MCP & AI Agent Integration: guides/mcp-and-ai-agents.md
+  - Reference:
+      - CLI, Recipes & URL Scheme: reference/cli-and-recipes.md
+      - Keyboard Shortcuts & Gestures: reference/shortcuts.md
+      - Open Sidecar & Spatial Specs: reference/sidecar-spec.md
+      - Apple Silicon Benchmarks: reference/benchmarks.md
+  - Development:
+      - Architecture & Metal Pipeline: development/architecture.md
+      - Changelog: development/changelog.md
+      - Contributing: development/contributing.md

@@ -23,6 +23,8 @@ public enum SpotiflowRunner {
         public let channels: [ChannelInput]
         public let runs: [SpotiflowRunConfig]
         public let multiRunSubfolders: Bool
+        /// Optional ROI geometries to restrict Spotiflow detection (offsets spots back to full-image pixel space!).
+        public let rois: [ROIScopeGeometry]
     }
 
     /// Finds a Python executable whose environment has `spotiflow` (`spotiflow-predict` sibling) installed.
@@ -37,16 +39,32 @@ public enum SpotiflowRunner {
             }
         }
 
-        // Prioritize venvs that actually contain spotiflow-predict
-        let binDirs: [URL] = [
-            home.appendingPathComponent("github/dips/.venv/bin"),
-            home.appendingPathComponent("Projekte lokal/dips/.venv/bin"),
-            home.appendingPathComponent("Projekte lokal/chroma-suite-test/.venv/bin"),
-            home.appendingPathComponent("github/dclassify/.venv/bin"),
+        // Prioritize the unified ~/.fieldglass/env suite, active envs, and conda/mamba environments with spotiflow-predict
+        var binDirs: [URL] = [
+            home.appendingPathComponent(".fieldglass/env/bin"),
+        ]
+        for envKey in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+            if let v = ProcessInfo.processInfo.environment[envKey], !v.isEmpty {
+                binDirs.append(URL(fileURLWithPath: v).appendingPathComponent("bin"))
+            }
+        }
+        binDirs += [
+            home.appendingPathComponent("miniconda3/envs/spotiflow/bin"),
+            home.appendingPathComponent("miniforge3/envs/spotiflow/bin"),
+            home.appendingPathComponent("micromamba/envs/spotiflow/bin"),
             home.appendingPathComponent("miniconda3/bin"),
+            home.appendingPathComponent("miniforge3/bin"),
+            home.appendingPathComponent("micromamba/bin"),
             URL(fileURLWithPath: "/opt/homebrew/bin"),
-            URL(fileURLWithPath: "/usr/local/bin")
-        ] + (ProcessInfo.processInfo.environment["PATH"] ?? "")
+            URL(fileURLWithPath: "/usr/local/bin"),
+        ]
+        for condaRoot in ["miniconda3/envs", "miniforge3/envs", "anaconda3/envs", "mambaforge/envs", "micromamba/envs"] {
+            let envsDir = home.appendingPathComponent(condaRoot)
+            if let children = try? fm.contentsOfDirectory(at: envsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for env in children { binDirs.append(env.appendingPathComponent("bin")) }
+            }
+        }
+        binDirs += (ProcessInfo.processInfo.environment["PATH"] ?? "")
             .split(separator: ":")
             .filter { !$0.isEmpty }
             .map { URL(fileURLWithPath: String($0)) }
@@ -142,6 +160,7 @@ public enum SpotiflowRunner {
         bundle: ChannelBundle,
         runs: [SpotiflowRunConfig],
         outputSpotsDir: URL? = nil,
+        roiGeometries: [ROIScopeGeometry] = [],
         currentZ: Int? = nil,
         useMIP: Bool = false
     ) -> BatchSpec {
@@ -170,7 +189,8 @@ public enum SpotiflowRunner {
             imageStem: stem,
             channels: inputs,
             runs: enabledRuns,
-            multiRunSubfolders: enabledRuns.count > 1
+            multiRunSubfolders: true,
+            rois: roiGeometries
         )
     }
 
@@ -194,7 +214,8 @@ public enum SpotiflowRunner {
             let chStr = r.channels.isEmpty ? "non-DAPI" : r.channels.map(String.init).joined(separator: ",")
             return "\(r.safeSlug)[\(r.modelNameOrPath) @ \(chStr), p>=\(String(format: "%.2f", r.probThreshold))]"
         }.joined(separator: " + ")
-        return "\(py) -u fieldglass_spotiflow_batch.py  # \(spec.runs.count) run(s): \(runSummary) -> \(spec.outputSpotsDir)"
+        let scopeStr = spec.rois.isEmpty ? "full" : "\(spec.rois.count) ROI(s)"
+        return "\(py) -u fieldglass_spotiflow_batch.py  # \(spec.runs.count) run(s) [\(scopeStr)]: \(runSummary) -> \(spec.outputSpotsDir)"
     }
 
     // MARK: - Self-Contained Multi-Run Spotiflow Python Driver
@@ -253,16 +274,53 @@ def load_plane(ch):
         return arr[max(0, min(arr.shape[0] - 1, int(ch["zIndex"])))]
     raise ValueError(f"Unsupported array shape {arr.shape} for {path}")
 
+def resolve_spotiflow_device(device):
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+    pref = (device or "auto").lower()
+    if pref != "auto":
+        return pref
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return "cuda"
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available() and torch.backends.mps.is_built():
+            return "mps"
+    except Exception:
+        pass
+    return "cpu"
+
+def point_in_roi(x, y, roi):
+    shape = roi.get("shape", "rect")
+    if shape == "oval":
+        cx = roi["x"] + roi["width"] * 0.5
+        cy = roi["y"] + roi["height"] * 0.5
+        rx = max(1.0, roi["width"] * 0.5)
+        ry = max(1.0, roi["height"] * 0.5)
+        return ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1.0
+    if shape == "polygon" and roi.get("polygon"):
+        pts = roi["polygon"]
+        inside = False
+        n = len(pts)
+        j = n - 1
+        for i in range(n):
+            xi, yi = pts[i]
+            xj, yj = pts[j]
+            if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-12) + xi):
+                inside = not inside
+            j = i
+        return inside
+    return True
+
 def load_model(model_spec, device):
     from spotiflow.model import Spotiflow
-    kwargs = {}
-    if device and device != "auto":
-        kwargs["map_location"] = device
+    dev = resolve_spotiflow_device(device)
+    kwargs = {"map_location": dev}
     if os.path.isdir(model_spec):
-        return Spotiflow.from_folder(model_spec, **kwargs)
-    return Spotiflow.from_pretrained(model_spec, **kwargs)
+        return Spotiflow.from_folder(model_spec, **kwargs), dev
+    return Spotiflow.from_pretrained(model_spec, **kwargs), dev
 
 def main():
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     spec_path = sys.argv[1]
     with open(spec_path, "r", encoding="utf-8") as f:
         spec = json.load(f)
@@ -272,9 +330,10 @@ def main():
     stem = spec["imageStem"]
     channels = spec["channels"]
     runs = spec["runs"]
+    rois = spec.get("rois") or []
     use_subfolders = bool(spec.get("multiRunSubfolders", len(runs) > 1))
 
-    print(f"[Fieldglass Spotiflow] Starting {len(runs)} run(s) -> {out_root}", flush=True)
+    print(f"[Fieldglass Spotiflow] Starting {len(runs)} run(s) · scope={'full' if not rois else f'{len(rois)} ROI(s)'} -> {out_root}", flush=True)
     plane_cache = {}
     total_t0 = time.time()
 
@@ -293,7 +352,7 @@ def main():
         for ch in channels:
             nm = ch.get("wavelengthNm")
             if req_chs:
-                if nm in req_chs:
+                if (nm is not None and nm in req_chs) or (nm is None and (ch.get("channelIndex", -1) + 1) in req_chs):
                     selected.append(ch)
             else:
                 if nm not in (405, 358, 385):
@@ -301,13 +360,42 @@ def main():
         if not selected and channels:
             selected = [channels[0]]
 
-        run_dir = os.path.join(out_root, slug) if use_subfolders else out_root
+        # Always isolate Fieldglass Spotiflow runs into a non-colliding named subfolder so existing
+        # DIPS _spots/*.csv files and prior Spotiflow runs are NEVER overwritten.
+        effective_label = label
+        if use_subfolders:
+            cand = os.path.join(out_root, slug)
+            if os.path.isdir(cand) and any(not e.startswith(".") for e in os.listdir(cand)):
+                n = 2
+                while True:
+                    next_cand = os.path.join(out_root, f"{slug}_{n}")
+                    if not (os.path.isdir(next_cand) and any(not e.startswith(".") for e in os.listdir(next_cand))):
+                        run_dir = next_cand
+                        effective_label = f"{label}_{n}"
+                        print(f"[Fieldglass Spotiflow] Preserved existing run '{slug}' — writing new run to {os.path.basename(run_dir)}/", flush=True)
+                        break
+                    n += 1
+            else:
+                run_dir = cand
+        elif os.path.isdir(out_root) and any(e.lower().endswith(".csv") for e in os.listdir(out_root)):
+            n = 1
+            while True:
+                sub_name = slug if n == 1 else f"{slug}_{n}"
+                cand = os.path.join(out_root, sub_name)
+                if not (os.path.isdir(cand) and any(not e.startswith(".") for e in os.listdir(cand))):
+                    run_dir = cand
+                    effective_label = label if n == 1 else f"{label}_{n}"
+                    print(f"[Fieldglass Spotiflow] Protected existing DIPS spots in {out_root} — writing to {sub_name}/", flush=True)
+                    break
+                n += 1
+        else:
+            run_dir = out_root
         os.makedirs(run_dir, exist_ok=True)
 
-        print(f"\n=== [{r_idx}/{len(runs)}] Run '{label}' · model={model_spec} · p>={prob_thresh:.2f} · min_dist={min_dist} ===", flush=True)
+        print(f"\n=== [{r_idx}/{len(runs)}] Run '{effective_label}' · model={model_spec} · p>={prob_thresh:.2f} · min_dist={min_dist} ===", flush=True)
         t_model = time.time()
-        model = load_model(model_spec, device)
-        print(f"    Model ready in {time.time() - t_model:.2f}s", flush=True)
+        model, active_dev = load_model(model_spec, device)
+        print(f"    Model ready on {active_dev} in {time.time() - t_model:.2f}s", flush=True)
 
         records = []
         for ch in selected:
@@ -317,44 +405,74 @@ def main():
             if cache_key not in plane_cache:
                 plane_cache[cache_key] = load_plane(ch)
             im = plane_cache[cache_key]
+            full_h, full_w = im.shape[:2]
 
             t0 = time.time()
-            pts, details = model.predict(im, prob_thresh=prob_thresh, min_distance=min_dist, subpix=subpix)
-            probs = details.prob if (hasattr(details, "prob") and details.prob is not None) else np.ones(len(pts), dtype=np.float32)
+            all_rows = []
+            full_hm = np.zeros((full_h, full_w), dtype=np.float32) if (save_hm and rois) else None
+            hm_path = None
+
+            if rois:
+                for roi in rois:
+                    x0 = max(0, min(full_w - 1, int(roi["x"])))
+                    y0 = max(0, min(full_h - 1, int(roi["y"])))
+                    cw = max(8, min(full_w - x0, int(roi["width"])))
+                    ch_h = max(8, min(full_h - y0, int(roi["height"])))
+                    sub = im[y0:y0+ch_h, x0:x0+cw]
+                    pts, details = model.predict(sub, prob_thresh=prob_thresh, min_distance=min_dist, subpix=subpix)
+                    probs = details.prob if (hasattr(details, "prob") and details.prob is not None) else np.ones(len(pts), dtype=np.float32)
+                    for (sy, sx), p in zip(pts, probs):
+                        gx = float(sx) + x0
+                        gy = float(sy) + y0
+                        if point_in_roi(gx, gy, roi):
+                            all_rows.append((gx, gy, float(p)))
+                    if full_hm is not None and hasattr(details, "heatmap") and details.heatmap is not None:
+                        hm_sub = np.asarray(details.heatmap, dtype=np.float32)
+                        if hm_sub.shape == (ch_h, cw):
+                            full_hm[y0:y0+ch_h, x0:x0+cw] = np.maximum(full_hm[y0:y0+ch_h, x0:x0+cw], hm_sub)
+                if full_hm is not None:
+                    import tifffile
+                    hm_name = f"{stem}_{ch_tag}_spots_heatmap.tif"
+                    hm_path = os.path.join(run_dir, hm_name)
+                    tifffile.imwrite(hm_path, np.clip(full_hm * 65535.0, 0, 65535).astype(np.uint16), compression="zlib")
+            else:
+                pts, details = model.predict(im, prob_thresh=prob_thresh, min_distance=min_dist, subpix=subpix)
+                probs = details.prob if (hasattr(details, "prob") and details.prob is not None) else np.ones(len(pts), dtype=np.float32)
+                for (y, x), p in zip(pts, probs):
+                    all_rows.append((float(x), float(y), float(p)))
+                if save_hm and hasattr(details, "heatmap") and details.heatmap is not None:
+                    import tifffile
+                    hm = np.clip(np.asarray(details.heatmap, dtype=np.float32) * 65535.0, 0, 65535).astype(np.uint16)
+                    hm_name = f"{stem}_{ch_tag}_spots_heatmap.tif"
+                    hm_path = os.path.join(run_dir, hm_name)
+                    tifffile.imwrite(hm_path, hm, compression="zlib")
 
             csv_name = f"{stem}_{ch_tag}_spots.csv"
             csv_path = os.path.join(run_dir, csv_name)
             with open(csv_path, "w", encoding="utf-8") as cf:
                 cf.write("x_px,y_px,confidence,channel,model,run\n")
-                for (y, x), p in zip(pts, probs):
-                    cf.write(f"{float(x):.3f},{float(y):.3f},{float(p):.5f},{nm or ''},{model_spec},{label}\n")
-
-            hm_path = None
-            if save_hm and hasattr(details, "heatmap") and details.heatmap is not None:
-                import tifffile
-                hm = np.clip(np.asarray(details.heatmap, dtype=np.float32) * 65535.0, 0, 65535).astype(np.uint16)
-                hm_name = f"{stem}_{ch_tag}_spots_heatmap.tif"
-                hm_path = os.path.join(run_dir, hm_name)
-                tifffile.imwrite(hm_path, hm, compression="zlib")
+                for gx, gy, p in all_rows:
+                    cf.write(f"{gx:.3f},{gy:.3f},{p:.5f},{nm or ''},{model_spec},{effective_label}\n")
 
             dt = time.time() - t0
-            print(f"    {ch['label']}: {len(pts):,} spots ({dt:.2f}s) -> {csv_name}", flush=True)
+            print(f"    {ch['label']}: {len(all_rows):,} spots ({dt:.2f}s on {active_dev}) -> {csv_name}", flush=True)
             records.append({
                 "channel": nm,
                 "label": ch["label"],
-                "n_spots": int(len(pts)),
+                "n_spots": int(len(all_rows)),
                 "csv": csv_name,
                 "heatmap": os.path.basename(hm_path) if hm_path else None,
                 "elapsed_sec": round(dt, 3)
             })
 
         summary = {
-            "run_label": label,
+            "run_label": effective_label,
             "model": model_spec,
             "prob_thresh": prob_thresh,
             "min_distance": min_dist,
             "subpix": subpix,
-            "device": device,
+            "device": active_dev,
+            "roi_count": len(rois),
             "total_spots": sum(r["n_spots"] for r in records),
             "records": records
         }

@@ -1,0 +1,19 @@
+name: Feature Request
+description: Suggest a microscopy workflow capability, format, or Fiji/spatial integration
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Scientific / Microscopy Workflow Need
+      description: Describe the imaging workflow or bottleneck this feature would solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+      description: How would you like to trigger or use it in Fieldglass?
+    validations:
+      required: true

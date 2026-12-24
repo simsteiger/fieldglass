@@ -123,6 +123,117 @@ public enum DIPSPipeline {
         )?.overlay
     }
 
+    /// Directly reads a `stitching_metadata.json` file (supports authoritative `dips-coords/v2` and legacy `v1`).
+    public static func readStitchOverlay(
+        fromMetadataURL metadataURL: URL,
+        imageWidth: Int = 0,
+        imageHeight: Int = 0,
+        includePreStitchSources: Bool = true
+    ) -> DIPSStitchOverlay? {
+        guard imageWidth >= 0, imageHeight >= 0 else { return nil }
+        return parseStitch(
+            metadataURL,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            includePreStitchSources: includePreStitchSources
+        )?.overlay
+    }
+
+    /// Deterministically maps any stitched mosaic pixel `(x, y)` back to its originating tile ID,
+    /// field token, local tile coordinates `(localX, localY)`, physical µm coordinates, and source channel URLs.
+    /// Zero solver re-execution: consumes authoritative `dips-coords/v2` coordinates directly (or v1 solved positions).
+    public static func reconstructPixelProvenance(
+        overlay: DIPSStitchOverlay,
+        x: Double,
+        y: Double
+    ) -> DIPSPixelProvenance? {
+        guard x.isFinite, y.isFinite, !overlay.tiles.isEmpty else { return nil }
+        var candidates: [(tile: DIPSStitchTile, localX: Double, localY: Double, centerDistSq: Double)] = []
+        for tile in overlay.tiles {
+            let tw = Double(tile.widthPx > 0 ? tile.widthPx : overlay.tileWidthPx)
+            let th = Double(tile.heightPx > 0 ? tile.heightPx : overlay.tileHeightPx)
+            guard tw > 0, th > 0 else { continue }
+            let lx = x - tile.solvedX
+            let ly = y - tile.solvedY
+            if lx >= 0, ly >= 0, lx < tw, ly < th {
+                let cx = lx - tw * 0.5
+                let cy = ly - th * 0.5
+                candidates.append((tile, lx, ly, cx * cx + cy * cy))
+            }
+        }
+        guard !candidates.isEmpty else { return nil }
+        // In overlap corridors, choose the tile whose center is closest to the pixel (lowest tile ID breaks ties).
+        candidates.sort { lhs, rhs in
+            if abs(lhs.centerDistSq - rhs.centerDistSq) > 1e-9 {
+                return lhs.centerDistSq < rhs.centerDistSq
+            }
+            return lhs.tile.id < rhs.tile.id
+        }
+        let primary = candidates[0]
+        let tile = primary.tile
+        let overlappingIDs = candidates.map(\.tile.id)
+
+        let dxUm: Double? = overlay.pixelSizeUm.indices.contains(0) ? overlay.pixelSizeUm[0] : nil
+        let dyUm: Double? = overlay.pixelSizeUm.indices.contains(1) ? (overlay.pixelSizeUm[1] ?? dxUm) : dxUm
+        var physX: Double?
+        var physY: Double?
+        var physZ: Double?
+        if let originUm = tile.physicalOriginUm, originUm.count >= 2 {
+            if let dxUm, let dyUm {
+                physX = originUm[0] + primary.localX * dxUm
+                physY = originUm[1] + primary.localY * dyUm
+            } else {
+                physX = originUm[0]
+                physY = originUm[1]
+            }
+            if originUm.count >= 3 {
+                physZ = originUm[2]
+            }
+        } else if let dxUm, let dyUm {
+            physX = (x + overlay.originOffsetX) * dxUm
+            physY = (y + overlay.originOffsetY) * dyUm
+        }
+
+        var channelURLs: [String: URL] = [:]
+        if !tile.sourceChannelPaths.isEmpty {
+            for (ch, relPath) in tile.sourceChannelPaths {
+                channelURLs[ch] = resolveSourceChannelURL(relPath, baseDirectory: overlay.metadataBaseDirectory)
+            }
+        } else {
+            for (idx, url) in tile.sourceURLs.enumerated() {
+                let key = DIPSFiles.wavelengthNm(url).map(String.init) ?? "ch\(idx)"
+                channelURLs[key] = url
+            }
+        }
+
+        return DIPSPixelProvenance(
+            mosaicX: x,
+            mosaicY: y,
+            tileID: tile.id,
+            fieldToken: tile.fieldToken,
+            gridCol: tile.gridCol,
+            gridRow: tile.gridRow,
+            localX: primary.localX,
+            localY: primary.localY,
+            physicalXUm: physX,
+            physicalYUm: physY,
+            physicalZUm: physZ,
+            sourceChannelURLs: channelURLs,
+            overlappingTileIDs: overlappingIDs
+        )
+    }
+
+    public static func reconstructPixelProvenance(
+        fromMetadataURL metadataURL: URL,
+        x: Double,
+        y: Double
+    ) -> DIPSPixelProvenance? {
+        guard let overlay = readStitchOverlay(fromMetadataURL: metadataURL, includePreStitchSources: false) else {
+            return nil
+        }
+        return reconstructPixelProvenance(overlay: overlay, x: x, y: y)
+    }
+
     /// Lazily resolves pre-stitch source tile URLs on demand (used when `readStitchOverlay` skipped
     /// directory scans on remote SMB shares until the user opens the Pre-Stitch Inspector).
     public static func populatePreStitchSources(for overlay: DIPSStitchOverlay, near url: URL) -> DIPSStitchOverlay {
@@ -144,7 +255,11 @@ public enum DIPSPipeline {
                 nominalX: t.nominalX, nominalY: t.nominalY,
                 solvedX: t.solvedX, solvedY: t.solvedY,
                 normX: t.normX, normY: t.normY, normW: t.normW, normH: t.normH,
-                sourceURLs: sourceMap[t.id] ?? t.sourceURLs
+                sourceURLs: sourceMap[t.id] ?? t.sourceURLs,
+                fieldToken: t.fieldToken,
+                widthPx: t.widthPx, heightPx: t.heightPx,
+                physicalOriginUm: t.physicalOriginUm,
+                sourceChannelPaths: t.sourceChannelPaths
             )
         }
         return DIPSStitchOverlay(
@@ -157,12 +272,42 @@ public enum DIPSPipeline {
             meanResidualPx: overlay.meanResidualPx, maxResidualPx: overlay.maxResidualPx,
             irlsIterations: overlay.irlsIterations,
             channelSources: overlay.channelSources,
-            mosaicWidthPx: overlay.mosaicWidthPx, mosaicHeightPx: overlay.mosaicHeightPx
+            mosaicWidthPx: overlay.mosaicWidthPx, mosaicHeightPx: overlay.mosaicHeightPx,
+            schemaVersion: overlay.schemaVersion,
+            rejectedSeams: overlay.rejectedSeams,
+            originOffsetX: overlay.originOffsetX, originOffsetY: overlay.originOffsetY,
+            pixelSizeUm: overlay.pixelSizeUm,
+            projection: overlay.projection,
+            offsetConvention: overlay.offsetConvention,
+            metadataBaseDirectory: overlay.metadataBaseDirectory
         )
+    }
+
+    static func resolveSourceChannelURL(_ path: String, baseDirectory: URL?) -> URL {
+        if path.hasPrefix("/") {
+            return URL(fileURLWithPath: path).standardizedFileURL
+        }
+        guard let base = baseDirectory else {
+            return URL(fileURLWithPath: path).standardizedFileURL
+        }
+        let direct = base.appendingPathComponent(path).standardizedFileURL
+        if FileManager.default.fileExists(atPath: direct.path) { return direct }
+        let parent = base.deletingLastPathComponent().appendingPathComponent(path).standardizedFileURL
+        if FileManager.default.fileExists(atPath: parent.path) { return parent }
+        let grandParent = base.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(path).standardizedFileURL
+        if FileManager.default.fileExists(atPath: grandParent.path) { return grandParent }
+        return direct
     }
 
     static func fovToken(in url: URL) -> String? {
         DIPSFiles.fovToken(url)
+    }
+}
+
+public extension DIPSStitchOverlay {
+    /// Deterministic pixel-to-source-tile lookup using authoritative `dips-coords/v2` coordinates.
+    func reconstructPixelProvenance(x: Double, y: Double) -> DIPSPixelProvenance? {
+        DIPSPipeline.reconstructPixelProvenance(overlay: self, x: x, y: y)
     }
 }
 
@@ -612,21 +757,27 @@ private extension DIPSPipeline {
     ) -> ParsedStitch? {
         guard let data = try? Data(contentsOf: url),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let schemaVersion = DIPSJSON.int(json["schema_version"]) ?? 1
+        let coordinateFrame = json["coordinate_frame"] as? [String: Any] ?? [:]
+        let canvasJSON = json["canvas"] as? [String: Any] ?? [:]
         let tilesJSON = json["tiles"] as? [String: Any] ?? [:]
         let config = json["config"] as? [String: Any] ?? [:]
         let registration = json["registration"] as? [String: Any] ?? [:]
         let outputJSON = json["output"] as? [String: Any] ?? [:]
+        let metadataDir = url.deletingLastPathComponent()
 
         let rawCount = DIPSJSON.int(tilesJSON["count"]) ?? 0
         let grid = DIPSJSON.ints(tilesJSON["grid_dimensions"])
         var cols = grid?.first ?? 0
         var rows = (grid?.count ?? 0) > 1 ? grid![1] : 0
+        let v2Positions = (schemaVersion >= 2) ? (tilesJSON["positions"] as? [[String: Any]]) : nil
+        let effectiveRawCount = rawCount > 0 ? rawCount : (v2Positions?.count ?? 0)
         if rows <= 0 || cols <= 0 {
-            let side = Int((Double(max(rawCount, 1)).squareRoot()).rounded(.up))
+            let side = Int((Double(max(effectiveRawCount, 1)).squareRoot()).rounded(.up))
             rows = side
             cols = side
         }
-        let tileCount = rawCount > 0 ? rawCount : rows * cols
+        let tileCount = effectiveRawCount > 0 ? effectiveRawCount : rows * cols
         let overlap = DIPSJSON.double(config["overlap_effective"]) ?? DIPSJSON.double(config["overlap"]) ?? 10.0
         let blendWidth = DIPSJSON.int(config["blend_width"]) ?? 80
         let strategy = DIPSJSON.string(registration["strategy"]) ?? DIPSJSON.string(config["registration"]) ?? "unknown"
@@ -634,6 +785,22 @@ private extension DIPSPipeline {
         let snake = pattern != "row" && pattern != "raster" && pattern != "rows"
         let confidenceStats = registration["confidence_stats"] as? [String: Any] ?? [:]
         let seamsJSON = registration["seams"] as? [[String: Any]] ?? []
+        let rejectedJSON = registration["rejected_seams"] as? [[String: Any]] ?? []
+        let offsetConvention = DIPSJSON.string(registration["offset_convention"])
+        let projection = DIPSJSON.string(coordinateFrame["projection"])
+
+        var pixelSizeUm: [Double?] = []
+        if let rawPix = coordinateFrame["pixel_size_um"] as? [Any] {
+            pixelSizeUm = rawPix.map { DIPSJSON.double($0) }
+        } else if let resUm = registration["resolution_um"] as? [Any] {
+            pixelSizeUm = resUm.map { DIPSJSON.double($0) }
+        }
+
+        let originOffsetArr = canvasJSON["origin_offset_px"] as? [Any]
+        let originOffsetX = (originOffsetArr?.count ?? 0) >= 1 ? (DIPSJSON.double(originOffsetArr?[0]) ?? 0.0) : 0.0
+        let originOffsetY = (originOffsetArr?.count ?? 0) >= 2 ? (DIPSJSON.double(originOffsetArr?[1]) ?? 0.0) : 0.0
+        let canvasW = DIPSJSON.double(canvasJSON["width_px"])
+        let canvasH = DIPSJSON.double(canvasJSON["height_px"])
 
         // Parse channel_sources (e.g. "405": {"_denoised": 9}) so we find the exact pre-stitch stage tiles.
         var channelSources: [Int: String] = [:]
@@ -651,6 +818,24 @@ private extension DIPSPipeline {
             preferredStages.append(fallback)
         }
 
+        // Parse rejected seams (present in dips-coords/v2).
+        let rejectedSeams: [DIPSStitchRejectedSeam] = rejectedJSON.enumerated().compactMap { idx, item in
+            guard let pair = DIPSJSON.ints(item["tiles"]), pair.count >= 2 else { return nil }
+            let orient = (DIPSJSON.string(item["orientation"]) ?? "unknown").lowercased()
+            let conf = DIPSJSON.double(item["confidence"]) ?? 0
+            let reason = DIPSJSON.string(item["reason"]) ?? "rejected"
+            var ox = 0.0, oy = 0.0
+            if let arr = item["offset"] as? [Any], arr.count >= 2 {
+                ox = DIPSJSON.double(arr[0]) ?? 0
+                oy = DIPSJSON.double(arr[1]) ?? 0
+            }
+            return DIPSStitchRejectedSeam(
+                id: idx, tileA: pair[0], tileB: pair[1],
+                orientation: orient, offsetX: ox, offsetY: oy,
+                confidence: conf, reason: reason
+            )
+        }
+
         // Discover real pre-stitch tile files per tile index (F0..F<n-1>) from the projection root
         // when requested (skipped for stepper badges and remote SMB initial opens to avoid slow scans).
         var tileSourceMap: [Int: [URL]] = [:]
@@ -660,6 +845,183 @@ private extension DIPSPipeline {
             tileSourceMap = discoverPreStitchTiles(in: projRoot, preferredStages: preferredStages, tileCount: tileCount)
         }
 
+        // ---- Authoritative dips-coords/v2 fast path (zero IRLS re-solving) ----
+        if let positions = v2Positions, !positions.isEmpty {
+            struct V2Tile {
+                let id: Int
+                let fieldToken: String
+                let gridCol: Int
+                let gridRow: Int
+                let nomX: Double
+                let nomY: Double
+                let solX: Double
+                let solY: Double
+                let w: Int
+                let h: Int
+                let physOrigin: [Double]?
+                let sourceChannels: [String: String]
+                let sourceURLs: [URL]
+            }
+
+            var parsedTiles: [V2Tile] = []
+            parsedTiles.reserveCapacity(positions.count)
+            for (idx, item) in positions.enumerated() {
+                let tid = DIPSJSON.int(item["id"]) ?? idx
+                let token = DIPSJSON.string(item["field_token"]) ?? "F\(tid)"
+                let gCol = DIPSJSON.int(item["grid_col"]) ?? 0
+                let gRow = DIPSJSON.int(item["grid_row"]) ?? 0
+                let nomArr = item["nominal_px"] as? [Any]
+                let solArr = item["solved_px"] as? [Any]
+                let nx = (nomArr?.count ?? 0) >= 2 ? (DIPSJSON.double(nomArr?[0]) ?? 0) : 0
+                let ny = (nomArr?.count ?? 0) >= 2 ? (DIPSJSON.double(nomArr?[1]) ?? 0) : 0
+                let sx = (solArr?.count ?? 0) >= 2 ? (DIPSJSON.double(solArr?[0]) ?? nx) : nx
+                let sy = (solArr?.count ?? 0) >= 2 ? (DIPSJSON.double(solArr?[1]) ?? ny) : ny
+                let tw = DIPSJSON.int(item["width_px"]) ?? 1024
+                let th = DIPSJSON.int(item["height_px"]) ?? 1024
+                var physOrigin: [Double]?
+                if let pArr = item["physical_origin_um"] as? [Any] {
+                    let vals = pArr.compactMap { DIPSJSON.double($0) }
+                    if vals.count >= 2 { physOrigin = vals }
+                }
+                var srcCh: [String: String] = [:]
+                if let sc = item["source_channels"] as? [String: Any] {
+                    for (k, v) in sc {
+                        if let s = DIPSJSON.string(v), !s.isEmpty { srcCh[k] = s }
+                    }
+                }
+                var urls = tileSourceMap[tid] ?? []
+                if urls.isEmpty && !srcCh.isEmpty {
+                    urls = srcCh.keys.sorted().map { resolveSourceChannelURL(srcCh[$0]!, baseDirectory: metadataDir) }
+                }
+                parsedTiles.append(V2Tile(
+                    id: tid, fieldToken: token, gridCol: gCol, gridRow: gRow,
+                    nomX: nx, nomY: ny, solX: sx, solY: sy, w: tw, h: th,
+                    physOrigin: physOrigin, sourceChannels: srcCh, sourceURLs: urls
+                ))
+            }
+
+            let tileW = parsedTiles.first?.w ?? 1024
+            let tileH = parsedTiles.first?.h ?? 1024
+            let maxExtentX = parsedTiles.map { $0.solX + Double($0.w) }.max() ?? Double(max(imageWidth, tileW))
+            let maxExtentY = parsedTiles.map { $0.solY + Double($0.h) }.max() ?? Double(max(imageHeight, tileH))
+            let authoritativeW = canvasW ?? maxExtentX
+            let authoritativeH = canvasH ?? maxExtentY
+            let spanW = max(1.0, imageWidth > 0 ? max(Double(imageWidth), authoritativeW) : authoritativeW)
+            let spanH = max(1.0, imageHeight > 0 ? max(Double(imageHeight), authoritativeH) : authoritativeH)
+
+            let stitchTiles: [DIPSStitchTile] = parsedTiles.map { t in
+                DIPSStitchTile(
+                    id: t.id,
+                    gridCol: t.gridCol,
+                    gridRow: t.gridRow,
+                    nominalX: t.nomX,
+                    nominalY: t.nomY,
+                    solvedX: t.solX,
+                    solvedY: t.solY,
+                    normX: t.solX / spanW,
+                    normY: t.solY / spanH,
+                    normW: Double(t.w) / spanW,
+                    normH: Double(t.h) / spanH,
+                    sourceURLs: t.sourceURLs,
+                    fieldToken: t.fieldToken,
+                    widthPx: t.w,
+                    heightPx: t.h,
+                    physicalOriginUm: t.physOrigin,
+                    sourceChannelPaths: t.sourceChannels
+                )
+            }
+
+            let tileByID = Dictionary(uniqueKeysWithValues: parsedTiles.map { ($0.id, $0) })
+            let fullStepThreshold = Double(min(tileW, tileH)) * 0.40
+            var residuals: [Double] = []
+            let seams: [DIPSStitchSeam] = seamsJSON.enumerated().compactMap { idx, item in
+                guard let pair = DIPSJSON.ints(item["tiles"]), pair.count >= 2,
+                      let tA = tileByID[pair[0]], let tB = tileByID[pair[1]] else { return nil }
+                let orient = (DIPSJSON.string(item["orientation"]) ?? "vertical").lowercased()
+                let conf = DIPSJSON.double(item["confidence"]) ?? 0
+                let shift = DIPSJSON.double(item["shift_magnitude"]) ?? 0
+                var ox = 0.0, oy = 0.0
+                if let arr = item["offset"] as? [Any], arr.count >= 2 {
+                    ox = DIPSJSON.double(arr[0]) ?? 0
+                    oy = DIPSJSON.double(arr[1]) ?? 0
+                }
+                let nomDX = tB.nomX - tA.nomX
+                let nomDY = tB.nomY - tA.nomY
+                let isFullStep = max(abs(ox), abs(oy)) > fullStepThreshold
+                let measX = isFullStep ? ox : nomDX + ox
+                let measY = isFullStep ? oy : nomDY + oy
+                let solvedDX = tB.solX - tA.solX
+                let solvedDY = tB.solY - tA.solY
+                let computedRes = ((solvedDX - measX) * (solvedDX - measX) + (solvedDY - measY) * (solvedDY - measY)).squareRoot()
+                let residual = DIPSJSON.double(item["solver_residual_px"]) ?? computedRes
+                let robustW = DIPSJSON.double(item["robust_weight"]) ?? 1.0
+                residuals.append(residual)
+
+                let ix1 = max(tA.solX, tB.solX)
+                let iy1 = max(tA.solY, tB.solY)
+                let ix2 = min(tA.solX + Double(tA.w), tB.solX + Double(tB.w))
+                let iy2 = min(tA.solY + Double(tA.h), tB.solY + Double(tB.h))
+                let hasOverlap = ix2 > ix1 && iy2 > iy1
+                let ovX = hasOverlap ? ix1 / spanW : 0
+                let ovY = hasOverlap ? iy1 / spanH : 0
+                let ovW = hasOverlap ? (ix2 - ix1) / spanW : 0
+                let ovH = hasOverlap ? (iy2 - iy1) / spanH : 0
+
+                let lineOrient: String
+                let lx1, ly1, lx2, ly2: Double
+                if hasOverlap {
+                    if (iy2 - iy1) >= (ix2 - ix1) {
+                        lineOrient = "vertical"
+                        let midX = ((ix1 + ix2) * 0.5) / spanW
+                        lx1 = midX; ly1 = iy1 / spanH; lx2 = midX; ly2 = iy2 / spanH
+                    } else {
+                        lineOrient = "horizontal"
+                        let midY = ((iy1 + iy2) * 0.5) / spanH
+                        lx1 = ix1 / spanW; ly1 = midY; lx2 = ix2 / spanW; ly2 = midY
+                    }
+                } else {
+                    let fallback = seamLine(a: (tA.gridRow, tA.gridCol), b: (tB.gridRow, tB.gridCol),
+                                            rows: rows, cols: cols, orientation: orient)
+                    lineOrient = fallback.orientation
+                    lx1 = fallback.x1; ly1 = fallback.y1; lx2 = fallback.x2; ly2 = fallback.y2
+                }
+
+                return DIPSStitchSeam(
+                    id: idx, tileA: tA.id, tileB: tB.id,
+                    orientation: lineOrient, confidence: conf, shiftMagnitude: shift,
+                    x1: lx1, y1: ly1, x2: lx2, y2: ly2,
+                    offsetX: ox, offsetY: oy,
+                    measuredStepX: measX, measuredStepY: measY,
+                    solvedStepX: solvedDX, solvedStepY: solvedDY,
+                    residualPx: residual, robustWeight: robustW,
+                    overlapX: ovX, overlapY: ovY, overlapW: ovW, overlapH: ovH
+                )
+            }
+
+            let meanRes = residuals.isEmpty ? 0 : residuals.reduce(0, +) / Double(residuals.count)
+            let maxRes = residuals.max() ?? 0
+            let badge = makeStitchBadge(rows: rows, cols: cols, registration: registration)
+            let overlay = DIPSStitchOverlay(
+                gridRows: rows, gridCols: cols, tileCount: parsedTiles.count,
+                overlapPercent: overlap, strategy: strategy,
+                meanConfidence: DIPSJSON.double(confidenceStats["mean"]),
+                minConfidence: DIPSJSON.double(confidenceStats["min"]),
+                seams: seams, tiles: stitchTiles,
+                tileWidthPx: tileW, tileHeightPx: tileH, blendWidthPx: blendWidth,
+                meanResidualPx: meanRes, maxResidualPx: maxRes, irlsIterations: 0,
+                channelSources: channelSources, mosaicWidthPx: spanW, mosaicHeightPx: spanH,
+                schemaVersion: schemaVersion,
+                rejectedSeams: rejectedSeams,
+                originOffsetX: originOffsetX, originOffsetY: originOffsetY,
+                pixelSizeUm: pixelSizeUm,
+                projection: projection,
+                offsetConvention: offsetConvention,
+                metadataBaseDirectory: metadataDir
+            )
+            return ParsedStitch(badge: badge, overlay: overlay)
+        }
+
+        // ---- Legacy v1 fallback (Huber-weighted IRLS graph solver) ----
         // Determine single-tile pixel dimensions from a discovered source tile (else infer from mosaic + overlap).
         var tileW = 1024
         var tileH = 1024
@@ -785,12 +1147,15 @@ private extension DIPSPipeline {
                 normY: solved[t].y / spanH,
                 normW: Double(tileW) / spanW,
                 normH: Double(tileH) / spanH,
-                sourceURLs: tileSourceMap[t] ?? []
+                sourceURLs: tileSourceMap[t] ?? [],
+                fieldToken: "F\(t)",
+                widthPx: tileW,
+                heightPx: tileH
             )
         }
 
         var residuals: [Double] = []
-        let seams: [DIPSStitchSeam] = rawSeams.map { s in
+        let seams: [DIPSStitchSeam] = rawSeams.enumerated().map { k, s in
             let pA = solved[s.a], pB = solved[s.b]
             let solvedDX = pB.x - pA.x
             let solvedDY = pB.y - pA.y
@@ -843,33 +1208,14 @@ private extension DIPSPipeline {
                 solvedStepX: solvedDX,
                 solvedStepY: solvedDY,
                 residualPx: residual,
+                robustWeight: robustWeights[k],
                 overlapX: ovX, overlapY: ovY, overlapW: ovW, overlapH: ovH
             )
         }
 
         let meanRes = residuals.isEmpty ? 0 : residuals.reduce(0, +) / Double(residuals.count)
         let maxRes = residuals.max() ?? 0
-
-        let attempted = DIPSJSON.int(registration["pairs_attempted"])
-        let successful = DIPSJSON.int(registration["pairs_successful"])
-        let fraction: String?
-        if let attempted, let successful, attempted > 0 {
-            fraction = "\(successful)/\(attempted)"
-        } else if let summary = registration["quality_summary"] as? [String: Any] {
-            let total = summary.values.compactMap(DIPSJSON.int).reduce(0, +)
-            let excellent = DIPSJSON.int(summary["excellent"]) ?? 0
-            fraction = total > 0 ? "\(excellent)/\(total)" : nil
-        } else {
-            fraction = nil
-        }
-        let badge: String
-        if rows > 0, cols > 0, let fraction {
-            badge = "\(rows)×\(cols) · \(fraction)"
-        } else if rows > 0, cols > 0 {
-            badge = "\(rows)×\(cols)"
-        } else {
-            badge = "Stitched"
-        }
+        let badge = makeStitchBadge(rows: rows, cols: cols, registration: registration)
         let overlay = DIPSStitchOverlay(
             gridRows: rows,
             gridCols: cols,
@@ -888,9 +1234,38 @@ private extension DIPSPipeline {
             irlsIterations: irlsIterations,
             channelSources: channelSources,
             mosaicWidthPx: spanW,
-            mosaicHeightPx: spanH
+            mosaicHeightPx: spanH,
+            schemaVersion: schemaVersion,
+            rejectedSeams: rejectedSeams,
+            originOffsetX: originOffsetX,
+            originOffsetY: originOffsetY,
+            pixelSizeUm: pixelSizeUm,
+            projection: projection,
+            offsetConvention: offsetConvention,
+            metadataBaseDirectory: metadataDir
         )
         return ParsedStitch(badge: badge, overlay: overlay)
+    }
+
+    private static func makeStitchBadge(rows: Int, cols: Int, registration: [String: Any]) -> String {
+        let attempted = DIPSJSON.int(registration["pairs_attempted"])
+        let successful = DIPSJSON.int(registration["pairs_successful"])
+        let fraction: String?
+        if let attempted, let successful, attempted > 0 {
+            fraction = "\(successful)/\(attempted)"
+        } else if let summary = registration["quality_summary"] as? [String: Any] {
+            let total = summary.values.compactMap(DIPSJSON.int).reduce(0, +)
+            let excellent = DIPSJSON.int(summary["excellent"]) ?? 0
+            fraction = total > 0 ? "\(excellent)/\(total)" : nil
+        } else {
+            fraction = nil
+        }
+        if rows > 0, cols > 0, let fraction {
+            return "\(rows)×\(cols) · \(fraction)"
+        } else if rows > 0, cols > 0 {
+            return "\(rows)×\(cols)"
+        }
+        return "Stitched"
     }
 
     private static func discoverPreStitchTiles(in projection: URL, preferredStages: [String], tileCount: Int) -> [Int: [URL]] {

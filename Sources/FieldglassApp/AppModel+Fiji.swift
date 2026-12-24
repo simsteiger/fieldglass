@@ -1,0 +1,305 @@
+import AppKit
+import Foundation
+import UniformTypeIdentifiers
+import FieldglassCore
+
+// MARK: - AppModel Fiji Companion Interoperability (LUTs, RoiSet.zip, Live Crop & BigWarp Round-Trip)
+
+enum FijiRoundTripAction {
+    case wipe
+    case residual
+    case reload
+    case dismiss
+}
+
+extension AppModel {
+
+    // MARK: Native Fiji .lut Selection & Installation
+
+    func refreshInstalledFijiLUTs() {
+        installedFijiLUTs = FijiLUTLibrary.reloadInstalledLUTs()
+    }
+
+    func setCustomLUT(_ channelIndex: Int, lut: FijiLUT?) {
+        guard let b = bundle, b.channels.indices.contains(channelIndex) else { return }
+        recordUndo("Apply Fiji LUT")
+        mutateChannelDisplay(channelIndex) { d in
+            if let lut {
+                d.customLUTName = lut.name
+                d.customLUTPath = lut.sourceURL?.path
+            } else {
+                d.customLUTName = nil
+                d.customLUTPath = nil
+            }
+        }
+        syncLockedRecipeIfNeeded()
+        if let lut {
+            flashStatus("Ch \(channelIndex + 1) LUT: \(lut.name) (Fiji .lut)")
+        }
+    }
+
+    func presentImportPartnerLUTPanel(channelIndex: Int) {
+        let panel = NSOpenPanel()
+        panel.title = "Import ImageJ / Fiji .lut File"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "lut") ?? .data]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let installed = try FijiLUTLibrary.installUserLUT(from: url)
+            installedFijiLUTs = FijiLUTLibrary.installedLUTs()
+            setPartnerCustomLUT(channelIndex, lut: installed)
+            flashStatus("Partner Ch \(channelIndex + 1) LUT: \(installed.name) (Fiji .lut)")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func installAndApplyFijiLUT(from url: URL, channelIndex: Int = 0) {
+        do {
+            let installed = try FijiLUTLibrary.installUserLUT(from: url)
+            installedFijiLUTs = FijiLUTLibrary.installedLUTs()
+            if bundle != nil {
+                setCustomLUT(channelIndex, lut: installed)
+            } else {
+                flashStatus("Installed Fiji LUT “\(installed.name)”")
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: ImageJ .roi / RoiSet.zip Import & Export
+
+    func importImageJROIs(from url: URL) {
+        do {
+            let imported = try ImageJROICodec.load(from: url)
+            guard !imported.isEmpty else {
+                flashStatus("No ImageJ ROIs found in \(url.lastPathComponent)")
+                return
+            }
+            recordUndo("Import ImageJ ROIs")
+            managedROIs.append(contentsOf: imported)
+            selectedROIID = imported.first?.id
+            showManagedROIs = true
+            measureManagedROIs()
+            scheduleAutoSaveSidecarIfEnabled()
+            flashStatus("Imported \(imported.count) ImageJ ROI\(imported.count == 1 ? "" : "s") from \(url.lastPathComponent)")
+            requestRedraw()
+        } catch {
+            errorMessage = "ROI import failed: \(error.localizedDescription)"
+        }
+    }
+
+    func presentImportROIPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Import ImageJ / Fiji ROIs (.roi or RoiSet.zip)"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "roi") ?? .data,
+            .zip,
+        ]
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            importImageJROIs(from: url)
+        }
+    }
+
+    func presentExportRoiSetPanel() {
+        let rois = effectiveExportROIs()
+        guard !rois.isEmpty else {
+            flashStatus("No ROIs to export — draw an ROI first")
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Export Fiji ROI Manager Archive (RoiSet.zip)"
+        panel.nameFieldStringValue = "\(bundle?.title ?? "Fieldglass")_RoiSet.zip"
+        panel.allowedContentTypes = [.zip]
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        do {
+            try ImageJROICodec.save(rois, to: dest)
+            flashStatus("Exported \(rois.count) ROI\(rois.count == 1 ? "" : "s") to \(dest.lastPathComponent)")
+        } catch {
+            errorMessage = "RoiSet.zip export failed: \(error.localizedDescription)"
+        }
+    }
+
+    func effectiveExportROIs() -> [ImageJROI] {
+        var list = managedROIs
+        if list.isEmpty, let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx {
+            list.append(ImageJROI.rectangle(name: "Crop_ROI", rect: r))
+        }
+        return list
+    }
+
+    // MARK: Enhanced Send to Fiji (with automatic RoiSet.zip & Live Round-Trip File Watcher)
+
+    func openActiveInFijiWithROIsAndWatch() {
+        var urls = activeFileURLs
+        guard !urls.isEmpty, let b = bundle else {
+            flashStatus("Nothing loaded to send to Fiji")
+            return
+        }
+        // Formats Fiji cannot open natively (.npy, .nrrd, .heic, .webp) are staged as lossless 16-bit ImageJ TIFFs!
+        let fijiIncompatibleExts: Set<String> = ["npy", "nrrd", "heic", "webp"]
+        if urls.contains(where: { fijiIncompatibleExts.contains($0.pathExtension.lowercased()) }) {
+            let handoffDir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Caches/Fieldglass/FijiHandoff", isDirectory: true)
+            try? FileManager.default.createDirectory(at: handoffDir, withIntermediateDirectories: true)
+            let base = (b.title as NSString).deletingPathExtension
+            let clean = (base.isEmpty ? b.title : base)
+                .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+            let staged = handoffDir.appendingPathComponent("\(clean)_16bit.tif")
+            var cfg = ExportConfiguration()
+            cfg.format = .rawTIFF16
+            if (try? HeadlessExporter.exportConfigured(bundle: b, config: cfg, to: staged)) != nil {
+                urls = [staged]
+            }
+        }
+
+        // For single multi-channel files (.tif, .ome.tif, .ims), ALWAYS pass ALL channels (1...N) so Fiji
+        // configures every channel's true LUT & B/W range and uses Stack.setActiveChannels(...) for visibility/solo!
+        // Only filter to the single soloed channel when the bundle comes from separate per-channel files.
+        let isSingleMultiChannelFile = urls.count == 1 && b.channels.count > 1
+        let soloIdx = b.channels.indices.first(where: { isSoloed($0) })
+        let activeChannels = isSingleMultiChannelFile ? b.channels : (soloIdx.map { [b.channels[$0]] } ?? b.channels)
+        let specs = activeChannels.map { ch -> FijiOpenRequest.ChannelSpec in
+            let info = FijiOpenRequest.lutInfo(for: ch.display)
+            return FijiOpenRequest.ChannelSpec(
+                black: ch.display.blackPoint,
+                white: ch.display.whitePoint,
+                lutName: info.name,
+                mergeSlot: info.mergeSlot,
+                isVisible: ch.display.isVisible,
+                invertLUT: ch.display.lut == .invertedGray
+            )
+        }
+
+        // Automatically bundle active Fieldglass ROIs into a temporary RoiSet.zip for Fiji's ROI Manager!
+        var roiSetURL: URL? = nil
+        let rois = effectiveExportROIs()
+        if !rois.isEmpty {
+            let tmpZip = FileManager.default.temporaryDirectory
+                .appendingPathComponent("fieldglass-rois-\(UUID().uuidString.prefix(8)).zip")
+            if (try? ImageJROICodec.save(rois, to: tmpZip)) != nil {
+                roiSetURL = tmpZip
+            }
+        }
+
+        let request = FijiOpenRequest(
+            urls: urls,
+            title: b.title,
+            channels: specs,
+            physicalSizeXUm: b.physicalSizeXUm,
+            currentZOneBased: b.stackDimensions?.hasZ == true && !isMIP ? (displayZ + 1) : nil,
+            isLabelMask: b.isLabelMask,
+            roiSetURL: roiSetURL
+        )
+
+        armRoundTripWatcher(urls: urls, kind: .imageEdited, label: b.title)
+        FijiBridge.open(request: request) { [weak self] message, isError in
+            if isError { self?.errorMessage = message } else {
+                let roiSuffix = roiSetURL != nil ? " (+ \(rois.count) ROI\(rois.count == 1 ? "" : "s"))" : ""
+                self?.flashStatus(message + roiSuffix)
+            }
+        }
+    }
+
+    /// Exports the active Canvas Crop or Selected Managed ROI as a lossless calibrated 16-bit ImageJ TIFF
+    /// and opens it directly in Fiji with live round-trip watching enabled.
+    func sendActiveCropToFiji() {
+        sendActiveRegionToFiji()
+    }
+
+    /// Launches Fiji BigWarp with Primary (fixed) + Partner (moving) + `bigwarp_landmarks.csv`
+    /// and automatically reloads landmarks whenever BigWarp saves the CSV.
+    func launchFijiBigWarp() {
+        guard let fixedURL = activeFileURLs.first,
+              let movingURL = arbitraryPartnerURL ?? compareBundle?.sourceURLs.first else {
+            flashStatus("Load a registered Partner image (⌘D) or .fgspatial bundle first to launch Fiji BigWarp")
+            return
+        }
+        let csvURL: URL = {
+            if let existing = spatialBundle?.bigWarpLandmarksURL { return existing }
+            let dir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Caches/Fieldglass/BigWarp", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir.appendingPathComponent("bigwarp_landmarks.csv")
+        }()
+        if !bigWarpLandmarks.isEmpty || !FileManager.default.fileExists(atPath: csvURL.path) {
+            try? BigWarpCSV.save(bigWarpLandmarks, to: csvURL)
+        }
+        armRoundTripWatcher(urls: [csvURL], kind: .bigWarpLandmarksUpdated, label: csvURL.lastPathComponent)
+        FijiBigWarpLauncher.launch(fixedURL: fixedURL, movingURL: movingURL, landmarksCSV: csvURL) { [weak self] msg, isErr in
+            if isErr { self?.errorMessage = msg } else { self?.flashStatus(msg) }
+        }
+    }
+
+    // MARK: Fiji AutoRun Bridge Plugin Management (Opt-In)
+
+    func installFijiBridgePlugin() {
+        do {
+            let msg = try FijiAutoRunInstaller.install()
+            fijiAutoRunInstalled = FijiAutoRunInstaller.isInstalled()
+            flashStatus(msg)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func uninstallFijiBridgePlugin() {
+        do {
+            let msg = try FijiAutoRunInstaller.uninstall()
+            fijiAutoRunInstalled = FijiAutoRunInstaller.isInstalled()
+            flashStatus(msg)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: Round-Trip File Watcher Banner Handling
+
+    func armRoundTripWatcher(urls: [URL], kind: FijiRoundTripNotice.Kind, label: String) {
+        if fijiWatcher == nil {
+            fijiWatcher = FijiRoundTripWatcher { [weak self] notice in
+                self?.handleFijiRoundTripNotice(notice)
+            }
+        }
+        for url in urls {
+            fijiWatcher?.watch(url: url, kind: kind, label: label)
+        }
+    }
+
+    private func handleFijiRoundTripNotice(_ notice: FijiRoundTripNotice) {
+        fijiRoundTripNotice = notice
+        if notice.kind == .bigWarpLandmarksUpdated {
+            if let loaded = try? BigWarpCSV.load(from: notice.fileURL), !loaded.isEmpty {
+                bigWarpLandmarks = loaded
+                showBigWarpLandmarks = true
+                lastAffineFit = BigWarpCSV.fitAffine2D(landmarks: loaded, pixelSizeUm: bundle?.physicalSizeXUm ?? 1.0)
+                flashStatus("Synced \(loaded.count) landmarks live from Fiji BigWarp")
+                requestRedraw()
+            }
+        }
+    }
+
+    func performFijiRoundTripAction(_ action: FijiRoundTripAction) {
+        guard let notice = fijiRoundTripNotice else { return }
+        switch action {
+        case .dismiss:
+            fijiRoundTripNotice = nil
+        case .reload:
+            fijiRoundTripNotice = nil
+            reload(urls: [notice.fileURL])
+        case .wipe:
+            fijiRoundTripNotice = nil
+            loadExternalPartnerImage(url: notice.fileURL, label: "Fiji: \(notice.label)", defaultMode: .wipe)
+        case .residual:
+            fijiRoundTripNotice = nil
+            loadExternalPartnerImage(url: notice.fileURL, label: "Fiji: \(notice.label)", defaultMode: .difference)
+        }
+    }
+}

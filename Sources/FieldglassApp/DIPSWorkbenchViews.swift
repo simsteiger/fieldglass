@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import FieldglassCore
 
 // DIPS workbench UI: pipeline stepper, stage-compare overlays, cell inspector, population strip, seam QC, runner sheet.
@@ -215,8 +216,9 @@ struct WorkbenchControlRow: View {
     let bundle: ChannelBundle
 
     var body: some View {
-        let canLaunchSpotiflow = !bundle.isLabelMask && !bundle.isStandardRGB && (bundle.dipsOverview != nil || !bundle.channels.isEmpty)
-        let hasCompareCapability = model.canCompare || model.compareMode != .off
+        let isSpatial = model.spatialBundle != nil
+        let canLaunchSpotiflow = !isSpatial && !bundle.isLabelMask && !bundle.isStandardRGB && (bundle.dipsOverview != nil || !bundle.channels.isEmpty)
+        let hasCompareCapability = !isSpatial && (model.canCompare || model.compareMode != .off)
         let showSpotiflowLaunch = model.effectiveSpotiflow == nil && canLaunchSpotiflow
         let showIMSGridButton = model.canOpenIMSTileGrid && bundle.dipsOverview == nil
         if hasCompareCapability || bundle.stitchOverlay != nil || showSpotiflowLaunch || model.canInspectProcessCorrection || showIMSGridButton || model.canOpenZOrtho {
@@ -1129,6 +1131,11 @@ struct StitchSeamTopRibbon: View {
 struct DIPSRunnerSheet: View {
     let model: AppModel
     @ViewState private var copied = false
+    @ViewState private var rsSigma: Double = 1.5
+    @ViewState private var rsSNR: Double = 5.0
+    @ViewState private var rsStatus: String?
+    @ViewState private var rsError: String? = nil
+    @ViewState private var rsInstalled: Bool = FijiRSFishLauncher.isRSFishInstalled()
 
     private var session: DIPSRunnerSession { model.runner }
 
@@ -1138,6 +1145,8 @@ struct DIPSRunnerSheet: View {
             stepPicker
             if session.kind == .spots {
                 spotiflowBatchCard
+            } else if session.kind == .cellpose {
+                cellposeAnyImageCard
             } else {
                 optionsCard
             }
@@ -1150,6 +1159,9 @@ struct DIPSRunnerSheet: View {
         .frame(minWidth: 680, maxWidth: .infinity, minHeight: 540, maxHeight: .infinity)
         .background(Darkroom.sidebar)
         .preferredColorScheme(.dark)
+        .onAppear {
+            rsInstalled = FijiRSFishLauncher.isRSFishInstalled()
+        }
     }
 
     private var header: some View {
@@ -1184,11 +1196,196 @@ struct DIPSRunnerSheet: View {
         case .process: return "Process"
         case .denoise: return "Denoise"
         case .stitch: return "Stitch"
-        case .segment: return "Segment"
+        case .segment: return "DIPS Seg"
+        case .cellpose: return "Cellpose"
         case .stats: return "Stats"
         case .spots: return "Spots"
         case .zproject: return "Z-Project"
         }
+    }
+
+    private var cellposeAnyImageCard: some View {
+        let channels = model.bundle?.channels ?? []
+        let resolvedROIs = model.resolveROIGeometries(for: session.cellposeConfig.roiScope)
+        let cfgBinding = Binding(get: { session.cellposeConfig }, set: { session.cellposeConfig = $0 })
+        let isCustomModel = !CellposeRunConfig.builtinModels.contains(session.cellposeConfig.modelNameOrPath)
+        let isFociPreset = session.cellposeConfig.modelNameOrPath == "cpsam" && session.cellposeConfig.diameterPx == 12
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "brain.head.profile").foregroundStyle(WorkbenchPalette.emerald)
+                Text("Cellpose Segmentation (Full Image, Single ROI, or Multi-ROI)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+                if let b = model.bundle {
+                    Text(verbatim: "· \(b.title) (\(b.width)×\(b.height))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 4)
+            }
+
+            HStack(spacing: 5) {
+                Text("Presets").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
+                Button("CellposeSAM (cpsam)") { session.applyCellposePreset("cpsam", bundle: model.bundle) }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: session.cellposeConfig.modelNameOrPath == "cpsam" && !isFociPreset))
+                    .help("Cellpose v4 CellposeSAM foundation model (auto MPS/CUDA GPU)")
+                Button("Nuclei (DAPI)") { session.applyCellposePreset("nuclei", bundle: model.bundle) }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: session.cellposeConfig.modelNameOrPath == "nuclei"))
+                Button("Cyto3 (Membrane+Nuc)") { session.applyCellposePreset("cyto3", bundle: model.bundle) }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: session.cellposeConfig.modelNameOrPath == "cyto3"))
+                Button("Foci / Small") { session.applyCellposePreset("foci", bundle: model.bundle) }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: isFociPreset))
+                    .help("CellposeSAM tuned for small intranuclear foci / chromocenters (diam 12 px, cellprob -1.0, min 5 px)")
+                Spacer(minLength: 4)
+                Button { chooseCustomCellposeModel() } label: {
+                    Label("Custom Model…", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+            }
+
+            HStack(spacing: 10) {
+                HStack(spacing: 4) {
+                    Text("Model").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
+                    if isCustomModel {
+                        Text(verbatim: URL(fileURLWithPath: session.cellposeConfig.modelNameOrPath).lastPathComponent)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(WorkbenchPalette.emerald)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(WorkbenchPalette.emerald.opacity(0.14)))
+                    } else {
+                        Picker("", selection: cfgBinding.modelNameOrPath) {
+                            ForEach(CellposeRunConfig.builtinModels, id: \.self) { m in
+                                Text(verbatim: m).tag(m)
+                            }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 124)
+                    }
+                }
+
+                HStack(spacing: 4) {
+                    Text("Primary Ch").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
+                    Picker("", selection: cfgBinding.primaryChannelIndex) {
+                        ForEach(channels) { ch in
+                            Text(verbatim: "C\(ch.index + 1) · \(ch.label)").tag(ch.index)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 148)
+                }
+
+                if channels.count >= 2 {
+                    HStack(spacing: 4) {
+                        Text("Nuclear Ch").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
+                        Picker("", selection: Binding<Int>(
+                            get: { session.cellposeConfig.secondaryChannelIndex ?? -1 },
+                            set: { session.cellposeConfig.secondaryChannelIndex = ($0 < 0 ? nil : $0) }
+                        )) {
+                            Text("None (1-ch)").tag(-1)
+                            ForEach(channels) { ch in
+                                Text(verbatim: "C\(ch.index + 1) · \(ch.label)").tag(ch.index)
+                            }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 132)
+                    }
+                }
+            }
+
+            HStack(spacing: 12) {
+                HStack(spacing: 4) {
+                    Text("Diam (0=auto)").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
+                    TextField("0", value: cfgBinding.diameterPx, format: .number.precision(.fractionLength(0)))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .frame(width: 52)
+                    Text("px").font(.system(size: 9.5)).foregroundStyle(Darkroom.tertiary)
+                }
+                HStack(spacing: 4) {
+                    Text("Flow").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
+                    TextField("0.4", value: cfgBinding.flowThreshold, format: .number.precision(.fractionLength(2)))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .frame(width: 48)
+                }
+                HStack(spacing: 4) {
+                    Text("Cellprob").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
+                    TextField("0.0", value: cfgBinding.cellprobThreshold, format: .number.precision(.fractionLength(1)))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .frame(width: 48)
+                }
+                HStack(spacing: 4) {
+                    Text("Min px").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
+                    TextField("15", value: cfgBinding.minSizePx, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .frame(width: 48)
+                }
+                Spacer()
+            }
+
+            HStack(spacing: 10) {
+                HStack(spacing: 4) {
+                    Text("Scope").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
+                    Picker("", selection: cfgBinding.roiScope) {
+                        ForEach(ROIRunScope.allCases) { sc in
+                            Text(verbatim: sc.rawValue).tag(sc)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 142)
+
+                    if session.cellposeConfig.roiScope != .fullImage {
+                        Text(verbatim: resolvedROIs.isEmpty ? "0 ROIs → Full" : "\(resolvedROIs.count) ROI\(resolvedROIs.count == 1 ? "" : "s")")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(resolvedROIs.isEmpty ? Darkroom.amber : WorkbenchPalette.emerald)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Capsule().fill((resolvedROIs.isEmpty ? Darkroom.amber : WorkbenchPalette.emerald).opacity(0.14)))
+                    }
+                }
+
+                HStack(spacing: 4) {
+                    Text("Output").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
+                    Picker("", selection: cfgBinding.outputMode) {
+                        ForEach(CellposeOutputMode.allCases) { m in
+                            Text(verbatim: m.rawValue).tag(m)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 158)
+                }
+
+                HStack(spacing: 4) {
+                    Text("Layer").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
+                    TextField("CellposeSAM", text: cfgBinding.layerName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .frame(minWidth: 110)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Text("Mask").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
+                TextField("Output *_mask.tif path", text: Binding(get: { session.cellposeOutputMaskPath }, set: { session.cellposeOutputMaskPath = $0 }))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 10.5, design: .monospaced))
+                Button("Choose…") { chooseCellposeOutputMask() }.buttonStyle(DarkroomButtonStyle(compact: true))
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .disabled(session.isRunning)
     }
 
     private var availableSpotWavelengths: [Int] {
@@ -1199,7 +1396,15 @@ struct DIPSRunnerSheet: View {
     }
 
     private var spotiflowBatchCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let resolvedSpotROIs = model.resolveROIGeometries(for: session.spotiflowROIScope)
+        let fijiRSFishTip: String = {
+            if rsInstalled {
+                return "Launch Fiji RS-FISH plugin on the active image and auto-watch for its output CSV (RS-FISH detected in Fiji.app)"
+            }
+            return "Launch Fiji RS-FISH plugin (RS-FISH plugin not detected in Fiji.app — enable Radial Symmetry update site in Fiji)"
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "sparkles").foregroundStyle(WorkbenchPalette.emerald)
                 Text("Smart Multi-Run Spotiflow Batch")
@@ -1219,6 +1424,24 @@ struct DIPSRunnerSheet: View {
                         .truncationMode(.middle)
                 }
                 Spacer(minLength: 4)
+                HStack(spacing: 4) {
+                    Text("Scope").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
+                    Picker("", selection: Binding(get: { session.spotiflowROIScope }, set: { session.spotiflowROIScope = $0 })) {
+                        ForEach(ROIRunScope.allCases) { sc in
+                            Text(verbatim: sc.rawValue).tag(sc)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 138)
+                    if session.spotiflowROIScope != .fullImage {
+                        Text(verbatim: resolvedSpotROIs.isEmpty ? "0 → Full" : "\(resolvedSpotROIs.count) ROI\(resolvedSpotROIs.count == 1 ? "" : "s")")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(resolvedSpotROIs.isEmpty ? Darkroom.amber : WorkbenchPalette.emerald)
+                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .background(Capsule().fill((resolvedSpotROIs.isEmpty ? Darkroom.amber : WorkbenchPalette.emerald).opacity(0.14)))
+                    }
+                }
             }
 
             HStack(spacing: 5) {
@@ -1257,7 +1480,7 @@ struct DIPSRunnerSheet: View {
                     }
                 }
             }
-            .frame(minHeight: 132, maxHeight: 204)
+            .frame(minHeight: 112, maxHeight: 172)
 
             HStack(spacing: 6) {
                 Text("Output").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
@@ -1266,6 +1489,133 @@ struct DIPSRunnerSheet: View {
                     .font(.system(size: 10.5, design: .monospaced))
                 Button("Choose…") { chooseSpotiflowOutput() }.buttonStyle(DarkroomButtonStyle(compact: true))
             }
+
+            Divider().overlay(Darkroom.hairline)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(WorkbenchPalette.amber)
+                    Text("Instant Native Spot Calling (DoG + Radial Symmetry) & Fiji RS-FISH")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                    Spacer(minLength: 4)
+                    if let rsStatus {
+                        Text(verbatim: rsStatus)
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(WorkbenchPalette.emerald)
+                            .lineLimit(1)
+                    }
+                }
+                HStack(spacing: 8) {
+                    HStack(spacing: 4) {
+                        Text("σ").font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
+                        TextField("1.5", value: $rsSigma, format: .number.precision(.fractionLength(1)))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 10, design: .monospaced))
+                            .frame(width: 44)
+                    }
+                    HStack(spacing: 4) {
+                        Text("SNR").font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
+                        TextField("5.0", value: $rsSNR, format: .number.precision(.fractionLength(1)))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 10, design: .monospaced))
+                            .frame(width: 44)
+                    }
+                    Button {
+                        runInstantRadialSymmetry()
+                    } label: {
+                        HStack(spacing: 4) {
+                            if model.isRunningInstantSpots { ProgressView().controlSize(.mini) }
+                            Label("Detect Spots Now (~50 ms)", systemImage: "bolt.circle.fill")
+                        }
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .disabled(model.isRunningInstantSpots || model.bundle == nil)
+                    .help("Run Fieldglass's pure-Swift 2D DoG + Radial Symmetry spot caller immediately on the active scope")
+
+                    Button {
+                        model.openSpotManager()
+                    } label: {
+                        Label("Spot Layers…", systemImage: "square.stack.3d.up")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
+                    .disabled(model.bundle == nil)
+                    .help("Open multi-layer Spots & RS-FISH Manager (⇧⌘O)")
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        exportActiveSpotsRSFishCSV()
+                    } label: {
+                        Label("Export RS-FISH CSV…", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(model.effectiveSpotiflow == nil)
+                    .help("Export currently filtered spots in Fiji RS-FISH x,y,z,t,c,intensity CSV format")
+
+                    Button {
+                        launchFijiRSFish()
+                    } label: {
+                        Label(rsInstalled ? "Fiji RS-FISH…" : "Fiji RS-FISH (Install Plugin)", systemImage: "arrow.up.forward.app")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(model.bundle == nil)
+                    .help(fijiRSFishTip)
+                }
+
+                if let rsError {
+                    HStack(alignment: .top, spacing: 7) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(WorkbenchPalette.amber)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: rsError)
+                                .font(.system(size: 10))
+                                .foregroundStyle(Darkroom.text)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if !rsInstalled {
+                                HStack(spacing: 6) {
+                                    Button {
+                                        FijiRSFishLauncher.openFijiApp { msg, isErr in
+                                            if isErr {
+                                                self.rsError = msg
+                                                model.errorMessage = msg
+                                            } else {
+                                                self.rsStatus = msg
+                                                model.flashStatus(msg)
+                                            }
+                                        }
+                                    } label: {
+                                        Label("Open Fiji…", systemImage: "arrow.up.forward.app")
+                                    }
+                                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                                    Text("Enable Help › Update… › Manage Update Sites › “Radial Symmetry”, or click “Detect Spots Now (~50 ms)” above.")
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(Darkroom.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Button { self.rsError = nil } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(Darkroom.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Dismiss RS-FISH notice")
+                    }
+                    .padding(7)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(hex: 0x2A1B14)))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(WorkbenchPalette.amber.opacity(0.45)))
+                }
+            }
+            .padding(7)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.24)))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1451,7 +1801,7 @@ struct DIPSRunnerSheet: View {
                 }
                 toggle("visualize", o.statsVisualize)
             }
-        case .spots:
+        case .spots, .cellpose:
             EmptyView()
         case .zproject:
             HStack(spacing: 12) {
@@ -1488,6 +1838,16 @@ struct DIPSRunnerSheet: View {
                 Image(systemName: session.spotiflowPython == nil ? "xmark.circle.fill" : "checkmark.circle.fill")
                     .foregroundStyle(session.spotiflowPython == nil ? Darkroom.clipRed : WorkbenchPalette.emerald)
                     .help(session.spotiflowPython?.path ?? "spotiflow Python environment not found")
+            } else if session.kind == .cellpose {
+                Text("python").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
+                TextField(session.cellposePython?.path ?? "Path to Python with cellpose installed",
+                          text: Binding(get: { session.cellposePythonOverride }, set: { session.setCellposePythonOverride($0) }))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                Button("Browse…") { chooseCellposePython() }.buttonStyle(DarkroomButtonStyle(compact: true))
+                Image(systemName: session.cellposePython == nil ? "xmark.circle.fill" : "checkmark.circle.fill")
+                    .foregroundStyle(session.cellposePython == nil ? Darkroom.clipRed : WorkbenchPalette.emerald)
+                    .help(session.cellposePython?.path ?? "cellpose Python environment not found")
             } else {
                 Text("dips").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
                 TextField(session.executable?.path ?? "Path to dips executable",
@@ -1499,6 +1859,13 @@ struct DIPSRunnerSheet: View {
                     .foregroundStyle(session.executable == nil ? Darkroom.clipRed : WorkbenchPalette.emerald)
                     .help(session.executable?.path ?? "dips not found")
             }
+            Button {
+                model.openPreferences()
+            } label: {
+                Label("Suite…", systemImage: "shippingbox")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .help("Manage & update the unified ~/.fieldglass/env Python suite (PyTorch MPS, CellposeSAM, Spotiflow, DIPS)")
         }
         .disabled(session.isRunning)
     }
@@ -1507,7 +1874,10 @@ struct DIPSRunnerSheet: View {
         let previewText = session.commandPreview(
             bundle: model.bundle,
             currentZ: model.bundle?.stackDimensions?.currentZ,
-            isMIP: model.bundle?.stackDimensions?.isMIP ?? false
+            isMIP: model.bundle?.stackDimensions?.isMIP ?? false,
+            activeROIRect: model.activeRegionContext?.rect,
+            cellposeROIs: model.resolveROIGeometries(for: session.cellposeConfig.roiScope),
+            spotiflowROIs: model.resolveROIGeometries(for: session.spotiflowROIScope)
         )
         return HStack(alignment: .top, spacing: 8) {
             Text(verbatim: previewText)
@@ -1558,7 +1928,8 @@ struct DIPSRunnerSheet: View {
             Spacer()
             if session.succeeded {
                 Button { loadOutput() } label: {
-                    Label("Load Output in Fieldglass", systemImage: "arrow.down.doc")
+                    Label(session.kind == .cellpose ? "Attach Mask Overlay Now" : "Load Output in Fieldglass",
+                          systemImage: session.kind == .cellpose ? "hexagon.fill" : "arrow.down.doc")
                 }
                 .buttonStyle(EmeraldPillStyle())
             }
@@ -1570,7 +1941,15 @@ struct DIPSRunnerSheet: View {
                 let runLabel: String = {
                     if session.kind == .spots {
                         let n = session.enabledSpotiflowCount
-                        return n > 1 ? "Run Batch (\(n))" : "Run Spotiflow"
+                        let rois = model.resolveROIGeometries(for: session.spotiflowROIScope)
+                        let scopeTag = rois.count > 1 ? " (\(rois.count) ROIs)" : (rois.count == 1 ? " (ROI)" : "")
+                        return n > 1 ? "Run Batch (\(n))\(scopeTag)" : "Run Spotiflow\(scopeTag)"
+                    }
+                    if session.kind == .cellpose {
+                        let rois = model.resolveROIGeometries(for: session.cellposeConfig.roiScope)
+                        if rois.count > 1 { return "Run Cellpose (\(rois.count) ROIs)" }
+                        if rois.count == 1 { return "Run Cellpose (ROI)" }
+                        return "Run Cellpose"
                     }
                     return "Run"
                 }()
@@ -1579,7 +1958,10 @@ struct DIPSRunnerSheet: View {
                     session.start(
                         bundle: model.bundle,
                         currentZ: model.bundle?.stackDimensions?.currentZ,
-                        isMIP: model.bundle?.stackDimensions?.isMIP ?? false
+                        isMIP: model.bundle?.stackDimensions?.isMIP ?? false,
+                        activeROIRect: model.activeRegionContext?.rect,
+                        cellposeROIs: model.resolveROIGeometries(for: session.cellposeConfig.roiScope),
+                        spotiflowROIs: model.resolveROIGeometries(for: session.spotiflowROIScope)
                     )
                 } label: { Label(runLabel, systemImage: "play.fill") }
                     .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
@@ -1619,10 +2001,110 @@ struct DIPSRunnerSheet: View {
 
     private func loadOutput() {
         model.showRunnerSheet = false
+        if session.kind == .cellpose, let maskURL = session.lastCellposeOutputMaskURL,
+           FileManager.default.fileExists(atPath: maskURL.path) {
+            model.attachMaskOverlay(
+                from: maskURL,
+                mode: session.lastCellposeOutputMode,
+                layerName: session.lastCellposeLayerName,
+                source: .cellposeSAM,
+                roiScopeLabel: session.lastCellposeScopeLabel,
+                modelLabel: session.cellposeConfig.modelNameOrPath
+            )
+            return
+        }
         if let b = model.bundle {
             model.reload(urls: b.sourceURLs.isEmpty ? [b.sourceDirectory] : b.sourceURLs)
         } else if !session.inputPath.isEmpty {
             model.reload(urls: [session.inputURL])
+        }
+    }
+
+    private func runInstantRadialSymmetry() {
+        guard model.bundle != nil, !model.isRunningInstantSpots else { return }
+        let sigma = min(max(rsSigma, 0.8), 5.0)
+        let snr = min(max(rsSNR, 1.5), 20.0)
+        rsSigma = sigma
+        rsSNR = snr
+        rsError = nil
+        rsStatus = "Detecting…"
+        model.runInstantRadialSymmetryLayer(scope: session.spotiflowROIScope, sigma: sigma, snr: snr) { summary in
+            rsStatus = summary
+        }
+    }
+
+    private func exportActiveSpotsRSFishCSV() {
+        let spots = model.filteredSpotiflowSpots()
+        guard !spots.isEmpty else {
+            model.flashStatus("No visible spots to export")
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Export Spots as Fiji RS-FISH CSV"
+        let base = model.bundle?.title ?? "Fieldglass"
+        panel.nameFieldStringValue = "\(base)_rsfish_spots.csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        do {
+            try RadialSymmetrySpotCaller.exportRSFishCSV(spots: spots, to: dest, zIndex: model.displayZ)
+            let msg = "Exported \(Fmt.grouped(spots.count)) spots -> \(dest.lastPathComponent)"
+            rsStatus = msg
+            model.flashStatus(msg)
+        } catch {
+            model.errorMessage = "RS-FISH CSV export failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func launchFijiRSFish() {
+        guard let b = model.bundle,
+              let firstURL = b.sourceURLs.first ?? b.channels.first?.plane.url else { return }
+        rsError = nil
+        rsInstalled = FijiRSFishLauncher.isRSFishInstalled()
+        let stem = DIPSInspector.tiffStem(of: firstURL)
+        let outCSV = b.sourceDirectory.appendingPathComponent("\(stem)_rsfish_spots.csv")
+        FijiRSFishLauncher.launch(
+            imageURL: firstURL,
+            outputCSVURL: outCSV,
+            sigma: min(max(rsSigma, 0.8), 5.0),
+            threshold: 0.007
+        ) { msg, isErr in
+            if isErr {
+                rsError = msg
+                model.errorMessage = msg
+            } else {
+                rsStatus = "Fiji RS-FISH running — watching for \(outCSV.lastPathComponent)…"
+                model.watchFijiRSFishOutputCSV(outCSV)
+                model.flashStatus(msg)
+            }
+        }
+    }
+
+    private func chooseCellposePython() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.title = "Choose Python executable with cellpose installed"
+        if panel.runModal() == .OK, let url = panel.url { session.setCellposePythonOverride(url.path) }
+    }
+
+    private func chooseCustomCellposeModel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.title = "Choose Custom Cellpose Model Weights File"
+        if panel.runModal() == .OK, let url = panel.url {
+            session.cellposeConfig.modelNameOrPath = url.path
+        }
+    }
+
+    private func chooseCellposeOutputMask() {
+        let panel = NSSavePanel()
+        panel.title = "Choose Output Cellpose Mask TIFF"
+        panel.nameFieldStringValue = URL(fileURLWithPath: session.cellposeOutputMaskPath).lastPathComponent
+        if panel.runModal() == .OK, let url = panel.url {
+            session.cellposeOutputMaskPath = url.path
         }
     }
 

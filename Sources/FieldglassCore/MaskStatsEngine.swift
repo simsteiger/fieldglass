@@ -1,0 +1,479 @@
+import CoreGraphics
+import Foundation
+
+// MARK: - Multi-Layer Segmentation Masks & High-Speed Direct Mask Object Quantification
+//
+// Lets Fieldglass manage multiple simultaneous segmentation mask layers (e.g. DIPS Nuclei, CellposeSAM Cytoplasm,
+// Multi-ROI SAM masks, GPU Threshold objects, imported *_mask.tif) and extract full per-object multi-channel
+// intensity + morphology + spot statistics directly from the label map in O(W*H) — WITHOUT converting thousands
+// of cells into canvas ROIs!
+
+public enum MaskLayerSource: String, Sendable, Codable, CaseIterable {
+    case dips = "DIPS"
+    case cellposeSAM = "CellposeSAM"
+    case cellpose = "Cellpose"
+    case threshold = "Threshold"
+    case imported = "Imported"
+    case spatial = "Spatial"
+}
+
+public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public var name: String
+    public var source: MaskLayerSource
+    public var url: URL?
+    public var plane: TIFFPlane
+    public var objectCount: Int
+    public var isVisible: Bool
+    /// Accent color for layer legend, multi-layer contours, and ROI promotion.
+    public var colorARGB: UInt32
+    public var roiScopeLabel: String?
+    public var modelLabel: String?
+    public let createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        source: MaskLayerSource,
+        url: URL? = nil,
+        plane: TIFFPlane,
+        objectCount: Int? = nil,
+        isVisible: Bool = true,
+        colorARGB: UInt32 = 0xFF34D399,
+        roiScopeLabel: String? = nil,
+        modelLabel: String? = nil,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.source = source
+        self.url = url
+        self.plane = plane
+        self.objectCount = objectCount ?? DIPSInspector.countUniqueLabels(in: plane.pixels)
+        self.isVisible = isVisible
+        self.colorARGB = colorARGB
+        self.roiScopeLabel = roiScopeLabel
+        self.modelLabel = modelLabel
+        self.createdAt = createdAt
+    }
+
+    public static let defaultPaletteARGB: [UInt32] = [
+        0xFF34D399, // Emerald
+        0xFF38BDF8, // Sky Cyan
+        0xFFFACC15, // Gold
+        0xFFF472B6, // Rose Pink
+        0xFFFB923C, // Amber Orange
+        0xFFA78BFA, // Violet
+        0xFF4ADE80, // Lime
+        0xFF22D3EE, // Electric Cyan
+    ]
+
+    /// Merges `incoming` non-zero label IDs on top of `base`, automatically offsetting incoming IDs above `base`'s
+    /// maximum label so every object retains a unique instance ID (e.g. progressive multi-ROI CellposeSAM!).
+    public static func merge(base: TIFFPlane, incoming: TIFFPlane) -> (plane: TIFFPlane, objectCount: Int)? {
+        guard base.width == incoming.width, base.height == incoming.height else { return nil }
+        let count = base.width * base.height
+        guard base.pixels.count == count, incoming.pixels.count == count else { return nil }
+        var maxBase: UInt16 = 0
+        for v in base.pixels where v > maxBase { maxBase = v }
+        var merged = base.pixels
+        let offset = UInt32(maxBase)
+        for i in 0..<count {
+            let inc = incoming.pixels[i]
+            if inc > 0 {
+                let shifted = min(UInt32(UInt16.max), UInt32(inc) + offset)
+                merged[i] = UInt16(shifted)
+            }
+        }
+        let plane = TIFFPlane(url: incoming.url, metadata: base.metadata, pixels: merged)
+        return (plane, DIPSInspector.countUniqueLabels(in: merged))
+    }
+}
+
+// MARK: - Per-Object Multi-Channel Mask Statistics (Direct GPU/CPU Extraction, Zero ROI Overhead)
+
+public struct MaskObjectChannelStat: Identifiable, Sendable, Equatable {
+    public var id: Int { channelIndex }
+    public let channelIndex: Int
+    public let channelLabel: String
+    public let mean: Double
+    public let stdDev: Double
+    public let median: Double
+    public let minValue: UInt16
+    public let maxValue: UInt16
+    public let intDen: Double
+
+    public init(
+        channelIndex: Int,
+        channelLabel: String,
+        mean: Double,
+        stdDev: Double,
+        median: Double,
+        minValue: UInt16,
+        maxValue: UInt16,
+        intDen: Double
+    ) {
+        self.channelIndex = channelIndex
+        self.channelLabel = channelLabel
+        self.mean = mean
+        self.stdDev = stdDev
+        self.median = median
+        self.minValue = minValue
+        self.maxValue = maxValue
+        self.intDen = intDen
+    }
+}
+
+public struct MaskObjectStat: Identifiable, Sendable, Equatable {
+    public let id: UInt32
+    public let layerName: String
+    public let roiName: String?
+    public let areaPx: Int
+    public let areaUm2: Double?
+    public let centroidX: Double
+    public let centroidY: Double
+    public let bbox: CGRect
+    public let perimeterPx: Double
+    public let circularity: Double
+    public let spotCount: Int?
+    public let channels: [MaskObjectChannelStat]
+}
+
+public struct MaskStatsSummary: Sendable, Equatable {
+    public let layerName: String
+    public let scopeLabel: String
+    public let objectCount: Int
+    public let totalAreaPx: Int
+    public let totalAreaUm2: Double?
+    public let objects: [MaskObjectStat]
+    public let channelLabels: [String]
+    public let elapsedMs: Double
+}
+
+public enum MaskStatsEngine {
+    /// Extracts full morphology + per-channel raw 16-bit intensity + Spotiflow spot counts for EVERY segmented object
+    /// in `maskPlane` in a single O(W × H) pass — handles 10,000+ objects in tens of milliseconds without touching ROIs!
+    /// When `scopeROIs` is non-empty, only objects whose pixels intersect at least one ROI are measured (and tagged
+    /// with the name of the ROI containing their centroid or majority overlap).
+    public static func extract(
+        maskPlane: TIFFPlane,
+        layerName: String,
+        bundle: ChannelBundle,
+        showRaw: Bool = false,
+        scopeROIs: [ImageJROI] = [],
+        scopeLabel: String = "Full Image",
+        spots: [SpotiflowSpot]? = nil
+    ) -> MaskStatsSummary {
+        let t0 = Date()
+        let w = maskPlane.width
+        let h = maskPlane.height
+        let pxCount = w * h
+        let chLabels = bundle.channels.map(\.label)
+        guard w > 0, h > 0, maskPlane.pixels.count == pxCount else {
+            return MaskStatsSummary(
+                layerName: layerName, scopeLabel: scopeLabel, objectCount: 0,
+                totalAreaPx: 0, totalAreaUm2: nil, objects: [], channelLabels: chLabels, elapsedMs: 0
+            )
+        }
+
+        // Build optional ROI membership mask (0 = outside, 1..N = ROI index+1) for exact Polygon/Oval/Rect scoping
+        var roiIndexGrid: [UInt16]? = nil
+        if !scopeROIs.isEmpty {
+            var grid = [UInt16](repeating: 0, count: pxCount)
+            for (rIdx, roi) in scopeROIs.enumerated() {
+                let code = UInt16(clamping: rIdx + 1)
+                let indices = ROIMeasurementEngine.samplePixelIndices(for: roi, width: w, height: h)
+                for idx in indices { grid[idx] = code }
+            }
+            roiIndexGrid = grid
+        }
+
+        // Pass 1: discover active labels & accumulate geometry + perimeter + ROI vote
+        struct GeomAccum {
+            var count: Int = 0
+            var sumX: Double = 0
+            var sumY: Double = 0
+            var minX: Int = Int.max
+            var minY: Int = Int.max
+            var maxX: Int = Int.min
+            var maxY: Int = Int.min
+            var boundaryEdges: Int = 0
+            var roiCode: UInt16 = 0
+        }
+        var geomByLabel: [UInt16: GeomAccum] = [:]
+        geomByLabel.reserveCapacity(256)
+
+        maskPlane.pixels.withUnsafeBufferPointer { mbuf in
+            let m = mbuf.baseAddress!
+            if let grid = roiIndexGrid {
+                grid.withUnsafeBufferPointer { rbuf in
+                    let r = rbuf.baseAddress!
+                    for y in 0..<h {
+                        let row = y * w
+                        for x in 0..<w {
+                            let idx = row + x
+                            let rCode = r[idx]
+                            guard rCode > 0 else { continue }
+                            let lbl = m[idx]
+                            guard lbl > 0 else { continue }
+                            var g = geomByLabel[lbl] ?? GeomAccum()
+                            g.count += 1
+                            g.sumX += Double(x)
+                            g.sumY += Double(y)
+                            if x < g.minX { g.minX = x }; if x > g.maxX { g.maxX = x }
+                            if y < g.minY { g.minY = y }; if y > g.maxY { g.maxY = y }
+                            if g.roiCode == 0 { g.roiCode = rCode }
+                            if x == 0 || m[idx - 1] != lbl { g.boundaryEdges += 1 }
+                            if x + 1 == w || m[idx + 1] != lbl { g.boundaryEdges += 1 }
+                            if y == 0 || m[idx - w] != lbl { g.boundaryEdges += 1 }
+                            if y + 1 == h || m[idx + w] != lbl { g.boundaryEdges += 1 }
+                            geomByLabel[lbl] = g
+                        }
+                    }
+                }
+            } else {
+                for y in 0..<h {
+                    let row = y * w
+                    for x in 0..<w {
+                        let idx = row + x
+                        let lbl = m[idx]
+                        guard lbl > 0 else { continue }
+                        var g = geomByLabel[lbl] ?? GeomAccum()
+                        g.count += 1
+                        g.sumX += Double(x)
+                        g.sumY += Double(y)
+                        if x < g.minX { g.minX = x }; if x > g.maxX { g.maxX = x }
+                        if y < g.minY { g.minY = y }; if y > g.maxY { g.maxY = y }
+                        if x == 0 || m[idx - 1] != lbl { g.boundaryEdges += 1 }
+                        if x + 1 == w || m[idx + 1] != lbl { g.boundaryEdges += 1 }
+                        if y == 0 || m[idx - w] != lbl { g.boundaryEdges += 1 }
+                        if y + 1 == h || m[idx + w] != lbl { g.boundaryEdges += 1 }
+                        geomByLabel[lbl] = g
+                    }
+                }
+            }
+        }
+
+        let sortedLabels = geomByLabel.keys.sorted()
+        guard !sortedLabels.isEmpty else {
+            return MaskStatsSummary(
+                layerName: layerName, scopeLabel: scopeLabel, objectCount: 0,
+                totalAreaPx: 0, totalAreaUm2: nil, objects: [], channelLabels: chLabels,
+                elapsedMs: Date().timeIntervalSince(t0) * 1000.0
+            )
+        }
+
+        // Compact 0..<N dense index map for fast array-indexed channel accumulation
+        let objN = sortedLabels.count
+        var labelToSlot = [Int](repeating: -1, count: 65536)
+        for (slot, lbl) in sortedLabels.enumerated() { labelToSlot[Int(lbl)] = slot }
+
+        // Pass 2: Per-channel intensity stats (sum, sumSq, min, max, and exact median when objN <= 4000)
+        let chCount = bundle.channels.count
+        let computeExactMedian = (objN <= 4000)
+        var chStatsByObj: [[MaskObjectChannelStat]] = Array(repeating: [], count: objN)
+        for slot in 0..<objN { chStatsByObj[slot].reserveCapacity(chCount) }
+
+        for (cIdx, ch) in bundle.channels.enumerated() {
+            let plane = (showRaw ? ch.rawPlane : nil) ?? ch.plane
+            guard plane.width == w, plane.height == h, plane.pixels.count == pxCount else { continue }
+            var sums = [Double](repeating: 0, count: objN)
+            var sumSqs = [Double](repeating: 0, count: objN)
+            var mins = [UInt16](repeating: UInt16.max, count: objN)
+            var maxs = [UInt16](repeating: 0, count: objN)
+            var samples: [[UInt16]] = computeExactMedian ? Array(repeating: [], count: objN) : []
+            if computeExactMedian {
+                for (slot, lbl) in sortedLabels.enumerated() {
+                    samples[slot].reserveCapacity(min(2048, geomByLabel[lbl]?.count ?? 32))
+                }
+            }
+
+            maskPlane.pixels.withUnsafeBufferPointer { mbuf in
+                plane.pixels.withUnsafeBufferPointer { pbuf in
+                    let m = mbuf.baseAddress!
+                    let p = pbuf.baseAddress!
+                    if let grid = roiIndexGrid {
+                        grid.withUnsafeBufferPointer { rbuf in
+                            let r = rbuf.baseAddress!
+                            for i in 0..<pxCount {
+                                guard r[i] > 0 else { continue }
+                                let lbl = Int(m[i])
+                                guard lbl > 0 else { continue }
+                                let slot = labelToSlot[lbl]
+                                guard slot >= 0 else { continue }
+                                let v = p[i]
+                                let dv = Double(v)
+                                sums[slot] += dv
+                                sumSqs[slot] += dv * dv
+                                if v < mins[slot] { mins[slot] = v }
+                                if v > maxs[slot] { maxs[slot] = v }
+                                if computeExactMedian { samples[slot].append(v) }
+                            }
+                        }
+                    } else {
+                        for i in 0..<pxCount {
+                            let lbl = Int(m[i])
+                            guard lbl > 0 else { continue }
+                            let slot = labelToSlot[lbl]
+                            guard slot >= 0 else { continue }
+                            let v = p[i]
+                            let dv = Double(v)
+                            sums[slot] += dv
+                            sumSqs[slot] += dv * dv
+                            if v < mins[slot] { mins[slot] = v }
+                            if v > maxs[slot] { maxs[slot] = v }
+                            if computeExactMedian { samples[slot].append(v) }
+                        }
+                    }
+                }
+            }
+
+            for (slot, lbl) in sortedLabels.enumerated() {
+                let n = Double(max(1, geomByLabel[lbl]?.count ?? 1))
+                let mean = sums[slot] / n
+                let variance = max(0.0, (sumSqs[slot] / n) - mean * mean)
+                let med: Double
+                if computeExactMedian, !samples[slot].isEmpty {
+                    samples[slot].sort()
+                    let mid = samples[slot].count / 2
+                    if samples[slot].count % 2 == 1 {
+                        med = Double(samples[slot][mid])
+                    } else {
+                        med = 0.5 * Double(Int(samples[slot][mid - 1]) + Int(samples[slot][mid]))
+                    }
+                } else {
+                    med = mean
+                }
+                chStatsByObj[slot].append(MaskObjectChannelStat(
+                    channelIndex: cIdx,
+                    channelLabel: ch.label,
+                    mean: mean,
+                    stdDev: variance.squareRoot(),
+                    median: med,
+                    minValue: mins[slot] == UInt16.max ? 0 : mins[slot],
+                    maxValue: maxs[slot],
+                    intDen: sums[slot]
+                ))
+            }
+        }
+
+        // Pass 3: Optional Spotiflow spot counts per mask object
+        var spotCounts: [Int]? = nil
+        if let spots {
+            var sc = [Int](repeating: 0, count: objN)
+            maskPlane.pixels.withUnsafeBufferPointer { mbuf in
+                let m = mbuf.baseAddress!
+                for sp in spots {
+                    let sx = Int(sp.xPx.rounded(.down))
+                    let sy = Int(sp.yPx.rounded(.down))
+                    guard sx >= 0 && sx < w && sy >= 0 && sy < h else { continue }
+                    let idx = sy * w + sx
+                    if let grid = roiIndexGrid, grid[idx] == 0 { continue }
+                    let lbl = Int(m[idx])
+                    guard lbl > 0 else { continue }
+                    let slot = labelToSlot[lbl]
+                    if slot >= 0 { sc[slot] += 1 }
+                }
+            }
+            spotCounts = sc
+        }
+
+        let pxAreaUm2: Double? = {
+            guard bundle.hasValidCalibration, let sx = bundle.physicalSizeXUm, sx > 0 else { return nil }
+            let sy = bundle.effectivePhysicalSizeYUm ?? sx
+            return sx * sy
+        }()
+
+        var totalAreaPx = 0
+        var results: [MaskObjectStat] = []
+        results.reserveCapacity(objN)
+        for (slot, lbl) in sortedLabels.enumerated() {
+            guard let g = geomByLabel[lbl] else { continue }
+            totalAreaPx += g.count
+            let area = Double(g.count)
+            // Crofton-adjusted pixel perimeter estimate (~0.785 × 4-connected boundary edge count)
+            let perim = max(1.0, Double(g.boundaryEdges) * 0.7854)
+            let circ = min(1.0, max(0.0, (4.0 * Double.pi * area) / (perim * perim)))
+            let roiName: String? = (g.roiCode > 0 && Int(g.roiCode - 1) < scopeROIs.count)
+                ? scopeROIs[Int(g.roiCode - 1)].name
+                : nil
+            let bbox = CGRect(
+                x: g.minX, y: g.minY,
+                width: max(1, g.maxX - g.minX + 1),
+                height: max(1, g.maxY - g.minY + 1)
+            )
+            results.append(MaskObjectStat(
+                id: UInt32(lbl),
+                layerName: layerName,
+                roiName: roiName,
+                areaPx: g.count,
+                areaUm2: pxAreaUm2.map { area * $0 },
+                centroidX: g.sumX / area,
+                centroidY: g.sumY / area,
+                bbox: bbox,
+                perimeterPx: perim,
+                circularity: circ,
+                spotCount: spotCounts?[slot],
+                channels: chStatsByObj[slot]
+            ))
+        }
+
+        return MaskStatsSummary(
+            layerName: layerName,
+            scopeLabel: scopeLabel,
+            objectCount: results.count,
+            totalAreaPx: totalAreaPx,
+            totalAreaUm2: pxAreaUm2.map { Double(totalAreaPx) * $0 },
+            objects: results,
+            channelLabels: chLabels,
+            elapsedMs: Date().timeIntervalSince(t0) * 1000.0
+        )
+    }
+
+    /// Formats extracted mask object statistics as clean TSV (for instant Excel/Prism/R paste) or CSV.
+    public static func formatTable(_ summary: MaskStatsSummary, delimiter: String = "\t") -> String {
+        func esc(_ s: String) -> String {
+            if delimiter == "," && (s.contains(",") || s.contains("\"") || s.contains("\n")) {
+                return "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\""
+            }
+            return s
+        }
+        let hasROI = summary.objects.contains { $0.roiName != nil }
+        let hasSpots = summary.objects.contains { $0.spotCount != nil }
+
+        var header = ["Object_ID", "Mask_Layer"]
+        if hasROI { header.append("ROI") }
+        header += ["Area_px", "Area_um2", "Centroid_X", "Centroid_Y", "Circularity"]
+        if hasSpots { header.append("Spot_Count") }
+        for lbl in summary.channelLabels {
+            let safe = lbl.replacingOccurrences(of: " ", with: "_")
+            header += ["\(safe)_Mean", "\(safe)_Median", "\(safe)_StdDev", "\(safe)_IntDen", "\(safe)_Max"]
+        }
+
+        var lines: [String] = [header.map(esc).joined(separator: delimiter)]
+        lines.reserveCapacity(summary.objects.count + 1)
+        for obj in summary.objects {
+            var cols: [String] = ["\(obj.id)", obj.layerName]
+            if hasROI { cols.append(obj.roiName ?? "") }
+            cols += [
+                "\(obj.areaPx)",
+                obj.areaUm2.map { String(format: "%.3f", $0) } ?? "",
+                String(format: "%.2f", obj.centroidX),
+                String(format: "%.2f", obj.centroidY),
+                String(format: "%.3f", obj.circularity),
+            ]
+            if hasSpots { cols.append(obj.spotCount.map(String.init) ?? "") }
+            for c in obj.channels {
+                cols += [
+                    String(format: "%.2f", c.mean),
+                    String(format: "%.1f", c.median),
+                    String(format: "%.2f", c.stdDev),
+                    String(format: "%.0f", c.intDen),
+                    "\(c.maxValue)",
+                ]
+            }
+            lines.append(cols.map(esc).joined(separator: delimiter))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+}

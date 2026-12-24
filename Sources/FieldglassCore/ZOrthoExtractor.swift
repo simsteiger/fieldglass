@@ -50,13 +50,22 @@ public struct ZChannelDisplayOverride: Sendable, Equatable {
     public var gamma: Float
     public var tint: ChannelTint
     public var lut: ChannelLUT
+    public var customLUTPath: String?
 
-    public init(blackPoint: UInt16, whitePoint: UInt16, gamma: Float, tint: ChannelTint, lut: ChannelLUT) {
+    public init(
+        blackPoint: UInt16,
+        whitePoint: UInt16,
+        gamma: Float,
+        tint: ChannelTint,
+        lut: ChannelLUT,
+        customLUTPath: String? = nil
+    ) {
         self.blackPoint = blackPoint
         self.whitePoint = max(whitePoint, blackPoint &+ 1)
         self.gamma = max(0.1, min(gamma, 4.0))
         self.tint = tint
         self.lut = lut
+        self.customLUTPath = customLUTPath
     }
 }
 
@@ -68,6 +77,7 @@ public struct CellZOrthoVolume: Sendable {
         public let wavelengthNm: Int?
         public let tint: ChannelTint
         public let lut: ChannelLUT
+        public let customLUTPath: String?
         public let blackPoint: UInt16
         public let whitePoint: UInt16
         public let gamma: Float
@@ -75,9 +85,42 @@ public struct CellZOrthoVolume: Sendable {
         /// Flattened `z * (width * height) + y * width + x`
         public let voxels: [UInt16]
 
+        public init(
+            id: Int,
+            label: String,
+            wavelengthNm: Int?,
+            tint: ChannelTint,
+            lut: ChannelLUT,
+            customLUTPath: String? = nil,
+            blackPoint: UInt16,
+            whitePoint: UInt16,
+            gamma: Float,
+            isVisible: Bool,
+            voxels: [UInt16]
+        ) {
+            self.id = id
+            self.label = label
+            self.wavelengthNm = wavelengthNm
+            self.tint = tint
+            self.lut = lut
+            self.customLUTPath = customLUTPath
+            self.blackPoint = blackPoint
+            self.whitePoint = whitePoint
+            self.gamma = gamma
+            self.isVisible = isVisible
+            self.voxels = voxels
+        }
+
         /// Baseline overall-image display captured when the volume was extracted.
         public var overallDisplay: ZChannelDisplayOverride {
-            ZChannelDisplayOverride(blackPoint: blackPoint, whitePoint: whitePoint, gamma: gamma, tint: tint, lut: lut)
+            ZChannelDisplayOverride(
+                blackPoint: blackPoint,
+                whitePoint: whitePoint,
+                gamma: gamma,
+                tint: tint,
+                lut: lut,
+                customLUTPath: customLUTPath
+            )
         }
     }
 
@@ -109,6 +152,7 @@ public struct LineZCrossSection: Sendable {
         public let wavelengthNm: Int?
         public let tint: ChannelTint
         public let lut: ChannelLUT
+        public let customLUTPath: String?
         public let blackPoint: UInt16
         public let whitePoint: UInt16
         public let gamma: Float
@@ -118,7 +162,14 @@ public struct LineZCrossSection: Sendable {
 
         /// Baseline overall-image display captured when the Line-Z slice was extracted.
         public var overallDisplay: ZChannelDisplayOverride {
-            ZChannelDisplayOverride(blackPoint: blackPoint, whitePoint: whitePoint, gamma: gamma, tint: tint, lut: lut)
+            ZChannelDisplayOverride(
+                blackPoint: blackPoint,
+                whitePoint: whitePoint,
+                gamma: gamma,
+                tint: tint,
+                lut: lut,
+                customLUTPath: customLUTPath
+            )
         }
     }
 
@@ -146,7 +197,8 @@ public enum ZOrthoExtractor {
     ///    `stitchOverlay.tiles` back into the exact containing original `F<k>.ims` tile!
     public static func resolveZSource(
         for bundle: ChannelBundle,
-        targetImagePoint: CGPoint?
+        targetImagePoint: CGPoint?,
+        targetRect: CGRect? = nil
     ) -> ZVolumeSource? {
         // Case 1: The currently open bundle is ALREADY a 3D Z-stack!
         if let dims = bundle.stackDimensions, dims.sizeZ > 1, let firstURL = bundle.sourceURLs.first {
@@ -211,9 +263,10 @@ public enum ZOrthoExtractor {
                 }
             }
 
-            // 2b. Map target point on the stitched mosaic to the containing raw tile `F<k>.ims`
-            let pt = targetImagePoint ?? CGPoint(x: Double(bundle.width) / 2, y: Double(bundle.height) / 2)
-            let tile = bestContainingTile(in: overlay, point: pt, mosaicW: bundle.width, mosaicH: bundle.height)
+            // 2b. Map target point / full cell bounding rect on the stitched mosaic to the containing raw tile `F<k>.ims`
+            let pt = targetImagePoint ?? targetRect.map { CGPoint(x: $0.midX, y: $0.midY) }
+                ?? CGPoint(x: Double(bundle.width) / 2, y: Double(bundle.height) / 2)
+            let tile = bestContainingTile(in: overlay, point: pt, rect: targetRect, mosaicW: bundle.width, mosaicH: bundle.height)
             if let tile, let expRoot {
                 if let imsURL = findIMSFile(fieldID: tile.id, in: expRoot, fm: fm),
                    let idx = try? IMSReader.inspectStack(url: imsURL), idx.sizeZ > 1 {
@@ -310,8 +363,9 @@ public enum ZOrthoExtractor {
         var y0 = min(max(0, rawMinY), max(0, source.height - 1))
         var x1 = min(max(x0 + 1, rawMaxX), source.width)
         var y1 = min(max(y0 + 1, rawMaxY), source.height)
-        // Center-crop cleanly if region exceeds the 512 px 3D subvolume budget!
-        let maxSide = 512
+        // Center-crop cleanly only if region exceeds the generous 768 px 3D subvolume budget
+        // so full segmented cells & their cytoplasm are NEVER unexpectedly truncated!
+        let maxSide = 768
         if x1 - x0 > maxSide {
             let cx = (x0 + x1) / 2
             x0 = max(0, min(source.width - maxSide, cx - maxSide / 2))
@@ -458,7 +512,7 @@ public enum ZOrthoExtractor {
             }
             return LineZCrossSection.ChannelSlice(
                 id: ch.id, label: ch.label, wavelengthNm: ch.wavelengthNm,
-                tint: ch.tint, lut: ch.lut,
+                tint: ch.tint, lut: ch.lut, customLUTPath: ch.customLUTPath,
                 blackPoint: ch.blackPoint, whitePoint: ch.whitePoint,
                 gamma: ch.gamma, isVisible: ch.isVisible,
                 pixels: out
@@ -550,6 +604,8 @@ public enum ZOrthoExtractor {
             let g = max(0.05, (ov?.gamma ?? ch.gamma) * gMult)
             let tint = ov?.tint ?? ch.tint
             let lut = ov?.lut ?? ch.lut
+            let customPath = ov != nil ? ov?.customLUTPath : ch.customLUTPath
+            let customLUT = resolveCustomLUT(path: customPath)
             for idx in 0..<planeSize {
                 let raw: UInt16
                 if mip {
@@ -563,7 +619,7 @@ public enum ZOrthoExtractor {
                     raw = ch.voxels[zClamped * planeSize + idx]
                 }
                 let t = pow(min(max((Float(raw) - lo) * invSpan, 0), 1), g)
-                let rgb = evaluateColor(t: t, lut: lut, tint: tint)
+                let rgb = evaluateColor(t: t, lut: lut, tint: tint, customLUT: customLUT)
                 blendChannel(rgb, into: &accum[idx], mode: mergeMode)
             }
         }
@@ -594,6 +650,8 @@ public enum ZOrthoExtractor {
             let g = max(0.05, (ov?.gamma ?? ch.gamma) * gMult)
             let tint = ov?.tint ?? ch.tint
             let lut = ov?.lut ?? ch.lut
+            let customPath = ov != nil ? ov?.customLUTPath : ch.customLUTPath
+            let customLUT = resolveCustomLUT(path: customPath)
             for z in 0..<d {
                 let zBase = z * planeSize
                 for x in 0..<w {
@@ -609,7 +667,7 @@ public enum ZOrthoExtractor {
                         raw = ch.voxels[zBase + yClamped * w + x]
                     }
                     let t = pow(min(max((Float(raw) - lo) * invSpan, 0), 1), g)
-                    let rgb = evaluateColor(t: t, lut: lut, tint: tint)
+                    let rgb = evaluateColor(t: t, lut: lut, tint: tint, customLUT: customLUT)
                     blendChannel(rgb, into: &accum[z * w + x], mode: mergeMode)
                 }
             }
@@ -641,6 +699,8 @@ public enum ZOrthoExtractor {
             let g = max(0.05, (ov?.gamma ?? ch.gamma) * gMult)
             let tint = ov?.tint ?? ch.tint
             let lut = ov?.lut ?? ch.lut
+            let customPath = ov != nil ? ov?.customLUTPath : ch.customLUTPath
+            let customLUT = resolveCustomLUT(path: customPath)
             for y in 0..<h {
                 for z in 0..<d {
                     let zBase = z * planeSize
@@ -656,7 +716,7 @@ public enum ZOrthoExtractor {
                         raw = ch.voxels[zBase + y * w + xClamped]
                     }
                     let t = pow(min(max((Float(raw) - lo) * invSpan, 0), 1), g)
-                    let rgb = evaluateColor(t: t, lut: lut, tint: tint)
+                    let rgb = evaluateColor(t: t, lut: lut, tint: tint, customLUT: customLUT)
                     blendChannel(rgb, into: &accum[y * d + z], mode: mergeMode)
                 }
             }
@@ -686,9 +746,11 @@ public enum ZOrthoExtractor {
             let g = max(0.05, (ov?.gamma ?? ch.gamma) * gMult)
             let tint = ov?.tint ?? ch.tint
             let lut = ov?.lut ?? ch.lut
+            let customPath = ov != nil ? ov?.customLUTPath : ch.customLUTPath
+            let customLUT = resolveCustomLUT(path: customPath)
             for idx in 0..<(w * h) {
                 let t = pow(min(max((Float(ch.pixels[idx]) - lo) * invSpan, 0), 1), g)
-                let rgb = evaluateColor(t: t, lut: lut, tint: tint)
+                let rgb = evaluateColor(t: t, lut: lut, tint: tint, customLUT: customLUT)
                 blendChannel(rgb, into: &accum[idx], mode: mergeMode)
             }
         }
@@ -707,8 +769,10 @@ public enum ZOrthoExtractor {
         return makeCGImage(rgba: rgba, width: width, height: height)
     }
 
-    /// Computes tight bounding box of a Cellpose label `cellID` inside `maskPlane`, padded by `padPx`.
-    public static func cellBoundingRect(in mask: TIFFPlane, cellID: UInt16, padPx: Int = 24) -> CGRect? {
+    /// Computes a generous, centered, square bounding box containing the FULL segmented cell `cellID` inside `maskPlane`,
+    /// scaling padding proportionally (`max(padPx, 45% of max cell dimension)`) so the whole cell + surrounding context
+    /// sits centered in XY with zero awkward cropping.
+    public static func cellBoundingRect(in mask: TIFFPlane, cellID: UInt16, padPx: Int = 40) -> CGRect? {
         guard cellID > 0 else { return nil }
         let w = mask.width, h = mask.height
         var minX = w, maxX = -1, minY = h, maxY = -1
@@ -724,11 +788,26 @@ public enum ZOrthoExtractor {
             }
         }
         guard maxX >= minX, maxY >= minY else { return nil }
-        let x0 = max(0, minX - padPx)
-        let y0 = max(0, minY - padPx)
-        let x1 = min(w, maxX + padPx + 1)
-        let y1 = min(h, maxY + padPx + 1)
-        return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+        let cellW = maxX - minX + 1
+        let cellH = maxY - minY + 1
+        let dynamicPad = max(padPx, Int((Double(max(cellW, cellH)) * 0.45).rounded()))
+        let side = min(max(cellW, cellH) + dynamicPad * 2, max(w, h))
+        let cx = Double(minX + maxX + 1) * 0.5
+        let cy = Double(minY + maxY + 1) * 0.5
+        let half = Double(side) * 0.5
+        var x0 = Int(floor(cx - half))
+        var y0 = Int(floor(cy - half))
+        var x1 = x0 + side
+        var y1 = y0 + side
+        // Keep full cell inside bounds when near an image border without shrinking the opposite margin unnecessarily
+        if x0 < 0 { x1 = min(w, x1 - x0); x0 = 0 }
+        if y0 < 0 { y1 = min(h, y1 - y0); y0 = 0 }
+        if x1 > w { x0 = max(0, x0 - (x1 - w)); x1 = w }
+        if y1 > h { y0 = max(0, y0 - (y1 - h)); y1 = h }
+        // Guarantee the cell's full [minX..maxX, minY..maxY] is ALWAYS contained!
+        x0 = min(x0, minX); y0 = min(y0, minY)
+        x1 = max(x1, min(w, maxX + 1)); y1 = max(y1, min(h, maxY + 1))
+        return CGRect(x: x0, y: y0, width: max(1, x1 - x0), height: max(1, y1 - y0))
     }
 
     // MARK: - Private helpers
@@ -842,6 +921,7 @@ public enum ZOrthoExtractor {
                 wavelengthNm: nm,
                 tint: tint,
                 lut: matched?.display.lut ?? .tint,
+                customLUTPath: matched?.display.customLUTPath,
                 blackPoint: bw.0,
                 whitePoint: bw.1,
                 gamma: matched?.display.gamma ?? 1.0,
@@ -851,10 +931,39 @@ public enum ZOrthoExtractor {
         }
     }
 
-    private static func bestContainingTile(in overlay: DIPSStitchOverlay, point: CGPoint, mosaicW: Int, mosaicH: Int) -> DIPSStitchTile? {
-        let nx = Double(point.x) / Double(max(1, mosaicW))
-        let ny = Double(point.y) / Double(max(1, mosaicH))
-        // Prefer the tile whose center is closest among tiles containing `point`
+    private static func bestContainingTile(
+        in overlay: DIPSStitchOverlay,
+        point: CGPoint,
+        rect: CGRect? = nil,
+        mosaicW: Int,
+        mosaicH: Int
+    ) -> DIPSStitchTile? {
+        let mw = Double(max(1, mosaicW))
+        let mh = Double(max(1, mosaicH))
+        let nx = Double(point.x) / mw
+        let ny = Double(point.y) / mh
+
+        if let r = rect, r.width > 0, r.height > 0 {
+            let nr = CGRect(x: Double(r.minX) / mw, y: Double(r.minY) / mh,
+                            width: Double(r.width) / mw, height: Double(r.height) / mh)
+            let targetArea = max(1e-12, Double(nr.width * nr.height))
+            // Prefer the tile that contains the largest fraction of the FULL cell/ROI rect;
+            // among tiles containing 100% of the rect, pick the one with the largest minimum edge margin!
+            return overlay.tiles.max { a, b in
+                let ra = CGRect(x: a.normX, y: a.normY, width: a.normW, height: a.normH)
+                let rb = CGRect(x: b.normX, y: b.normY, width: b.normW, height: b.normH)
+                let ia = ra.intersection(nr)
+                let ib = rb.intersection(nr)
+                let fracA = ia.isNull ? 0.0 : Double(ia.width * ia.height) / targetArea
+                let fracB = ib.isNull ? 0.0 : Double(ib.width * ib.height) / targetArea
+                if abs(fracA - fracB) > 0.005 { return fracA < fracB }
+                let margA = min(min(nr.minX - ra.minX, ra.maxX - nr.maxX), min(nr.minY - ra.minY, ra.maxY - nr.maxY))
+                let margB = min(min(nr.minX - rb.minX, rb.maxX - nr.maxX), min(nr.minY - rb.minY, rb.maxY - nr.maxY))
+                return margA < margB
+            }
+        }
+
+        // Point fallback: prefer tile whose center is closest among tiles containing `point`
         let containing = overlay.tiles.filter { t in
             nx >= t.normX && nx <= t.normX + t.normW && ny >= t.normY && ny <= t.normY + t.normH
         }
@@ -892,8 +1001,16 @@ public enum ZOrthoExtractor {
         return nil
     }
 
+    private static func resolveCustomLUT(path: String?) -> FijiLUT? {
+        guard let path, !path.isEmpty else { return nil }
+        return FijiLUTLibrary.lookup(name: nil, path: path) ?? FijiLUTLibrary.load(from: URL(fileURLWithPath: path))
+    }
+
     @inline(__always)
-    private static func evaluateColor(t: Float, lut: ChannelLUT, tint: ChannelTint) -> SIMD3<Float> {
+    private static func evaluateColor(t: Float, lut: ChannelLUT, tint: ChannelTint, customLUT: FijiLUT? = nil) -> SIMD3<Float> {
+        if let customLUT {
+            return customLUT.sample(t)
+        }
         switch lut {
         case .tint: return SIMD3(tint.r * t, tint.g * t, tint.b * t)
         case .grayscale: return SIMD3(t, t, t)
@@ -912,7 +1029,7 @@ public enum ZOrthoExtractor {
             width: width, height: height,
             bitsPerComponent: 8, bitsPerPixel: 32,
             bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
             provider: provider,
             decode: nil,

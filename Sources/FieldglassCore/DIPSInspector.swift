@@ -1,4 +1,181 @@
 import Foundation
+import ImageIO
+
+/// Universal segmentation label mask reader supporting:
+/// - Raw packed little-endian `uint32` arrays (`.u32bin`, `width * height * 4` bytes, >65,535 cells)
+/// - 16-bit / 8-bit grayscale PNG (`*_cp_masks.png`, lossless exact integer labels)
+/// - 8-bit / 16-bit / 32-bit unsigned integer TIFF / OME-TIFF label masks
+public enum MaskReader {
+    public static func countUniqueLabels(in labels: [UInt32]) -> (count: Int, maxID: UInt32) {
+        var maxID: UInt32 = 0
+        for value in labels where value > maxID { maxID = value }
+        guard maxID > 0 else { return (0, 0) }
+        if maxID <= 1_048_576 {
+            var seen = [Bool](repeating: false, count: Int(maxID) + 1)
+            seen[0] = true
+            var count = 0
+            for value in labels {
+                let idx = Int(value)
+                if !seen[idx] {
+                    seen[idx] = true
+                    count += 1
+                }
+            }
+            return (count, maxID)
+        }
+        var seen = Set<UInt32>()
+        seen.reserveCapacity(min(labels.count, 131_072))
+        for value in labels where value > 0 {
+            seen.insert(value)
+        }
+        return (seen.count, maxID)
+    }
+
+    public static func read(
+        url: URL,
+        expectedWidth: Int? = nil,
+        expectedHeight: Int? = nil
+    ) throws -> MaskPlane {
+        let ext = url.pathExtension.lowercased()
+        switch ext {
+        case "u32bin":
+            guard let w = expectedWidth, let h = expectedHeight, w > 0, h > 0 else {
+                throw FieldglassError.fileUnreadable(url, "Raw .u32bin mask requires explicit width and height.")
+            }
+            return try readRawUInt32Bin(url: url, width: w, height: h)
+        case "png":
+            let plane = try readPNGMask(url: url)
+            if let w = expectedWidth, let h = expectedHeight, (plane.width != w || plane.height != h) {
+                throw FieldglassError.dimensionMismatch(
+                    expectedWidth: w, expectedHeight: h,
+                    actualWidth: plane.width, actualHeight: plane.height,
+                    fileName: url.lastPathComponent
+                )
+            }
+            return plane
+        case "tif", "tiff":
+            let plane = try TIFFReader.readMaskUInt32(url: url)
+            if let w = expectedWidth, let h = expectedHeight, (plane.width != w || plane.height != h) {
+                throw FieldglassError.dimensionMismatch(
+                    expectedWidth: w, expectedHeight: h,
+                    actualWidth: plane.width, actualHeight: plane.height,
+                    fileName: url.lastPathComponent
+                )
+            }
+            return plane
+        default:
+            throw FieldglassError.unsupportedTIFFFormat(url, "Unsupported label mask format '.\(ext)'.")
+        }
+    }
+
+    /// Reads raw packed little-endian `uint32` array (`width * height * 4` bytes, row-major, 0 = background).
+    public static func readRawUInt32Bin(url: URL, width: Int, height: Int) throws -> MaskPlane {
+        guard width > 0, height > 0, width <= Int.max / 4 / height else {
+            throw FieldglassError.fileUnreadable(url, "Invalid mask dimensions \(width)×\(height).")
+        }
+        let expectedBytes = width * height * 4
+        let data: Data
+        do {
+            data = try Data(contentsOf: url, options: .mappedIfSafe)
+        } catch {
+            throw FieldglassError.fileUnreadable(url, error.localizedDescription)
+        }
+        guard data.count == expectedBytes else {
+            throw FieldglassError.truncatedTIFFData(
+                url,
+                "Expected \(expectedBytes) bytes (\(width)×\(height)×4) in .u32bin mask, found \(data.count)."
+            )
+        }
+        let count = width * height
+        let labels = [UInt32](unsafeUninitializedCapacity: count) { out, initialized in
+            data.withUnsafeBytes { raw in
+                let base = raw.baseAddress!
+                if UInt32(littleEndian: 1) == 1 {
+                    memcpy(out.baseAddress!, base, expectedBytes)
+                } else {
+                    for i in 0..<count {
+                        let word = base.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self)
+                        out[i] = UInt32(littleEndian: word)
+                    }
+                }
+            }
+            initialized = count
+        }
+        return MaskPlane(url: url, width: width, height: height, labels: labels, sourceFormat: "u32bin")
+    }
+
+    /// Losslessly decodes an 8-bit or 16-bit grayscale PNG label mask (e.g. Cellpose `*_cp_masks.png`)
+    /// directly from decoded pixel bytes without color-space gamma conversion.
+    public static func readPNGMask(url: URL) throws -> MaskPlane {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(
+                source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+              ) else {
+            throw FieldglassError.fileUnreadable(url, "ImageIO could not decode PNG mask.")
+        }
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0, width <= Int.max / 4 / height else {
+            throw FieldglassError.fileUnreadable(url, "Invalid PNG mask dimensions.")
+        }
+        let bpc = image.bitsPerComponent
+        let bpp = image.bitsPerPixel
+        let bpr = image.bytesPerRow
+        if let provider = image.dataProvider, let cfData = provider.data {
+            let raw = cfData as Data
+            if raw.count >= height * bpr {
+                if bpc == 16 && (bpp == 16 || bpp == 32) {
+                    let pixelStride = bpp / 8
+                    let isBig = image.bitmapInfo.contains(.byteOrder16Big)
+                    let isLittle = image.bitmapInfo.contains(.byteOrder16Little)
+                    let needSwap: Bool
+                    if isBig {
+                        needSwap = (UInt16(bigEndian: 1) != 1)
+                    } else if isLittle {
+                        needSwap = (UInt16(littleEndian: 1) != 1)
+                    } else {
+                        // PNG 16-bit samples are big-endian when ImageIO leaves byteOrderDefault.
+                        needSwap = (UInt16(bigEndian: 1) != 1)
+                    }
+                    let labels = raw.withUnsafeBytes { buf in
+                        let base = buf.baseAddress!
+                        return [UInt32](unsafeUninitializedCapacity: width * height) { out, initialized in
+                            for y in 0..<height {
+                                let rowPtr = base + y * bpr
+                                for x in 0..<width {
+                                    let v = rowPtr.loadUnaligned(fromByteOffset: x * pixelStride, as: UInt16.self)
+                                    let native = needSwap ? v.byteSwapped : v
+                                    out[y * width + x] = UInt32(native)
+                                }
+                            }
+                            initialized = width * height
+                        }
+                    }
+                    return MaskPlane(url: url, width: width, height: height, labels: labels, sourceFormat: "png16")
+                } else if bpc == 8 && (bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32) {
+                    let pixelStride = bpp / 8
+                    let labels = raw.withUnsafeBytes { buf in
+                        let base = buf.baseAddress!
+                        return [UInt32](unsafeUninitializedCapacity: width * height) { out, initialized in
+                            for y in 0..<height {
+                                let rowPtr = base + y * bpr
+                                for x in 0..<width {
+                                    out[y * width + x] = UInt32(rowPtr.load(fromByteOffset: x * pixelStride, as: UInt8.self))
+                                }
+                            }
+                            initialized = width * height
+                        }
+                    }
+                    return MaskPlane(url: url, width: width, height: height, labels: labels, sourceFormat: "png8")
+                }
+            }
+        }
+        throw FieldglassError.unsupportedTIFFFormat(
+            url,
+            "Unsupported PNG mask pixel layout (\(bpc) bpc, \(bpp) bpp)."
+        )
+    }
+}
 
 /// Read-only discovery for DIPS correction-first layouts. Missing sidecars never prevent viewing a TIFF.
 public enum DIPSInspector {
@@ -7,7 +184,7 @@ public enum DIPSInspector {
 
     public static func tiffStem(of url: URL) -> String {
         let name = url.lastPathComponent
-        for suffix in [".ome.tiff", ".ome.tif", ".tiff", ".tif"] where name.lowercased().hasSuffix(suffix) {
+        for suffix in [".ome.tiff", ".ome.tif", ".tiff", ".tif", ".png", ".u32bin"] where name.lowercased().hasSuffix(suffix) {
             return String(name.dropLast(suffix.count))
         }
         return url.deletingPathExtension().lastPathComponent
@@ -15,9 +192,14 @@ public enum DIPSInspector {
 
     public static func isLabelMaskFilename(_ fileName: String) -> Bool {
         let url = URL(fileURLWithPath: fileName)
-        guard !url.lastPathComponent.hasPrefix("._"), ["tif", "tiff"].contains(url.pathExtension.lowercased()) else { return false }
+        let ext = url.pathExtension.lowercased()
+        guard !url.lastPathComponent.hasPrefix(".") else { return false }
+        if ext == "u32bin" { return true }
         let stem = tiffStem(of: url).lowercased()
-        return ["_mask", "_masks", "_seg"].contains(where: stem.hasSuffix) || url.pathComponents.contains("_masks")
+        let isMaskStem = ["_cp_masks", "_mask", "_masks", "_seg"].contains(where: stem.hasSuffix)
+        if ext == "png" { return isMaskStem }
+        guard ["tif", "tiff"].contains(ext) else { return false }
+        return isMaskStem || url.pathComponents.contains("_masks")
     }
 
     public static func countUniqueLabels(in pixels: [UInt16]) -> Int {
@@ -29,6 +211,10 @@ public enum DIPSInspector {
             count += 1
         }
         return count
+    }
+
+    public static func countUniqueLabels(in pixels: [UInt32]) -> Int {
+        MaskReader.countUniqueLabels(in: pixels).count
     }
 
     private static func contents(_ folder: URL) -> [URL] {
@@ -47,6 +233,18 @@ public enum DIPSInspector {
     }
 
     private static func matches(_ url: URL, _ width: Int, _ height: Int) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if ext == "u32bin" {
+            guard width > 0, height > 0, let size = VolumeProbe.fileSize(url) else { return false }
+            return size == Int64(width) * Int64(height) * 4
+        }
+        if ext == "png" {
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                  let pw = props[kCGImagePropertyPixelWidth] as? Int,
+                  let ph = props[kCGImagePropertyPixelHeight] as? Int else { return false }
+            return pw == width && ph == height
+        }
         guard let dims = try? TIFFReader.readFirstPageDimensions(url: url) else { return false }
         return dims.width == width && dims.height == height
     }
@@ -64,7 +262,7 @@ public enum DIPSInspector {
                 .filter { isLabelMaskFilename($0.path) })
         }
         for files in locations {
-            for url in files where ["_mask", "_masks", "_seg"].contains(where: { stem + $0 == tiffStem(of: url).lowercased() }) {
+            for url in files where ["_cp_masks", "_mask", "_masks", "_seg"].contains(where: { stem + $0 == tiffStem(of: url).lowercased() }) {
                 if matches(url, width, height) { return url }
             }
         }
@@ -97,7 +295,7 @@ public enum DIPSInspector {
 
     private static func fovKey(_ file: URL) -> String {
         var key = normalized(file)
-        for suffix in ["_mask", "_masks", "_seg"] where key.hasSuffix(suffix) { key.removeLast(suffix.count) }
+        for suffix in ["_cp_masks", "_mask", "_masks", "_seg"] where key.hasSuffix(suffix) { key.removeLast(suffix.count) }
         return key.replacing(/^(?:[0-9]{3}(?:nm)?|dapi)_/, with: "")
     }
 

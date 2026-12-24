@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: "Fieldglass: Native Apple Silicon Metal GPU Darkroom for Multimodal Fluorescence Microscopy and Spatial Omics"
+message: "If you use Fieldglass in your microscopy workflow or publication, please cite this software."
+type: software
+authors:
+  - family-names: Steiger
+    given-names: Simon
+    affiliation: "DKFZ / RippeLab, Heidelberg"
+repository-code: "https://github.com/simsteiger/fieldglass"
+url: "https://simsteiger.github.io/fieldglass/"
+license: MIT
+version: "1.3.0"
+date-released: "2026-12-23"
+keywords:
+  - fluorescence-microscopy
+  - bioimage-analysis
+  - spatial-transcriptomics
+  - imaris
+  - ome-tiff
+  - ome-zarr
+  - fiji
+  - imagej
+  - metal
+  - macos

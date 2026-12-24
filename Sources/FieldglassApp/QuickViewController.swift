@@ -178,6 +178,13 @@ final class QuickViewController: NSObject, NSWindowDelegate {
             default: return false
             }
         }
+        if mods == [.option] {
+            if let n = Int(chars), (1...9).contains(n) {
+                model.solo(n - 1)
+                return true
+            }
+            return false
+        }
         guard mods.isEmpty else { return false }
 
         switch Int(event.keyCode) {
@@ -210,7 +217,7 @@ final class QuickViewController: NSObject, NSWindowDelegate {
         case "m": model.toggleMasks()
         case "w": if model.canCompare || model.compareMode != .off { model.toggleCompare(.wipe) } else { return false }
         case "d": if model.canCompare || model.compareMode != .off { model.toggleCompare(.difference) } else { return false }
-        case "1", "2", "3", "4", "5", "6":
+        case "1", "2", "3", "4", "5", "6", "7", "8", "9":
             model.toggleVisibility(Int(chars)! - 1)
         case "f": model.cycleLUT()
         case "l": model.toggleLogGamma()
@@ -286,7 +293,7 @@ struct QuickViewHUD: View {
         .dropDestination(for: URL.self) { urls, _ in
             let files = urls.filter(\.isFileURL)
             guard !files.isEmpty else { return false }
-            model.reload(urls: files)
+            model.handleDroppedURLs(files)
             return true
         }
         .preferredColorScheme(.dark)

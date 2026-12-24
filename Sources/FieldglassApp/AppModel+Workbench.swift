@@ -9,6 +9,8 @@ enum StageCompareMode: String, CaseIterable {
     case off
     case wipe
     case difference
+    case anaglyph
+    case partnerOverlay
 }
 
 enum CompareSource: Equatable {
@@ -16,6 +18,8 @@ enum CompareSource: Equatable {
     case stage
     /// The same-shape raw sibling planes already attached to the bundle.
     case rawSibling
+    /// Any arbitrary second image loaded via `File › Compare Partner Image… (⌘D)` or `.fgspatial` `partner_image`.
+    case externalPartner
 }
 
 extension AppModel {
@@ -29,6 +33,7 @@ extension AppModel {
         isCompareLoading = false
         compareGeneration += 1
         selectedCellID = nil
+        selectedCellID32 = nil
         activeSignalProfileFilter = nil
         showPopulationPopover = false
         showStitchSeams = false
@@ -41,6 +46,13 @@ extension AppModel {
         customSpotiflowRuns = []
         activeSpotiflowRunID = nil
         compareSpotiflowRunID = nil
+        spotLayerColors = [:]
+        spotLayerCustomNames = [:]
+        hiddenSpotLayerIDs = []
+        removedSpotLayerIDs = []
+        isRunningInstantSpots = false
+        fijiRSFishWatchTask?.cancel()
+        fijiRSFishWatchTask = nil
         spotCompareFilter = .all
         spotChannelThresholds = [:]
         showSpotiflowOverlay = false
@@ -62,14 +74,56 @@ extension AppModel {
         spotCompareCache = nil
         spotSpatialIndexCache = nil
         spotCellCountsCache = nil
+        // Multi-ROI, Threshold, Colocalization, Pixel Matrix & Fiji Round-Trip state MUST reset on image switch
+        // so ROIs and analyses from one image can NEVER leak or reappear on another image.
+        managedROIs = []
+        selectedROIID = nil
+        selectedROIIDs = []
+        hoveredROIID = nil
+        roiDrawTool = .none
+        activeROIDragStart = nil
+        activeROIDragCurrent = nil
+        activePolygonPoints = []
+        activeMultiPoints = []
+        draggingROIID = nil
+        draggingROILastImagePt = nil
+        resizingROICorner = nil
+        roiMeasurements = []
+        maskLayers = []
+        activeMaskLayerID = nil
+        lastMaskStats = nil
+        isExtractingMaskStats = false
+        maskStatsScope = .fullImage
+        timeSeriesProfile = nil
+        isComputingTimeSeries = false
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
+        clearUndoHistory()
+        analysisScope = .fullImage
+        thresholdEnabled = false
+        thresholdChannelIndex = 0
+        thresholdOverlayMode = 0
+        thresholdLower = 500
+        thresholdUpper = 65535
+        activeAutoThresholdMethod = nil
+        thresholdPrefixCache = nil
+        lastParticleSummary = nil
+        lastColocalization = nil
+        showPixelMatrix = false
+        pinnedPixelMatrixCoord = nil
+        fijiRoundTripNotice = nil
+        fijiWatcher?.stop()
+        fijiWatcher = nil
+        resetSpatialState()
         runner.resetForNewDataset()
     }
 
-    // MARK: Stage compare (W wipe · D residual)
+    // MARK: Stage & Partner compare (W wipe · D residual · Anaglyph C/M)
 
-    /// A same-shape partner exists: cached stage, another stage on disk, or the raw sibling planes.
+    /// A same-shape partner exists: external partner (⌘D / .fgspatial), cached stage, another stage on disk, or raw sibling planes.
     var canCompare: Bool {
         guard let b = bundle, !b.isLabelMask, !b.isStandardRGB, !splitGrid else { return false }
+        if compareSource == .externalPartner && compareBundle != nil { return true }
         return hasValidStageCache() || b.dipsStages.count > 1 || b.hasAnyRawSibling
     }
 
@@ -77,6 +131,7 @@ extension AppModel {
         switch compareSource {
         case .stage?: return compareBundle != nil
         case .rawSibling?: return bundle?.hasAnyRawSibling == true
+        case .externalPartner?: return compareBundle != nil
         case nil: return false
         }
     }
@@ -86,12 +141,17 @@ extension AppModel {
         compareMode != .off && partnerReady && !splitGrid && bundle?.isLabelMask != true ? compareMode : .off
     }
 
-    /// 0 off, 1 wipe, 2 difference — what the Metal uniform carries.
+    /// 0 off, 1 wipe, 2 difference, 3 cyan/magenta anaglyph, 4 multi-channel partner overlay, 5 Spacebar partner blink — what the Metal uniform carries.
     var gpuCompareCode: Int {
+        if showPartnerBlink && compareSource == .externalPartner && compareBundle != nil && !splitGrid && bundle?.isLabelMask != true {
+            return 5
+        }
         switch activeCompare {
         case .off: return 0
         case .wipe: return 1
         case .difference: return 2
+        case .anaglyph: return 3
+        case .partnerOverlay: return 4
         }
     }
 
@@ -100,33 +160,46 @@ extension AppModel {
     }
 
     func setCompare(_ mode: StageCompareMode) {
+        showPartnerBlink = false
         if mode == .off {
             compareToken += 1
             compareMode = .off
-            compareBundle = nil
-            compareSource = nil
             isCompareLoading = false
+            // Keep an explicitly loaded external partner (.fgspatial / ⌘D) ready for instant re-toggling.
+            if compareSource != .externalPartner {
+                compareBundle = nil
+                compareSource = nil
+            }
             compareGeneration += 1
             requestRedraw()
             return
         }
         if splitGrid {
-            flashStatus("Stage compare is unavailable in Split Grid — press G to leave the grid")
+            flashStatus("Compare mode is unavailable in Split Grid — press G to leave the grid")
             return
         }
         guard canCompare else {
-            flashStatus("Stage compare needs a second same-shape DIPS stage or a raw sibling")
+            flashStatus("Compare needs a partner image (⌘D), a second DIPS stage, or a raw sibling")
             return
         }
         stopCine()
         compareMode = mode
+        if compareSource == .externalPartner && compareBundle != nil {
+            compareGeneration += 1
+            requestRedraw()
+            return
+        }
         resolveCompare()
         requestRedraw()
     }
 
-    /// Picks the partner: cached stage (0 ms) → async-load the natural neighbour stage → raw sibling planes.
+    /// Picks the partner: loaded external partner → cached stage (0 ms) → async-load the natural neighbour stage → raw sibling planes.
     func resolveCompare() {
         guard let b = bundle, compareMode != .off else { return }
+        if compareSource == .externalPartner, let cb = compareBundle, cb.width == b.width, cb.height == b.height {
+            compareGeneration += 1
+            return
+        }
         compareToken += 1
         if hasValidStageCache(), let cached = stageCache?.bundle,
            cached.width == b.width, cached.height == b.height {
@@ -212,6 +285,11 @@ extension AppModel {
                 guard let match else { return nil }
                 return showRaw ? (match.rawPlane ?? match.plane) : match.plane
             }
+        case .externalPartner?:
+            guard let cb = compareBundle, cb.width == b.width, cb.height == b.height else { return [] }
+            // Load ALL channels of multi-channel partner images (e.g. 4-channel confocal 405/488/561/637)
+            // rather than truncating to primary's channel count.
+            return Array(cb.channels.prefix(Self.maxChannels)).map { $0.plane }
         case .rawSibling?:
             return channels.map { ch in
                 let plane = showRaw ? ch.plane : ch.rawPlane
@@ -227,7 +305,9 @@ extension AppModel {
     var compareLabels: (partner: String, current: String) {
         guard let b = bundle else { return ("PARTNER", "CURRENT") }
         let current: String
-        if let stage = b.dipsStages.first(where: \.isCurrent) {
+        if let label = spatialBundle?.manifest.primaryLabel, !label.isEmpty {
+            current = label.uppercased()
+        } else if let stage = b.dipsStages.first(where: \.isCurrent) {
             current = stage.displayName.uppercased()
         } else {
             current = showRaw ? "RAW" : "CORRECTED"
@@ -236,6 +316,9 @@ extension AppModel {
         case .stage?:
             if let cb = compareBundle { return (Self.stageLabel(cb), current) }
             return ("LOADING…", current)
+        case .externalPartner?:
+            let pLabel = arbitraryPartnerLabel ?? spatialBundle?.manifest.partnerLabel ?? compareBundle?.title ?? "PARTNER"
+            return (pLabel.uppercased(), current)
         case .rawSibling?:
             return (showRaw ? "CORRECTED" : "RAW", current)
         case nil:
@@ -259,7 +342,7 @@ extension AppModel {
 
     var canSelectCells: Bool {
         guard let b = bundle else { return false }
-        return (b.hasMaskOverlay || b.isLabelMask) && !rulerMode && !splitGrid
+        return (b.hasMaskOverlay || b.isLabelMask || spatialMaskA != nil || spatialMaskB != nil) && !rulerMode && !splitGrid
     }
 
     /// Label under an image pixel, independent of the mask-overlay visibility toggle.
@@ -275,19 +358,38 @@ extension AppModel {
         return id
     }
 
-    /// Canvas click: labelled cell → select; background → clear.
+    /// Canvas click: labelled cell → select (supports 32-bit spatial cell IDs > 65,535); background → clear.
     func selectCell(atDevice p: CGPoint) {
         guard canSelectCells, let b = bundle, localize(p).tile != nil else { return }
         let ip = imagePoint(fromDevice: p)
         let x = Int(ip.x.rounded(.down))
         let y = Int(ip.y.rounded(.down))
-        guard x >= 0, y >= 0, x < b.width, y < b.height else { return selectCell(id: nil) }
+        guard x >= 0, y >= 0, x < b.width, y < b.height else { return selectCell32(id: nil) }
+        if spatialBundle != nil && (spatialMaskA != nil || spatialMaskB != nil) {
+            inspectSpatialCell(at: PixelCoord(x: x, y: y))
+            return
+        }
+        if let mA = spatialMaskA {
+            let lid = mA.label(x: x, y: y) ?? 0
+            selectCell32(id: lid > 0 ? lid : nil)
+            return
+        }
         selectCell(id: cellLabel(atPixel: PixelCoord(x: x, y: y)))
     }
 
     func selectCell(id: UInt16?) {
-        guard selectedCellID != id else { return }
+        let id32 = id.map(UInt32.init)
+        guard selectedCellID != id || selectedCellID32 != id32 else { return }
         selectedCellID = id
+        selectedCellID32 = id32
+        requestRedraw()
+    }
+
+    func selectCell32(id: UInt32?) {
+        let id16: UInt16? = id.flatMap { $0 <= UInt32(UInt16.max) ? UInt16($0) : nil }
+        guard selectedCellID32 != id || selectedCellID != id16 else { return }
+        selectedCellID32 = id
+        selectedCellID = id16
         requestRedraw()
     }
 
@@ -524,7 +626,9 @@ extension AppModel {
     // MARK: Spotiflow Subpixel Spot Investigator & Multi-Run Comparison (O / ⌥⌘O)
 
     var allSpotiflowRuns: [SpotiflowRun] {
-        (bundle?.spotiflowRuns ?? []) + customSpotiflowRuns
+        let combined = (bundle?.spotiflowRuns ?? []) + customSpotiflowRuns
+        if removedSpotLayerIDs.isEmpty { return combined }
+        return combined.filter { !removedSpotLayerIDs.contains($0.id) }
     }
 
     var activeSpotiflowRun: SpotiflowRun? {
@@ -740,6 +844,10 @@ extension AppModel {
         }
         spotROIMode = true
         spotROIOpensInvestigatorOnRelease = autoOpenInvestigator
+        roiDrawTool = .none
+        cancelActiveROIDraw()
+        isPlacingLandmark = false
+        pendingFixedPoint = nil
         if rulerMode || ruler != nil {
             rulerMode = false
             clearRuler()
@@ -894,7 +1002,7 @@ extension AppModel {
     /// Explicit dynamic label so the microscopist ALWAYS sees which ROI/cell/line 3D Z-View will inspect!
     /// Priority: Drawn ROI Box > Selected Cell > Ruler Line > View Center.
     var zOrthoTargetLabel: String {
-        if let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx { return "3D Z · ROI" }
+        if let ctx = activeRegionContext { return "3D Z · \(ctx.title)" }
         if let cid = selectedCellID { return "3D Z · Cell #\(cid)" }
         if let r = ruler, hypot(r.end.x - r.start.x, r.end.y - r.start.y) >= 2 { return "3D Z · Line" }
         return "3D Z-View"
@@ -908,32 +1016,33 @@ extension AppModel {
 
     func openZOrthoForSelectedCell(cellID explicitID: UInt16? = nil) {
         guard let b = bundle else { return }
-        if let explicitID {
-            if let mask = b.maskPlane, let rect = ZOrthoExtractor.cellBoundingRect(in: mask, cellID: explicitID, padPx: 28) {
-                presentSheet(.zOrtho(.cell(cellID: explicitID, rect: rect, title: "Cell #\(explicitID)")))
-                return
-            }
-            if let stats = b.cellTable?.cellsByID[explicitID], let cx = stats.centroidX, let cy = stats.centroidY {
-                let rect = CGRect(x: max(0, cx - 80), y: max(0, cy - 80), width: 160, height: 160)
-                presentSheet(.zOrtho(.cell(cellID: explicitID, rect: rect, title: "Cell #\(explicitID)")))
-                return
-            }
-        }
-        // Drawn ROI box takes priority over a previously clicked cell (matches zOrthoTargetLabel!)
-        if let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx {
-            presentSheet(.zOrtho(.cell(cellID: nil, rect: r, title: "ROI \(Int(r.width))×\(Int(r.height)) px")))
-            return
-        }
-        if let cid = selectedCellID {
-            if let mask = b.maskPlane, let rect = ZOrthoExtractor.cellBoundingRect(in: mask, cellID: cid, padPx: 28) {
+        func openCell(_ cid: UInt16) {
+            if let mask = b.maskPlane, let rect = ZOrthoExtractor.cellBoundingRect(in: mask, cellID: cid, padPx: 40) {
+                // Smoothly center the main canvas on this cell so both the main view & 3D Z view stay locked on it!
+                focus(onImage: CGPoint(x: rect.midX, y: rect.midY), atScale: max(scale, 1.0))
                 presentSheet(.zOrtho(.cell(cellID: cid, rect: rect, title: "Cell #\(cid)")))
                 return
             }
             if let stats = b.cellTable?.cellsByID[cid], let cx = stats.centroidX, let cy = stats.centroidY {
-                let rect = CGRect(x: max(0, cx - 80), y: max(0, cy - 80), width: 160, height: 160)
+                let half = 110.0
+                let rect = CGRect(x: max(0, cx - half), y: max(0, cy - half), width: half * 2, height: half * 2)
+                focus(onImage: CGPoint(x: cx, y: cy), atScale: max(scale, 1.0))
                 presentSheet(.zOrtho(.cell(cellID: cid, rect: rect, title: "Cell #\(cid)")))
                 return
             }
+        }
+        if let explicitID {
+            openCell(explicitID)
+            return
+        }
+        // Active Region (Crop Box OR Selected Managed ROI) takes priority cleanly (matches zOrthoTargetLabel!)
+        if let ctx = activeRegionContext {
+            presentSheet(.zOrtho(.cell(cellID: nil, rect: ctx.rect, title: "\(ctx.title) (\(Int(ctx.rect.width))×\(Int(ctx.rect.height)) px)")))
+            return
+        }
+        if let cid = selectedCellID {
+            openCell(cid)
+            return
         }
         if let r = ruler, hypot(r.end.x - r.start.x, r.end.y - r.start.y) >= 2 {
             presentSheet(.zOrtho(.line(start: r.start, end: r.end, widthPx: rulerLineWidthPx)))
@@ -1108,56 +1217,13 @@ extension AppModel {
     func presentLoadSpotiflowCSVPanel() {
         guard let b = bundle else { return }
         let panel = NSOpenPanel()
-        panel.title = "Load Spotiflow Detections CSV"
-        panel.message = "Select one or more Spotiflow CSV files (_spots.csv or spotiflow-predict output)"
+        panel.title = "Load Spot Detections CSV (Spotiflow / RS-FISH / TrackMate / Big-FISH)"
+        panel.message = "Select one or more spot CSV files (_spots.csv, RS-FISH, TrackMate, or Big-FISH output)"
         panel.allowedContentTypes = [.commaSeparatedText]
         panel.directoryURL = b.sourceDirectory
         panel.allowsMultipleSelection = true
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-        let selectedURLs = panel.urls
-        let channels = b.channels
-        let maskPlane = b.maskPlane
-        let width = b.width
-        let height = b.height
-        let token = loadToken
-        flashStatus("Loading Spotiflow CSV…")
-        Task { [weak self] in
-            let loaded = await Task.detached(priority: .userInitiated) {
-                SpotiflowReader.load(
-                    csvURLs: selectedURLs,
-                    channels: channels,
-                    maskPlane: maskPlane,
-                    width: width,
-                    height: height
-                )
-            }.value
-            await MainActor.run {
-                guard let self, self.loadToken == token else { return }
-                if let loaded {
-                    let runID = "custom-\(UUID().uuidString)"
-                    let runName = selectedURLs.count == 1
-                        ? selectedURLs[0].deletingPathExtension().lastPathComponent
-                        : "CSV (\(selectedURLs.count) files)"
-                    let run = SpotiflowRun(id: runID, name: runName, modelName: loaded.modelName ?? runName,
-                                           directory: loaded.sourceDirectory, dataset: loaded)
-                    self.customSpotiflowRuns.append(run)
-                    self.activeSpotiflowRunID = runID
-                    self.compareSpotiflowRunID = nil
-                    self.spotProbThreshold = loaded.defaultThreshold
-                    self.spotChannelThresholds = [:]
-                    self.hiddenSpotChannels = []
-                    self.selectedSpotID = nil
-                    self.hoveredSpotID = nil
-                    self.clearSpotColocHighlight()
-                    self.spotSpatialIndexCache = nil
-                    self.invalidateSpotCaches()
-                    self.showSpotiflowOverlay = true
-                    self.flashStatus("Loaded \(Fmt.grouped(loaded.totalCount)) Spotiflow spots across \(loaded.channels.count) channel(s)")
-                } else {
-                    self.errorMessage = "Could not parse Spotiflow coordinates (expected x_px/y_px or x/y CSV columns)."
-                }
-            }
-        }
+        loadSpotiflowCSV(from: panel.urls)
     }
 
     // MARK: Contrast Lock (⌘K) & Reproducible Display Recipes (.fieldglass.json)

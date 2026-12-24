@@ -1,0 +1,1006 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+// MARK: - Native Swift 6 Model Context Protocol (MCP 2024-11-05) Server over JSON-RPC 2.0 stdio
+
+/// Zero-dependency, pure-Swift MCP server built directly into `FieldglassCore` (`fieldglass --mcp`).
+/// Enables Claude Desktop, Claude Code, Cursor, Antigravity, Orca, Gemini CLI, and any MCP client to
+/// inspect 16-bit microscopy stacks, render visual previews (returning base64 PNGs for multimodal vision),
+/// measure multi-channel ROIs, run ImageJ auto-thresholding & particle counting, compute 2D colocalization,
+/// audit DIPS stitching seams & Spotiflow spots, inspect/adjudicate `.fgspatial` spatial omics bundles,
+/// author ImageJ `RoiSet.zip` archives, and open results live in `/Applications/Fieldglass.app`.
+public enum FieldglassMCPServer {
+    public static let protocolVersion = "2024-11-05"
+    public static let serverName = "fieldglass"
+    public static let serverVersion = "1.3.0"
+
+    /// Runs the blocking newline-delimited JSON-RPC 2.0 stdio event loop (`fieldglass --mcp`).
+    public static func runStdioLoop() -> Int32 {
+        let stdin = FileHandle.standardInput
+        let stdout = FileHandle.standardOutput
+        var buffer = Data()
+
+        while true {
+            let chunk = stdin.availableData
+            if chunk.isEmpty { break }
+            buffer.append(chunk)
+            while let nlIndex = buffer.firstIndex(of: 0x0A) {
+                let lineData = Data(buffer[..<nlIndex])
+                buffer.removeSubrange(...nlIndex)
+                let trimmed = lineData.filter { $0 != 0x0D }
+                guard !trimmed.isEmpty else { continue }
+                if let response = handleRequestData(trimmed) {
+                    var out = response
+                    out.append(0x0A)
+                    stdout.write(out)
+                }
+            }
+        }
+        return 0
+    }
+
+    /// Processes a single JSON-RPC 2.0 request frame and returns the serialized JSON response (`nil` for notifications).
+    public static func handleRequestData(_ data: Data) -> Data? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return encodeJSON(errorResponse(id: NSNull(), code: -32700, message: "Parse error: invalid JSON"))
+        }
+        let id = obj["id"]
+        guard let method = obj["method"] as? String else {
+            return encodeJSON(errorResponse(id: id ?? NSNull(), code: -32600, message: "Invalid Request: missing method"))
+        }
+        let params = (obj["params"] as? [String: Any]) ?? [:]
+
+        // JSON-RPC notifications (no `id`) receive no response.
+        if id == nil || method.hasPrefix("notifications/") {
+            return nil
+        }
+        let reqID = id!
+
+        switch method {
+        case "initialize":
+            let result: [String: Any] = [
+                "protocolVersion": protocolVersion,
+                "capabilities": [
+                    "tools": ["listChanged": false],
+                    "prompts": ["listChanged": false],
+                    "resources": ["subscribe": false, "listChanged": false],
+                ],
+                "serverInfo": [
+                    "name": serverName,
+                    "version": serverVersion,
+                ],
+                "instructions": "Fieldglass native macOS microscopy & spatial omics MCP server. Use inspect_image to inspect .ims, OME-TIFF/BigTIFF, OME-Zarr, .npy, .nrrd, or .fgspatial files; render_preview to visually see fluorescence data; measure_rois, threshold_and_particles, and colocalization for quantitative 16-bit analysis; and open_in_fieldglass to hand off visually to the user.",
+            ]
+            return encodeJSON(okResponse(id: reqID, result: result))
+
+        case "ping":
+            return encodeJSON(okResponse(id: reqID, result: [:]))
+
+        case "tools/list":
+            return encodeJSON(okResponse(id: reqID, result: ["tools": toolDefinitions()]))
+
+        case "tools/call":
+            guard let name = params["name"] as? String else {
+                return encodeJSON(errorResponse(id: reqID, code: -32602, message: "Missing tool name"))
+            }
+            let args = (params["arguments"] as? [String: Any]) ?? [:]
+            let toolResult = callTool(name: name, arguments: args)
+            return encodeJSON(okResponse(id: reqID, result: toolResult))
+
+        case "prompts/list":
+            return encodeJSON(okResponse(id: reqID, result: ["prompts": promptDefinitions()]))
+
+        case "prompts/get":
+            guard let name = params["name"] as? String else {
+                return encodeJSON(errorResponse(id: reqID, code: -32602, message: "Missing prompt name"))
+            }
+            let args = (params["arguments"] as? [String: String]) ?? [:]
+            guard let prompt = getPrompt(name: name, arguments: args) else {
+                return encodeJSON(errorResponse(id: reqID, code: -32602, message: "Unknown prompt: \(name)"))
+            }
+            return encodeJSON(okResponse(id: reqID, result: prompt))
+
+        case "resources/list":
+            let resources: [[String: Any]] = [
+                [
+                    "uri": "fieldglass://capabilities",
+                    "name": "Fieldglass Supported Formats & Capabilities",
+                    "mimeType": "application/json",
+                    "description": "Machine-readable summary of supported microscopy formats, Fiji interop, and analysis engines.",
+                ]
+            ]
+            return encodeJSON(okResponse(id: reqID, result: ["resources": resources]))
+
+        case "resources/read":
+            let uri = (params["uri"] as? String) ?? ""
+            if uri == "fieldglass://capabilities" {
+                let caps: [String: Any] = [
+                    "server": serverName,
+                    "version": serverVersion,
+                    "maxMetalChannels": 12,
+                    "formats": ["ims", "tif", "tiff", "btf", "tf8", "qptiff", "svs", "zarr", "npy", "nrrd", "png", "jpg", "webp", "heic", "czi", "nd2", "lif", "fgspatial", "fgproject", "roi", "lut"],
+                    "autoThresholdMethods": AutoThresholdMethod.allCases.map(\.rawValue),
+                    "zProjectionModes": ZProjectionKind.allCases.map(\.rawValue),
+                    "installedFijiLUTCount": FijiLUTLibrary.installedLUTs().count,
+                ]
+                let jsonText = prettyJSON(caps)
+                return encodeJSON(okResponse(id: reqID, result: [
+                    "contents": [["uri": uri, "mimeType": "application/json", "text": jsonText]]
+                ]))
+            }
+            return encodeJSON(errorResponse(id: reqID, code: -32602, message: "Unknown resource URI: \(uri)"))
+
+        default:
+            return encodeJSON(errorResponse(id: reqID, code: -32601, message: "Method not found: \(method)"))
+        }
+    }
+
+    /// Generates a ready-to-paste MCP client JSON configuration snippet (Claude Desktop / Cursor / Antigravity / .mcp.json).
+    public static func sampleClientConfigJSON(executablePath: String = "/Applications/Fieldglass.app/Contents/MacOS/Fieldglass") -> String {
+        let cfg: [String: Any] = [
+            "mcpServers": [
+                "fieldglass": [
+                    "command": executablePath,
+                    "args": ["--mcp"],
+                ]
+            ]
+        ]
+        return prettyJSON(cfg)
+    }
+
+    // MARK: - Tool Schema Definitions
+
+    public static func toolDefinitions() -> [[String: Any]] {
+        [
+            [
+                "name": "inspect_image",
+                "description": "Inspect any microscopy image, folder, OME-Zarr, .ims, .npy, .nrrd, or TIFF stack. Returns dimensions, calibration (µm/px), Z/T hyperstack info, per-channel 16-bit percentiles/saturation/Smart window, DIPS stages, masks, stitch seams, and Spotiflow spot counts.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Absolute path to image file, OME-Zarr directory, or DIPS folder."],
+                        "z": ["type": "integer", "description": "Optional 0-based Z slice index."],
+                        "t": ["type": "integer", "description": "Optional 0-based time frame index."],
+                        "mip": ["type": "boolean", "description": "Compute Z-projection across all Z slices (default false)."],
+                    ],
+                    "required": ["path"],
+                ],
+            ],
+            [
+                "name": "render_preview",
+                "description": "Render a publication-grade composite, Split-Channel Grid, or Signed Residual PNG preview (optionally cropped, MIP-projected, with scale bar, masks, seams, or Display Recipe). Returns the output file path and optional inline base64 PNG image so vision-capable AI agents can inspect the image directly.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Absolute path to microscopy image or folder."],
+                        "output_png": ["type": "string", "description": "Optional destination .png path (uses temporary file if omitted)."],
+                        "mode": ["type": "string", "enum": ["composite", "grid", "residual"], "description": "Render layout (default: composite)."],
+                        "partner_path": ["type": "string", "description": "Partner image path (required for mode='residual')."],
+                        "diff_gain": ["type": "number", "description": "Residual gain multiplier (1-10, default 3.0)."],
+                        "mip": ["type": "boolean", "description": "Compute Max Intensity Projection across Z."],
+                        "z": ["type": "integer", "description": "Optional 0-based Z slice."],
+                        "scale_bar": ["type": "boolean", "description": "Burn calibrated micrometer scale bar (default true)."],
+                        "masks": ["type": "boolean", "description": "Burn segmentation masks if present."],
+                        "seams": ["type": "boolean", "description": "Burn DIPS stitching seam corridors if present."],
+                        "clip": ["type": "boolean", "description": "Burn 3-state HiLo + 65535 clipping diagnostic."],
+                        "crop": [
+                            "type": "object",
+                            "description": "Optional pixel crop box {x, y, width, height}.",
+                            "properties": [
+                                "x": ["type": "integer"], "y": ["type": "integer"],
+                                "width": ["type": "integer"], "height": ["type": "integer"],
+                            ],
+                        ],
+                        "recipe_path": ["type": "string", "description": "Optional .fieldglass.json Display Recipe path."],
+                        "return_image": ["type": "boolean", "description": "Include inline base64 PNG preview (<=1024px) for multimodal AI vision (default true)."],
+                    ],
+                    "required": ["path"],
+                ],
+            ],
+            [
+                "name": "measure_rois",
+                "description": "Quantify exact raw 16-bit intensity & morphology statistics (Area µm², Perimeter, Centroid, Mean, StdDev, Median, Min, Max, IntDen, RawIntDen) across all primary (and optional partner) channels for ImageJ .roi/RoiSet.zip files or inline ROI definitions.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Absolute path to primary image."],
+                        "partner_path": ["type": "string", "description": "Optional equal-dimension partner image path."],
+                        "roi_file": ["type": "string", "description": "Optional path to ImageJ .roi or RoiSet.zip file."],
+                        "rois": [
+                            "type": "array",
+                            "description": "Optional inline ROI definitions [{name, type, bounds?, points?}].",
+                            "items": ["type": "object"],
+                        ],
+                        "format": ["type": "string", "enum": ["json", "tsv", "csv"], "description": "Output format (default json)."],
+                    ],
+                    "required": ["path"],
+                ],
+            ],
+            [
+                "name": "threshold_and_particles",
+                "description": "Run ImageJ auto-thresholding (Otsu, Triangle, Yen, Li, Moments) or manual uint16 thresholding plus 8-connected particle analysis on any channel, optionally scoped to an ROI and optionally exporting detected particles as a Fiji RoiSet.zip.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Absolute path to image."],
+                        "channel": ["type": "integer", "description": "0-based channel index (default 0)."],
+                        "method": ["type": "string", "enum": ["otsu", "triangle", "yen", "li", "moments", "manual"], "description": "Thresholding algorithm (default otsu)."],
+                        "lower": ["type": "integer", "description": "Manual lower uint16 threshold (used when method='manual')."],
+                        "upper": ["type": "integer", "description": "Manual upper uint16 threshold (default 65535)."],
+                        "min_area_px": ["type": "integer", "description": "Minimum connected-component area in pixels (default 4)."],
+                        "roi": [
+                            "type": "object",
+                            "description": "Optional crop box {x, y, width, height} restricting threshold & particle counting.",
+                        ],
+                        "export_roiset_zip": ["type": "string", "description": "Optional output path to write detected particle bounding boxes as Fiji RoiSet.zip."],
+                    ],
+                    "required": ["path"],
+                ],
+            ],
+            [
+                "name": "colocalization",
+                "description": "Compute 2-channel quantitative colocalization (Pearson's r, Pearson > Costes, Manders M1/M2, Li's ICQ, Costes auto-thresholds, and linear regression) between two channels of an image OR cross-modality against a partner image, optionally scoped to an ROI.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Absolute path to primary image."],
+                        "channel_a": ["type": "integer", "description": "0-based Channel A index (default 0)."],
+                        "channel_b": ["type": "integer", "description": "0-based Channel B index (default 1, or 0 if partner_path is set)."],
+                        "partner_path": ["type": "string", "description": "Optional registered partner image path for cross-modality colocalization."],
+                        "roi": ["type": "object", "description": "Optional ROI box {x, y, width, height}."],
+                    ],
+                    "required": ["path"],
+                ],
+            ],
+            [
+                "name": "inspect_stitch_seams",
+                "description": "Audit DIPS stitching_metadata.json (coords-v2 / Huber IRLS global placement) for a stitched image or folder, reporting tile layout, seam residuals, worst seams, and confidence scores.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Absolute path to stitched TIFF or DIPS folder."],
+                    ],
+                    "required": ["path"],
+                ],
+            ],
+            [
+                "name": "inspect_spotiflow",
+                "description": "Inspect Spotiflow subpixel detections (_spots/*_spots.csv) associated with an image or explicit CSV path: spot counts per channel, passing threshold counts, probability quantiles, and top cells.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Absolute path to image or DIPS folder."],
+                        "threshold": ["type": "number", "description": "Probability threshold (default 0.5)."],
+                    ],
+                    "required": ["path"],
+                ],
+            ],
+            [
+                "name": "inspect_spatial_bundle",
+                "description": "Inspect a cross-modality .fgspatial Spatial Companion bundle (e.g. Xenium + Dragonfly confocal): manifest, registration method/residuals, Z-alignment, dual-mask split/merge diff, top fragile cells, top reassigned genes, priority ROIs, and adjudications.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "bundle_path": ["type": "string", "description": "Absolute path to .fgspatial directory."],
+                    ],
+                    "required": ["bundle_path"],
+                ],
+            ],
+            [
+                "name": "record_spatial_adjudication",
+                "description": "Persist a structured cell adjudication verdict (genuine, overlap, merge, expand, reg_err, unresolved) to a .fgspatial bundle's adjudications log.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "bundle_path": ["type": "string", "description": "Absolute path to .fgspatial directory."],
+                        "cell_id_a": ["type": "integer", "description": "32-bit cell ID in Mask A."],
+                        "cell_id_b": ["type": "integer", "description": "Optional 32-bit cell ID in Mask B."],
+                        "verdict": ["type": "string", "enum": ["genuine", "overlap", "merge", "expand", "reg_err", "unresolved"]],
+                        "note": ["type": "string", "description": "Analyst or AI agent evidence note."],
+                    ],
+                    "required": ["bundle_path", "cell_id_a", "verdict"],
+                ],
+            ],
+            [
+                "name": "create_imagej_rois",
+                "description": "Create a lossless binary ImageJ .roi or RoiSet.zip archive from structured ROI coordinates (rect, oval, polygon, line, point) ready for Fieldglass and Fiji.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "output_path": ["type": "string", "description": "Destination .roi or .zip path."],
+                        "rois": ["type": "array", "description": "Array of ROI objects {name, type, bounds?, points?, color_hex?}.", "items": ["type": "object"]],
+                    ],
+                    "required": ["output_path", "rois"],
+                ],
+            ],
+            [
+                "name": "list_fiji_luts",
+                "description": "List all ImageJ/Fiji .lut lookup tables discovered in /Applications/Fiji.app/luts/ and ~/Library/Application Support/Fieldglass/LUTs/.",
+                "inputSchema": ["type": "object", "properties": [:]],
+            ],
+            [
+                "name": "open_in_fieldglass",
+                "description": "Open an image, folder, OME-Zarr, .fgspatial bundle, .fgproject workspace, or .roi/RoiSet.zip directly in the live native macOS Fieldglass darkroom app for interactive human inspection.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string", "description": "Absolute path to open in Fieldglass.app."],
+                        "quickview": ["type": "boolean", "description": "Open in floating QuickView HUD instead of main window (default false)."],
+                    ],
+                    "required": ["path"],
+                ],
+            ],
+        ]
+    }
+
+    // MARK: - Prompt Definitions
+
+    private static func promptDefinitions() -> [[String: Any]] {
+        [
+            [
+                "name": "microscopy_qc_audit",
+                "description": "Run a comprehensive quantitative + visual microscopy QC audit (saturation, calibration, stitch seams, segmentation, and composite preview) on a file or DIPS folder.",
+                "arguments": [
+                    ["name": "path", "description": "Path to microscopy file or DIPS folder", "required": true],
+                ],
+            ],
+            [
+                "name": "quantify_regions_and_coloc",
+                "description": "Segment foreground with auto-thresholding, count particles, measure multi-channel raw 16-bit intensities, and compute Costes 2D colocalization.",
+                "arguments": [
+                    ["name": "path", "description": "Path to multichannel fluorescence image", "required": true],
+                ],
+            ],
+            [
+                "name": "spatial_reimaging_forensics",
+                "description": "Audit a paired spatial transcriptomics + confocal re-imaging .fgspatial bundle for registration error, dual-mask bleed-through, and top priority ROIs.",
+                "arguments": [
+                    ["name": "bundle_path", "description": "Path to .fgspatial directory", "required": true],
+                ],
+            ],
+        ]
+    }
+
+    private static func getPrompt(name: String, arguments: [String: String]) -> [String: Any]? {
+        switch name {
+        case "microscopy_qc_audit":
+            let p = arguments["path"] ?? "<path>"
+            return [
+                "description": "Comprehensive microscopy QC audit via Fieldglass MCP",
+                "messages": [[
+                    "role": "user",
+                    "content": [
+                        "type": "text",
+                        "text": "Audit the microscopy dataset at `\(p)` using Fieldglass MCP tools: (1) call `inspect_image` to check bit depth, calibration, per-channel saturation (clipped65535), and DIPS stages; (2) call `inspect_stitch_seams` and `inspect_spotiflow` if present; (3) call `render_preview` with `scale_bar: true` to visually inspect the fluorescence image; (4) summarize any QC issues concisely.",
+                    ],
+                ]],
+            ]
+        case "quantify_regions_and_coloc":
+            let p = arguments["path"] ?? "<path>"
+            return [
+                "description": "Quantitative threshold, particle, ROI measurement & colocalization workflow",
+                "messages": [[
+                    "role": "user",
+                    "content": [
+                        "type": "text",
+                        "text": "Quantify `\(p)` using Fieldglass MCP: (1) call `inspect_image` to identify channels; (2) call `threshold_and_particles` (method='otsu' or 'triangle') to measure % area and count objects; (3) call `colocalization` across the relevant channel pair; (4) report calibrated metrics cleanly.",
+                    ],
+                ]],
+            ]
+        case "spatial_reimaging_forensics":
+            let p = arguments["bundle_path"] ?? "<bundle.fgspatial>"
+            return [
+                "description": "Cross-modality spatial transcriptomics + confocal re-imaging audit",
+                "messages": [[
+                    "role": "user",
+                    "content": [
+                        "type": "text",
+                        "text": "Audit the `.fgspatial` bundle at `\(p)`: (1) call `inspect_spatial_bundle` to examine registration residuals, Z-alignment, dual-mask splits/merges, top fragile cells, and top reassigned genes; (2) summarize the highest-priority ambiguous regions; (3) offer to open the bundle live via `open_in_fieldglass`.",
+                    ],
+                ]],
+            ]
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - Tool Dispatcher
+
+    public static func callTool(name: String, arguments args: [String: Any]) -> [String: Any] {
+        do {
+            switch name {
+            case "inspect_image":
+                return try toolInspectImage(args)
+            case "render_preview":
+                return try toolRenderPreview(args)
+            case "measure_rois":
+                return try toolMeasureROIs(args)
+            case "threshold_and_particles":
+                return try toolThresholdAndParticles(args)
+            case "colocalization":
+                return try toolColocalization(args)
+            case "inspect_stitch_seams":
+                return try toolInspectStitchSeams(args)
+            case "inspect_spotiflow":
+                return try toolInspectSpotiflow(args)
+            case "inspect_spatial_bundle":
+                return try toolInspectSpatialBundle(args)
+            case "record_spatial_adjudication":
+                return try toolRecordAdjudication(args)
+            case "create_imagej_rois":
+                return try toolCreateImageJROIs(args)
+            case "list_fiji_luts":
+                let luts = FijiLUTLibrary.installedLUTs()
+                return textResult(prettyJSON([
+                    "count": luts.count,
+                    "luts": luts.map { ["name": $0.name, "path": $0.sourceURL?.path ?? "builtin"] },
+                ]))
+            case "open_in_fieldglass":
+                return try toolOpenInFieldglass(args)
+            default:
+                return errorResult("Unknown tool '\(name)'")
+            }
+        } catch {
+            return errorResult(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Tool Implementations
+
+    private static func resolvePath(_ args: [String: Any], key: String = "path") throws -> URL {
+        guard let raw = args[key] as? String, !raw.isEmpty else {
+            throw FieldglassError.emptyInput
+        }
+        let expanded = (raw as NSString).expandingTildeInPath
+        let url = URL(fileURLWithPath: expanded).standardizedFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw FieldglassError.fileUnreadable(url, "Path does not exist: \(url.path)")
+        }
+        return url
+    }
+
+    private static func toolInspectImage(_ args: [String: Any]) throws -> [String: Any] {
+        let url = try resolvePath(args)
+        if SpatialCompanionLoader.isSpatialBundle(url) {
+            return try toolInspectSpatialBundle(["bundle_path": url.path])
+        }
+        let z = args["z"] as? Int
+        let t = (args["t"] as? Int) ?? 0
+        let mip = (args["mip"] as? Bool) ?? false
+        let bundle = try ChannelLoader.load(urls: [url], zIndex: z, tIndex: t, mip: mip)
+        let channelsJSON: [[String: Any]] = bundle.channels.map { ch in
+            var d: [String: Any] = [
+                "index": ch.index,
+                "label": ch.label,
+                "min": Int(ch.stats.minValue),
+                "p01": Int(ch.stats.p01),
+                "median": Int(ch.stats.median),
+                "p99": Int(ch.stats.p99),
+                "max": Int(ch.stats.maxValue),
+                "clipped65535": ch.stats.clippedHighCount,
+                "smartWindow": [Int(ch.stats.smartBlack), Int(ch.stats.smartWhite)],
+                "tint": ch.display.tint.name,
+                "hasRawSibling": ch.hasMatchingRawSibling,
+            ]
+            if let nm = ch.wavelengthNm { d["wavelengthNm"] = nm }
+            return d
+        }
+        var out: [String: Any] = [
+            "title": bundle.title,
+            "path": url.path,
+            "format": bundle.fileFormat ?? (bundle.isStandardRGB ? "RGB" : "TIFF"),
+            "width": bundle.width,
+            "height": bundle.height,
+            "overviewDownsampleFactor": bundle.overviewDownsampleFactor,
+            "isStandardRGB": bundle.isStandardRGB,
+            "isLabelMask": bundle.isLabelMask,
+            "physicalSizeXUm": bundle.physicalSizeXUm as Any,
+            "physicalSizeYUm": bundle.effectivePhysicalSizeYUm as Any,
+            "channels": channelsJSON,
+            "maskCellCount": bundle.maskCellCount,
+            "dipsStages": bundle.dipsStages.map(\.displayName),
+            "stitchSeamCount": bundle.stitchOverlay?.seams.count ?? 0,
+            "spotiflowSpotCount": bundle.spotiflow?.spots.count ?? 0,
+        ]
+        if let origW = bundle.originalWidth, let origH = bundle.originalHeight {
+            out["originalDimensions"] = [origW, origH]
+        }
+        if let dims = bundle.stackDimensions {
+            out["stackDimensions"] = [
+                "sizeC": dims.sizeC, "sizeZ": dims.sizeZ, "sizeT": dims.sizeT,
+                "currentZ": dims.currentZ, "currentT": dims.currentT,
+                "isMIP": dims.isMIP, "spacingZUm": dims.spacingZUm as Any,
+            ]
+        }
+        return textResult(prettyJSON(out))
+    }
+
+    private static func toolRenderPreview(_ args: [String: Any]) throws -> [String: Any] {
+        let url = try resolvePath(args)
+        let mode = (args["mode"] as? String)?.lowercased() ?? "composite"
+        let z = args["z"] as? Int
+        let mip = (args["mip"] as? Bool) ?? false
+        let scaleBar = (args["scale_bar"] as? Bool) ?? true
+        let masks = (args["masks"] as? Bool) ?? false
+        let seams = (args["seams"] as? Bool) ?? false
+        let clip = (args["clip"] as? Bool) ?? false
+        let diffGain = Float((args["diff_gain"] as? Double) ?? 3.0)
+        let returnImage = (args["return_image"] as? Bool) ?? true
+
+        var bundle = try ChannelLoader.load(urls: [url], zIndex: z, tIndex: 0, mip: mip)
+        if let recPath = args["recipe_path"] as? String, !recPath.isEmpty {
+            let recipe = try DisplayRecipe.load(from: URL(fileURLWithPath: (recPath as NSString).expandingTildeInPath))
+            bundle = recipe.applied(to: bundle)
+        }
+
+        let outURL: URL
+        if let customOut = args["output_png"] as? String, !customOut.isEmpty {
+            outURL = URL(fileURLWithPath: (customOut as NSString).expandingTildeInPath)
+        } else {
+            outURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("fieldglass-mcp-\(UUID().uuidString.prefix(8)).png")
+        }
+
+        if mode == "residual" {
+            let partnerURL = try resolvePath(args, key: "partner_path")
+            let partner = try ChannelLoader.load(urls: [partnerURL], zIndex: z, tIndex: 0, mip: mip)
+            try HeadlessExporter.exportStageDifferencePNG(
+                current: bundle, partner: partner, to: outURL, gain: diffGain, showScaleBar: scaleBar
+            )
+        } else if let cropDict = args["crop"] as? [String: Any],
+                  let cx = cropDict["x"] as? Int, let cy = cropDict["y"] as? Int,
+                  let cw = cropDict["width"] as? Int, let ch = cropDict["height"] as? Int {
+            var cfg = ExportConfiguration()
+            cfg.layout = mode == "grid" ? .splitGrid : .composite
+            cfg.format = .png
+            cfg.cropRect = ExportCropRect(x: cx, y: cy, width: max(1, cw), height: max(1, ch))
+            cfg.showScaleBar = scaleBar
+            cfg.showMasks = masks
+            cfg.showStitchSeams = seams
+            cfg.showClipOverlay = clip
+            cfg.maxOutputEdge = 2048
+            try HeadlessExporter.exportConfigured(bundle: bundle, config: cfg, to: outURL)
+        } else if mode == "grid" {
+            try HeadlessExporter.exportSplitGridPNG(
+                bundle: bundle, to: outURL, showClipOverlay: clip, showMasks: masks, showScaleBar: scaleBar
+            )
+        } else {
+            try HeadlessExporter.exportPNG(
+                bundle: bundle, to: outURL, showClipOverlay: clip, showMasks: masks,
+                showScaleBar: scaleBar, showStitchSeams: seams
+            )
+        }
+
+        var content: [[String: Any]] = [[
+            "type": "text",
+            "text": prettyJSON([
+                "output_png": outURL.path,
+                "mode": mode,
+                "source_width": bundle.width,
+                "source_height": bundle.height,
+                "channels": bundle.channels.map(\.label),
+            ]),
+        ]]
+
+        if returnImage, let b64 = downscaledPNGBase64(url: outURL, maxEdge: 1024) {
+            content.append([
+                "type": "image",
+                "data": b64,
+                "mimeType": "image/png",
+            ])
+        }
+        return ["content": content, "isError": false]
+    }
+
+    private static func toolMeasureROIs(_ args: [String: Any]) throws -> [String: Any] {
+        let url = try resolvePath(args)
+        let bundle = try ChannelLoader.load(urls: [url])
+        let partner: ChannelBundle?
+        if let pPath = args["partner_path"] as? String, !pPath.isEmpty {
+            partner = try ChannelLoader.load(urls: [URL(fileURLWithPath: (pPath as NSString).expandingTildeInPath)])
+        } else {
+            partner = nil
+        }
+
+        var rois: [ImageJROI] = []
+        if let roiFile = args["roi_file"] as? String, !roiFile.isEmpty {
+            rois.append(contentsOf: try ImageJROICodec.load(from: URL(fileURLWithPath: (roiFile as NSString).expandingTildeInPath)))
+        }
+        if let inline = args["rois"] as? [[String: Any]] {
+            rois.append(contentsOf: parseInlineROIs(inline))
+        }
+        if rois.isEmpty {
+            rois.append(ImageJROI.rectangle(name: "FullImage", rect: CGRect(x: 0, y: 0, width: bundle.width, height: bundle.height)))
+        }
+
+        let results = ROIMeasurementEngine.measure(rois: rois, in: bundle, partner: partner)
+        let fmt = (args["format"] as? String)?.lowercased() ?? "json"
+        if fmt == "tsv" { return textResult(ROIMeasurementEngine.formatTable(results, delimiter: "\t")) }
+        if fmt == "csv" { return textResult(ROIMeasurementEngine.formatTable(results, delimiter: ",")) }
+
+        let jsonRows: [[String: Any]] = results.map { r in
+            [
+                "roi": r.roiName,
+                "type": r.roiType.displayName,
+                "pixels": r.pixelCount,
+                "area_um2": r.areaUm2 as Any,
+                "perimeter_px": r.perimeterPx,
+                "perimeter_um": r.perimeterUm as Any,
+                "centroid": [r.centroidX, r.centroidY],
+                "channels": r.channels.map { c in
+                    [
+                        "channel": c.channelLabel,
+                        "isPartner": c.isPartner,
+                        "mean": c.mean,
+                        "stdDev": c.stdDev,
+                        "median": c.median,
+                        "min": Int(c.minValue),
+                        "max": Int(c.maxValue),
+                        "intDen": c.intDen,
+                        "rawIntDen": c.rawIntDen,
+                    ] as [String: Any]
+                },
+            ]
+        }
+        return textResult(prettyJSON(["measurements": jsonRows]))
+    }
+
+    private static func toolThresholdAndParticles(_ args: [String: Any]) throws -> [String: Any] {
+        let url = try resolvePath(args)
+        let bundle = try ChannelLoader.load(urls: [url])
+        let chIdx = max(0, min(bundle.channels.count - 1, (args["channel"] as? Int) ?? 0))
+        let ch = bundle.channels[chIdx]
+        let methodStr = ((args["method"] as? String) ?? "otsu").lowercased()
+        let minArea = max(1, (args["min_area_px"] as? Int) ?? 4)
+        let roiRect: CGRect? = (args["roi"] as? [String: Any]).flatMap(parseRectDict)
+
+        let lower: UInt16
+        let upper = UInt16(clamping: (args["upper"] as? Int) ?? 65535)
+        if methodStr == "manual" {
+            lower = UInt16(clamping: (args["lower"] as? Int) ?? Int(ch.stats.median))
+        } else {
+            let m: AutoThresholdMethod = switch methodStr {
+            case "triangle": .triangle
+            case "yen": .yen
+            case "li": .li
+            case "moments": .moments
+            default: .otsu
+            }
+            lower = ThresholdEngine.autoThreshold(method: m, pixels: ch.plane.pixels, stats: ch.stats)
+        }
+
+        let summary = ThresholdEngine.analyzeParticles(
+            plane: ch.plane, lower: lower, upper: upper, minAreaPx: minArea,
+            roi: roiRect, physicalSizeXUm: bundle.hasValidCalibration ? bundle.physicalSizeXUm : nil
+        )
+
+        var exportedZip: String? = nil
+        if let zipPath = args["export_roiset_zip"] as? String, !zipPath.isEmpty, !summary.particles.isEmpty {
+            let dest = URL(fileURLWithPath: (zipPath as NSString).expandingTildeInPath)
+            let pROIs = summary.particles.prefix(1000).map { p in
+                ImageJROI.rectangle(name: String(format: "Particle-%04d", p.id), rect: p.bounds, colorARGB: 0xFF22D3EE)
+            }
+            try ImageJROICodec.save(pROIs, to: dest)
+            exportedZip = dest.path
+        }
+
+        var payload: [String: Any] = [
+            "channel": ch.label,
+            "method": methodStr,
+            "lowerThreshold": Int(summary.lowerThreshold),
+            "upperThreshold": Int(summary.upperThreshold),
+            "foregroundPixels": summary.foregroundPixels,
+            "totalPixels": summary.totalPixels,
+            "areaFractionPercent": summary.areaFractionPercent,
+            "particleCount": summary.particleCount,
+            "meanParticleAreaPx": summary.meanParticleAreaPx,
+            "meanParticleAreaUm2": summary.meanParticleAreaUm2 as Any,
+            "topParticles": summary.particles.prefix(50).map { p in
+                [
+                    "id": p.id, "pixels": p.pixelCount, "area_um2": p.areaUm2 as Any,
+                    "centroid": [p.centroid.x, p.centroid.y],
+                    "bounds": [p.bounds.minX, p.bounds.minY, p.bounds.width, p.bounds.height],
+                    "mean": p.meanIntensity, "max": Int(p.maxIntensity),
+                ] as [String: Any]
+            },
+        ]
+        if let exportedZip { payload["exportedRoiSetZip"] = exportedZip }
+        return textResult(prettyJSON(payload))
+    }
+
+    private static func toolColocalization(_ args: [String: Any]) throws -> [String: Any] {
+        let url = try resolvePath(args)
+        let bundle = try ChannelLoader.load(urls: [url])
+        let chAIdx = max(0, min(bundle.channels.count - 1, (args["channel_a"] as? Int) ?? 0))
+        let chA = bundle.channels[chAIdx]
+
+        let planeB: TIFFPlane
+        let labelB: String
+        if let pPath = args["partner_path"] as? String, !pPath.isEmpty {
+            let partner = try ChannelLoader.load(urls: [URL(fileURLWithPath: (pPath as NSString).expandingTildeInPath)])
+            let bIdx = max(0, min(partner.channels.count - 1, (args["channel_b"] as? Int) ?? 0))
+            planeB = partner.channels[bIdx].plane
+            labelB = "Partner: \(partner.channels[bIdx].label)"
+        } else {
+            let defaultB = bundle.channels.count > 1 ? 1 : 0
+            let bIdx = max(0, min(bundle.channels.count - 1, (args["channel_b"] as? Int) ?? defaultB))
+            planeB = bundle.channels[bIdx].plane
+            labelB = bundle.channels[bIdx].label
+        }
+
+        let roi: ImageJROI? = (args["roi"] as? [String: Any]).flatMap(parseRectDict).map {
+            ImageJROI.rectangle(name: "ScopeROI", rect: $0)
+        }
+        guard let res = ColocalizationEngine.analyze(
+            planeA: chA.plane, labelA: chA.label, planeB: planeB, labelB: labelB, roi: roi
+        ) else {
+            return errorResult("Colocalization failed: planes must have identical pixel dimensions.")
+        }
+        let interp: String = res.pearsonR >= 0.70 ? "strong_positive"
+            : (res.pearsonR >= 0.35 ? "moderate_positive"
+            : (res.pearsonR >= -0.15 ? "weak_or_independent" : "segregated_negative"))
+        return textResult(prettyJSON([
+            "channelA": res.channelALabel,
+            "channelB": res.channelBLabel,
+            "pixelCount": res.pixelCount,
+            "pearsonR": res.pearsonR,
+            "pearsonAboveThreshold": res.pearsonAboveThreshold,
+            "mandersM1": res.mandersM1,
+            "mandersM2": res.mandersM2,
+            "liICQ": res.liICQ,
+            "costesThresholdA": Int(res.thresholdA),
+            "costesThresholdB": Int(res.thresholdB),
+            "regressionSlope": res.regressionSlope,
+            "regressionIntercept": res.regressionIntercept,
+            "interpretation": interp,
+        ]))
+    }
+
+    private static func toolInspectStitchSeams(_ args: [String: Any]) throws -> [String: Any] {
+        let url = try resolvePath(args)
+        let bundle = try ChannelLoader.load(urls: [url])
+        guard let ov = bundle.stitchOverlay else {
+            return textResult(prettyJSON(["hasStitchMetadata": false, "message": "No stitching_metadata.json found for \(url.lastPathComponent)"]))
+        }
+        let worst = ov.seams.sorted { $0.residualPx > $1.residualPx }.prefix(10)
+        return textResult(prettyJSON([
+            "hasStitchMetadata": true,
+            "tileCount": ov.tiles.count,
+            "seamCount": ov.seams.count,
+            "meanResidualPx": ov.meanResidualPx,
+            "maxResidualPx": ov.maxResidualPx,
+            "worstSeams": worst.map { s in
+                [
+                    "id": s.id,
+                    "tileA": s.tileA, "tileB": s.tileB,
+                    "residualPx": s.residualPx,
+                    "confidence": s.confidence,
+                    "shiftPx": [s.offsetX, s.offsetY],
+                ] as [String: Any]
+            },
+        ]))
+    }
+
+    private static func toolInspectSpotiflow(_ args: [String: Any]) throws -> [String: Any] {
+        let url = try resolvePath(args)
+        let bundle = try ChannelLoader.load(urls: [url])
+        guard let ds = bundle.spotiflow else {
+            return textResult(prettyJSON(["hasSpotiflow": false, "message": "No Spotiflow _spots CSV found for \(url.lastPathComponent)"]))
+        }
+        let thr = (args["threshold"] as? Double) ?? ds.defaultThreshold
+        let passing = ds.spots.filter { $0.probability >= thr }
+        var byCh: [String: Int] = [:]
+        for sp in passing { byCh[sp.channelLabel, default: 0] += 1 }
+        return textResult(prettyJSON([
+            "hasSpotiflow": true,
+            "modelName": ds.modelName ?? "default",
+            "totalSpots": ds.spots.count,
+            "threshold": thr,
+            "passingSpots": passing.count,
+            "channels": ds.channels.map { ch -> [String: Any] in
+                [
+                    "id": ch.id,
+                    "label": ch.label,
+                    "wavelengthNm": ch.wavelengthNm.map { $0 as Any } ?? NSNull(),
+                    "totalSpots": ch.totalSpots,
+                    "medianProbability": ch.medianProbability.isFinite ? ch.medianProbability : 0.0,
+                    "spotsInCells": ch.spotsInCells,
+                    "spotsOutsideCells": ch.spotsOutsideCells,
+                ]
+            },
+            "passingByChannel": byCh,
+            "runCount": bundle.spotiflowRuns.count,
+        ]))
+    }
+
+    private static func toolInspectSpatialBundle(_ args: [String: Any]) throws -> [String: Any] {
+        let url = try resolvePath(args, key: "bundle_path")
+        let sp = try SpatialCompanionLoader.loadBundle(at: url)
+        var out: [String: Any] = [
+            "bundlePath": sp.bundleURL.path,
+            "studyName": sp.manifest.studyName,
+            "widthPx": sp.manifest.widthPx,
+            "heightPx": sp.manifest.heightPx,
+            "pixelSizeUm": sp.manifest.pixelSizeUm,
+            "primaryLabel": sp.manifest.primaryLabel ?? "Primary",
+            "partnerLabel": sp.manifest.partnerLabel ?? "Partner",
+            "partnerChannels": sp.manifest.partnerChannels ?? [],
+            "transcriptCount": sp.points?.pointCount ?? 0,
+            "geneCount": sp.genes.count,
+            "bigWarpLandmarkCount": sp.bigWarpLandmarks.count,
+            "adjudicationCount": sp.adjudications.count,
+            "priorityROIs": sp.priorityROIs.prefix(15).map { r in
+                [
+                    "id": r.id, "rank": r.rank, "reason": r.reason,
+                    "uScore": r.uScore, "ambiguity": r.ambiguity as Any,
+                    "centerPx": [r.centerPx.x, r.centerPx.y],
+                ] as [String: Any]
+            },
+        ]
+        if let reg = sp.registration {
+            out["registration"] = [
+                "method": reg.effectiveMethod as Any,
+                "medianErrorUm": reg.medianErrorUm as Any,
+                "p95ErrorUm": reg.p95ErrorUm as Any,
+                "detectedRotationDeg": reg.detectedRotationDeg as Any,
+                "zOffsetUm": reg.zAlignment?.zOffsetUm as Any,
+            ]
+        }
+        if let md = sp.maskDiff {
+            out["maskDiff"] = [
+                "matched1to1": md.matched1to1, "splits": md.splitCount, "merges": md.mergeCount,
+                "missing": md.missingCount, "novel": md.novelCount,
+                "reassignedTranscriptFraction": md.reassignedFraction,
+                "topFragileCells": md.topFragileCells.prefix(10).map { c in
+                    ["cellId": c.cellId, "meanStability": c.meanStability, "reassignedFraction": c.reassignedFraction, "matchClass": c.matchClass] as [String: Any]
+                },
+                "topGeneDeltas": md.perGeneDeltas.prefix(10).map { g in
+                    ["gene": g.gene, "reassignedCount": g.reassignedCount, "reassignedFraction": g.reassignedFraction] as [String: Any]
+                },
+            ]
+        }
+        return textResult(prettyJSON(out))
+    }
+
+    private static func toolRecordAdjudication(_ args: [String: Any]) throws -> [String: Any] {
+        let url = try resolvePath(args, key: "bundle_path")
+        let sp = try SpatialCompanionLoader.loadBundle(at: url)
+        guard let cellA = args["cell_id_a"] as? Int,
+              let verdictRaw = args["verdict"] as? String else {
+            return errorResult("Missing required cell_id_a or verdict")
+        }
+        let verdict: SpatialAdjudicationVerdict = switch verdictRaw.lowercased() {
+        case "genuine": .genuineCoexpression
+        case "overlap": .verticalOverlap
+        case "merge": .segMerge
+        case "expand": .segExpansion
+        case "reg_err": .regError
+        default: .unresolved
+        }
+        let note = (args["note"] as? String) ?? "Recorded via Fieldglass MCP"
+        let cellB = (args["cell_id_b"] as? Int).map(UInt32.init)
+        let rec = SpatialAdjudicationRecord(
+            cellIdA: UInt32(max(0, cellA)), cellIdB: cellB, verdict: verdict, note: note
+        )
+        try SpatialCompanionLoader.appendAdjudication(rec, to: sp.adjudicationsURL)
+        return textResult(prettyJSON([
+            "saved": true, "adjudicationsFile": sp.adjudicationsURL.path,
+            "cellIdA": cellA, "verdict": verdict.rawValue, "totalAdjudications": sp.adjudications.count + 1,
+        ]))
+    }
+
+    private static func toolCreateImageJROIs(_ args: [String: Any]) throws -> [String: Any] {
+        guard let outPath = args["output_path"] as? String, !outPath.isEmpty,
+              let rawROIs = args["rois"] as? [[String: Any]] else {
+            return errorResult("Provide output_path and non-empty rois array.")
+        }
+        let rois = parseInlineROIs(rawROIs)
+        guard !rois.isEmpty else { return errorResult("No valid ROI definitions parsed.") }
+        let dest = URL(fileURLWithPath: (outPath as NSString).expandingTildeInPath)
+        try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try ImageJROICodec.save(rois, to: dest)
+        return textResult(prettyJSON(["saved": true, "path": dest.path, "count": rois.count]))
+    }
+
+    private static func toolOpenInFieldglass(_ args: [String: Any]) throws -> [String: Any] {
+        let url = try resolvePath(args)
+        let quickView = (args["quickview"] as? Bool) ?? false
+        let appExe = "/Applications/Fieldglass.app/Contents/MacOS/Fieldglass"
+        let proc = Process()
+        if quickView && FileManager.default.isExecutableFile(atPath: appExe) {
+            proc.executableURL = URL(fileURLWithPath: appExe)
+            proc.arguments = ["--quickview", url.path]
+        } else {
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            proc.arguments = ["-a", "Fieldglass", url.path]
+        }
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        return textResult(prettyJSON(["opened": true, "path": url.path, "quickview": quickView]))
+    }
+
+    // MARK: - Helpers
+
+    private static func parseRectDict(_ d: [String: Any]) -> CGRect? {
+        func num(_ k: String) -> Double? {
+            if let v = d[k] as? Double { return v }
+            if let v = d[k] as? Int { return Double(v) }
+            return nil
+        }
+        guard let x = num("x"), let y = num("y"), let w = num("width"), let h = num("height"), w > 0, h > 0 else { return nil }
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    private static func parseInlineROIs(_ raw: [[String: Any]]) -> [ImageJROI] {
+        var out: [ImageJROI] = []
+        for (i, d) in raw.enumerated() {
+            let name = (d["name"] as? String) ?? String(format: "ROI-%03d", i + 1)
+            let kind = ((d["type"] as? String) ?? "rect").lowercased()
+            let pts: [CGPoint] = ((d["points"] as? [[Any]]) ?? []).compactMap { pair in
+                guard pair.count >= 2 else { return nil }
+                let x = (pair[0] as? Double) ?? (pair[0] as? Int).map(Double.init)
+                let y = (pair[1] as? Double) ?? (pair[1] as? Int).map(Double.init)
+                guard let x, let y else { return nil }
+                return CGPoint(x: x, y: y)
+            }
+            let rect = (d["bounds"] as? [String: Any]).flatMap(parseRectDict) ?? parseRectDict(d)
+            switch kind {
+            case "oval":
+                if let r = rect { out.append(ImageJROI.oval(name: name, rect: r)) }
+            case "polygon", "poly":
+                if pts.count >= 3 { out.append(ImageJROI.polygon(name: name, points: pts, closed: true)) }
+            case "line":
+                if pts.count >= 2 { out.append(ImageJROI.line(name: name, start: pts[0], end: pts[1])) }
+            case "point", "multipoint", "points":
+                if !pts.isEmpty { out.append(ImageJROI.multiPoint(name: name, points: pts)) }
+            default:
+                if let r = rect { out.append(ImageJROI.rectangle(name: name, rect: r)) }
+            }
+        }
+        return out
+    }
+
+    private static func downscaledPNGBase64(url: URL, maxEdge: Int) -> String? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxEdge,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+        ]
+        guard let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let mutable = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(mutable, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, thumb, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (mutable as Data).base64EncodedString()
+    }
+
+    private static func textResult(_ text: String) -> [String: Any] {
+        ["content": [["type": "text", "text": text]], "isError": false]
+    }
+
+    private static func errorResult(_ message: String) -> [String: Any] {
+        ["content": [["type": "text", "text": "Error: \(message)"]], "isError": true]
+    }
+
+    private static func okResponse(id: Any, result: [String: Any]) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "result": result]
+    }
+
+    private static func errorResponse(id: Any, code: Int, message: String) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]]
+    }
+
+    private static func encodeJSON(_ obj: [String: Any]) -> Data? {
+        try? JSONSerialization.data(withJSONObject: obj, options: [])
+    }
+
+    private static func prettyJSON(_ obj: [String: Any]) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+              let s = String(data: data, encoding: .utf8) else { return "{}" }
+        return s
+    }
+}

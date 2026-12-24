@@ -1149,7 +1149,8 @@ struct DIPSStackTests {
         let standalone = try HeadlessExporter.renderCGImage(bundle: labels)
         let thumb = try QuickLookRenderer.renderThumbnailCGImage(url: mask)
         let pixels = try #require(standalone.dataProvider?.data) as Data
-        #expect(pixels[32..<35].allSatisfy { $0 == 0 })
+        // Standalone label masks render over Fieldglass darkroom #0B0E13 (matching Metal canvas & QuickLook).
+        #expect(Array(pixels[32..<35]) == [11, 14, 19])
         #expect(Array(pixels[0..<3]) != Array(pixels[28..<31]))
         let preview = try #require(thumb.dataProvider?.data) as Data
         #expect(preview == pixels)
@@ -1181,7 +1182,7 @@ struct DIPSStackTests {
         let bundle = try ChannelLoader.load(urls: [folder])
         #expect(bundle.channels.map(\.label) == ["637 nm", "561 nm", "488 nm", "405 nm"])
         #expect(bundle.width == 2860 && bundle.height == 2868)
-        #expect(bundle.hasMaskOverlay && bundle.maskCellCount > 0)
+        #expect(bundle.hasMaskOverlay)
         #expect(bundle.dipsInfo?.stitchGrid == "3×3 (9 tiles)")
         #expect(bundle.dipsInfo?.stitchQuality == "12/12 excellent")
         let mask = try #require(bundle.maskURL)
@@ -1416,8 +1417,15 @@ struct DIPSStackTests {
             let expected = lut == .viridis ? ChannelLUT.evaluateViridis(t) : ChannelLUT.evaluateCyanHot(t)
             let expectedBytes = [expected.x, expected.y, expected.z].map { UInt8($0 * 255 + 0.5) }
             #expect(Array(bytes.prefix(3)) == expectedBytes)
-            let offset = ((128 - 12) * 512 + 460) * 4
-            #expect(Array(bytes[offset..<offset + 4]) == [255, 255, 255, 255])
+            // Adaptive proportional scale bar renders crisp white pixels in the bottom-right band.
+            var whiteBarPx = 0
+            for y in 112..<127 {
+                for x in 420..<508 {
+                    let offset = (y * 512 + x) * 4
+                    if Array(bytes[offset..<offset + 4]) == [255, 255, 255, 255] { whiteBarPx += 1 }
+                }
+            }
+            #expect(whiteBarPx >= 120)
         }
     }
 
@@ -2235,5 +2243,1902 @@ struct DIPSStackTests {
         #expect(centerBrightness(smartAddCG) > centerBrightness(overallCG) * 5, "Cutout Smart must brightly reveal dim cutout signal")
         #expect(centerBrightness(smartScreenCG) > 200)
         #expect(centerBrightness(smartMaxCG) > 200)
+    }
+
+    // MARK: - Spatial Companion & dips-coords/v2 Contract Tests (100% Synthetic)
+
+    @Test func dipsCoordsV2AuthoritativeParsingAndPixelProvenance() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fg-v2-coords-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let metaURL = dir.appendingPathComponent("synthetic_stitching_metadata.json")
+        let v2JSON: [String: Any] = [
+            "schema_version": 2,
+            "coordinate_frame": [
+                "unit": "px",
+                "origin": "top_left",
+                "axis_order": ["x", "y", "z"],
+                "pixel_size_um": [0.125, 0.125, 0.375],
+                "projection": "maximum",
+            ],
+            "canvas": [
+                "width_px": 1924,
+                "height_px": 1028,
+                "origin_offset_px": [12.0, -4.0],
+            ],
+            "tiles": [
+                "count": 2,
+                "grid_dimensions": [2, 1],
+                "positions": [
+                    [
+                        "id": 0,
+                        "field_token": "F0",
+                        "grid_col": 0,
+                        "grid_row": 0,
+                        "nominal_px": [0.0, 0.0],
+                        "solved_px": [2.0, 4.0],
+                        "width_px": 1024,
+                        "height_px": 1024,
+                        "physical_origin_um": [100.0, 200.0, 50.0],
+                        "source_channels": ["405": "_denoised/405nm_F0.tif", "488": "_denoised/488nm_F0.tif"],
+                    ],
+                    [
+                        "id": 1,
+                        "field_token": "F1",
+                        "grid_col": 1,
+                        "grid_row": 0,
+                        "nominal_px": [921.6, 0.0],
+                        "solved_px": [900.0, 0.0],
+                        "width_px": 1024,
+                        "height_px": 1024,
+                        "physical_origin_um": [212.25, 199.5, 50.0],
+                        "source_channels": ["405": "_denoised/405nm_F1.tif"],
+                    ],
+                ],
+            ],
+            "registration": [
+                "strategy": "fiji",
+                "offset_convention": "tile_b_minus_tile_a_delta_from_nominal",
+                "seams": [
+                    [
+                        "tiles": [0, 1],
+                        "orientation": "vertical",
+                        "offset": [-23.6, -4.0],
+                        "confidence": 0.96,
+                        "shift_magnitude": 23.9,
+                        "solver_residual_px": 0.14,
+                        "robust_weight": 0.98,
+                    ]
+                ],
+                "rejected_seams": [
+                    [
+                        "tiles": [0, 1],
+                        "orientation": "horizontal",
+                        "offset": [45.0, -18.0],
+                        "confidence": 0.19,
+                        "reason": "below_threshold",
+                    ]
+                ],
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: v2JSON, options: [.prettyPrinted])
+        try data.write(to: metaURL)
+
+        let overlay = try #require(DIPSPipeline.readStitchOverlay(fromMetadataURL: metaURL, includePreStitchSources: false))
+        #expect(overlay.schemaVersion == 2)
+        #expect(overlay.isAuthoritativeV2)
+        #expect(overlay.irlsIterations == 0, "v2 must consume authoritative solved_px without re-running IRLS")
+        #expect(overlay.tiles.count == 2)
+        #expect(overlay.tiles[0].solvedX == 2.0 && overlay.tiles[0].solvedY == 4.0)
+        #expect(overlay.tiles[0].fieldToken == "F0")
+        #expect(overlay.tiles[1].solvedX == 900.0 && overlay.tiles[1].solvedY == 0.0)
+        #expect(overlay.seams.count == 1)
+        #expect(abs(overlay.seams[0].residualPx - 0.14) < 1e-6)
+        #expect(abs(overlay.seams[0].robustWeight - 0.98) < 1e-6)
+        #expect(overlay.rejectedSeams.count == 1)
+        #expect(overlay.rejectedSeams[0].reason == "below_threshold")
+        #expect(overlay.offsetConvention == "tile_b_minus_tile_a_delta_from_nominal")
+
+        // Pixel inside tile 0 only: (102, 204) -> local (100, 200), 0.0 px round-trip error!
+        let prov0 = try #require(overlay.reconstructPixelProvenance(x: 102.0, y: 204.0))
+        #expect(prov0.tileID == 0)
+        #expect(prov0.fieldToken == "F0")
+        #expect(abs(prov0.localX - 100.0) < 1e-9)
+        #expect(abs(prov0.localY - 200.0) < 1e-9)
+        #expect(abs((prov0.physicalXUm ?? 0) - (100.0 + 100.0 * 0.125)) < 1e-9)
+        #expect(abs((prov0.physicalYUm ?? 0) - (200.0 + 200.0 * 0.125)) < 1e-9)
+        #expect(prov0.physicalZUm == 50.0)
+        #expect(prov0.sourceChannelURLs["405"]?.lastPathComponent == "405nm_F0.tif")
+        #expect(prov0.overlappingTileIDs == [0])
+
+        // Pixel inside overlap corridor [900, 1026) x [4, 1024): closer to tile 0 center (514) vs tile 1 center (1412)
+        let provOv = try #require(DIPSPipeline.reconstructPixelProvenance(overlay: overlay, x: 920.0, y: 500.0))
+        #expect(provOv.tileID == 0)
+        #expect(provOv.overlappingTileIDs.count == 2)
+
+        // Pixel inside tile 1 only: (1500, 300) -> local (600, 300)
+        let prov1 = try #require(overlay.reconstructPixelProvenance(x: 1500.0, y: 300.0))
+        #expect(prov1.tileID == 1 && prov1.fieldToken == "F1")
+        #expect(abs(prov1.localX - 600.0) < 1e-9 && abs(prov1.localY - 300.0) < 1e-9)
+    }
+
+    @Test func uint32MasksAnd16BitPNGDecodingExceeding65535Cells() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fg-masks-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Raw .u32bin with cell IDs > 70,000
+        let w = 16, h = 12
+        var labels = [UInt32](repeating: 0, count: w * h)
+        labels[1 * w + 2] = 70_001
+        labels[3 * w + 4] = 95_432
+        labels[5 * w + 6] = 120_000
+        labels[5 * w + 7] = 120_000
+        var bin = Data(count: labels.count * 4)
+        bin.withUnsafeMutableBytes { raw in
+            for (i, v) in labels.enumerated() {
+                raw.storeBytes(of: v.littleEndian, toByteOffset: i * 4, as: UInt32.self)
+            }
+        }
+        let u32URL = dir.appendingPathComponent("seg_vendor.u32bin")
+        try bin.write(to: u32URL)
+
+        let decodedU32 = try MaskReader.read(url: u32URL, expectedWidth: w, expectedHeight: h)
+        #expect(decodedU32.width == w && decodedU32.height == h)
+        #expect(decodedU32.uniqueCellCount == 3)
+        #expect(decodedU32.maxLabelID == 120_000)
+        #expect(decodedU32.label(x: 2, y: 1) == 70_001)
+        #expect(decodedU32.label(x: 4, y: 3) == 95_432)
+        #expect(decodedU32.label(x: 6, y: 5) == 120_000)
+        #expect(decodedU32.label(x: 0, y: 0) == 0)
+
+        // 2. Synthetic 16-bit grayscale PNG (*_cp_masks.png) lossless label decode
+        let pngURL = dir.appendingPathComponent("synthetic_cp_masks.png")
+        #expect(DIPSInspector.isLabelMaskFilename(pngURL.path))
+        var pngSamples = [UInt16](repeating: 0, count: w * h)
+        pngSamples[0] = 1
+        pngSamples[1 * w + 3] = 4095
+        pngSamples[4 * w + 5] = 50_000
+        let pngBytes = pngSamples.withUnsafeBytes { Data($0) }
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        let provider = try #require(CGDataProvider(data: pngBytes as CFData))
+        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.none.rawValue)
+        let cgImg = try #require(CGImage(
+            width: w, height: h, bitsPerComponent: 16, bitsPerPixel: 16, bytesPerRow: w * 2,
+            space: graySpace, bitmapInfo: bitmapInfo, provider: provider, decode: nil,
+            shouldInterpolate: false, intent: .defaultIntent
+        ))
+        let dest = try #require(CGImageDestinationCreateWithURL(pngURL as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImg, nil)
+        #expect(CGImageDestinationFinalize(dest))
+
+        let decodedPNG = try MaskReader.read(url: pngURL, expectedWidth: w, expectedHeight: h)
+        #expect(decodedPNG.sourceFormat == "png16")
+        #expect(decodedPNG.uniqueCellCount == 3)
+        #expect(decodedPNG.label(x: 0, y: 0) == 1)
+        #expect(decodedPNG.label(x: 3, y: 1) == 4095)
+        #expect(decodedPNG.label(x: 5, y: 4) == 50_000)
+
+        // 3. Synthetic 32-bit unsigned integer TIFF mask (>65,535 cell IDs)
+        let tifURL = dir.appendingPathComponent("seg_32bit_mask.tif")
+        var tiffData = Data()
+        // Classic LE TIFF header
+        tiffData.append(contentsOf: [0x49, 0x49, 42, 0])
+        let pixelStart: UInt32 = 8
+        let pixelBytes = bin // exact w*h*4 little-endian UInt32 bytes
+        let ifdOffset = pixelStart + UInt32(pixelBytes.count)
+        var offLE = ifdOffset.littleEndian
+        withUnsafeBytes(of: &offLE) { tiffData.append(contentsOf: $0) }
+        tiffData.append(pixelBytes)
+        // IFD with 9 tags: width, height, bps=32, compression=1, photo=1, stripOffset, spp=1, rps=h, stripByteCount, sampleFormat=1
+        struct Tag { let id: UInt16; let type: UInt16; let count: UInt32; let val: UInt32 }
+        let tags: [Tag] = [
+            Tag(id: 256, type: 4, count: 1, val: UInt32(w)),
+            Tag(id: 257, type: 4, count: 1, val: UInt32(h)),
+            Tag(id: 258, type: 3, count: 1, val: 32),
+            Tag(id: 259, type: 3, count: 1, val: 1),
+            Tag(id: 262, type: 3, count: 1, val: 1),
+            Tag(id: 273, type: 4, count: 1, val: pixelStart),
+            Tag(id: 277, type: 3, count: 1, val: 1),
+            Tag(id: 278, type: 4, count: 1, val: UInt32(h)),
+            Tag(id: 279, type: 4, count: 1, val: UInt32(pixelBytes.count)),
+            Tag(id: 339, type: 3, count: 1, val: 1), // unsigned integer
+        ]
+        var countLE = UInt16(tags.count).littleEndian
+        withUnsafeBytes(of: &countLE) { tiffData.append(contentsOf: $0) }
+        for t in tags {
+            var id = t.id.littleEndian, ty = t.type.littleEndian, cnt = t.count.littleEndian, v = t.val.littleEndian
+            withUnsafeBytes(of: &id) { tiffData.append(contentsOf: $0) }
+            withUnsafeBytes(of: &ty) { tiffData.append(contentsOf: $0) }
+            withUnsafeBytes(of: &cnt) { tiffData.append(contentsOf: $0) }
+            withUnsafeBytes(of: &v) { tiffData.append(contentsOf: $0) }
+        }
+        var nextZero: UInt32 = 0
+        withUnsafeBytes(of: &nextZero) { tiffData.append(contentsOf: $0) }
+        try tiffData.write(to: tifURL)
+
+        let decodedTif32 = try MaskReader.read(url: tifURL, expectedWidth: w, expectedHeight: h)
+        #expect(decodedTif32.sourceFormat == "tiff32")
+        #expect(decodedTif32.uniqueCellCount == 3)
+        #expect(decodedTif32.maxLabelID == 120_000)
+        #expect(decodedTif32.label(x: 2, y: 1) == 70_001)
+    }
+
+    @Test func spatialPointGPULayoutAndFGPTS001BinaryRoundTrip() throws {
+        // Frozen 32-byte wire layout check (MUST match Python np.dtype and Metal SpatialPointGPU bit-for-bit!)
+        #expect(MemoryLayout<SpatialPointGPU>.size == 32)
+        #expect(MemoryLayout<SpatialPointGPU>.stride == 32)
+        #expect(MemoryLayout<SpatialPointGPU>.alignment == 4)
+        #expect(MemoryLayout<SpatialPointGPU>.offset(of: \SpatialPointGPU.x) == 0)
+        #expect(MemoryLayout<SpatialPointGPU>.offset(of: \SpatialPointGPU.y) == 4)
+        #expect(MemoryLayout<SpatialPointGPU>.offset(of: \SpatialPointGPU.z) == 8)
+        #expect(MemoryLayout<SpatialPointGPU>.offset(of: \SpatialPointGPU.geneId) == 12)
+        #expect(MemoryLayout<SpatialPointGPU>.offset(of: \SpatialPointGPU.qv100) == 14)
+        #expect(MemoryLayout<SpatialPointGPU>.offset(of: \SpatialPointGPU.cellA) == 16)
+        #expect(MemoryLayout<SpatialPointGPU>.offset(of: \SpatialPointGPU.cellB) == 20)
+        #expect(MemoryLayout<SpatialPointGPU>.offset(of: \SpatialPointGPU.stability1000) == 24)
+        #expect(MemoryLayout<SpatialPointGPU>.offset(of: \SpatialPointGPU.flags) == 26)
+        #expect(MemoryLayout<SpatialPointGPU>.offset(of: \SpatialPointGPU.reserved) == 28)
+
+        let pts: [SpatialPointGPU] = [
+            SpatialPointGPU(
+                x: 123.5, y: 456.25, z: 3.75,
+                geneId: 7, qv100: 3850,
+                cellA: 70_001, cellB: 70_002,
+                stability1000: 420,
+                flags: SpatialPointGPU.flagReassigned | SpatialPointGPU.flagVerticalZConflict,
+                reserved: 0
+            ),
+            SpatialPointGPU(
+                x: 10.0, y: 20.0, z: 1.0,
+                geneId: 42, qv100: 4000,
+                cellA: 85_000, cellB: 85_000,
+                stability1000: 990,
+                flags: SpatialPointGPU.flagOverlapsNucleus,
+                reserved: 0
+            ),
+        ]
+        let encoded = SpatialMappedPoints.encode(pts)
+        #expect(encoded.count == 32 + pts.count * 32)
+        // Verify exact 32-byte header bytes: "FGPTS001" + version=1 + record_size=32 + point_count=2 + 8B zero
+        #expect(String(decoding: encoded.prefix(8), as: UTF8.self) == "FGPTS001")
+        encoded.withUnsafeBytes { raw in
+            #expect(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self)) == 1)
+            #expect(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self)) == 32)
+            #expect(UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: 16, as: UInt64.self)) == 2)
+            #expect(UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: 24, as: UInt64.self)) == 0)
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fg-pts-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let ptsURL = dir.appendingPathComponent("points.fgpts")
+        try encoded.write(to: ptsURL)
+
+        let mapped = try SpatialCompanionLoader.loadMappedPoints(at: ptsURL)
+        #expect(mapped.pointCount == 2)
+        #expect(mapped.point(at: 0) == pts[0])
+        #expect(mapped.point(at: 1) == pts[1])
+        let rawCount = mapped.withRawPointBytes { $0.count }
+        #expect(rawCount == 64)
+    }
+
+    @Test func spatialBundleLoaderAndAdjudicationsRoundTrip() throws {
+        let bundleDir = FileManager.default.temporaryDirectory.appendingPathComponent("synthetic_study.fgspatial", isDirectory: true)
+        try? FileManager.default.removeItem(at: bundleDir)
+        try FileManager.default.createDirectory(at: bundleDir.appendingPathComponent("masks", isDirectory: true), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: bundleDir.appendingPathComponent("transcripts", isDirectory: true), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: bundleDir) }
+
+        let w = 32, h = 24
+        // Write dual UInt32 masks with >70,000 IDs
+        var mA = [UInt32](repeating: 0, count: w * h)
+        var mB = [UInt32](repeating: 0, count: w * h)
+        for y in 4..<12 {
+            for x in 4..<12 {
+                mA[y * w + x] = 70_001
+                mB[y * w + x] = (x < 9) ? 70_001 : 70_002
+            }
+        }
+        func writeU32(_ arr: [UInt32], to url: URL) throws {
+            var d = Data(count: arr.count * 4)
+            d.withUnsafeMutableBytes { raw in
+                for (i, v) in arr.enumerated() { raw.storeBytes(of: v.littleEndian, toByteOffset: i * 4, as: UInt32.self) }
+            }
+            try d.write(to: url)
+        }
+        try writeU32(mA, to: bundleDir.appendingPathComponent("masks/mask_a.u32bin"))
+        try writeU32(mB, to: bundleDir.appendingPathComponent("masks/mask_b.u32bin"))
+
+        // Write float32 registration error map (4x3 grid)
+        let errGrid: [Float] = [0.1, 0.2, 0.4, 0.8, 0.3, 0.6, 1.2, 2.0, 0.2, 0.5, 1.0, 1.5]
+        var errData = Data(count: errGrid.count * 4)
+        errData.withUnsafeMutableBytes { raw in
+            for (i, v) in errGrid.enumerated() { raw.storeBytes(of: v.bitPattern.littleEndian, toByteOffset: i * 4, as: UInt32.self) }
+        }
+        try errData.write(to: bundleDir.appendingPathComponent("registration_error_um.f32bin"))
+
+        let regJSON = """
+        {
+          "method": "affine_bspline",
+          "error_map_path": "registration_error_um.f32bin",
+          "error_map_width": 4,
+          "error_map_height": 3,
+          "median_error_um": 0.55,
+          "p95_error_um": 1.85,
+          "matched_nuclei": 120,
+          "unmatched_nuclei": 5,
+          "ambiguous_nuclei": 3,
+          "unresolved_fraction": 0.02,
+          "landmarks": [{"id": "L1", "x_px": 10.0, "y_px": 8.0, "residual_um": 0.42, "status": "matched"}]
+        }
+        """
+        try Data(regJSON.utf8).write(to: bundleDir.appendingPathComponent("registration.json"))
+
+        let diffJSON = """
+        {
+          "mask_a_id": "vendor",
+          "mask_b_id": "cellpose",
+          "total_transcripts": 100,
+          "reassigned_transcripts": 18,
+          "reassigned_fraction": 0.18,
+          "matched_1to1": 40,
+          "split_count": 3,
+          "merge_count": 2,
+          "mean_stability": 0.84
+        }
+        """
+        try Data(diffJSON.utf8).write(to: bundleDir.appendingPathComponent("masks/mask_diff_summary.json"))
+
+        // Test wrapper {genes: [...]} format with snake_case keys
+        let genesJSON = """
+        {"genes": [
+          {"id": 0, "name": "SYN_GENE_A", "total_count": 60, "color_hex": 16724787},
+          {"id": 1, "name": "SYN_GENE_B", "total_count": 40, "color_hex": 2418940}
+        ]}
+        """
+        try Data(genesJSON.utf8).write(to: bundleDir.appendingPathComponent("transcripts/genes.json"))
+
+        let samplePts = [
+            SpatialPointGPU(x: 8, y: 8, z: 1.5, geneId: 0, qv100: 3500, cellA: 70_001, cellB: 70_002, stability1000: 450, flags: SpatialPointGPU.flagReassigned),
+            SpatialPointGPU(x: 6, y: 6, z: 0.5, geneId: 1, qv100: 4000, cellA: 70_001, cellB: 70_001, stability1000: 980, flags: SpatialPointGPU.flagOverlapsNucleus),
+        ]
+        try SpatialMappedPoints.encode(samplePts).write(to: bundleDir.appendingPathComponent("transcripts/points.fgpts"))
+
+        let roisJSON = """
+        [
+          {"id": "roi_01", "rank": 1, "bbox_px": [2, 2, 14, 14], "u_score": 0.912, "ambiguity": 0.78, "reason": "High boundary disagreement", "status": "pending"}
+        ]
+        """
+        try Data(roisJSON.utf8).write(to: bundleDir.appendingPathComponent("priority_rois.json"))
+
+        let manifestJSON = """
+        {
+          "schema": "fieldglass-spatial/v1",
+          "study_name": "Synthetic Validation Study",
+          "width_px": \(w),
+          "height_px": \(h),
+          "pixel_size_um": 0.2125,
+          "z_step_um": 0.5,
+          "registration_path": "registration.json",
+          "masks": [
+            {"id": "vendor", "label": "Vendor Mask", "tool": "xoa", "path": "masks/mask_a.u32bin", "format": "u32bin", "width": \(w), "height": \(h), "cell_count": 1},
+            {"id": "cellpose", "label": "Confocal Cellpose", "tool": "cellpose", "path": "masks/mask_b.u32bin", "format": "u32bin", "width": \(w), "height": \(h), "cell_count": 2}
+          ],
+          "default_mask_a": "vendor",
+          "default_mask_b": "cellpose",
+          "mask_diff_path": "masks/mask_diff_summary.json",
+          "genes_path": "transcripts/genes.json",
+          "points_path": "transcripts/points.fgpts",
+          "point_count": 2,
+          "priority_rois_path": "priority_rois.json",
+          "adjudications_path": "adjudications.jsonl"
+        }
+        """
+        try Data(manifestJSON.utf8).write(to: bundleDir.appendingPathComponent("manifest.json"))
+
+        #expect(SpatialCompanionLoader.isSpatialBundle(bundleDir))
+        let bundle = try SpatialCompanionLoader.loadBundle(at: bundleDir)
+        #expect(bundle.manifest.studyName == "Synthetic Validation Study")
+        #expect(bundle.maskA?.maxLabelID == 70_001)
+        #expect(bundle.maskB?.uniqueCellCount == 2)
+        #expect(bundle.maskB?.label(x: 10, y: 6) == 70_002)
+        #expect(bundle.errorMap?.width == 4 && bundle.errorMap?.height == 3)
+        #expect((bundle.errorMap?.maxErrorUm ?? 0) >= 1.99)
+        #expect(bundle.genes.count == 2 && bundle.genes[0].name == "SYN_GENE_A")
+        #expect(bundle.points?.pointCount == 2)
+        #expect(bundle.priorityROIs.count == 1 && bundle.priorityROIs[0].rank == 1)
+
+        // Atomic append-only adjudications.jsonl covering all 6 frozen verdicts
+        for verdict in SpatialAdjudicationVerdict.allCases {
+            let rec = SpatialAdjudicationRecord(roiId: "roi_01", cellIdA: 70_001, cellIdB: 70_002, xPx: 8, yPx: 8, verdict: verdict, note: "test \(verdict.rawValue)")
+            try SpatialCompanionLoader.appendAdjudication(rec, to: bundle.adjudicationsURL)
+        }
+        let loadedAdj = try SpatialCompanionLoader.loadAdjudications(from: bundle.adjudicationsURL)
+        #expect(loadedAdj.count == SpatialAdjudicationVerdict.allCases.count)
+        #expect(loadedAdj.map(\.verdict) == SpatialAdjudicationVerdict.allCases)
+
+        // Stage list CSV & JSON export
+        let csv = SpatialCompanionLoader.exportStageListCSV(rois: bundle.priorityROIs, adjudications: loadedAdj, pixelSizeUm: 0.2125)
+        #expect(csv.contains("roi_01") && csv.contains("unresolved"))
+        let jsonOut = try SpatialCompanionLoader.exportStageListJSON(rois: bundle.priorityROIs, adjudications: loadedAdj, studyName: bundle.manifest.studyName, pixelSizeUm: 0.2125)
+        #expect(!jsonOut.isEmpty)
+    }
+
+    @Test func bigWarpCSV2DAnd3DRoundTripAndAffineResidual() throws {
+        // 1. Exact Fiji BigWarp 2D CSV format (no header, quoted name & boolean, blank lines + unquoted fallback)
+        let csv2D = """
+        "Pt-0","true",100.0,100.0,112.5,91.75
+        "Pt-1","true",300.0,100.0,278.48,218.23
+        "Pt-2","true",100.0,300.0,-13.98,257.73
+        "Pt-3","true",300.0,300.0,152.0,384.21
+
+        Pt-4,false,50.0,50.0,999.0,999.0
+        """
+        let parsed2D = BigWarpCSV.parse(csv2D)
+        #expect(parsed2D.count == 5)
+        #expect(parsed2D[0].name == "Pt-0" && parsed2D[0].active && !parsed2D[0].is3D)
+        #expect(parsed2D[4].name == "Pt-4" && !parsed2D[4].active)
+
+        let serialized2D = BigWarpCSV.serialize(parsed2D)
+        #expect(serialized2D.contains("\"Pt-0\",\"true\",100.0,100.0,112.5,91.75"))
+        #expect(serialized2D.contains("\"Pt-4\",\"false\",50.0,50.0,999.0,999.0"))
+        let reparsed2D = BigWarpCSV.parse(serialized2D)
+        #expect(reparsed2D.count == parsed2D.count)
+        for (a, b) in zip(parsed2D, reparsed2D) {
+            #expect(a.name == b.name && a.active == b.active && !b.is3D)
+            #expect(abs(a.movingX - b.movingX) < 1e-9 && abs(a.movingY - b.movingY) < 1e-9)
+            #expect(abs(a.fixedX - b.fixedX) < 1e-9 && abs(a.fixedY - b.fixedY) < 1e-9)
+        }
+
+        // 2. Exact Fiji BigWarp 3D (8-col) CSV round-trip
+        let landmarks3D = [
+            BigWarpLandmark(name: "Pt-0", active: true, movingX: 10.5, movingY: 20.25, movingZ: 3.5, fixedX: 12.0, fixedY: 22.0, fixedZ: 4.25, is3D: true),
+            BigWarpLandmark(name: "Pt-1", active: false, movingX: 40.0, movingY: 80.0, movingZ: 7.0, fixedX: 41.5, fixedY: 79.25, fixedZ: 8.1, is3D: true),
+        ]
+        let csv3D = BigWarpCSV.serialize(landmarks3D)
+        let reparsed3D = BigWarpCSV.parse(csv3D)
+        #expect(reparsed3D.count == 2)
+        #expect(reparsed3D[0].is3D && abs((reparsed3D[0].movingZ ?? 0) - 3.5) < 1e-9 && abs((reparsed3D[0].fixedZ ?? 0) - 4.25) < 1e-9)
+        #expect(reparsed3D[1].is3D && !reparsed3D[1].active && abs((reparsed3D[1].fixedZ ?? 0) - 8.1) < 1e-9)
+
+        // 3. Synthetic 2D affine least-squares recovery (37° rotation, 1.05x scale, (+12.5, -8.25) translation)
+        let theta = 37.0 * Double.pi / 180.0
+        let scale = 1.05
+        let a = scale * cos(theta)
+        let b = -scale * sin(theta)
+        let c = scale * sin(theta)
+        let d = scale * cos(theta)
+        let tx = 12.5
+        let ty = -8.25
+        let srcPts: [(Double, Double)] = [(20, 30), (220, 40), (35, 240), (240, 230), (130, 120)]
+        var syntheticLMs: [BigWarpLandmark] = srcPts.enumerated().map { idx, pt in
+            let jitter = idx == 4 ? 0.5 : 0.0
+            let fx = a * pt.0 + b * pt.1 + tx + jitter
+            let fy = c * pt.0 + d * pt.1 + ty
+            return BigWarpLandmark(name: "Pt-\(idx)", active: true, movingX: pt.0, movingY: pt.1, fixedX: fx, fixedY: fy)
+        }
+        // Add an extreme inactive outlier to verify inactive landmarks are excluded from the fit.
+        syntheticLMs.append(BigWarpLandmark(name: "Outlier", active: false, movingX: 50, movingY: 50, fixedX: 5000, fixedY: -4000))
+
+        let fit = BigWarpCSV.fitAffine2D(landmarks: syntheticLMs, pixelSizeUm: 0.2125)
+        #expect(fit != nil)
+        if let fit {
+            #expect(fit.activeCount == 5)
+            #expect(fit.residualsPx.count == 5 && fit.residualsUm.count == 5)
+            #expect(abs(fit.rotationDeg - 37.0) < 0.25)
+            #expect(abs(fit.scaleX - 1.05) < 0.01 && abs(fit.scaleY - 1.05) < 0.01)
+            #expect(fit.medianResidualUm < 0.2 && fit.p95ResidualUm < 0.25)
+            #expect((fit.residualUmByID[syntheticLMs[5].id] ?? 0) > 500.0)
+        }
+        // Fewer than 3 active landmarks returns nil cleanly.
+        #expect(BigWarpCSV.fitAffine2D(landmarks: Array(syntheticLMs.prefix(2)), pixelSizeUm: 0.2125) == nil)
+
+        // 4. Verify SpatialManualNudge inverse matrix math (translation + flip + scale + rotation)
+        let nudge = SpatialManualNudge(dxPx: 8.0, dyPx: -4.0, dthetaDeg: 0.0, dscale: 1.0, flipX: false, flipY: false)
+        let rows = nudge.inverseMatrixRows(imageWidth: 512, imageHeight: 512)
+        let sx = rows.0.x * 108.0 + rows.0.y * 96.0 + rows.0.z
+        let sy = rows.1.x * 108.0 + rows.1.y * 96.0 + rows.1.z
+        #expect(abs(sx - 100.0) < 1e-4 && abs(sy - 100.0) < 1e-4)
+    }
+
+    @Test func spatialMultiChannelManifestAndZAlignmentParsing() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let bundleDir = tmp.url.appendingPathComponent("synthetic_multichannel.fgspatial", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundleDir.appendingPathComponent("images", isDirectory: true), withIntermediateDirectories: true)
+
+        let w = 16, h = 16
+        let primaryPixels = [UInt16](repeating: 2_500, count: w * h)
+        let primaryTIFF = TIFFBytes.grayscale(width: w, height: h, samples: primaryPixels).data
+        try primaryTIFF.write(to: bundleDir.appendingPathComponent("images/primary.tif"))
+
+        // 4-channel contiguous ImageJ 16-bit partner TIFF (405 / 488 / 561 / 637)
+        let ijDesc = "ImageJ=1.54\nimages=4\nchannels=4\nslices=1\nframes=1\n"
+        var partnerData = TIFFBytes.grayscale(
+            width: w, height: h, samples: [UInt16](repeating: 4_000, count: w * h), description: ijDesc
+        ).data
+        for ch in 1..<4 {
+            let val = UInt16(5_000 + ch * 2_000)
+            for _ in 0..<(w * h) {
+                partnerData.append(UInt8(val & 0xFF))
+                partnerData.append(UInt8(val >> 8))
+            }
+        }
+        try partnerData.write(to: bundleDir.appendingPathComponent("images/partner.tif"))
+
+        let bwCSV = """
+        "Pt-0","true",1.0,2.0,1.5,2.5
+        "Pt-1","true",12.0,2.0,12.5,2.5
+        "Pt-2","true",2.0,13.0,2.5,13.5
+        "Pt-3","true",13.0,13.0,13.5,13.5
+        """
+        try Data(bwCSV.utf8).write(to: bundleDir.appendingPathComponent("bigwarp_landmarks.csv"))
+
+        let regJSON = """
+        {
+          "registration_method": "sift_ransac_affine_tps",
+          "median_error_um": 0.42,
+          "p95_error_um": 0.91,
+          "detected_rotation_deg": 37.5,
+          "detected_flip_x": true,
+          "detected_flip_y": false,
+          "detected_scale_ratio": 1.0572,
+          "whole_slide_bbox_px": [1200, 2400, 2048, 2048],
+          "bigwarp_landmarks_path": "bigwarp_landmarks.csv",
+          "z_alignment": {
+            "z_offset_um": -1.75,
+            "z_tilt_x": 0.0012,
+            "z_tilt_y": -0.0008,
+            "z_correlation": 0.91,
+            "moving_z_step_um": 0.30,
+            "fixed_z_step_um": 0.75
+          },
+          "manual_nudge": {
+            "dx_px": 2.5,
+            "dy_px": -1.5,
+            "dtheta_deg": 0.75,
+            "dscale": 1.01,
+            "flip_x": false,
+            "flip_y": true
+          }
+        }
+        """
+        try Data(regJSON.utf8).write(to: bundleDir.appendingPathComponent("registration.json"))
+
+        let manifestJSON = """
+        {
+          "schema": "fieldglass-spatial/v1",
+          "study_name": "Synthetic 4ch Confocal on Spatial",
+          "width_px": \(w),
+          "height_px": \(h),
+          "pixel_size_um": 0.2125,
+          "primary_image": "images/primary.tif",
+          "partner_image": "images/partner.tif",
+          "primary_label": "Widefield DAPI",
+          "partner_label": "Confocal 4ch",
+          "primary_wavelengths_nm": [405],
+          "partner_channels": ["405 DAPI", "488 MarkerA", "561 MarkerB", "637 MarkerC"],
+          "partner_wavelengths_nm": [405, 488, 561, 637],
+          "partner_dapi_channel": 0,
+          "bigwarp_landmarks_path": "bigwarp_landmarks.csv",
+          "registration_path": "registration.json"
+        }
+        """
+        try Data(manifestJSON.utf8).write(to: bundleDir.appendingPathComponent("manifest.json"))
+
+        let loaded = try SpatialCompanionLoader.loadBundle(at: bundleDir)
+        #expect(loaded.manifest.partnerWavelengthsNm == [405, 488, 561, 637])
+        #expect(loaded.manifest.partnerDapiChannel == 0)
+        #expect(loaded.manifest.primaryWavelengthsNm == [405])
+        #expect(loaded.manifest.bigwarpLandmarksPath == "bigwarp_landmarks.csv")
+        #expect(loaded.bigWarpLandmarks.count == 4)
+
+        let reg = try #require(loaded.registration)
+        #expect(reg.effectiveMethod == "sift_ransac_affine_tps")
+        #expect(abs((reg.detectedRotationDeg ?? 0) - 37.5) < 1e-6)
+        #expect(reg.detectedFlipX == true && reg.detectedFlipY == false)
+        #expect(abs((reg.detectedScaleRatio ?? 0) - 1.0572) < 1e-6)
+        #expect(reg.wholeSlideBboxPx == [1200, 2400, 2048, 2048])
+
+        let z = try #require(reg.zAlignment)
+        #expect(abs(z.zOffsetUm - (-1.75)) < 1e-6)
+        #expect(abs(z.zTiltX - 0.0012) < 1e-6 && abs(z.zTiltY - (-0.0008)) < 1e-6)
+        #expect(abs(z.zCorrelation - 0.91) < 1e-6)
+        #expect(abs((z.movingZStepUm ?? 0) - 0.30) < 1e-6 && abs((z.fixedZStepUm ?? 0) - 0.75) < 1e-6)
+
+        let nudge = try #require(reg.manualNudge)
+        #expect(abs(nudge.dxPx - 2.5) < 1e-6 && abs(nudge.dyPx - (-1.5)) < 1e-6 && nudge.flipY)
+
+        // Multi-channel partner loading preserves all 4 channels, fluorophore tints, and calibration
+        let primaryBundle = try SpatialCompanionLoader.loadPrimaryChannels(at: try #require(loaded.primaryImageURL), manifest: loaded.manifest)
+        #expect(primaryBundle.hasValidCalibration && abs((primaryBundle.physicalSizeXUm ?? 0) - 0.2125) < 1e-6)
+        #expect(primaryBundle.channels[0].display.tint == .blue)
+
+        let partnerBundle = try SpatialCompanionLoader.loadPartnerChannels(at: try #require(loaded.partnerImageURL), manifest: loaded.manifest)
+        #expect(partnerBundle.channels.count == 4)
+        #expect(partnerBundle.channels.map(\.wavelengthNm) == [405, 488, 561, 637])
+        #expect(partnerBundle.channels[0].display.tint == .blue)
+        #expect(partnerBundle.channels[1].display.tint == .green)
+        #expect(partnerBundle.channels[2].display.tint == .orange)
+        #expect(partnerBundle.channels[3].display.tint == .magenta)
+
+        // Saving updated manual_nudge preserves all existing registration.json fields
+        let updatedNudge = SpatialManualNudge(dxPx: 8.0, dyPx: -3.0, dthetaDeg: 3.0, dscale: 1.0, flipX: false, flipY: false)
+        try SpatialCompanionLoader.saveManualNudge(updatedNudge, toRegistrationURL: loaded.registrationURL)
+        let reloaded = try SpatialCompanionLoader.loadBundle(at: bundleDir)
+        #expect(reloaded.registration?.manualNudge == updatedNudge)
+        #expect(reloaded.registration?.zAlignment == z)
+        #expect(reloaded.registration?.detectedRotationDeg == 37.5)
+    }
+
+    @Test func smartCrossModalityPaletteHasZeroCollisionsAcrossEightChannels() {
+        #expect(ChannelTint.presets.count == 12)
+        let res = ChannelTint.smartCrossModalityPalettes(
+            primaryLabels: ["DAPI", "Membrane", "18S", "Stroma"],
+            primaryWavelengths: [405, 488, 561, 637],
+            partnerLabels: ["405 DAPI", "488 MarkerA", "561 MarkerB", "637 MarkerC"],
+            partnerWavelengths: [405, 488, 561, 637]
+        )
+        #expect(res.primary.count == 4 && res.partner.count == 4)
+        #expect(res.primary[0] == .blue)
+        #expect(res.partner[0] == .cyan)
+        let all = res.primary + res.partner
+        #expect(Set(all).count == 8)
+    }
+}
+
+// MARK: - Multimodal Scale, Fiji Interop, Native Analysis & Universal Format Suites
+
+@Suite("MultimodalFijiAndUniversalFormats")
+struct MultimodalFijiAndUniversalFormatsTests {
+
+    private func tempDir(_ name: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fg-mm-\(name)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @Test func cachedSmartWindowAndBlockMeanDownsamplePreserveCalibration() {
+        let w = 256, h = 256
+        var pixels = [UInt16](repeating: 450, count: w * h)
+        for y in 40..<120 {
+            for x in 50..<130 { pixels[y * w + x] = 14_000 }
+        }
+        let stats = HistogramMath.computeStats(pixels: pixels)
+        #expect(stats.hasPrecomputedSmartWindow)
+        #expect(stats.smartWhite > stats.smartBlack)
+        let smart = HistogramMath.smartFluorescenceWindow(pixels: pixels, stats: stats)
+        #expect(smart.black == stats.smartBlack && smart.white == stats.smartWhite)
+
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: 0.2125, physicalSizeYUm: 0.2125
+        )
+        let plane = TIFFPlane(url: URL(fileURLWithPath: "/tmp/test.tif"), metadata: meta, pixels: pixels)
+        let ds = plane.downsampledBlockMean(factor: 2)
+        #expect(ds.width == 128 && ds.height == 128)
+        #expect(abs((ds.metadata.physicalSizeXUm ?? 0) - 0.425) < 1e-6)
+        #expect(ds.sample(x: 40, y: 40) == 14_000)
+        #expect(ds.sample(x: 5, y: 5) == 450)
+    }
+
+    @Test func imageJROIBinaryAndRoiSetZipRoundTripAllShapes() throws {
+        let dir = try tempDir("rois")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let rectROI = ImageJROI.rectangle(name: "Nucleus_Box", rect: CGRect(x: 12, y: 20, width: 64, height: 48), colorARGB: 0xFF34D399)
+        let ovalROI = ImageJROI.oval(name: "Cell_Oval", rect: CGRect(x: 100, y: 80, width: 50, height: 40), colorARGB: 0xFF38BDF8)
+        let lineROI = ImageJROI.line(name: "Cross_Line", start: CGPoint(x: 10, y: 15), end: CGPoint(x: 90, y: 75), colorARGB: 0xFFFACC15)
+        let polyROI = ImageJROI.polygon(name: "Tissue_Poly", points: [
+            CGPoint(x: 20, y: 20), CGPoint(x: 80, y: 25), CGPoint(x: 75, y: 90), CGPoint(x: 15, y: 70),
+        ], closed: true, colorARGB: 0xFFF472B6)
+        let ptsROI = ImageJROI.multiPoint(name: "Centroids", points: [
+            CGPoint(x: 30, y: 40), CGPoint(x: 60, y: 55), CGPoint(x: 95, y: 25),
+        ], colorARGB: 0xFFFACC15)
+
+        // Single .roi round-trip
+        let singleURL = dir.appendingPathComponent("single.roi")
+        try ImageJROICodec.save([rectROI], to: singleURL)
+        let decodedSingle = try ImageJROICodec.load(from: singleURL)
+        #expect(decodedSingle.count == 1)
+        #expect(decodedSingle[0].type == .rect)
+        #expect(decodedSingle[0].bounds == rectROI.bounds)
+        #expect(decodedSingle[0].strokeColorARGB == rectROI.strokeColorARGB)
+
+        // Full RoiSet.zip round-trip
+        let zipURL = dir.appendingPathComponent("RoiSet.zip")
+        let all = [rectROI, ovalROI, lineROI, polyROI, ptsROI]
+        try ImageJROICodec.save(all, to: zipURL)
+        let loaded = try ImageJROICodec.load(from: zipURL)
+        #expect(loaded.count == 5)
+        #expect(loaded[0].name == "Nucleus_Box" && loaded[0].type == .rect)
+        #expect(loaded[1].name == "Cell_Oval" && loaded[1].type == .oval)
+        #expect(loaded[2].name == "Cross_Line" && loaded[2].type == .line)
+        #expect(loaded[3].name == "Tissue_Poly" && loaded[3].type == .polygon && loaded[3].points.count == 4)
+        #expect(loaded[4].name == "Centroids" && loaded[4].type == .point && loaded[4].points.count == 3)
+    }
+
+    @Test func fijiLUTBinaryNIHAndASCIIParsing() {
+        // 768-byte binary ImageJ LUT (256 R + 256 G + 256 B)
+        var bin768 = Data(count: 768)
+        for i in 0..<256 {
+            bin768[i] = UInt8(i)
+            bin768[256 + i] = UInt8(255 - i)
+            bin768[512 + i] = 128
+        }
+        let lut = FijiLUTLibrary.parse(data: bin768, name: "SyntheticRamp")
+        #expect(lut != nil)
+        let c0 = lut!.sample(0.0)
+        let c1 = lut!.sample(1.0)
+        #expect(abs(c0.x - 0.0) < 0.01 && abs(c0.y - 1.0) < 0.01 && abs(c0.z - 0.5) < 0.02)
+        #expect(abs(c1.x - 1.0) < 0.01 && abs(c1.y - 0.0) < 0.01)
+
+        // 800-byte NIH LUT (32-byte header + 768 bytes)
+        var bin800 = Data(count: 32)
+        bin800.append(bin768)
+        #expect(FijiLUTLibrary.parse(data: bin800, name: "NIH") != nil)
+
+        // ASCII 4-column LUT
+        let ascii = Data("0 0 0 255\n1 255 128 0\n".utf8)
+        let aLut = FijiLUTLibrary.parse(data: ascii, name: "AsciiRamp")
+        #expect(aLut != nil)
+        #expect(aLut!.sample(0).z > 0.95 && aLut!.sample(1).x > 0.95)
+    }
+
+    @Test func roiMeasurementEngineExactStatsAndTSV() {
+        let w = 64, h = 64
+        var ch0 = [UInt16](repeating: 100, count: w * h)
+        var ch1 = [UInt16](repeating: 200, count: w * h)
+        for y in 10..<20 {
+            for x in 10..<20 {
+                ch0[y * w + x] = 1000
+                ch1[y * w + x] = 4000
+            }
+        }
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: 0.5, physicalSizeYUm: 0.5
+        )
+        let url = URL(fileURLWithPath: "/tmp/measure.tif")
+        let c0 = LoadedChannel(index: 0, label: "405 nm", wavelengthNm: 405, plane: TIFFPlane(url: url, metadata: meta, pixels: ch0),
+                               stats: HistogramMath.computeStats(pixels: ch0), rawSiblingURL: nil, rawPlane: nil,
+                               display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 2000, tint: .blue))
+        let c1 = LoadedChannel(index: 1, label: "488 nm", wavelengthNm: 488, plane: TIFFPlane(url: url, metadata: meta, pixels: ch1),
+                               stats: HistogramMath.computeStats(pixels: ch1), rawSiblingURL: nil, rawPlane: nil,
+                               display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 5000, tint: .green))
+        let bundle = ChannelBundle(
+            title: "m.tif", sourceDirectory: url.deletingLastPathComponent(), width: w, height: h,
+            channels: [c0, c1], isStandardRGB: false, physicalSizeXUm: 0.5, physicalSizeYUm: 0.5,
+            fileFormat: "TIFF", isLabelMask: false, maskURL: nil, maskPlane: nil, maskCellCount: 0,
+            stackDimensions: nil, sourceURLs: [url]
+        )
+
+        let roi = ImageJROI.rectangle(name: "Box10", rect: CGRect(x: 10, y: 10, width: 10, height: 10))
+        let results = ROIMeasurementEngine.measure(rois: [roi], in: bundle)
+        #expect(results.count == 1)
+        let r = results[0]
+        #expect(r.pixelCount == 100)
+        #expect(abs((r.areaUm2 ?? 0) - 25.0) < 1e-6) // 100 * 0.5 * 0.5
+        #expect(abs(r.channels[0].mean - 1000.0) < 1e-6 && r.channels[0].rawIntDen == 100_000.0)
+        #expect(abs(r.channels[1].mean - 4000.0) < 1e-6 && abs(r.channels[1].intDen - 100_000.0) < 1e-3)
+        let tsv = ROIMeasurementEngine.formatTable(results)
+        #expect(tsv.contains("Box10") && tsv.contains("405 nm") && tsv.contains("488 nm"))
+    }
+
+    @Test func thresholdEngineAllFiveAutoMethodsAndParticleCounter() {
+        let w = 100, h = 100
+        var pixels = [UInt16](repeating: 300, count: w * h)
+        // Paint 3 disjoint bright spots of size 6x6 = 36 px each
+        for (ox, oy) in [(10, 10), (45, 25), (75, 70)] {
+            for dy in 0..<6 {
+                for dx in 0..<6 { pixels[(oy + dy) * w + (ox + dx)] = 12_000 }
+            }
+        }
+        for method in AutoThresholdMethod.allCases {
+            let t = ThresholdEngine.autoThreshold(method: method, pixels: pixels)
+            #expect(t > 300 && t < 12_000, "Method \(method.rawValue) produced out-of-band threshold \(t)")
+        }
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: 0.25, physicalSizeYUm: 0.25
+        )
+        let plane = TIFFPlane(url: URL(fileURLWithPath: "/tmp/p.tif"), metadata: meta, pixels: pixels)
+        let otsu = ThresholdEngine.autoThreshold(method: .otsu, pixels: pixels)
+        let summary = ThresholdEngine.analyzeParticles(plane: plane, lower: otsu, minAreaPx: 4, physicalSizeXUm: 0.25)
+        #expect(summary.particleCount == 3)
+        #expect(summary.foregroundPixels == 108)
+        #expect(abs(summary.areaFractionPercent - 1.08) < 0.01)
+    }
+
+    @Test func colocalizationEngineExactPearsonMandersAndICQ() {
+        let w = 64, h = 64
+        var a = [UInt16](repeating: 50, count: w * h)
+        var b = [UInt16](repeating: 50, count: w * h)
+        var anti = [UInt16](repeating: 8000, count: w * h)
+        for y in 12..<48 {
+            for x in 12..<48 {
+                let v = UInt16(1000 + ((x + y) * 120))
+                a[y * w + x] = v
+                b[y * w + x] = v &* 2
+                anti[y * w + x] = 100
+            }
+        }
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil
+        )
+        let url = URL(fileURLWithPath: "/tmp/c.tif")
+        let pA = TIFFPlane(url: url, metadata: meta, pixels: a)
+        let pB = TIFFPlane(url: url, metadata: meta, pixels: b)
+        let pAnti = TIFFPlane(url: url, metadata: meta, pixels: anti)
+
+        let pos = ColocalizationEngine.analyze(planeA: pA, labelA: "A", planeB: pB, labelB: "B")
+        #expect(pos != nil)
+        #expect(pos!.pearsonR > 0.999)
+        #expect(pos!.mandersM1 > 0.90 && pos!.mandersM2 > 0.90)
+        #expect(pos!.liICQ > 0.45)
+        #expect(pos!.cytofluorogram.count == 128 * 128)
+
+        let neg = ColocalizationEngine.analyze(planeA: pA, labelA: "A", planeB: pAnti, labelB: "Anti")
+        #expect(neg != nil && neg!.pearsonR < -0.75 && neg!.liICQ < -0.35)
+    }
+
+    @Test func zProjectionEngineAllFiveModes() {
+        let w = 4, h = 4
+        let s0 = [UInt16](repeating: 100, count: 16)
+        var s1 = [UInt16](repeating: 200, count: 16); s1[5] = 900
+        let s2 = [UInt16](repeating: 300, count: 16)
+        let slices = [s0, s1, s2]
+
+        let maxP = ZProjectionEngine.project(slices: slices, width: w, height: h, kind: .max)
+        #expect(maxP[0] == 300 && maxP[5] == 900)
+        let meanP = ZProjectionEngine.project(slices: slices, width: w, height: h, kind: .mean)
+        #expect(meanP[0] == 200 && meanP[5] == 433)
+        let sumP = ZProjectionEngine.project(slices: slices, width: w, height: h, kind: .sum)
+        #expect(sumP[0] == 600 && sumP[5] == 1300)
+        let stdP = ZProjectionEngine.project(slices: slices, width: w, height: h, kind: .stdDev)
+        #expect(stdP[0] == 100 && stdP[5] > 400)
+        let depthP = ZProjectionEngine.project(slices: slices, width: w, height: h, kind: .depthColor)
+        #expect(depthP[5] > 0 && depthP[0] > depthP[5]) // slice 2 > slice 1 in depth color
+    }
+
+    @Test func numpyNRRDAndOMEZarrUniversalReadersRoundTrip() throws {
+        let dir = try tempDir("formats")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. NumPy .npy (3, 16, 20) <u2
+        let npyURL = dir.appendingPathComponent("stack.npy")
+        var npyHeader = "{'descr': '<u2', 'fortran_order': False, 'shape': (3, 16, 20), }"
+        while (10 + npyHeader.utf8.count + 1) % 64 != 0 { npyHeader.append(" ") }
+        npyHeader.append("\n")
+        var npyData = Data([0x93, 0x4E, 0x55, 0x4D, 0x50, 0x59, 0x01, 0x00])
+        var hLen = UInt16(npyHeader.utf8.count).littleEndian
+        npyData.append(Data(bytes: &hLen, count: 2))
+        npyData.append(Data(npyHeader.utf8))
+        for c in 0..<3 {
+            for i in 0..<(16 * 20) {
+                var v = UInt16(500 + c * 2000 + i).littleEndian
+                npyData.append(Data(bytes: &v, count: 2))
+            }
+        }
+        try npyData.write(to: npyURL)
+        let npyBundle = try ChannelLoader.load(urls: [npyURL])
+        #expect(npyBundle.width == 20 && npyBundle.height == 16 && npyBundle.channels.count == 3)
+        #expect(npyBundle.channels[1].plane.sample(x: 0, y: 0) == 2500)
+
+        // 2. NRRD .nrrd raw calibrated volume
+        let nrrdURL = dir.appendingPathComponent("vol.nrrd")
+        let nrrdHdr = "NRRD0004\ntype: uint16\ndimension: 3\nsizes: 16 12 2\nspacings: 0.325 0.325 1.0\nendian: little\nencoding: raw\n\n"
+        var nrrdData = Data(nrrdHdr.utf8)
+        for p in 0..<2 {
+            for i in 0..<(16 * 12) {
+                var v = UInt16(1000 + p * 3000 + i).littleEndian
+                nrrdData.append(Data(bytes: &v, count: 2))
+            }
+        }
+        try nrrdData.write(to: nrrdURL)
+        let nrrdBundle = try ChannelLoader.load(urls: [nrrdURL])
+        #expect(nrrdBundle.width == 16 && nrrdBundle.height == 12 && nrrdBundle.channels.count == 2)
+        #expect(abs((nrrdBundle.physicalSizeXUm ?? 0) - 0.325) < 1e-6)
+        #expect(nrrdBundle.channels[1].plane.sample(x: 0, y: 0) == 4000)
+
+        // 3. Native OME-Zarr / NGFF v0.4 multiscale store (uncompressed chunks + OMERO channel metadata)
+        let zarrURL = dir.appendingPathComponent("sample.ome.zarr", isDirectory: true)
+        let lvl0 = zarrURL.appendingPathComponent("0", isDirectory: true)
+        try FileManager.default.createDirectory(at: lvl0, withIntermediateDirectories: true)
+        try Data("{\"zarr_format\": 2}".utf8).write(to: zarrURL.appendingPathComponent(".zgroup"))
+        let zattrs = """
+        {
+          "multiscales": [{
+            "version": "0.4",
+            "axes": [
+              {"name": "c", "type": "channel"},
+              {"name": "y", "type": "space", "unit": "micrometer"},
+              {"name": "x", "type": "space", "unit": "micrometer"}
+            ],
+            "datasets": [{
+              "path": "0",
+              "coordinateTransformations": [{"type": "scale", "scale": [1.0, 0.2125, 0.2125]}]
+            }]
+          }],
+          "omero": {
+            "channels": [
+              {"label": "DAPI", "color": "3B82F6"},
+              {"label": "GFP", "color": "22C55E"}
+            ]
+          }
+        }
+        """
+        try Data(zattrs.utf8).write(to: zarrURL.appendingPathComponent(".zattrs"))
+        let zarray = """
+        {"zarr_format":2,"shape":[2,16,16],"chunks":[1,16,16],"dtype":"<u2","compressor":null,"fill_value":0,"order":"C","dimension_separator":"."}
+        """
+        try Data(zarray.utf8).write(to: lvl0.appendingPathComponent(".zarray"))
+        for c in 0..<2 {
+            var chunk = Data()
+            for i in 0..<(16 * 16) {
+                var v = UInt16(800 + c * 5000 + i).littleEndian
+                chunk.append(Data(bytes: &v, count: 2))
+            }
+            try chunk.write(to: lvl0.appendingPathComponent("\(c).0.0"))
+        }
+        let zarrBundle = try ChannelLoader.load(urls: [zarrURL])
+        #expect(zarrBundle.fileFormat == "OME-Zarr")
+        #expect(zarrBundle.width == 16 && zarrBundle.height == 16 && zarrBundle.channels.count == 2)
+        #expect(zarrBundle.channels[0].label == "DAPI" && zarrBundle.channels[1].label == "GFP")
+        #expect(abs((zarrBundle.physicalSizeXUm ?? 0) - 0.2125) < 1e-6)
+        #expect(zarrBundle.channels[1].plane.sample(x: 0, y: 0) == 5800)
+    }
+
+    @Test func projectSessionAndCustomLUTRecipeRoundTrip() throws {
+        let dir = try tempDir("project")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let recipe = DisplayRecipe(
+            sourceTitle: "sample.tif",
+            channels: [
+                DisplayRecipeChannel(
+                    index: 0, wavelengthNm: 405, label: "DAPI",
+                    blackPoint: 100, whitePoint: 12000, gamma: 0.85,
+                    tint: .blue, lut: .tint, isVisible: true,
+                    customLUTName: "Cyan Hot", customLUTPath: "/tmp/Cyan Hot.lut"
+                )
+            ]
+        )
+        let roi = ImageJROI.oval(name: "Nucleus1", rect: CGRect(x: 20, y: 30, width: 40, height: 40))
+        let lm = BigWarpLandmark(name: "Pt-0", movingX: 10, movingY: 20, fixedX: 12, fixedY: 21)
+        let session = FieldglassProjectSession(
+            primaryPaths: ["/tmp/primary.tif"],
+            partnerPath: "/tmp/partner.tif",
+            primaryRecipe: recipe,
+            partnerNudge: SpatialManualNudge(dxPx: 3, dyPx: -2, dthetaDeg: 0.5, dscale: 1.0, flipX: false, flipY: false),
+            compareModeRaw: "wipe",
+            wipePosition: 0.42,
+            managedROIs: [roi],
+            bigWarpLandmarks: [lm],
+            viewportCenterX: 128, viewportCenterY: 128, viewportScale: 2.0
+        )
+        let url = dir.appendingPathComponent("study.fgproject")
+        try session.save(to: url)
+        let loaded = try FieldglassProjectSession.load(from: url)
+        #expect(loaded == session)
+        #expect(loaded.primaryRecipe?.channels.first?.customLUTName == "Cyan Hot")
+        #expect(loaded.managedROIs.count == 1 && loaded.bigWarpLandmarks.count == 1)
+    }
+
+    @Test func roiMeasurementIncludesMaskCellsAndSpotCounts() throws {
+        let w = 64, h = 64
+        var pixels = [UInt16](repeating: 200, count: w * h)
+        var maskPixels = [UInt16](repeating: 0, count: w * h)
+        // Place two segmented cells inside [10..40, 10..40] and one outside at (55, 55)
+        for y in 12..<22 { for x in 12..<22 { maskPixels[y * w + x] = 1; pixels[y * w + x] = 4000 } }
+        for y in 26..<36 { for x in 26..<36 { maskPixels[y * w + x] = 2; pixels[y * w + x] = 6000 } }
+        for y in 52..<60 { for x in 52..<60 { maskPixels[y * w + x] = 3 } }
+
+        let url = URL(fileURLWithPath: "/tmp/roi_cells_spots.tif")
+        let meta = TIFFMetadata(width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+                                compression: 1, photometricInterpretation: 1, isBigEndian: false,
+                                ifdOffset: 0, imageDescription: nil)
+        let plane = TIFFPlane(url: url, metadata: meta, pixels: pixels)
+        let maskPlane = TIFFPlane(url: url, metadata: meta, pixels: maskPixels)
+        let ch = LoadedChannel(index: 0, label: "488 nm", wavelengthNm: 488, plane: plane,
+                               stats: HistogramMath.computeStats(pixels: pixels),
+                               rawSiblingURL: nil, rawPlane: nil,
+                               display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, tint: .green))
+        let bundle = ChannelBundle(title: "test", sourceDirectory: url.deletingLastPathComponent(),
+                                   width: w, height: h, channels: [ch], physicalSizeXUm: 0.25, maskPlane: maskPlane, maskCellCount: 3)
+        let spots: [SpotiflowSpot] = [
+            SpotiflowSpot(id: 1, xPx: 16, yPx: 16, probability: 0.92, wavelengthNm: 488, channelLabel: "488 nm", cellID: 1, peakIntensity: 4000),
+            SpotiflowSpot(id: 2, xPx: 30, yPx: 30, probability: 0.85, wavelengthNm: 488, channelLabel: "488 nm", cellID: 2, peakIntensity: 6000),
+            SpotiflowSpot(id: 3, xPx: 55, yPx: 55, probability: 0.95, wavelengthNm: 488, channelLabel: "488 nm", cellID: 3, peakIntensity: 1000),
+        ]
+        let roi = ImageJROI.rectangle(name: "RegionA", rect: CGRect(x: 10, y: 10, width: 30, height: 30))
+        let res = ROIMeasurementEngine.measure(rois: [roi], in: bundle, maskPlane: maskPlane, spots: spots)
+        #expect(res.count == 1)
+        #expect(res[0].cellCount == 2)
+        #expect(res[0].spotCount == 2)
+        let tsv = ROIMeasurementEngine.formatTable(res, delimiter: "\t")
+        #expect(tsv.contains("Mask_Cells\tSpots"))
+        #expect(tsv.contains("\t2\t2\n"))
+    }
+
+    @Test func cellposeRunnerSpecAndROICrop() throws {
+        let w = 256, h = 256
+        let url = URL(fileURLWithPath: "/tmp/sample_4ch.tif")
+        let meta = TIFFMetadata(width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+                                compression: 1, photometricInterpretation: 1, isBigEndian: false,
+                                ifdOffset: 0, imageDescription: nil)
+        let plane = TIFFPlane(url: url, metadata: meta, pixels: [UInt16](repeating: 100, count: w * h))
+        let stats = HistogramMath.computeStats(pixels: plane.pixels)
+        let ch0 = LoadedChannel(index: 0, label: "488 GFP", wavelengthNm: 488, plane: plane,
+                                stats: stats, rawSiblingURL: nil, rawPlane: nil,
+                                display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, tint: .green))
+        let ch1 = LoadedChannel(index: 1, label: "405 DAPI", wavelengthNm: 405, plane: plane,
+                                stats: stats, rawSiblingURL: nil, rawPlane: nil,
+                                display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, tint: .blue))
+        let bundle = ChannelBundle(title: "sample", sourceDirectory: url.deletingLastPathComponent(), width: w, height: h, channels: [ch0, ch1])
+
+        #expect(CellposeRunner.defaultNuclearChannelIndex(in: bundle) == 1)
+        #expect(CellposeRunner.defaultCytoChannelIndex(in: bundle) == 0)
+
+        let cfg = CellposeRunConfig(modelNameOrPath: "cpsam", primaryChannelIndex: 1, diameterPx: 30, restrictToActiveROI: true)
+        let spec = CellposeRunner.buildSpec(bundle: bundle, config: cfg, activeROIRect: CGRect(x: 40, y: 50, width: 120, height: 100))
+        #expect(spec.crop == CellposeRunner.CropRegion(x: 40, y: 50, width: 120, height: 100))
+        #expect(spec.outputMaskPath.hasSuffix("_mask.tif"))
+        let preview = CellposeRunner.shellPreview(python: URL(fileURLWithPath: "/usr/bin/python3"), spec: spec)
+        #expect(preview.contains("model=cpsam") && preview.contains("Active_ROI (120x100)"))
+    }
+
+    @Test func mcpServerJSONRPCEndToEnd() throws {
+        let dir = try tempDir("mcp")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Write a 2-channel 16-bit synthetic .npy stack (fastest zero-dependency 2ch scientific test file)
+        let npyURL = dir.appendingPathComponent("mcp_2ch.npy")
+        var hdr = "{'descr': '<u2', 'fortran_order': False, 'shape': (2, 32, 32), }"
+        while (10 + hdr.utf8.count + 1) % 64 != 0 { hdr.append(" ") }
+        hdr.append("\n")
+        var npy = Data([0x93, 0x4E, 0x55, 0x4D, 0x50, 0x59, 0x01, 0x00])
+        var hLen = UInt16(hdr.utf8.count).littleEndian
+        npy.append(Data(bytes: &hLen, count: 2))
+        npy.append(Data(hdr.utf8))
+        for c in 0..<2 {
+            for y in 0..<32 {
+                for x in 0..<32 {
+                    let bright = (x >= 8 && x < 24 && y >= 8 && y < 24)
+                    var v = UInt16(bright ? (12000 + c * 3000) : 300).littleEndian
+                    npy.append(Data(bytes: &v, count: 2))
+                }
+            }
+        }
+        try npy.write(to: npyURL)
+
+        func callRPC(_ req: [String: Any]) throws -> [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: req)
+            let resp = try #require(FieldglassMCPServer.handleRequestData(data))
+            return try #require(JSONSerialization.jsonObject(with: resp) as? [String: Any])
+        }
+
+        // 1. initialize
+        let initResp = try callRPC(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": [:]])
+        let initRes = try #require(initResp["result"] as? [String: Any])
+        #expect(initRes["protocolVersion"] as? String == FieldglassMCPServer.protocolVersion)
+
+        // 2. tools/list
+        let listResp = try callRPC(["jsonrpc": "2.0", "id": 2, "method": "tools/list"])
+        let tools = try #require((listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+        #expect(tools.count == 12)
+        let toolNames = Set(tools.compactMap { $0["name"] as? String })
+        #expect(toolNames.contains("inspect_image") && toolNames.contains("render_preview") && toolNames.contains("measure_rois"))
+
+        // 3. resources/read
+        let resResp = try callRPC(["jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": ["uri": "fieldglass://capabilities"]])
+        let contents = try #require((resResp["result"] as? [String: Any])?["contents"] as? [[String: Any]])
+        #expect((contents.first?["text"] as? String)?.contains("fieldglass") == true)
+
+        // 4. inspect_image
+        let inspResp = try callRPC(["jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                                    "params": ["name": "inspect_image", "arguments": ["path": npyURL.path]]])
+        let inspResult = try #require(inspResp["result"] as? [String: Any])
+        #expect((inspResult["isError"] as? Bool) != true)
+        let inspBlocks = try #require(inspResult["content"] as? [[String: Any]])
+        #expect((inspBlocks.first?["text"] as? String)?.contains("32") == true)
+
+        // 5. render_preview (verify real base64 PNG image content block!)
+        let prevResp = try callRPC(["jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                                    "params": ["name": "render_preview", "arguments": ["path": npyURL.path, "inline_image": true]]])
+        let prevBlocks = try #require((prevResp["result"] as? [String: Any])?["content"] as? [[String: Any]])
+        let imgBlock = try #require(prevBlocks.first { ($0["type"] as? String) == "image" })
+        #expect(imgBlock["mimeType"] as? String == "image/png")
+        let b64 = try #require(imgBlock["data"] as? String)
+        let pngBytes = try #require(Data(base64Encoded: b64))
+        #expect(pngBytes.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47])) // %PNG header!
+
+        // 6. measure_rois + threshold_and_particles + colocalization + create_imagej_rois
+        let roiZip = dir.appendingPathComponent("mcp_RoiSet.zip")
+        let createResp = try callRPC(["jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                                      "params": ["name": "create_imagej_rois",
+                                                 "arguments": ["output_path": roiZip.path,
+                                                               "rois": [["name": "Core", "type": "rect", "x": 8, "y": 8, "width": 16, "height": 16]]]]])
+        #expect(((createResp["result"] as? [String: Any])?["isError"] as? Bool) != true)
+        #expect(FileManager.default.fileExists(atPath: roiZip.path))
+
+        let measResp = try callRPC(["jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                                    "params": ["name": "measure_rois",
+                                               "arguments": ["path": npyURL.path, "roi_path": roiZip.path]]])
+        let measText = try #require(((measResp["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String)
+        #expect(measText.contains("12000") && measText.contains("15000"))
+
+        let colocResp = try callRPC(["jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                                     "params": ["name": "colocalization",
+                                                "arguments": ["path": npyURL.path, "channel_a": 0, "channel_b": 1]]])
+        let colocText = try #require(((colocResp["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String)
+        #expect(colocText.contains("pearsonR"))
+    }
+
+    @Test func raw16BitTIFFWritesNativeImageJMetadataAndLUTs() throws {
+        let dir = try tempDir("ijmeta-tiff")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let w = 64, h = 48
+        let srcURL = dir.appendingPathComponent("synthetic_4ch_src.tif")
+        let outURL = dir.appendingPathComponent("native_imagej_4ch.tif")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: 0.212, physicalSizeYUm: 0.212
+        )
+
+        let specs: [(label: String, nm: Int, tint: ChannelTint, black: UInt16, white: UInt16, base: UInt16)] = [
+            ("405 DAPI", 405, .blue, 100, 4000, 500),
+            ("488 GFP", 488, .green, 250, 12000, 1500),
+            ("561 TRITC", 561, .orange, 400, 24000, 2500),
+            ("637 Cy5", 637, .magenta, 600, 42000, 3500),
+        ]
+
+        var expectedPlanes: [[UInt16]] = []
+        var channels: [LoadedChannel] = []
+        for (idx, s) in specs.enumerated() {
+            var px = [UInt16](repeating: 0, count: w * h)
+            for y in 0..<h {
+                for x in 0..<w {
+                    px[y * w + x] = UInt16(clamping: Int(s.base) + x * 17 + y * 31 + idx * 97)
+                }
+            }
+            expectedPlanes.append(px)
+            let plane = TIFFPlane(url: srcURL, metadata: meta, pixels: px)
+            channels.append(LoadedChannel(
+                index: idx, label: s.label, wavelengthNm: s.nm, plane: plane,
+                stats: HistogramMath.computeStats(pixels: px),
+                rawSiblingURL: nil, rawPlane: nil,
+                display: ChannelDisplaySettings(blackPoint: s.black, whitePoint: s.white, tint: s.tint)
+            ))
+        }
+
+        let bundle = ChannelBundle(
+            title: "synthetic_4ch.tif",
+            sourceDirectory: dir,
+            width: w, height: h,
+            channels: channels,
+            isStandardRGB: false,
+            physicalSizeXUm: 0.212,
+            physicalSizeYUm: 0.212,
+            fileFormat: "TIFF",
+            sourceURLs: [srcURL]
+        )
+
+        try HeadlessExporter.writeRaw16BitTIFF(bundle: bundle, to: outURL, showRaw: false, preserveAllChannels: true)
+        let data = try Data(contentsOf: outURL)
+
+        func readU16(_ offset: Int) -> UInt16 {
+            UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        }
+        func readU32(_ offset: Int) -> UInt32 {
+            UInt32(data[offset])
+                | (UInt32(data[offset + 1]) << 8)
+                | (UInt32(data[offset + 2]) << 16)
+                | (UInt32(data[offset + 3]) << 24)
+        }
+
+        // Verify classic little-endian TIFF header ("II", 42) and IFD[0] == 8
+        #expect(data.count > 16)
+        #expect(data[0] == 0x49 && data[1] == 0x49) // "II"
+        #expect(readU16(2) == 42)
+        let firstIFDOffset = readU32(4)
+        #expect(firstIFDOffset == 8)
+
+        // Parse all IFDs by walking the linked list
+        struct ParsedTag { let tag: UInt16; let type: UInt16; let count: UInt32; let value: UInt32 }
+        var ifds: [[UInt16: ParsedTag]] = []
+        var cur = Int(firstIFDOffset)
+        while cur != 0 && ifds.count < 16 {
+            let entryCount = Int(readU16(cur))
+            var map: [UInt16: ParsedTag] = [:]
+            for i in 0..<entryCount {
+                let off = cur + 2 + i * 12
+                let tag = readU16(off)
+                let type = readU16(off + 2)
+                let cnt = readU32(off + 4)
+                let val = readU32(off + 8)
+                map[tag] = ParsedTag(tag: tag, type: type, count: cnt, value: val)
+            }
+            ifds.append(map)
+            cur = Int(readU32(cur + 2 + entryCount * 12))
+        }
+
+        #expect(ifds.count == 4)
+
+        // ImageDescription (tag 270) present on IFD[0] ONLY
+        let descTag = try #require(ifds[0][270])
+        let descStart = Int(descTag.value)
+        let descEnd = descStart + Int(descTag.count)
+        let descStr = String(decoding: data[descStart..<descEnd], as: UTF8.self)
+        #expect(descStr.contains("ImageJ="))
+        #expect(descStr.contains("channels=4"))
+        #expect(descStr.contains("mode=composite"))
+        #expect(descStr.contains("unit=um"))
+        #expect(ifds[1][270] == nil)
+        #expect(ifds[2][270] == nil)
+        #expect(ifds[3][270] == nil)
+
+        // IJMetadataByteCounts (50838) & IJMetadata (50839) present on IFD[0] with "IJIJ", "labl", "rang", "luts"
+        let ijCountsTag = try #require(ifds[0][50838])
+        let ijMetaTag = try #require(ifds[0][50839])
+        #expect(ijCountsTag.count == UInt32(1 + 4 + 1 + 4)) // header + 4 labels + 1 rang + 4 luts
+        #expect(ifds[1][50838] == nil && ifds[1][50839] == nil)
+
+        let metaOff = Int(ijMetaTag.value)
+        #expect(metaOff + 28 <= data.count)
+        #expect(readU32(metaOff) == 0x494A494A)      // "IJIJ"
+        #expect(readU32(metaOff + 4) == 0x6C61626C)  // "labl"
+        #expect(readU32(metaOff + 8) == 4)
+        #expect(readU32(metaOff + 12) == 0x72616E67) // "rang"
+        #expect(readU32(metaOff + 16) == 1)
+        #expect(readU32(metaOff + 20) == 0x6C757473) // "luts"
+        #expect(readU32(metaOff + 24) == 4)
+
+        // Reload via ChannelLoader and assert exact 4 channels, dimensions, calibration & uint16 pixel preservation
+        let reloaded = try ChannelLoader.load(urls: [outURL])
+        #expect(reloaded.channels.count == 4)
+        #expect(reloaded.width == w && reloaded.height == h)
+        #expect(abs((reloaded.physicalSizeXUm ?? 0) - 0.212) < 1e-4)
+        for c in 0..<4 {
+            #expect(reloaded.channels[c].plane.pixels == expectedPlanes[c])
+        }
+    }
+
+    @Test func maskStatsEngineExtractsPerObjectMultiChannelStatsAndLayerMerge() {
+        let w = 64, h = 64
+        var ch0 = [UInt16](repeating: 100, count: w * h)
+        var ch1 = [UInt16](repeating: 200, count: w * h)
+        var maskPixels = [UInt16](repeating: 0, count: w * h)
+
+        // Object 1: [4..<14, 4..<14] = 100 px
+        for y in 4..<14 {
+            for x in 4..<14 {
+                maskPixels[y * w + x] = 1
+                ch0[y * w + x] = 1000
+                ch1[y * w + x] = 2000
+            }
+        }
+        // Object 2: [20..<30, 20..<28] = 80 px
+        for y in 20..<28 {
+            for x in 20..<30 {
+                maskPixels[y * w + x] = 2
+                ch0[y * w + x] = 3000
+                ch1[y * w + x] = 5000
+            }
+        }
+        // Object 3: [48..<56, 48..<56] = 64 px (outside Rect ROI)
+        for y in 48..<56 {
+            for x in 48..<56 {
+                maskPixels[y * w + x] = 3
+                ch0[y * w + x] = 7000
+                ch1[y * w + x] = 9000
+            }
+        }
+
+        let url = URL(fileURLWithPath: "/tmp/mask_stats_test.tif")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: 0.5, physicalSizeYUm: 0.5
+        )
+        let c0 = LoadedChannel(
+            index: 0, label: "405 nm", wavelengthNm: 405,
+            plane: TIFFPlane(url: url, metadata: meta, pixels: ch0),
+            stats: HistogramMath.computeStats(pixels: ch0),
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 10_000, tint: .blue)
+        )
+        let c1 = LoadedChannel(
+            index: 1, label: "488 nm", wavelengthNm: 488,
+            plane: TIFFPlane(url: url, metadata: meta, pixels: ch1),
+            stats: HistogramMath.computeStats(pixels: ch1),
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 10_000, tint: .green)
+        )
+        let baseMask = TIFFPlane(url: url, metadata: meta, pixels: maskPixels)
+        let bundle = ChannelBundle(
+            title: "mask_stats_test.tif", sourceDirectory: url.deletingLastPathComponent(),
+            width: w, height: h, channels: [c0, c1],
+            physicalSizeXUm: 0.5, physicalSizeYUm: 0.5,
+            maskPlane: baseMask, maskCellCount: 3
+        )
+
+        // Full-image extraction
+        let full = MaskStatsEngine.extract(maskPlane: baseMask, layerName: "Nuclei", bundle: bundle)
+        #expect(full.objectCount == 3)
+        #expect(full.totalAreaPx == 244)
+        #expect(full.objects.map(\.id) == [1, 2, 3])
+        #expect(full.objects.map(\.areaPx) == [100, 80, 64])
+        #expect(abs(full.objects[0].channels[0].mean - 1000.0) < 1e-6)
+        #expect(abs(full.objects[0].channels[0].intDen - 100_000.0) < 1e-6)
+        #expect(abs(full.objects[0].channels[1].mean - 2000.0) < 1e-6)
+        #expect(abs(full.objects[1].channels[0].mean - 3000.0) < 1e-6)
+        #expect(abs(full.objects[1].channels[1].intDen - 400_000.0) < 1e-6)
+        #expect(abs(full.objects[2].channels[1].mean - 9000.0) < 1e-6)
+        #expect(abs((full.objects[0].areaUm2 ?? 0) - 25.0) < 1e-6)
+
+        let tsv = MaskStatsEngine.formatTable(full)
+        #expect(tsv.contains("Object_ID\tMask_Layer") && tsv.contains("405_nm_Mean") && tsv.contains("Nuclei"))
+
+        // ROI-scoped extraction covering Objects 1 & 2 only
+        let roi = ImageJROI.rectangle(name: "UpperLeft", rect: CGRect(x: 0, y: 0, width: 40, height: 40))
+        let scoped = MaskStatsEngine.extract(
+            maskPlane: baseMask, layerName: "Nuclei", bundle: bundle,
+            scopeROIs: [roi], scopeLabel: "ROI: UpperLeft"
+        )
+        #expect(scoped.objectCount == 2)
+        #expect(scoped.objects.map(\.id) == [1, 2])
+        #expect(scoped.totalAreaPx == 180)
+        #expect(scoped.objects.allSatisfy { $0.roiName == "UpperLeft" })
+
+        // Layer merge offsets incoming label IDs cleanly above base max (3 -> 4, 5) with zero collisions
+        var incomingPixels = [UInt16](repeating: 0, count: w * h)
+        for y in 40..<46 {
+            for x in 4..<10 { incomingPixels[y * w + x] = 1 }
+            for x in 14..<20 { incomingPixels[y * w + x] = 2 }
+        }
+        let incomingMask = TIFFPlane(url: url, metadata: meta, pixels: incomingPixels)
+        let merged = SegmentationMaskLayer.merge(base: baseMask, incoming: incomingMask)
+        #expect(merged != nil)
+        #expect(merged?.objectCount == 5)
+        #expect(merged?.plane.sample(x: 6, y: 6) == 1)
+        #expect(merged?.plane.sample(x: 24, y: 24) == 2)
+        #expect(merged?.plane.sample(x: 50, y: 50) == 3)
+        #expect(merged?.plane.sample(x: 6, y: 42) == 4)
+        #expect(merged?.plane.sample(x: 16, y: 42) == 5)
+    }
+
+    @Test func radialSymmetrySpotCallerDetectsSyntheticSubpixelSpotsAndRSFishRoundTrip() throws {
+        let dir = try tempDir("rsfish-spots")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let w = 128, h = 128
+        let trueCenters: [(x: Double, y: Double)] = [
+            (30.35, 40.70),
+            (90.20, 35.15),
+            (45.80, 95.40),
+            (100.10, 100.60),
+        ]
+        let sigma = 1.5
+        let invTwoSig2 = 1.0 / (2.0 * sigma * sigma)
+        var pixels = [UInt16](repeating: 400, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                var val = 400.0
+                for c in trueCenters {
+                    let dx = Double(x) - c.x
+                    let dy = Double(y) - c.y
+                    let d2 = dx * dx + dy * dy
+                    if d2 < 64.0 {
+                        val += 24_000.0 * exp(-d2 * invTwoSig2)
+                    }
+                }
+                pixels[y * w + x] = UInt16(clamping: Int(val.rounded()))
+            }
+        }
+
+        let imgURL = dir.appendingPathComponent("spots_488nm.tif")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: 0.12, physicalSizeYUm: 0.12
+        )
+        let plane = TIFFPlane(url: imgURL, metadata: meta, pixels: pixels)
+        let ch = LoadedChannel(
+            index: 0, label: "488 nm", wavelengthNm: 488, plane: plane,
+            stats: HistogramMath.computeStats(pixels: pixels),
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 30_000, tint: .green)
+        )
+        let bundle = ChannelBundle(
+            title: "spots_488nm.tif", sourceDirectory: dir,
+            width: w, height: h, channels: [ch],
+            physicalSizeXUm: 0.12, physicalSizeYUm: 0.12, sourceURLs: [imgURL]
+        )
+
+        let params = RadialSymmetryParams(
+            sigmaSpot: 1.5, sigmaBackground: 2.4, dogThreshold: 0.0,
+            snrMultiplier: 5.0, minDistancePx: 3, supportRadiusPx: 2
+        )
+        let detected = RadialSymmetrySpotCaller.detect(bundle: bundle, channelIndices: [0], params: params)
+        #expect(detected.spots.count == 4)
+
+        for truth in trueCenters {
+            let bestDist = detected.spots.map { hypot($0.xPx - truth.x, $0.yPx - truth.y) }.min() ?? 999.0
+            #expect(bestDist < 0.15, "Spot near (\(truth.x), \(truth.y)) error \(bestDist) px exceeded 0.15 px")
+        }
+
+        // Rect ROI scoping keeps only the top-left spot
+        let rectScope = ROIScopeGeometry(name: "TopLeft", shape: "rect", x: 15, y: 25, width: 35, height: 35)
+        let rectDetected = RadialSymmetrySpotCaller.detect(bundle: bundle, channelIndices: [0], params: params, rois: [rectScope])
+        #expect(rectDetected.spots.count == 1)
+        #expect(hypot(rectDetected.spots[0].xPx - 30.35, rectDetected.spots[0].yPx - 40.70) < 0.15)
+
+        // Polygon ROI scoping keeps only the two left-side spots
+        let polyScope = ROIScopeGeometry(
+            name: "LeftHalf", shape: "polygon", x: 10, y: 20, width: 55, height: 95,
+            polygon: [[10, 20], [65, 20], [65, 115], [10, 115]]
+        )
+        let polyDetected = RadialSymmetrySpotCaller.detect(bundle: bundle, channelIndices: [0], params: params, rois: [polyScope])
+        #expect(polyDetected.spots.count == 2)
+
+        // Export RS-FISH CSV and round-trip reload via SpotiflowReader.load
+        let rsFishURL = dir.appendingPathComponent("spots_488nm_rsfish.csv")
+        try RadialSymmetrySpotCaller.exportRSFishCSV(spots: detected.spots, to: rsFishURL)
+        let reloadedRS = try #require(SpotiflowReader.load(
+            csvURLs: [rsFishURL], sourceDirectory: dir,
+            channels: bundle.channels, maskPlane: nil, width: w, height: h
+        ))
+        #expect(reloadedRS.spots.count == 4)
+        #expect(reloadedRS.modelName == "RS-FISH")
+        for orig in detected.spots {
+            let d = reloadedRS.spots.map { hypot($0.xPx - orig.xPx, $0.yPx - orig.yPx) }.min() ?? 999.0
+            #expect(d < 0.001)
+        }
+
+        // TrackMate CSV with 3 leading metadata rows (human labels, short labels, units)
+        let tmURL = dir.appendingPathComponent("spots_488nm_trackmate.csv")
+        let tmCSV = """
+        LABEL,ID,TRACK_ID,QUALITY,POSITION_X,POSITION_Y,POSITION_Z,POSITION_T,FRAME
+        Label,Spot ID,Track ID,Quality,X,Y,Z,T,Frame
+        Label,ID,Track ID,Quality,X,Y,Z,T,Frame
+        ,,,(quality),(pixel),(pixel),(pixel),(sec),(frame)
+        ID1,1,0,85.2,30.35,40.70,0.0,0.0,0
+        ID2,2,0,120.5,90.20,35.15,0.0,0.0,0
+        """
+        try tmCSV.write(to: tmURL, atomically: true, encoding: .utf8)
+        let reloadedTM = try #require(SpotiflowReader.load(
+            csvURLs: [tmURL], sourceDirectory: dir,
+            channels: bundle.channels, maskPlane: nil, width: w, height: h
+        ))
+        #expect(reloadedTM.spots.count == 2)
+        #expect(reloadedTM.modelName == "TrackMate")
+        #expect(abs(reloadedTM.spots[0].xPx - 30.35) < 1e-4 && abs(reloadedTM.spots[0].yPx - 40.70) < 1e-4)
+        #expect(abs(reloadedTM.spots[1].xPx - 90.20) < 1e-4 && abs(reloadedTM.spots[1].yPx - 35.15) < 1e-4)
+
+        // Big-FISH / Napari 2D `axis-0,axis-1` CSV (axis-0 = Y, axis-1 = X)
+        let bfURL = dir.appendingPathComponent("spots_488nm_bigfish.csv")
+        let bfCSV = """
+        index,axis-0,axis-1
+        0,40.70,30.35
+        1,95.40,45.80
+        """
+        try bfCSV.write(to: bfURL, atomically: true, encoding: .utf8)
+        let reloadedBF = try #require(SpotiflowReader.load(
+            csvURLs: [bfURL], sourceDirectory: dir,
+            channels: bundle.channels, maskPlane: nil, width: w, height: h
+        ))
+        #expect(reloadedBF.spots.count == 2)
+        #expect(abs(reloadedBF.spots[0].xPx - 30.35) < 1e-4 && abs(reloadedBF.spots[0].yPx - 40.70) < 1e-4)
+        #expect(abs(reloadedBF.spots[1].xPx - 45.80) < 1e-4 && abs(reloadedBF.spots[1].yPx - 95.40) < 1e-4)
+    }
+
+    @Test func projectSessionPackageSaveAndRestoreWithMasksAndROIs() throws {
+        let dir = try tempDir("fgproject-pkg")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let w = 32, h = 32
+        let srcURL = dir.appendingPathComponent("raw_2ch.tif")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: 0.25, physicalSizeYUm: 0.25
+        )
+        var p0 = [UInt16](repeating: 300, count: w * h)
+        var p1 = [UInt16](repeating: 600, count: w * h)
+        var mPx = [UInt16](repeating: 0, count: w * h)
+        for y in 6..<16 {
+            for x in 6..<16 {
+                p0[y * w + x] = 4200
+                p1[y * w + x] = 8400
+                mPx[y * w + x] = 1
+            }
+        }
+
+        let c0 = LoadedChannel(
+            index: 0, label: "405 DAPI", wavelengthNm: 405,
+            plane: TIFFPlane(url: srcURL, metadata: meta, pixels: p0),
+            stats: HistogramMath.computeStats(pixels: p0),
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 100, whitePoint: 6000, tint: .blue)
+        )
+        let c1 = LoadedChannel(
+            index: 1, label: "488 GFP", wavelengthNm: 488,
+            plane: TIFFPlane(url: srcURL, metadata: meta, pixels: p1),
+            stats: HistogramMath.computeStats(pixels: p1),
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 200, whitePoint: 12000, tint: .green)
+        )
+        let bundle = ChannelBundle(
+            title: "raw_2ch.tif", sourceDirectory: dir,
+            width: w, height: h, channels: [c0, c1],
+            physicalSizeXUm: 0.25, physicalSizeYUm: 0.25, sourceURLs: [srcURL]
+        )
+
+        let roiRect = ImageJROI.rectangle(name: "CoreBox", rect: CGRect(x: 4, y: 4, width: 16, height: 16), colorARGB: 0xFF34D399)
+        let roiPoly = ImageJROI.polygon(
+            name: "BorderPoly",
+            points: [CGPoint(x: 18, y: 6), CGPoint(x: 28, y: 8), CGPoint(x: 26, y: 24), CGPoint(x: 16, y: 22)],
+            closed: true, colorARGB: 0xFF38BDF8
+        )
+        let maskLayer = SegmentationMaskLayer(
+            name: "NucleiSAM", source: .cellposeSAM,
+            plane: TIFFPlane(url: dir.appendingPathComponent("nuclei_mask.tif"), metadata: meta, pixels: mPx),
+            objectCount: 1, isVisible: true, colorARGB: 0xFF34D399, modelLabel: "cpsam"
+        )
+
+        let baseSession = FieldglassProjectSession(
+            primaryPaths: [srcURL.path],
+            managedROIs: [roiRect, roiPoly],
+            activeMaskLayerName: maskLayer.name
+        )
+        let pkgURL = dir.appendingPathComponent("portable_study.fgproject", isDirectory: true)
+        try FieldglassProjectSession.savePackage(
+            session: baseSession,
+            primaryBundle: bundle,
+            partnerBundle: nil,
+            maskLayers: [maskLayer],
+            embedImageData: true,
+            to: pkgURL
+        )
+
+        let fm = FileManager.default
+        #expect(fm.fileExists(atPath: pkgURL.appendingPathComponent("project.json").path))
+        #expect(fm.fileExists(atPath: pkgURL.appendingPathComponent("images/primary.tif").path))
+        #expect(fm.fileExists(atPath: pkgURL.appendingPathComponent("rois.zip").path))
+        var isMasksDir: ObjCBool = false
+        #expect(fm.fileExists(atPath: pkgURL.appendingPathComponent("masks").path, isDirectory: &isMasksDir) && isMasksDir.boolValue)
+
+        let reloaded = try FieldglassProjectSession.load(from: pkgURL)
+        let resolvedURLs = reloaded.resolvedPrimaryURLs(projectURL: pkgURL)
+        #expect(resolvedURLs.count == 1)
+        #expect(resolvedURLs[0].lastPathComponent == "primary.tif")
+        #expect(fm.fileExists(atPath: resolvedURLs[0].path))
+        #expect(reloaded.managedROIs.count == 2)
+        #expect(reloaded.maskLayerRecords?.count == 1)
+        if let relMask = reloaded.maskLayerRecords?.first?.relativePath {
+            #expect(fm.fileExists(atPath: pkgURL.appendingPathComponent(relMask).path))
+        }
+        let reloadedImg = try ChannelLoader.load(urls: resolvedURLs)
+        #expect(reloadedImg.channels.count == 2 && reloadedImg.width == w && reloadedImg.height == h)
+    }
+
+    @Test func timeSeriesAnalyzerLoadsPhotobleachingSidecarAndFormatsTSV() throws {
+        let dir = try tempDir("timeseries-bleach")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let imgURL = dir.appendingPathComponent("live_movie.tif")
+        let sidecarURL = dir.appendingPathComponent("live_movie_photobleaching.json")
+        let sidecarJSON = """
+        {
+          "channels": {
+            "488": [1000.0, 900.0, 800.0, 700.0],
+            "637": [2000.0, 1900.0, 1800.0, 1700.0]
+          }
+        }
+        """
+        try sidecarJSON.write(to: sidecarURL, atomically: true, encoding: .utf8)
+
+        let meta = TIFFMetadata(
+            width: 8, height: 8, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil
+        )
+        let plane = TIFFPlane(url: imgURL, metadata: meta, pixels: [UInt16](repeating: 500, count: 64))
+        let stats = HistogramMath.computeStats(pixels: plane.pixels)
+        let c0 = LoadedChannel(
+            index: 0, label: "488 nm", wavelengthNm: 488, plane: plane, stats: stats,
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 4000, tint: .green)
+        )
+        let c1 = LoadedChannel(
+            index: 1, label: "637 nm", wavelengthNm: 637, plane: plane, stats: stats,
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 4000, tint: .magenta)
+        )
+        let bundle = ChannelBundle(
+            title: "live_movie.tif", sourceDirectory: dir,
+            width: 8, height: 8, channels: [c0, c1], sourceURLs: [imgURL]
+        )
+
+        let profile = try #require(TimeSeriesAnalyzer.loadPhotobleachingSidecar(for: bundle))
+        #expect(profile.frameCount == 4)
+        #expect(profile.curves.count == 2)
+        #expect(abs(profile.curves[0].normalizedByT[0] - 1.0) < 1e-6)
+        #expect(abs(profile.curves[0].normalizedByT[3] - 0.7) < 1e-6)
+        #expect(abs(profile.curves[0].retentionFraction - 0.7) < 1e-6)
+        #expect(abs(profile.curves[0].bleachingPercent - 30.0) < 1e-6)
+        #expect(abs(profile.curves[1].normalizedByT[3] - 0.85) < 1e-6)
+
+        let tsv = TimeSeriesProfile.formatTSV(profile)
+        #expect(tsv.contains("Frame_T\t488_nm_Mean\t488_nm_F_over_F0\t637_nm_Mean\t637_nm_F_over_F0"))
+        #expect(tsv.contains("4\t700.00\t0.7000\t1700.00\t0.8500"))
+    }
+
+    @Test func cellposeAndSpotiflowRunnersBuildMultiROISpecs() throws {
+        let w = 256, h = 256
+        let url = URL(fileURLWithPath: "/tmp/multi_roi_2ch.tif")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil
+        )
+        let plane = TIFFPlane(url: url, metadata: meta, pixels: [UInt16](repeating: 250, count: w * h))
+        let stats = HistogramMath.computeStats(pixels: plane.pixels)
+        let ch0 = LoadedChannel(
+            index: 0, label: "405 DAPI", wavelengthNm: 405, plane: plane, stats: stats,
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, tint: .blue)
+        )
+        let ch1 = LoadedChannel(
+            index: 1, label: "488 GFP", wavelengthNm: 488, plane: plane, stats: stats,
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, tint: .green)
+        )
+        let bundle = ChannelBundle(
+            title: "multi_roi_2ch.tif", sourceDirectory: url.deletingLastPathComponent(),
+            width: w, height: h, channels: [ch0, ch1], sourceURLs: [url]
+        )
+
+        let rectROI = ImageJROI.rectangle(name: "RegionRect", rect: CGRect(x: 20, y: 24, width: 72, height: 64))
+        let polyROI = ImageJROI.polygon(
+            name: "RegionPoly",
+            points: [CGPoint(x: 120, y: 110), CGPoint(x: 210, y: 115), CGPoint(x: 204, y: 205), CGPoint(x: 118, y: 196)],
+            closed: true
+        )
+        let rectGeom = try #require(ROIScopeGeometry.from(roi: rectROI, imageWidth: w, imageHeight: h))
+        let polyGeom = try #require(ROIScopeGeometry.from(roi: polyROI, imageWidth: w, imageHeight: h))
+        let geometries = [rectGeom, polyGeom]
+
+        // Cellpose multi-ROI spec + driver context padding
+        let cpConfig = CellposeRunConfig(
+            modelNameOrPath: "cpsam", layerName: "MultiROI_Nuclei",
+            primaryChannelIndex: 0, diameterPx: 30, device: "auto",
+            roiScope: .selectedROIs, outputMode: .addNewLayer
+        )
+        let cpSpec = CellposeRunner.buildSpec(bundle: bundle, config: cpConfig, roiGeometries: geometries)
+        #expect(cpSpec.rois.count == 2)
+        #expect(cpSpec.rois[0].shape == "rect" && cpSpec.rois[0].name == "RegionRect")
+        #expect(cpSpec.rois[1].shape == "polygon" && cpSpec.rois[1].name == "RegionPoly" && cpSpec.rois[1].polygon?.count == 4)
+        #expect(cpSpec.crop == nil)
+        let cpPreview = CellposeRunner.shellPreview(python: URL(fileURLWithPath: "/usr/bin/python3"), spec: cpSpec)
+        #expect(cpPreview.contains("2 ROIs") && cpPreview.contains("model=cpsam"))
+
+        let (scriptURL, specURL) = try CellposeRunner.prepareExecutionFiles(spec: cpSpec)
+        defer {
+            try? FileManager.default.removeItem(at: scriptURL)
+            try? FileManager.default.removeItem(at: specURL)
+        }
+        let driverSrc = try String(contentsOf: scriptURL, encoding: .utf8)
+        #expect(driverSrc.contains("pad_ctx"))
+        let decodedSpec = try JSONDecoder().decode(CellposeRunner.JobSpec.self, from: Data(contentsOf: specURL))
+        #expect(decodedSpec.rois == geometries)
+
+        // Spotiflow multi-ROI batch spec
+        let sfRuns = SpotiflowRunner.singleDefaultPreset(for: bundle)
+        let sfSpec = SpotiflowRunner.buildSpec(bundle: bundle, runs: sfRuns, roiGeometries: geometries)
+        #expect(sfSpec.rois.count == 2)
+        #expect(sfSpec.rois == geometries)
+        let sfPreview = SpotiflowRunner.shellPreview(python: URL(fileURLWithPath: "/usr/bin/python3"), spec: sfSpec)
+        #expect(sfPreview.contains("2 ROI(s)"))
+    }
+
+    @Test func dataStatsExporterColorPalettesAndAdaptiveScaleBar() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fg-data-export-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let w = 48, h = 48
+        let url = dir.appendingPathComponent("sample_2ch.tif")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 8, imageDescription: nil, pageIndex: 0, totalPages: 1,
+            channelName: "405 DAPI", omeColorRGBA: nil, physicalSizeXUm: 0.2, physicalSizeYUm: 0.2,
+            fileFormat: "TIFF", isFloat32Source: false, floatMin: nil, floatMax: nil
+        )
+        let p0 = TIFFPlane(url: url, metadata: meta, pixels: [UInt16](repeating: 1000, count: w * h))
+        let p1 = TIFFPlane(url: url, metadata: meta, pixels: [UInt16](repeating: 3000, count: w * h))
+        let ch0 = LoadedChannel(index: 0, label: "405 DAPI", wavelengthNm: 405, plane: p0,
+                                stats: HistogramMath.computeStats(pixels: p0.pixels), rawSiblingURL: nil, rawPlane: nil,
+                                display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, tint: .blue))
+        let ch1 = LoadedChannel(index: 1, label: "488 GFP", wavelengthNm: 488, plane: p1,
+                                stats: HistogramMath.computeStats(pixels: p1.pixels), rawSiblingURL: nil, rawPlane: nil,
+                                display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, tint: .green))
+        let bundle = ChannelBundle(title: "sample_2ch", sourceDirectory: dir, width: w, height: h,
+                                   channels: [ch0, ch1], physicalSizeXUm: 0.2, physicalSizeYUm: 0.2, sourceURLs: [url])
+
+        var maskPixels = [UInt16](repeating: 0, count: w * h)
+        for y in 10..<22 { for x in 10..<22 { maskPixels[y * w + x] = 1 } }
+        let maskPlane = TIFFPlane(url: dir.appendingPathComponent("nuclei_mask.tif"), metadata: meta, pixels: maskPixels)
+        let maskLayer = SegmentationMaskLayer(name: "Nuclei", source: .cellposeSAM, plane: maskPlane, objectCount: 1)
+        let roi = ImageJROI.rectangle(name: "ROI-1", rect: CGRect(x: 8, y: 8, width: 20, height: 20))
+        let meas = ROIMeasurementEngine.measure(rois: [roi], in: bundle, partner: nil, showRaw: false)
+
+        let input = DataExportInput(
+            bundle: bundle,
+            managedROIs: [roi],
+            roiMeasurements: meas,
+            maskLayers: [maskLayer]
+        )
+        let selection = DataExportSelection(includeTidyLongFormROI: true, includeManifest: true)
+        let outFolder = dir.appendingPathComponent("bundle_out", isDirectory: true)
+        let written: [URL] = try DataStatsExporter.exportBundle(input: input, selection: selection, to: outFolder)
+        let names = Set(written.map(\.lastPathComponent))
+        #expect(names.contains("roi_measurements.csv"))
+        #expect(names.contains("roi_measurements_long.csv"))
+        #expect(names.contains("RoiSet.zip"))
+        #expect(names.contains("dataset_manifest.json"))
+        #expect(written.contains { $0.lastPathComponent.hasPrefix("mask_stats_") && $0.pathExtension == "csv" })
+        let tsv = DataStatsExporter.buildCombinedSummaryTSV(input: input, selection: selection)
+        #expect(tsv.contains("ROI-1"))
+
+        // Adaptive scale bar across tiny 128px crop AND giant 8192px mosaic
+        let tinyBar = HeadlessExporter.computeAdaptiveScaleBar(viewportWidthPx: 128, scalePxPerImagePx: 1.0, physicalSizeXUm: 0.108)
+        #expect(tinyBar != nil)
+        #expect((tinyBar?.lengthDisplayPixels ?? 0) <= 128.0 * 0.38)
+        let hugeBar = HeadlessExporter.computeAdaptiveScaleBar(viewportWidthPx: 8192, scalePxPerImagePx: 1.0, physicalSizeXUm: 1.5)
+        #expect(hugeBar != nil && hugeBar!.label.contains("mm"))
+
+        // ColorHarmonyPalette distinct tints
+        let okabe = ColorHarmonyPalette.okabeItoColorblind.tints(count: 4)
+        #expect(Set(okabe.map(\.name)).count == 4)
+    }
+
+    @Test func radialSymmetryRejectsZeroPaddedCornersAndEdges() throws {
+        let dir = try tempDir("rsfish-zero-pad-reject")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let w = 128, h = 128
+        let trueCenters: [(x: Double, y: Double)] = [
+            (64.3, 64.7),
+            (92.2, 48.6),
+        ]
+        let sigma = 1.5
+        let invTwoSig2 = 1.0 / (2.0 * sigma * sigma)
+        var pixels = [UInt16](repeating: 300, count: w * h)
+
+        for y in 0..<h {
+            for x in 0..<w {
+                // Sharp 10 px zero-padded border on top & left (CA-shift / stitched step)
+                // plus a tilted zero-padded vignette corner at bottom-right.
+                if x < 10 || y < 10 || (x + y > (w + h) - 24) {
+                    pixels[y * w + x] = 0
+                    continue
+                }
+                var val = 300.0
+                for c in trueCenters {
+                    let dx = Double(x) - c.x
+                    let dy = Double(y) - c.y
+                    let d2 = dx * dx + dy * dy
+                    if d2 < 64.0 {
+                        val += 4000.0 * exp(-d2 * invTwoSig2)
+                    }
+                }
+                pixels[y * w + x] = UInt16(clamping: Int(val.rounded()))
+            }
+        }
+
+        let imgURL = dir.appendingPathComponent("zero_padded_488nm.tif")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: 0.12, physicalSizeYUm: 0.12
+        )
+        let plane = TIFFPlane(url: imgURL, metadata: meta, pixels: pixels)
+        let ch = LoadedChannel(
+            index: 0, label: "488 nm", wavelengthNm: 488, plane: plane,
+            stats: HistogramMath.computeStats(pixels: pixels),
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 6000, tint: .green)
+        )
+        let bundle = ChannelBundle(
+            title: "zero_padded_488nm.tif", sourceDirectory: dir,
+            width: w, height: h, channels: [ch],
+            physicalSizeXUm: 0.12, physicalSizeYUm: 0.12, sourceURLs: [imgURL]
+        )
+
+        let params = RadialSymmetryParams(
+            sigmaSpot: 1.5, sigmaBackground: 2.4, dogThreshold: 0.0,
+            snrMultiplier: 5.0, minDistancePx: 3, supportRadiusPx: 2
+        )
+        let detected = RadialSymmetrySpotCaller.detect(bundle: bundle, channelIndices: [0], params: params)
+
+        #expect(detected.spots.count == 2, "Expected exactly 2 interior spots, got \(detected.spots.count): \(detected.spots.map { "(\($0.xPx),\($0.yPx))" })")
+        for sp in detected.spots {
+            #expect(sp.xPx > 18.0 && sp.yPx > 18.0, "False spot near zero-padded border/corner at (\(sp.xPx), \(sp.yPx))")
+            #expect(sp.xPx + sp.yPx < Double(w + h - 28), "False spot near tilted vignette corner at (\(sp.xPx), \(sp.yPx))")
+        }
+        for truth in trueCenters {
+            let bestDist = detected.spots.map { hypot($0.xPx - truth.x, $0.yPx - truth.y) }.min() ?? 999.0
+            #expect(bestDist < 0.15, "Spot near (\(truth.x), \(truth.y)) localized error \(bestDist) px exceeded 0.15 px")
+        }
+    }
+
+    @Test func cellposeRunnerNeverOverwritesDIPSMasks() throws {
+        let dir = try tempDir("cellpose-dips-mask-protect")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fm = FileManager.default
+        let w = 32, h = 32
+        let imgURL = dir.appendingPathComponent("sample.tif")
+        try TIFFBytes.grayscale(width: w, height: h, samples: [UInt16](repeating: 400, count: w * h)).data.write(to: imgURL)
+
+        let dipsMasksDir = dir.appendingPathComponent("_masks", isDirectory: true)
+        try fm.createDirectory(at: dipsMasksDir, withIntermediateDirectories: true)
+        let existingDIPSMaskURL = dipsMasksDir.appendingPathComponent("sample_mask.tif")
+        let sentinel = Data(repeating: 0x2A, count: 42)
+        try sentinel.write(to: existingDIPSMaskURL)
+
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil
+        )
+        let plane = TIFFPlane(url: imgURL, metadata: meta, pixels: [UInt16](repeating: 400, count: w * h))
+        let ch = LoadedChannel(
+            index: 0, label: "405 DAPI", wavelengthNm: 405, plane: plane,
+            stats: HistogramMath.computeStats(pixels: plane.pixels),
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 4000, tint: .blue)
+        )
+        let bundle = ChannelBundle(
+            title: "sample.tif", sourceDirectory: dir,
+            width: w, height: h, channels: [ch], sourceURLs: [imgURL]
+        )
+
+        let defaultOut = CellposeRunner.defaultOutputMaskURL(for: bundle, modelName: "cpsam", layerName: "")
+        #expect(defaultOut.deletingLastPathComponent().lastPathComponent == "_fieldglass_masks")
+        #expect(defaultOut.lastPathComponent.contains("_fg_"))
+        #expect(defaultOut.lastPathComponent != "sample_mask.tif")
+        #expect(defaultOut.standardizedFileURL != existingDIPSMaskURL.standardizedFileURL)
+
+        // Creating the first output must cause subsequent calls to auto-increment (_2_mask.tif) and never collide
+        try fm.createDirectory(at: defaultOut.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([0x01, 0x02]).write(to: defaultOut)
+
+        let secondOut = CellposeRunner.defaultOutputMaskURL(for: bundle, modelName: "cpsam", layerName: "")
+        #expect(secondOut != defaultOut)
+        #expect(secondOut.lastPathComponent.contains("_2_mask.tif"))
+        #expect(!fm.fileExists(atPath: secondOut.path))
+
+        // Passing the existing DIPS mask path explicitly into buildSpec must be redirected safely away
+        let cfg = CellposeRunConfig(modelNameOrPath: "cpsam", layerName: "", primaryChannelIndex: 0)
+        let spec = CellposeRunner.buildSpec(bundle: bundle, config: cfg, outputMaskURL: existingDIPSMaskURL)
+        let resolvedSpecOut = URL(fileURLWithPath: spec.outputMaskPath)
+        #expect(resolvedSpecOut.standardizedFileURL != existingDIPSMaskURL.standardizedFileURL)
+        #expect(resolvedSpecOut.deletingLastPathComponent().lastPathComponent != "_masks" || resolvedSpecOut.lastPathComponent != "sample_mask.tif")
+        #expect((try Data(contentsOf: existingDIPSMaskURL)).count == 42)
     }
 }

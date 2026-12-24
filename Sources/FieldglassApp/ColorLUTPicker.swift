@@ -1,0 +1,487 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import FieldglassCore
+
+// MARK: - Unified Compact Color / Scientific LUT / Fiji .lut Picker
+//
+// Replaces 3 separate controls (`SwatchButton`, 2-row `LUTSwitcher`, broken `.borderlessButton` `FijiLUTMenuRow`)
+// with ONE crisp `ColorLUTChip` (`Button + .popover` — NEVER `.menuStyle(.borderlessButton)` with graphic shapes!).
+// Saves ~88 pt per channel card while unlocking real gradient previews, live search, category filters, and recents.
+
+enum LUTGradientCache {
+    @MainActor private static var customStops: [String: [Color]] = [:]
+
+    @MainActor
+    static func colors(for lut: ChannelLUT, tint: Color, customLUT: FijiLUT?) -> [Color] {
+        if let customLUT {
+            if let hit = customStops[customLUT.id] { return hit }
+            let stops: [Color] = (0..<16).map { i in
+                let c = customLUT.sample(Float(i) / 15.0)
+                return Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))
+            }
+            customStops[customLUT.id] = stops
+            return stops
+        }
+        switch lut {
+        case .tint:
+            return [Color.black, tint.opacity(0.65), tint]
+        case .grayscale:
+            return [.black, .white]
+        case .invertedGray:
+            return [.white, .black]
+        case .fire:
+            return (0..<12).map { i in
+                let c = ChannelLUT.evaluateFire(Float(i) / 11.0)
+                return Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))
+            }
+        case .viridis:
+            return (0..<12).map { i in
+                let c = ChannelLUT.evaluateViridis(Float(i) / 11.0)
+                return Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))
+            }
+        case .cyanHot:
+            return (0..<12).map { i in
+                let c = ChannelLUT.evaluateCyanHot(Float(i) / 11.0)
+                return Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))
+            }
+        }
+    }
+
+    @MainActor
+    static func invalidate() {
+        customStops.removeAll()
+    }
+
+    @MainActor
+    static func recentFijiLUTNames() -> [String] {
+        UserDefaults.standard.stringArray(forKey: "FGRecentFijiLUTs") ?? []
+    }
+
+    @MainActor
+    static func recordRecentFijiLUT(_ name: String) {
+        var list = recentFijiLUTNames().filter { $0 != name }
+        list.insert(name, at: 0)
+        if list.count > 4 { list = Array(list.prefix(4)) }
+        UserDefaults.standard.set(list, forKey: "FGRecentFijiLUTs")
+    }
+}
+
+struct ColorLUTChip: View {
+    let channelTitle: String
+    let tint: ChannelTint
+    let lut: ChannelLUT
+    let customLUTName: String?
+    let customLUTPath: String?
+    let installedFijiLUTs: [FijiLUT]
+    var compact: Bool = false
+    let onPickTint: (ChannelTint) -> Void
+    let onPickLUT: (ChannelLUT) -> Void
+    let onPickFijiLUT: (FijiLUT) -> Void
+    let onImportLUT: () -> Void
+    var onApplyAllLUT: (() -> Void)? = nil
+    var onReloadLUTs: (() -> Void)? = nil
+    var onApplyPalette: ((ColorHarmonyPalette) -> Void)? = nil
+
+    @ViewState private var isPresented = false
+
+    private var activeCustomLUT: FijiLUT? {
+        FijiLUTLibrary.lookup(name: customLUTName, path: customLUTPath)
+    }
+
+    private var activeLabel: String {
+        if let name = customLUTName, !name.isEmpty { return name }
+        if lut == .tint { return tint.name }
+        return lut.shortLabel
+    }
+
+    private var rampGradient: LinearGradient {
+        LinearGradient(
+            colors: LUTGradientCache.colors(for: lut, tint: tint.color, customLUT: activeCustomLUT),
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+    }
+
+    var body: some View {
+        Button {
+            isPresented.toggle()
+        } label: {
+            HStack(spacing: compact ? 3 : 5) {
+                RoundedRectangle(cornerRadius: 2.5)
+                    .fill(rampGradient)
+                    .frame(width: compact ? 24 : 26, height: compact ? 8 : 9)
+                    .overlay(RoundedRectangle(cornerRadius: 2.5).strokeBorder(Color.white.opacity(0.24), lineWidth: 0.5))
+                if !compact {
+                    Text(verbatim: activeLabel)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 66, alignment: .leading)
+                }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7, weight: .bold))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+            .padding(.horizontal, compact ? 5 : 6)
+            .padding(.vertical, compact ? 3 : 3.5)
+            .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.07)))
+            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(
+                (customLUTName != nil || lut != .tint) ? Color.white.opacity(0.24) : tint.color.opacity(0.32)
+            ))
+            .contentShape(RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain)
+        .help("\(channelTitle) · Color / LUT: \(activeLabel) (click for Fluorophore Tints, Scientific LUTs & Fiji .lut library)")
+        .popover(isPresented: $isPresented, arrowEdge: .leading) {
+            ColorLUTPopover(
+                channelTitle: channelTitle,
+                tint: tint,
+                lut: lut,
+                customLUTName: customLUTName,
+                installedFijiLUTs: installedFijiLUTs,
+                onPickTint: { onPickTint($0); isPresented = false },
+                onPickLUT: { onPickLUT($0); isPresented = false },
+                onPickFijiLUT: {
+                    LUTGradientCache.recordRecentFijiLUT($0.name)
+                    onPickFijiLUT($0)
+                    isPresented = false
+                },
+                onImportLUT: {
+                    isPresented = false
+                    onImportLUT()
+                },
+                onApplyAllLUT: onApplyAllLUT.map { fn in { fn(); isPresented = false } },
+                onReloadLUTs: onReloadLUTs.map { fn in { LUTGradientCache.invalidate(); fn() } },
+                onApplyPalette: onApplyPalette.map { fn in { palette in fn(palette); isPresented = false } }
+            )
+        }
+    }
+}
+
+private enum FijiLUTFilterCategory: String, CaseIterable, Identifiable {
+    case all = "All"
+    case perceptual = "Perceptual"
+    case hot = "Hot"
+    case diverging = "Diverging"
+    case discrete = "Discrete"
+    var id: String { rawValue }
+
+    func matches(_ lut: FijiLUT) -> Bool {
+        let n = lut.name.lowercased()
+        switch self {
+        case .all: return true
+        case .perceptual:
+            return n.contains("mpl-") || n.contains("viridis") || n.contains("inferno") || n.contains("magma") || n.contains("plasma") || n.contains("cividis") || n.contains("parula")
+        case .hot:
+            return n.contains("hot") || n.contains("fire") || n.contains("thermal") || n.contains("glow") || n.contains("ice")
+        case .diverging:
+            return n.contains("coolwarm") || n.contains("rdbu") || n.contains("bwr") || n.contains("seismic")
+                || n.contains("diverg") || n.contains("brbg") || n.contains("piyg") || n.contains("prgn")
+                || n.contains("puor") || n.contains("rdgy") || n.contains("rdyl") || n.contains("spectral")
+                || n.contains("phase") || n.contains("red-green") || n.contains("magenta-cyan")
+        case .discrete:
+            return n.contains("glasbey") || n.contains("16_colors") || n.contains("6_shades") || n.contains("hilo") || n.contains("3-3-2") || n.contains("spectrum")
+        }
+    }
+}
+
+private struct ColorLUTPopover: View {
+    let channelTitle: String
+    let tint: ChannelTint
+    let lut: ChannelLUT
+    let customLUTName: String?
+    let installedFijiLUTs: [FijiLUT]
+    let onPickTint: (ChannelTint) -> Void
+    let onPickLUT: (ChannelLUT) -> Void
+    let onPickFijiLUT: (FijiLUT) -> Void
+    let onImportLUT: () -> Void
+    let onApplyAllLUT: (() -> Void)?
+    let onReloadLUTs: (() -> Void)?
+    let onApplyPalette: ((ColorHarmonyPalette) -> Void)?
+
+    @ViewState private var query = ""
+    @ViewState private var category: FijiLUTFilterCategory = .all
+
+    private var filteredFijiLUTs: [FijiLUT] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return installedFijiLUTs.filter { item in
+            (q.isEmpty || item.name.lowercased().contains(q)) && category.matches(item)
+        }
+    }
+
+    private var scientificLUTs: [ChannelLUT] {
+        [.grayscale, .invertedGray, .fire, .viridis, .cyanHot]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Header
+            HStack(spacing: 6) {
+                Text(verbatim: channelTitle)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+                    .lineLimit(1)
+                Spacer()
+                if let onApplyAllLUT {
+                    Button("Apply LUT to All") { onApplyAllLUT() }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Apply this channel's scientific/Fiji LUT across all channels")
+                }
+            }
+
+            // Section A: 12 Fluorophore Tints (6x2 compact grid)
+            VStack(alignment: .leading, spacing: 5) {
+                Text("FLUOROPHORE TINT")
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .tracking(0.7)
+                    .foregroundStyle(Darkroom.tertiary)
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 6), spacing: 4) {
+                    ForEach(ChannelTint.presets, id: \.self) { preset in
+                        let active = (customLUTName == nil && lut == .tint && tint == preset)
+                        Button {
+                            onPickTint(preset)
+                        } label: {
+                            VStack(spacing: 3) {
+                                Circle()
+                                    .fill(preset.color)
+                                    .frame(width: 16, height: 16)
+                                    .overlay(Circle().strokeBorder(active ? Color.white : Color.white.opacity(0.22),
+                                                                   lineWidth: active ? 2 : 0.8))
+                                Text(preset.name)
+                                    .font(.system(size: 8.5, weight: active ? .bold : .regular))
+                                    .foregroundStyle(active ? Darkroom.text : Darkroom.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 3)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(active ? Color.white.opacity(0.12) : Color.clear))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Optional Section A2: Smart Stack Color Harmony Presets (4-dot swatches)
+            if let onApplyPalette {
+                Divider().overlay(Darkroom.hairline)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("STACK COLOR PALETTE")
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .tracking(0.7)
+                        .foregroundStyle(Darkroom.tertiary)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)], spacing: 5) {
+                        ForEach(ColorHarmonyPalette.allCases) { palette in
+                            Button {
+                                onApplyPalette(palette)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    HStack(spacing: 2) {
+                                        ForEach(Array(palette.previewTints.enumerated()), id: \.offset) { _, swatchTint in
+                                            Circle()
+                                                .fill(swatchTint.color)
+                                                .frame(width: 6.5, height: 6.5)
+                                                .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.4))
+                                        }
+                                    }
+                                    Text(verbatim: palette.shortLabel)
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundStyle(Darkroom.text)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 6).padding(.vertical, 4)
+                                .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.05)))
+                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Darkroom.hairline))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Assign harmonized \(palette.rawValue) tints across all channels")
+                        }
+                    }
+                }
+            }
+
+            Divider().overlay(Darkroom.hairline)
+
+            // Section B: Built-in Scientific LUTs + Direct Import .lut...
+            VStack(alignment: .leading, spacing: 5) {
+                Text("SCIENTIFIC LUTS (METAL GPU)")
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .tracking(0.7)
+                    .foregroundStyle(Darkroom.tertiary)
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)], spacing: 5) {
+                    ForEach(scientificLUTs, id: \.self) { item in
+                        let active = (customLUTName == nil && lut == item)
+                        Button {
+                            onPickLUT(item)
+                        } label: {
+                            HStack(spacing: 6) {
+                                RoundedRectangle(cornerRadius: 2)
+                                    .fill(LinearGradient(
+                                        colors: LUTGradientCache.colors(for: item, tint: tint.color, customLUT: nil),
+                                        startPoint: .leading, endPoint: .trailing
+                                    ))
+                                    .frame(width: 44, height: 8)
+                                    .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5))
+                                Text(item.shortLabel)
+                                    .font(.system(size: 10.5, weight: active ? .semibold : .regular))
+                                    .foregroundStyle(active ? Color.black.opacity(0.88) : Darkroom.text)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 6).padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(active ? Color.white.opacity(0.88) : Color.white.opacity(0.05)))
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Darkroom.hairline))
+                        }
+                        .buttonStyle(.plain)
+                        .help(LUTSwatch.help(for: item))
+                    }
+
+                    Button {
+                        onImportLUT()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "plus.circle")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(WorkbenchPalette.emerald)
+                            Text("Import .lut…")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Darkroom.text)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 6).padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(WorkbenchPalette.emerald.opacity(0.10)))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(WorkbenchPalette.emerald.opacity(0.32)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Install any ImageJ/Fiji 768-byte or ASCII .lut file into Fieldglass")
+                }
+            }
+
+            // Section C: Searchable Fiji .lut Library with REAL 16-stop Gradient Bars!
+            if !installedFijiLUTs.isEmpty {
+                Divider().overlay(Darkroom.hairline)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 5) {
+                        Text(verbatim: "FIJI .LUT LIBRARY (\(installedFijiLUTs.count))")
+                            .font(.system(size: 9, weight: .bold, design: .rounded))
+                            .tracking(0.7)
+                            .foregroundStyle(Darkroom.tertiary)
+                        Spacer()
+                        if let onReloadLUTs {
+                            Button { onReloadLUTs() } label: {
+                                Image(systemName: "arrow.clockwise").font(.system(size: 9.5))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Darkroom.tertiary)
+                            .help("Rescan Fiji.app/luts and Fieldglass user LUT folder")
+                        }
+                    }
+
+                    // Search + filter chips
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass").font(.system(size: 9.5)).foregroundStyle(Darkroom.tertiary)
+                        TextField("Search Fiji LUTs…", text: $query)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Darkroom.text)
+                        if !query.isEmpty {
+                            Button { query = "" } label: {
+                                Image(systemName: "xmark.circle.fill").font(.system(size: 9.5)).foregroundStyle(Darkroom.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 7).padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.black.opacity(0.32)))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Darkroom.hairline))
+
+                    HStack(spacing: 4) {
+                        ForEach(FijiLUTFilterCategory.allCases) { cat in
+                            Button(cat.rawValue) { category = cat }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, active: category == cat))
+                        }
+                        Spacer(minLength: 0)
+                    }
+
+                    // Recent Fiji LUTs quick pills when search is empty
+                    let recents = query.isEmpty ? LUTGradientCache.recentFijiLUTNames().compactMap { name in
+                        installedFijiLUTs.first(where: { $0.name == name })
+                    } : []
+                    if !recents.isEmpty {
+                        HStack(spacing: 4) {
+                            Text("Recent").font(.system(size: 8.5)).foregroundStyle(Darkroom.tertiary)
+                            ForEach(recents) { rlut in
+                                Button {
+                                    onPickFijiLUT(rlut)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        RoundedRectangle(cornerRadius: 1.5)
+                                            .fill(LinearGradient(
+                                                colors: LUTGradientCache.colors(for: .tint, tint: tint.color, customLUT: rlut),
+                                                startPoint: .leading, endPoint: .trailing
+                                            ))
+                                            .frame(width: 18, height: 6)
+                                        Text(verbatim: rlut.name)
+                                            .font(.system(size: 9, weight: .medium))
+                                            .foregroundStyle(Darkroom.text)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 5).padding(.vertical, 2)
+                                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.07)))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    // Scrollable LUT list with crisp 68×9 visual gradient ramps
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(filteredFijiLUTs) { item in
+                                let active = (customLUTName == item.name)
+                                Button {
+                                    onPickFijiLUT(item)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        RoundedRectangle(cornerRadius: 2)
+                                            .fill(LinearGradient(
+                                                colors: LUTGradientCache.colors(for: .tint, tint: tint.color, customLUT: item),
+                                                startPoint: .leading, endPoint: .trailing
+                                            ))
+                                            .frame(width: 68, height: 9)
+                                            .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(Color.white.opacity(0.20), lineWidth: 0.5))
+                                        Text(verbatim: item.name)
+                                            .font(.system(size: 10.5, weight: active ? .semibold : .regular))
+                                            .foregroundStyle(active ? Color.black.opacity(0.88) : Darkroom.text)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Spacer(minLength: 4)
+                                        if active {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 9.5, weight: .bold))
+                                                .foregroundStyle(Color.black.opacity(0.85))
+                                        }
+                                    }
+                                    .padding(.horizontal, 6).padding(.vertical, 4)
+                                    .background(RoundedRectangle(cornerRadius: 5).fill(active ? Color.white.opacity(0.88) : Color.clear))
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(height: 152)
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 316)
+        .background(Darkroom.sidebar)
+        .preferredColorScheme(.dark)
+    }
+}

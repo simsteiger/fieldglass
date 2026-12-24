@@ -303,6 +303,30 @@ public enum ChannelLoader {
                             progress: LoadProgressHandler? = nil,
                             onTiming: (@Sendable (LoadTimingReport) -> Void)? = nil) throws -> ChannelBundle {
         progress?(LoadProgressUpdate(stage: "Resolving inputs…", detail: urls.first?.lastPathComponent, fraction: 0.05))
+        if urls.count == 1 {
+            let single = urls[0]
+            switch UniversalFormatKind.detect(single) {
+            case .standardImage:
+                progress?(LoadProgressUpdate(stage: "Decoding \(single.pathExtension.uppercased()) via ImageIO…", detail: single.lastPathComponent, fraction: 0.45))
+                return try StandardImageReader.load(url: single)
+            case .numpy:
+                progress?(LoadProgressUpdate(stage: "Decoding NumPy .npy array…", detail: single.lastPathComponent, fraction: 0.45))
+                return try NumPyReader.load(url: single)
+            case .nrrd:
+                progress?(LoadProgressUpdate(stage: "Decoding NRRD scientific volume…", detail: single.lastPathComponent, fraction: 0.45))
+                return try NRRDReader.load(url: single)
+            case .omeZarr:
+                progress?(LoadProgressUpdate(stage: "Reading OME-Zarr / NGFF multiscale store…", detail: single.lastPathComponent, fraction: 0.45))
+                return try OMEZarrReader.load(url: single, zIndex: zIndex, tIndex: tIndex)
+            case .bioFormats:
+                progress?(LoadProgressUpdate(stage: "Converting \(single.pathExtension.uppercased()) via Bio-Formats cache…", detail: single.lastPathComponent, fraction: 0.20))
+                let converted = try BioFormatsImportCache.resolveConvertedOMETIFF(for: single)
+                return try build(urls: [converted], zIndex: zIndex, tIndex: tIndex, mip: mip,
+                                 previous: nil, includeDIPSContext: false, progress: progress, onTiming: onTiming)
+            case .tiffOrIMS:
+                break
+            }
+        }
         let expanded = try urls.flatMap { url -> [URL] in
             guard !url.lastPathComponent.hasPrefix("._") else { return [] }
             if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
@@ -318,9 +342,18 @@ public enum ChannelLoader {
     }
 
     public static func loadSlice(of bundle: ChannelBundle, zIndex: Int, tIndex: Int, mip: Bool = false,
+                                 projectionKind: ZProjectionKind = .max,
                                  progress: LoadProgressHandler? = nil) throws -> ChannelBundle {
         guard bundle.stackDimensions != nil else { return bundle }
+        if bundle.fileFormat == "OME-Zarr", let root = bundle.sourceURLs.first {
+            var next = try OMEZarrReader.load(url: root, zIndex: zIndex, tIndex: tIndex)
+            for i in next.channels.indices where i < bundle.channels.count {
+                next.channels[i].display = bundle.channels[i].display
+            }
+            return next
+        }
         return try build(urls: bundle.sourceURLs, zIndex: zIndex, tIndex: tIndex, mip: mip,
+                         projectionKind: projectionKind,
                          previous: bundle, includeDIPSContext: true, progress: progress, onTiming: nil)
     }
 
@@ -420,9 +453,9 @@ public enum ChannelLoader {
             let size = VolumeProbe.fileSize(match) ?? 0
             if isRemoteVolume && size > 32 * 1024 * 1024 {
                 deferredBytes = size
-            } else if let loaded = try? TIFFReader.read(url: match) {
-                maskPlane = loaded
-                cells = DIPSInspector.countUniqueLabels(in: loaded.pixels)
+            } else if let loaded = try? MaskReader.read(url: match, expectedWidth: width, expectedHeight: height) {
+                maskPlane = loaded.toUInt16TIFFPlane()
+                cells = loaded.uniqueCellCount
             }
         }
 
@@ -545,15 +578,51 @@ public enum ChannelLoader {
             }
         }
 
-        func read(_ channels: Range<Int>, dims: StackDimensions) throws -> [TIFFPlane] {
+        func read(_ channels: Range<Int>, dims: StackDimensions, projectionKind: ZProjectionKind = .max) throws -> [TIFFPlane] {
+            if dims.isMIP && projectionKind != .max && dims.sizeZ > 1 {
+                switch self {
+                case .ims(let index):
+                    return try channels.map { ch in
+                        var slices: [[UInt16]] = []
+                        slices.reserveCapacity(dims.sizeZ)
+                        var template: TIFFPlane?
+                        for z in 0..<dims.sizeZ {
+                            let pl = try IMSReader.readPlane(index: index, channel: ch, zIndex: z, tIndex: dims.currentT, mip: false)
+                            if template == nil { template = pl }
+                            slices.append(pl.pixels)
+                        }
+                        let base = template!
+                        let proj = ZProjectionEngine.project(slices: slices, width: base.width, height: base.height, kind: projectionKind)
+                        return TIFFPlane(url: base.url, metadata: base.metadata, pixels: proj)
+                    }
+                case .tiff(let index):
+                    return try channels.map { ch in
+                        var slices: [[UInt16]] = []
+                        slices.reserveCapacity(dims.sizeZ)
+                        var template: TIFFPlane?
+                        for z in 0..<dims.sizeZ {
+                            let sliceDims = StackDimensions(
+                                sizeC: dims.sizeC, sizeZ: dims.sizeZ, sizeT: dims.sizeT,
+                                currentZ: z, currentT: dims.currentT, spacingZUm: dims.spacingZUm, isMIP: false
+                            )
+                            let pl = try TIFFReader.withReader(index: index, dims: sliceDims) { read in try read(ch) }
+                            if template == nil { template = pl }
+                            slices.append(pl.pixels)
+                        }
+                        let base = template!
+                        let proj = ZProjectionEngine.project(slices: slices, width: base.width, height: base.height, kind: projectionKind)
+                        return TIFFPlane(url: base.url, metadata: base.metadata, pixels: proj)
+                    }
+                }
+            }
             switch self {
             case .ims(let index):
-                try channels.map {
+                return try channels.map {
                     try IMSReader.readPlane(index: index, channel: $0, zIndex: dims.currentZ,
                                             tIndex: dims.currentT, mip: dims.isMIP)
                 }
             case .tiff(let index):
-                try TIFFReader.withReader(index: index, dims: dims) { read in try channels.map(read) }
+                return try TIFFReader.withReader(index: index, dims: dims) { read in try channels.map(read) }
             }
         }
     }
@@ -572,14 +641,16 @@ public enum ChannelLoader {
         return try results.flatMap { try $0!.get() }
     }
 
-    private static func selectedPlanes(_ indices: [Source], _ dims: StackDimensions) throws -> [TIFFPlane] {
+    private static func selectedPlanes(_ indices: [Source], _ dims: StackDimensions, projectionKind: ZProjectionKind = .max) throws -> [TIFFPlane] {
         try parallel(count: dims.sizeC) { channels in
-            if indices.count == 1 { return try indices[0].read(channels, dims: dims) }
-            return try channels.flatMap { try indices[$0].read(0..<1, dims: dims) }
+            if indices.count == 1 { return try indices[0].read(channels, dims: dims, projectionKind: projectionKind) }
+            return try channels.flatMap { try indices[$0].read(0..<1, dims: dims, projectionKind: projectionKind) }
         }
     }
 
-    private static func build(urls: [URL], zIndex: Int?, tIndex: Int, mip: Bool, previous: ChannelBundle?,
+    private static func build(urls: [URL], zIndex: Int?, tIndex: Int, mip: Bool,
+                              projectionKind: ZProjectionKind = .max,
+                              previous: ChannelBundle?,
                               includeDIPSContext: Bool = true,
                               progress: LoadProgressHandler? = nil,
                               onTiming: (@Sendable (LoadTimingReport) -> Void)? = nil) throws -> ChannelBundle {
@@ -593,7 +664,10 @@ public enum ChannelLoader {
         var standardRGB = false
         var dimensions: StackDimensions?
         var sidecar = previous?.dipsInfo
-        let planes: [TIFFPlane]
+        var planes: [TIFFPlane]
+        var nativePyramidFactor = 1
+        var nativePyramidOrigW: Int? = nil
+        var nativePyramidOrigH: Int? = nil
         var tAfterIndex = tStart
         var tAfterDecode = tStart
         do {
@@ -625,17 +699,34 @@ public enum ChannelLoader {
                                        currentZ: zIndex ?? index.z / 2, currentT: tIndex,
                                        spacingZUm: index.spacing ?? sidecar?.resolutionZUm, isMIP: mip && index.z > 1)
             if dims.hasZ || dims.hasT { dimensions = dims }
-            let decodeStage = dims.isMIP
-                ? "Computing Max Intensity Projection (\(dims.sizeC) ch × \(dims.sizeZ) Z)…"
-                : "Decoding \(dims.sizeC) channel\(dims.sizeC == 1 ? "" : "s") (\(index.width)×\(index.height))…"
-            progress?(LoadProgressUpdate(stage: decodeStage, detail: isRemote ? "Streaming over network share" : nil, fraction: 0.32))
-            let selection = try selectedPlanes(indices, dims)
-            tAfterDecode = CFAbsoluteTimeGetCurrent()
-            // A thumbnail or pyramid IFD is not a second channel.
-            if urls.count == 1 && selection.contains(where: { $0.width != index.width || $0.height != index.height }) {
-                planes = [selection[0]]
+
+            // Fast native pyramid selection for single-channel >16,384 px pyramidal OME-TIFFs (e.g. Xenium whole slides)
+            // so we never decode a 350 MP level 0 just to fit Metal's 16,384 px texture cap.
+            if urls.count == 1, index.c == 1, max(index.width, index.height) > 16384,
+               first.pathExtension.lowercased() != "ims",
+               let levels = try? TIFFReader.inspectPyramidLevels(url: first),
+               levels.count > 1,
+               let chosen = levels.first(where: { max($0.width, $0.height) <= 16384 }),
+               chosen.levelIndex > 0,
+               let pyrPlane = try? TIFFReader.readPyramidLevel(url: first, levelIndex: chosen.levelIndex) {
+                tAfterDecode = CFAbsoluteTimeGetCurrent()
+                planes = [pyrPlane]
+                nativePyramidFactor = max(1, Int((Double(index.width) / Double(max(1, pyrPlane.width))).rounded()))
+                nativePyramidOrigW = index.width
+                nativePyramidOrigH = index.height
             } else {
-                planes = selection
+                let decodeStage = dims.isMIP
+                    ? "Computing \(projectionKind.rawValue) Z-Projection (\(dims.sizeC) ch × \(dims.sizeZ) Z)…"
+                    : "Decoding \(dims.sizeC) channel\(dims.sizeC == 1 ? "" : "s") (\(index.width)×\(index.height))…"
+                progress?(LoadProgressUpdate(stage: decodeStage, detail: isRemote ? "Streaming over network share" : nil, fraction: 0.32))
+                let selection = try selectedPlanes(indices, dims, projectionKind: projectionKind)
+                tAfterDecode = CFAbsoluteTimeGetCurrent()
+                // A thumbnail or pyramid IFD is not a second channel.
+                if urls.count == 1 && selection.contains(where: { $0.width != index.width || $0.height != index.height }) {
+                    planes = [selection[0]]
+                } else {
+                    planes = selection
+                }
             }
         } catch FieldglassError.unsupportedTIFFFormat where urls.count == 1 {
             progress?(LoadProgressUpdate(stage: "Decoding RGB TIFF via ImageIO…", detail: first.lastPathComponent, fraction: 0.45))
@@ -644,12 +735,35 @@ public enum ChannelLoader {
             tAfterDecode = tAfterIndex
             standardRGB = true
         }
-        let reference = planes[0]
-        let stack = files.count == 1 && planes.count > 1
+        // Gracefully handle giant >16,384 px flat stitches (e.g. 20K×20K BigTIFFs) via anti-aliased parallel
+        // block-mean downsampling so they open at 60+ fps on Metal with preserved physical µm/px calibration.
+        var overviewFactor = nativePyramidFactor
+        var nativeOrigW: Int? = nativePyramidOrigW
+        var nativeOrigH: Int? = nativePyramidOrigH
+        if let firstPlane = planes.first, max(firstPlane.width, firstPlane.height) > 16384 {
+            let maxEdge = max(firstPlane.width, firstPlane.height)
+            var factor = 2
+            while (maxEdge + factor - 1) / factor > 16384 { factor *= 2 }
+            overviewFactor = factor
+            nativeOrigW = firstPlane.width
+            nativeOrigH = firstPlane.height
+            progress?(LoadProgressUpdate(
+                stage: "Building \(factor)× GPU overview (\(firstPlane.width)×\(firstPlane.height))…",
+                detail: "Preserving calibrated µm/px", fraction: 0.60
+            ))
+            let dsPlanes = planes
+            let dsFactor = factor
+            planes = try parallel(count: dsPlanes.count) { batch in
+                batch.map { dsPlanes[$0].downsampledBlockMean(factor: dsFactor) }
+            }
+        }
+        let finalPlanes = planes
+        let reference = finalPlanes[0]
+        let stack = files.count == 1 && finalPlanes.count > 1
         progress?(LoadProgressUpdate(stage: "Computing exact 16-bit histograms…",
-                                     detail: "\(planes.count) ch · \(reference.width)×\(reference.height)", fraction: 0.72))
-        let allStats = try parallel(count: planes.count) { batch in
-            batch.map { HistogramMath.computeStats(pixels: planes[$0].pixels) }
+                                     detail: "\(finalPlanes.count) ch · \(reference.width)×\(reference.height)", fraction: 0.72))
+        let allStats = try parallel(count: finalPlanes.count) { batch in
+            batch.map { HistogramMath.computeStats(pixels: finalPlanes[$0].pixels) }
         }
         let tAfterHist = CFAbsoluteTimeGetCurrent()
         if includeDIPSContext {
@@ -677,7 +791,7 @@ public enum ChannelLoader {
             mask = previous.maskPlane
         } else if includeDIPSContext, !labelMask, !standardRGB,
                   let match = DIPSInspector.findMaskURL(for: first, width: reference.width, height: reference.height) {
-            mask = try? TIFFReader.read(url: match)
+            mask = (try? MaskReader.read(url: match, expectedWidth: reference.width, expectedHeight: reference.height))?.toUInt16TIFFPlane()
         } else {
             mask = nil
         }
@@ -764,7 +878,10 @@ public enum ChannelLoader {
             stackDimensions: dimensions, sourceURLs: urls, dipsStages: stages, dipsInfo: sidecar,
             dipsOverview: dipsOverview, stitchOverlay: stitchOverlay, cellTable: cellTable,
             spotiflow: spotiflowRuns.first?.dataset,
-            spotiflowRuns: spotiflowRuns
+            spotiflowRuns: spotiflowRuns,
+            overviewDownsampleFactor: overviewFactor,
+            originalWidth: nativeOrigW,
+            originalHeight: nativeOrigH
         )
     }
 }

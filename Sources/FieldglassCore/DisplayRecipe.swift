@@ -12,6 +12,8 @@ public struct DisplayRecipeChannel: Codable, Sendable, Equatable {
     public let tint: ChannelTint
     public let lut: ChannelLUT
     public let isVisible: Bool
+    public let customLUTName: String?
+    public let customLUTPath: String?
 
     public init(
         index: Int,
@@ -22,7 +24,9 @@ public struct DisplayRecipeChannel: Codable, Sendable, Equatable {
         gamma: Float,
         tint: ChannelTint,
         lut: ChannelLUT,
-        isVisible: Bool
+        isVisible: Bool,
+        customLUTName: String? = nil,
+        customLUTPath: String? = nil
     ) {
         self.index = index
         self.wavelengthNm = wavelengthNm
@@ -33,6 +37,8 @@ public struct DisplayRecipeChannel: Codable, Sendable, Equatable {
         self.tint = tint
         self.lut = lut
         self.isVisible = isVisible
+        self.customLUTName = customLUTName
+        self.customLUTPath = customLUTPath
     }
 
     public init(from channel: LoadedChannel) {
@@ -45,6 +51,8 @@ public struct DisplayRecipeChannel: Codable, Sendable, Equatable {
         self.tint = channel.display.tint
         self.lut = channel.display.lut
         self.isVisible = channel.display.isVisible
+        self.customLUTName = channel.display.customLUTName
+        self.customLUTPath = channel.display.customLUTPath
     }
 
     public var displaySettings: ChannelDisplaySettings {
@@ -54,7 +62,9 @@ public struct DisplayRecipeChannel: Codable, Sendable, Equatable {
             gamma: gamma,
             tint: tint,
             lut: lut,
-            isVisible: isVisible
+            isVisible: isVisible,
+            customLUTName: customLUTName,
+            customLUTPath: customLUTPath
         )
     }
 }

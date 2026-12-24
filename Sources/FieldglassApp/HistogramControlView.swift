@@ -21,6 +21,7 @@ struct HistogramControlView: View {
     var gamma: Float = 1.0
     let p01: UInt16
     let p99: UInt16
+    var compact: Bool = false
     let onChange: (UInt16, UInt16) -> Void
 
     private enum Handle { case black, white }
@@ -28,7 +29,7 @@ struct HistogramControlView: View {
     /// Axis frozen for the duration of a drag (prevents the domain chasing the handle).
     @ViewState private var dragDomain: ClosedRange<Double>?
 
-    private static let height: CGFloat = 64
+    private var controlHeight: CGFloat { compact ? 18 : 52 }
     /// Dragging past this fraction of the width keeps extending the adaptive axis toward 0 / 65535.
     private static let edgeFraction: CGFloat = 0.98
 
@@ -58,7 +59,7 @@ struct HistogramControlView: View {
                 handle(at: xb, totalWidth: w, height: h, label: "B", highlighted: active == .black)
                 handle(at: xw, totalWidth: w, height: h, label: "W", highlighted: active == .white)
 
-                if hasDetachedZeroPadding && !useFullAxis {
+                if !compact && hasDetachedZeroPadding && !useFullAxis {
                     Text("0-pad")
                         .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Color(red: 0.45, green: 0.72, blue: 1.0))
@@ -79,7 +80,7 @@ struct HistogramControlView: View {
                     }
             )
         }
-        .frame(height: Self.height)
+        .frame(height: controlHeight)
         .background(RoundedRectangle(cornerRadius: 5).fill(Color.black.opacity(0.35)))
         .clipShape(RoundedRectangle(cornerRadius: 5))
         .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Darkroom.hairline))
@@ -240,15 +241,17 @@ struct HistogramControlView: View {
         let clampedPillX = min(max(x - 6, 1), max(w - 13, 1))
         ZStack(alignment: .topLeading) {
             Rectangle()
-                .fill(Color.white.opacity(highlighted ? 1 : 0.8))
+                .fill(Color.white.opacity(highlighted ? 1 : 0.85))
                 .frame(width: highlighted ? 2 : 1.5, height: h)
                 .offset(x: clampedLineX - (highlighted ? 1 : 0.75))
-            Text(label)
-                .font(.system(size: 8, weight: .bold, design: .rounded))
-                .foregroundStyle(Color.black.opacity(0.85))
-                .frame(width: 12, height: 11)
-                .background(RoundedRectangle(cornerRadius: 2.5).fill(Color.white.opacity(highlighted ? 1 : 0.85)))
-                .offset(x: clampedPillX, y: 1)
+            if !compact {
+                Text(label)
+                    .font(.system(size: 8, weight: .bold, design: .rounded))
+                    .foregroundStyle(Color.black.opacity(0.85))
+                    .frame(width: 12, height: 11)
+                    .background(RoundedRectangle(cornerRadius: 2.5).fill(Color.white.opacity(highlighted ? 1 : 0.85)))
+                    .offset(x: clampedPillX, y: 1)
+            }
         }
         .frame(width: w, height: h, alignment: .topLeading)
         .allowsHitTesting(false)

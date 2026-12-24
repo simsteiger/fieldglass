@@ -1,0 +1,43 @@
+name: Bug Report
+description: Report a rendering issue, file format bug, or crash in Fieldglass
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Fieldglass Version & macOS / Hardware
+      placeholder: "e.g., Fieldglass v1.3.0 · macOS 15.2 · Apple M1 Max (64 GB)"
+    validations:
+      required: true
+  - type: dropdown
+    id: format
+    attributes:
+      label: File Format Involved
+      options:
+        - OME-TIFF / BigTIFF (.tif / .tiff / .btf)
+        - Imaris (.ims)
+        - OME-Zarr (.zarr)
+        - Spatial Companion (.fgspatial)
+        - Fiji Sidecar (.roi / RoiSet.zip / .lut)
+        - NumPy / NRRD (.npy / .nrrd)
+        - Standard Image (.png / .jpg / .webp / .heic)
+        - Proprietary Bio-Formats (.czi / .nd2 / .lif)
+        - Other / UI
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open file ...
+        2. Press ...
+        3. Observe ...
+    validations:
+      required: true

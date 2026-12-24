@@ -70,13 +70,31 @@ public final class DIPSRunningProcess: @unchecked Sendable {
 /// Safe, transparent DIPS CLI discovery, argument builder, and streaming runner.
 public enum DIPSRunner {
     public static func findExecutable(overridePath: String? = nil) -> URL? {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
         var candidates: [String] = []
         if let overridePath, !overridePath.isEmpty {
             candidates.append(NSString(string: overridePath).expandingTildeInPath)
         }
-        candidates.append(home.appendingPathComponent("Projekte lokal/dips/.venv/bin/dips").path)
-        candidates.append(home.appendingPathComponent("miniconda3/bin/dips").path)
+        if let envDips = ProcessInfo.processInfo.environment["DIPS_EXECUTABLE"], !envDips.isEmpty {
+            candidates.append(NSString(string: envDips).expandingTildeInPath)
+        }
+        candidates.append(ManagedPythonEnvironment.defaultDIPSURL.path)
+        for envKey in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+            if let v = ProcessInfo.processInfo.environment[envKey], !v.isEmpty {
+                candidates.append(URL(fileURLWithPath: v).appendingPathComponent("bin/dips").path)
+            }
+        }
+        candidates.append(home.appendingPathComponent(".local/bin/dips").path)
+        for condaRoot in ["miniconda3", "miniforge3", "anaconda3", "mambaforge", "micromamba"] {
+            candidates.append(home.appendingPathComponent("\(condaRoot)/bin/dips").path)
+            let envsDir = home.appendingPathComponent("\(condaRoot)/envs")
+            if let envs = try? fm.contentsOfDirectory(at: envsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for env in envs {
+                    candidates.append(env.appendingPathComponent("bin/dips").path)
+                }
+            }
+        }
         candidates.append("/opt/homebrew/bin/dips")
         candidates.append("/usr/local/bin/dips")
         if let path = ProcessInfo.processInfo.environment["PATH"] {
@@ -84,7 +102,6 @@ public enum DIPSRunner {
                 candidates.append(URL(fileURLWithPath: String(directory)).appendingPathComponent("dips").path)
             }
         }
-        let fm = FileManager.default
         var seen = Set<String>()
         for path in candidates where seen.insert(path).inserted && fm.isExecutableFile(atPath: path) {
             return URL(fileURLWithPath: path)
@@ -128,6 +145,8 @@ public enum DIPSRunner {
             ]
             if options.statsVisualize { args.append("--visualize") }
             return args
+        case .cellpose:
+            return ["cellpose", inputURL.path]
         case .spots:
             return ["spots", inputURL.path]
         case .zproject:
@@ -144,7 +163,7 @@ public enum DIPSRunner {
         switch kind {
         case .process:
             return overview?.experimentRoot ?? fallbackDirectory
-        case .denoise, .stitch, .segment, .stats, .spots, .zproject:
+        case .denoise, .stitch, .segment, .cellpose, .stats, .spots, .zproject:
             return overview?.projectionRoot ?? overview?.experimentRoot ?? fallbackDirectory
         }
     }
@@ -169,6 +188,10 @@ public enum DIPSRunner {
         proc.currentDirectoryURL = workingDirectory
         var environment = ProcessInfo.processInfo.environment
         environment["PYTHONUNBUFFERED"] = "1"
+        // Enable Apple Silicon MPS GPU fallback for unsupported PyTorch ops across Cellpose v3/v4, Spotiflow, and DIPS!
+        if environment["PYTORCH_ENABLE_MPS_FALLBACK"] == nil {
+            environment["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
+        }
         proc.environment = environment
         let pipe = Pipe()
         proc.standardOutput = pipe

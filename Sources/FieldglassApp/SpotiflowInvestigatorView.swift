@@ -13,6 +13,7 @@ enum SpotCellFilter: String, CaseIterable {
 
 enum SpotColorMode: String, CaseIterable {
     case channel = "By Channel"
+    case layer = "By Layer"
     case probability = "By Prob"
 }
 
@@ -35,6 +36,27 @@ struct SpotiflowCanvasOverlay: View {
         let selectedID = model.selectedSpotID
         let hoveredID = model.hoveredSpotID
         let tiles = model.renderTiles
+        let markerStyle = model.spotMarkerStyle
+        let activeRunID = model.activeSpotiflowRun?.id
+        let visibleLayerEntries: [(run: SpotiflowRun, compSpots: [SpotiflowSpot], singleSpots: [SpotiflowSpot], layerColor: Color)] = {
+            guard comparison == nil else { return [] }
+            return model.visibleSpotLayers.map { run in
+                let argb = model.spotLayerColorARGB(run)
+                let col = Color(
+                    red: Double((argb >> 16) & 0xFF) / 255.0,
+                    green: Double((argb >> 8) & 0xFF) / 255.0,
+                    blue: Double(argb & 0xFF) / 255.0
+                )
+                if run.id == activeRunID {
+                    return (run, filteredComposite, filteredSingleTiles, col)
+                }
+                let comp = model.filteredSpots(in: run.dataset, ignoringImageSync: false, applyColocFilter: false)
+                let single = model.splitGrid
+                    ? model.filteredSpots(in: run.dataset, ignoringImageSync: true, applyColocFilter: false)
+                    : comp
+                return (run, comp, single, col)
+            }
+        }()
 
         Canvas { ctx, _ in
             let pxScale = CGFloat(model.scale / s)
@@ -43,11 +65,17 @@ struct SpotiflowCanvasOverlay: View {
 
             let crosshairMode = pxScale >= 3.5
             let ringRadius: CGFloat = min(8.5, max(2.8, pxScale * 2.0))
-            let dotRadius: CGFloat = pxScale < 0.6 ? 1.5 : 1.9
+            let dotRadius: CGFloat = markerStyle == 1
+                ? min(4.2, max(1.7, pxScale * 0.85))
+                : (pxScale < 0.6 ? 1.5 : 1.9)
+            let crossArm: CGFloat = min(7.5, max(3.0, pxScale * 1.6))
 
             func addMarker(to path: inout Path, x: CGFloat, y: CGFloat, denseDot: Bool) {
-                if denseDot {
+                if markerStyle == 1 || (markerStyle == 0 && denseDot) {
                     path.addEllipse(in: CGRect(x: x - dotRadius, y: y - dotRadius, width: dotRadius * 2, height: dotRadius * 2))
+                } else if markerStyle == 2 {
+                    path.move(to: CGPoint(x: x - crossArm, y: y)); path.addLine(to: CGPoint(x: x + crossArm, y: y))
+                    path.move(to: CGPoint(x: x, y: y - crossArm)); path.addLine(to: CGPoint(x: x, y: y + crossArm))
                 } else {
                     path.addEllipse(in: CGRect(x: x - ringRadius, y: y - ringRadius, width: ringRadius * 2, height: ringRadius * 2))
                     if crosshairMode {
@@ -84,6 +112,10 @@ struct SpotiflowCanvasOverlay: View {
                     ? channels[tile.channelIndex]
                     : nil
                 let tileSpots = tileChannel != nil ? filteredSingleTiles : filteredComposite
+                let totalTileSpotCount: Int = {
+                    if comparison != nil { return tileSpots.count }
+                    return visibleLayerEntries.reduce(0) { $0 + (tileChannel != nil ? $1.singleSpots.count : $1.compSpots.count) }
+                }()
 
                 @inline(__always)
                 func matchesTile(_ spot: SpotiflowSpot) -> Bool {
@@ -100,8 +132,9 @@ struct SpotiflowCanvasOverlay: View {
                 let gridCell: CGFloat = 3.0
                 let gridCols = max(1, Int(ceil(tileRectPt.width / gridCell)))
                 let gridRows = max(1, Int(ceil(tileRectPt.height / gridCell)))
-                let useThinning = pxScale < 1.25 && tileSpots.count > 3500
-                let denseDotMode = pxScale < 1.25 && tileSpots.count > 600
+                let useThinning = pxScale < 1.25 && totalTileSpotCount > 3500
+                let denseDotMode = markerStyle == 0 && pxScale < 1.25 && totalTileSpotCount > 600
+                let fillMode = markerStyle == 1 || denseDotMode
                 var occ = useThinning ? [UInt8](repeating: 0, count: gridCols * gridRows) : []
 
                 @inline(__always)
@@ -159,10 +192,10 @@ struct SpotiflowCanvasOverlay: View {
                         let emerald = WorkbenchPalette.emerald
                         let cyan = Color(red: 0.14, green: 0.88, blue: 0.98)
                         let amber = WorkbenchPalette.amber
-                        if denseDotMode {
-                            layerCtx.fill(sharedPath, with: .color(emerald.opacity(0.72)))
-                            layerCtx.fill(onlyAPath, with: .color(cyan.opacity(0.78)))
-                            layerCtx.fill(onlyBPath, with: .color(amber.opacity(0.78)))
+                        if fillMode {
+                            layerCtx.fill(sharedPath, with: .color(emerald.opacity(0.76)))
+                            layerCtx.fill(onlyAPath, with: .color(cyan.opacity(0.82)))
+                            layerCtx.fill(onlyBPath, with: .color(amber.opacity(0.82)))
                         } else {
                             layerCtx.stroke(sharedPath, with: .color(emerald.opacity(0.88)), lineWidth: 1.25)
                             layerCtx.stroke(onlyAPath, with: .color(cyan.opacity(0.90)), lineWidth: 1.25)
@@ -170,34 +203,47 @@ struct SpotiflowCanvasOverlay: View {
                         }
                     } else {
                         var buckets: [String: (color: Color, path: Path)] = [:]
-                        let probMode = model.spotColorMode == .probability
+                        let colorMode = model.spotColorMode
 
-                        for spot in tileSpots {
-                            guard matchesTile(spot) else { continue }
-                            if spot.id == selectedID { selectedSpot = spot; continue }
-                            if spot.id == hoveredID { hoveredSpot = spot }
-                            let vx = ox + CGFloat(spot.xPx + 0.5) * pxScale
-                            let vy = oy + CGFloat(spot.yPx + 0.5) * pxScale
-                            guard claimCell(vx: vx, vy: vy) else { continue }
-                            let bucketKey: String
-                            let color: Color
-                            if probMode {
-                                if spot.probability >= 0.85 { bucketKey = "p-hi"; color = WorkbenchPalette.emerald }
-                                else if spot.probability >= 0.60 { bucketKey = "p-mid"; color = WorkbenchPalette.amber }
-                                else { bucketKey = "p-lo"; color = WorkbenchPalette.red }
-                            } else {
-                                bucketKey = spot.channelLabel
-                                color = model.spotChannelColor(wavelengthNm: spot.wavelengthNm, label: spot.channelLabel)
+                        for entry in visibleLayerEntries {
+                            let layerSpots = tileChannel != nil ? entry.singleSpots : entry.compSpots
+                            let isActiveLayer = (entry.run.id == activeRunID)
+                            for spot in layerSpots {
+                                guard matchesTile(spot) else { continue }
+                                if spot.id == selectedID && (isActiveLayer || selectedSpot == nil) {
+                                    selectedSpot = spot
+                                    continue
+                                }
+                                if spot.id == hoveredID && (isActiveLayer || hoveredSpot == nil) {
+                                    hoveredSpot = spot
+                                }
+                                let vx = ox + CGFloat(spot.xPx + 0.5) * pxScale
+                                let vy = oy + CGFloat(spot.yPx + 0.5) * pxScale
+                                guard claimCell(vx: vx, vy: vy) else { continue }
+                                let bucketKey: String
+                                let color: Color
+                                switch colorMode {
+                                case .probability:
+                                    if spot.probability >= 0.85 { bucketKey = "p-hi"; color = WorkbenchPalette.emerald }
+                                    else if spot.probability >= 0.60 { bucketKey = "p-mid"; color = WorkbenchPalette.amber }
+                                    else { bucketKey = "p-lo"; color = WorkbenchPalette.red }
+                                case .layer:
+                                    bucketKey = "layer-\(entry.run.id)"
+                                    color = entry.layerColor
+                                case .channel:
+                                    bucketKey = spot.channelLabel
+                                    color = model.spotChannelColor(wavelengthNm: spot.wavelengthNm, label: spot.channelLabel)
+                                }
+                                if buckets[bucketKey] == nil {
+                                    buckets[bucketKey] = (color, Path())
+                                }
+                                addMarker(to: &buckets[bucketKey]!.path, x: vx, y: vy, denseDot: denseDotMode)
                             }
-                            if buckets[bucketKey] == nil {
-                                buckets[bucketKey] = (color, Path())
-                            }
-                            addMarker(to: &buckets[bucketKey]!.path, x: vx, y: vy, denseDot: denseDotMode)
                         }
 
                         for (_, entry) in buckets {
-                            if denseDotMode {
-                                layerCtx.fill(entry.path, with: .color(entry.color.opacity(0.68)))
+                            if fillMode {
+                                layerCtx.fill(entry.path, with: .color(entry.color.opacity(markerStyle == 1 ? 0.82 : 0.68)))
                             } else {
                                 layerCtx.stroke(entry.path, with: .color(entry.color.opacity(0.86)), lineWidth: 1.2)
                             }
@@ -237,6 +283,7 @@ struct SpotiflowTopRibbon: View {
     let model: AppModel
     let dataset: SpotiflowDataset
     @ViewState private var showPerChannelPopover = false
+    @ViewState private var showLayersPopover = false
 
     var body: some View {
         let filteredCount = model.filteredSpotiflowSpots().count
@@ -250,16 +297,17 @@ struct SpotiflowTopRibbon: View {
                 .foregroundStyle(WorkbenchPalette.emerald)
             if let cmp = comparison {
                 Text(verbatim: String(
-                    format: "%@ vs %@ · F1 %.2f · ✓%d  A+%d  B+%d",
-                    cmp.runAName, cmp.runBName, cmp.f1Score, cmp.sharedCount, cmp.onlyInA.count, cmp.onlyInB.count
+                    format: "A↔B · F1 %.2f · ✓%d  A+%d  B+%d",
+                    cmp.f1Score, cmp.sharedCount, cmp.onlyInA.count, cmp.onlyInB.count
                 ))
                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(Darkroom.text)
+                .lineLimit(1)
             } else {
-                let runTag = model.activeSpotiflowRun.map { runs.count > 1 ? "\($0.name) · " : "" } ?? ""
-                Text(verbatim: "\(runTag)\(Fmt.grouped(filteredCount)) / \(Fmt.grouped(dataset.totalCount))")
+                Text(verbatim: "\(Fmt.grouped(filteredCount)) / \(Fmt.grouped(dataset.totalCount))")
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Darkroom.text)
+                    .lineLimit(1)
             }
 
             Rectangle().fill(Color.white.opacity(0.14)).frame(width: 1, height: 14)
@@ -298,18 +346,45 @@ struct SpotiflowTopRibbon: View {
                 }
             }
 
-            if runs.count > 1 {
-                HStack(spacing: 3) {
-                    ForEach(runs) { r in
-                        let isActive = r.id == model.activeSpotiflowRun?.id
-                        Button { model.selectSpotiflowRun(r.id) } label: {
-                            Text(verbatim: r.name)
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: isActive))
+            if runs.count > 1, let activeRun = model.activeSpotiflowRun {
+                let argb = model.spotLayerColorARGB(activeRun)
+                let activeColor = Color(
+                    red: Double((argb >> 16) & 0xFF) / 255.0,
+                    green: Double((argb >> 8) & 0xFF) / 255.0,
+                    blue: Double(argb & 0xFF) / 255.0
+                )
+                Button {
+                    showLayersPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle().fill(activeColor).frame(width: 6.5, height: 6.5)
+                        Text(verbatim: model.spotLayerDisplayName(activeRun))
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Text(verbatim: "\(runs.count) layers")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 4).padding(.vertical, 0.5)
+                            .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.20)))
+                            .foregroundStyle(WorkbenchPalette.emerald)
+                            .fixedSize()
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 7.5, weight: .bold))
+                            .foregroundStyle(Darkroom.tertiary)
                     }
+                    .frame(maxWidth: 180, alignment: .leading)
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: showLayersPopover))
+                .help("Switch active spot layer or toggle visibility across \(runs.count) layers")
+                .popover(isPresented: $showLayersPopover, arrowEdge: .bottom) {
+                    spotLayersPickerPopover(runs: runs)
                 }
             }
+            Button { model.openSpotManager() } label: {
+                Label("Layers", systemImage: "square.stack.3d.up")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
+            .help("Open Spots & RS-FISH Manager (⇧⌘O)")
             if model.spotColocOnlyOverlay, let pair = model.spotColocPairLabels {
                 Button {
                     model.clearSpotColocHighlight()
@@ -355,6 +430,93 @@ struct SpotiflowTopRibbon: View {
         .overlay(Capsule().strokeBorder(WorkbenchPalette.emerald.opacity(0.40)))
         .shadow(color: .black.opacity(0.55), radius: 10, y: 4)
         .fixedSize()
+    }
+
+    private func spotLayersPickerPopover(runs: [SpotiflowRun]) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(verbatim: "SPOT LAYERS (\(runs.count))")
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                    .tracking(0.6)
+                    .foregroundStyle(Darkroom.secondary)
+                Spacer()
+                Button("Manage…") {
+                    showLayersPopover = false
+                    model.openSpotManager()
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+            }
+            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    ForEach(runs) { r in
+                        let isActive = r.id == model.activeSpotiflowRun?.id
+                        let isCompareB = model.compareSpotiflowRunID == r.id
+                        let isVisible = model.isSpotLayerVisible(r.id)
+                        let argb = model.spotLayerColorARGB(r)
+                        let col = Color(
+                            red: Double((argb >> 16) & 0xFF) / 255.0,
+                            green: Double((argb >> 8) & 0xFF) / 255.0,
+                            blue: Double(argb & 0xFF) / 255.0
+                        )
+                        let name = model.spotLayerDisplayName(r)
+                        HStack(spacing: 6) {
+                            Circle().fill(col).frame(width: 7.5, height: 7.5).opacity(isVisible ? 1 : 0.3)
+                            Text(verbatim: name)
+                                .font(.system(size: 10.5, weight: isActive ? .bold : .medium))
+                                .foregroundStyle(isVisible ? Darkroom.text : Darkroom.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                            Text(verbatim: Fmt.grouped(r.dataset.totalCount))
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(WorkbenchPalette.emerald)
+                                .fixedSize()
+                            if runs.count >= 2 && !isActive {
+                                Button {
+                                    model.toggleSpotiflowCompare(with: r.id)
+                                } label: {
+                                    Text("B")
+                                        .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                                        .frame(width: 16, height: 16)
+                                        .foregroundStyle(isCompareB ? Color.black.opacity(0.88) : Darkroom.secondary)
+                                        .background(RoundedRectangle(cornerRadius: 3.5).fill(isCompareB ? WorkbenchPalette.amber : Color.white.opacity(0.08)))
+                                }
+                                .buttonStyle(.plain)
+                                .help(isCompareB ? "Stop comparing with \(name)" : "Compare active A vs \(name) (B)")
+                            }
+                            Button {
+                                model.toggleSpotLayerVisibility(r.id)
+                            } label: {
+                                Image(systemName: isVisible ? "eye" : "eye.slash")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(isVisible ? Darkroom.secondary : Darkroom.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                            Button {
+                                model.removeSpotLayer(r.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(Darkroom.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 7).padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(isActive ? Color.white.opacity(0.11) : Darkroom.sidebar.opacity(0.5)))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(isActive ? col.opacity(0.75) : Darkroom.hairline))
+                        .contentShape(RoundedRectangle(cornerRadius: 6))
+                        .onTapGesture {
+                            model.selectSpotiflowRun(r.id)
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 220)
+        }
+        .padding(10)
+        .frame(width: 310)
+        .background(Darkroom.card)
     }
 
     private var perChannelThresholdPopover: some View {
@@ -457,7 +619,8 @@ struct SpotiflowInvestigatorView: View {
 
                 HStack(spacing: 0) {
                     analyticsColumn(ds)
-                        .frame(width: 332)
+                        .frame(width: 268)
+                        .clipped()
                         .background(Darkroom.sidebar)
                     Rectangle().fill(Darkroom.hairline).frame(width: 1)
                     loupeAndTableColumn(ds)
@@ -480,6 +643,9 @@ struct SpotiflowInvestigatorView: View {
             loadedHeatmaps = [:]
             heatmapAlpha = 0
             selectedSpotID = nil
+            recomputeAnalytics()
+        }
+        .onChange(of: model.allSpotiflowRuns.count) { _, _ in
             recomputeAnalytics()
         }
         .onChange(of: dataset?.totalCount) { _, _ in
@@ -533,6 +699,24 @@ struct SpotiflowInvestigatorView: View {
                 }
             }
             Spacer(minLength: 4)
+            Button {
+                model.openSpotManager()
+            } label: {
+                Label("Spot Layers…", systemImage: "square.stack.3d.up")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
+            .help("Open multi-layer Spots & RS-FISH Manager (⇧⌘O)")
+            Button {
+                model.runInstantRadialSymmetryLayer()
+            } label: {
+                HStack(spacing: 4) {
+                    if model.isRunningInstantSpots { ProgressView().controlSize(.mini) }
+                    Label("Instant RS-FISH", systemImage: "bolt.circle.fill")
+                }
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .disabled(model.isRunningInstantSpots || model.bundle == nil)
+            .help("Run native 2D DoG + Radial Symmetry spot detection immediately (~50 ms)")
             if model.canOpenZOrtho {
                 Button {
                     model.openZOrthoForScope(activeScope)
@@ -550,15 +734,38 @@ struct SpotiflowInvestigatorView: View {
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .help("Run a single Spotiflow model or multi-model comparison batch")
             Button { model.presentLoadSpotiflowCSVPanel() } label: {
-                Label("Load CSV…", systemImage: "doc.badge.plus")
+                Label("Import CSV…", systemImage: "doc.badge.plus")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
+            if let activeRun = model.activeSpotiflowRun {
+                Button {
+                    model.removeSpotLayer(activeRun.id)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Remove active spot layer “\(model.spotLayerDisplayName(activeRun))” from session")
+            }
             if dataset != nil {
+                Button { copyFilteredSpotsTSV() } label: {
+                    Label("Copy TSV", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Copy currently filtered spots in scope to clipboard as TSV (paste into Excel / Prism / R)")
+
                 Button { exportCSV() } label: {
                     Label("Export CSV…", systemImage: "square.and.arrow.up")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
             }
+            Button {
+                ExportDataBridge.presentDataBundleFolderExport(model: model)
+            } label: {
+                Label("Data Bundle…", systemImage: "folder.badge.plus")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .disabled(model.bundle == nil)
+            .help("Export complete Data & Stats bundle folder (Spots + Masks + ROIs + Manifest JSON)")
             Button("Done") { model.closeSubwindow(.spotiflowInvestigator) }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                 .keyboardShortcut(.cancelAction)
@@ -691,70 +898,128 @@ struct SpotiflowInvestigatorView: View {
         let hiddenLabels = model.effectiveHiddenSpotChannelLabels(for: ds)
 
         return ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-            if runs.count > 1 {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("SPOTIFLOW RUNS (\(runs.count))")
-                            .font(.system(size: 10, weight: .bold, design: .rounded))
-                            .tracking(0.8)
+            VStack(alignment: .leading, spacing: 9) {
+            if !runs.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 4) {
+                        Text(verbatim: "SPOT LAYERS (\(runs.count))")
+                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                            .tracking(0.6)
                             .foregroundStyle(Darkroom.secondary)
-                        Spacer()
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
                         if cmp != nil {
-                            Button("Exit Compare") {
+                            Button("Exit B") {
                                 model.toggleSpotiflowCompare(with: nil)
                                 recomputeAnalytics()
                             }
                             .buttonStyle(DarkroomButtonStyle(compact: true))
                         }
+                        Button("Manage…") {
+                            model.openSpotManager()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
                     }
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 5) {
+
+                    ScrollView {
+                        LazyVStack(spacing: 4) {
                             ForEach(runs) { r in
                                 let isActive = r.id == model.activeSpotiflowRun?.id
-                                Button {
-                                    model.selectSpotiflowRun(r.id)
-                                } label: {
-                                    Text(verbatim: "\(r.name) (\(Fmt.grouped(r.dataset.totalCount)))")
-                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: isActive))
-                            }
-                        }
-                    }
-                    .scrollIndicators(.never)
+                                let isCompareB = model.compareSpotiflowRunID == r.id
+                                let isVisible = model.isSpotLayerVisible(r.id)
+                                let argb = model.spotLayerColorARGB(r)
+                                let layerColor = Color(
+                                    red: Double((argb >> 16) & 0xFF) / 255.0,
+                                    green: Double((argb >> 8) & 0xFF) / 255.0,
+                                    blue: Double(argb & 0xFF) / 255.0
+                                )
+                                let displayName = model.spotLayerDisplayName(r)
+                                let countLabel = r.dataset.totalCount >= 10_000
+                                    ? String(format: "%.1fk", Double(r.dataset.totalCount) / 1000.0)
+                                    : Fmt.grouped(r.dataset.totalCount)
 
-                    HStack(spacing: 5) {
-                        Text("Compare vs:")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(Darkroom.tertiary)
-                        ForEach(runs.filter { $0.id != model.activeSpotiflowRun?.id }) { other in
-                            let on = model.compareSpotiflowRunID == other.id
-                            Button {
-                                model.toggleSpotiflowCompare(with: other.id)
-                                recomputeAnalytics()
-                            } label: {
-                                Text(verbatim: other.name)
-                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(layerColor)
+                                        .frame(width: 7, height: 7)
+                                        .opacity(isVisible ? 1.0 : 0.3)
+
+                                    Text(verbatim: displayName)
+                                        .font(.system(size: 10, weight: isActive ? .bold : .medium))
+                                        .foregroundStyle(isVisible ? Darkroom.text : Darkroom.tertiary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                                    Text(verbatim: countLabel)
+                                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(WorkbenchPalette.emerald)
+                                        .fixedSize()
+
+                                    if runs.count >= 2 && !isActive {
+                                        Button {
+                                            model.toggleSpotiflowCompare(with: r.id)
+                                            recomputeAnalytics()
+                                        } label: {
+                                            Text("B")
+                                                .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                                                .frame(width: 15, height: 15)
+                                                .foregroundStyle(isCompareB ? Color.black.opacity(0.88) : Darkroom.secondary)
+                                                .background(RoundedRectangle(cornerRadius: 3.5).fill(isCompareB ? WorkbenchPalette.amber : Color.white.opacity(0.08)))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(isCompareB ? "Stop comparing against \(displayName)" : "Compare active layer A vs \(displayName) (B)")
+                                    }
+
+                                    Button {
+                                        model.toggleSpotLayerVisibility(r.id)
+                                    } label: {
+                                        Image(systemName: isVisible ? "eye" : "eye.slash")
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(isVisible ? Darkroom.secondary : Darkroom.tertiary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(isVisible ? "Hide \(displayName)" : "Show \(displayName)")
+
+                                    Button {
+                                        model.removeSpotLayer(r.id)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 9))
+                                            .foregroundStyle(Darkroom.tertiary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Remove \(displayName) from session")
+                                }
+                                .padding(.horizontal, 6).padding(.vertical, 4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(isActive ? Color.white.opacity(0.11) : Darkroom.card))
+                                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(isActive ? layerColor.opacity(0.75) : (isCompareB ? WorkbenchPalette.amber.opacity(0.55) : Darkroom.hairline)))
+                                .contentShape(RoundedRectangle(cornerRadius: 6))
+                                .onTapGesture {
+                                    model.selectSpotiflowRun(r.id)
+                                }
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: on))
                         }
                     }
+                    .frame(maxHeight: 150)
 
                     if let cmp {
                         VStack(alignment: .leading, spacing: 5) {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 6) {
                                 Text(verbatim: String(format: "F1 %.3f", cmp.f1Score))
                                     .foregroundStyle(WorkbenchPalette.emerald)
-                                Text(verbatim: String(format: "Jaccard %.2f", cmp.jaccard))
+                                Text(verbatim: String(format: "J %.2f", cmp.jaccard))
                                     .foregroundStyle(Darkroom.text)
-                                Text(verbatim: String(format: "Δ%.2f px", cmp.meanDistancePx))
+                                Text(verbatim: String(format: "Δ%.2fpx", cmp.meanDistancePx))
                                     .foregroundStyle(Darkroom.secondary)
                                 Spacer(minLength: 0)
                             }
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
 
-                            HStack(spacing: 4) {
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 4), GridItem(.flexible(), spacing: 4)], spacing: 4) {
                                 ForEach(SpotCompareFilter.allCases, id: \.self) { f in
                                     let countStr: String = switch f {
                                     case .all: "\(cmp.totalA)"
@@ -773,16 +1038,19 @@ struct SpotiflowInvestigatorView: View {
                                         recomputeAnalytics()
                                     } label: {
                                         HStack(spacing: 3) {
-                                            if let dotColor { Circle().fill(dotColor).frame(width: 6, height: 6) }
+                                            if let dotColor { Circle().fill(dotColor).frame(width: 5.5, height: 5.5) }
                                             Text(verbatim: "\(f.rawValue) \(countStr)")
-                                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.8)
                                         }
+                                        .frame(maxWidth: .infinity)
                                     }
                                     .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotCompareFilter == f))
                                 }
                             }
                         }
-                        .padding(7)
+                        .padding(6)
                         .background(RoundedRectangle(cornerRadius: 7).fill(Darkroom.card))
                         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(WorkbenchPalette.emerald.opacity(0.35)))
                     }
@@ -841,28 +1109,42 @@ struct SpotiflowInvestigatorView: View {
                 Text("0.99").font(.system(size: 9, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
             }
 
-            // Spatial filter + color mode (compact so 332 pt column NEVER overflows)
-            HStack(spacing: 4) {
-                ForEach(SpotCellFilter.allCases, id: \.self) { f in
-                    let lbl = f == .inCell ? "Cells" : f.rawValue
-                    Button {
-                        model.spotCellFilter = f
-                        model.invalidateSpotCaches()
-                        recomputeAnalytics()
-                    } label: {
-                        Text(verbatim: lbl).font(.system(size: 9.5, weight: .semibold))
+            // Spatial filter + color mode (two crisp rows so 268 pt sidebar NEVER overflows!)
+            VStack(spacing: 4) {
+                HStack(spacing: 4) {
+                    ForEach(SpotCellFilter.allCases, id: \.self) { f in
+                        let lbl = f == .inCell ? "In Cells" : f.rawValue
+                        Button {
+                            model.spotCellFilter = f
+                            model.invalidateSpotCaches()
+                            recomputeAnalytics()
+                        } label: {
+                            Text(verbatim: lbl)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotCellFilter == f))
+                        .disabled(f != .all && model.bundle?.hasMaskOverlay != true)
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotCellFilter == f))
-                    .disabled(f != .all && model.bundle?.hasMaskOverlay != true)
                 }
-                Spacer(minLength: 2)
-                ForEach(SpotColorMode.allCases, id: \.self) { m in
-                    let lbl = m == .channel ? "Ch" : "Prob"
-                    Button { model.spotColorMode = m } label: {
-                        Text(verbatim: lbl).font(.system(size: 9.5, weight: .semibold))
+                HStack(spacing: 4) {
+                    ForEach(SpotColorMode.allCases, id: \.self) { m in
+                        let lbl: String = switch m {
+                        case .channel: "By Ch"
+                        case .layer: "By Layer"
+                        case .probability: "By Prob"
+                        }
+                        Button {
+                            model.spotColorMode = m
+                            model.requestRedraw()
+                        } label: {
+                            Text(verbatim: lbl)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotColorMode == m))
+                        .help(m == .channel ? "Color spots by fluorescence channel" : (m == .layer ? "Color spots by spot layer color" : "Color spots by probability"))
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotColorMode == m))
-                    .help(m == .channel ? "Color spots by fluorescence channel" : "Color spots by probability")
                 }
             }
 
@@ -1043,7 +1325,8 @@ struct SpotiflowInvestigatorView: View {
                 .frame(height: 190)
             }
             }
-            .padding(12)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollIndicators(.never)
     }
@@ -1990,6 +2273,48 @@ struct SpotiflowInvestigatorView: View {
         } catch {
             model.errorMessage = "Could not export spots CSV: \(error.localizedDescription)"
         }
+    }
+
+    private func copyFilteredSpotsTSV() {
+        guard let ds = dataset else { return }
+        let scope = activeScope
+        let thresh = model.spotProbThreshold
+        let perCh = model.spotChannelThresholds
+        let hidden = model.effectiveHiddenSpotChannelLabels(for: ds)
+        let cellFilter = model.spotCellFilter
+        let focusChannel: String? = { if case .channel(let lbl) = listTab { return lbl }; return nil }()
+        var sourceSpots = ds.spots
+        var allowedIDs: Set<Int>? = nil
+        if let cmp = scopedComparison {
+            switch model.spotCompareFilter {
+            case .all: break
+            case .consensus: allowedIDs = cmp.sharedIDsA
+            case .onlyA: allowedIDs = Set(cmp.onlyInA.map(\.id))
+            case .onlyB: sourceSpots = cmp.onlyInB
+            }
+        }
+        let filtered = sourceSpots.filter { s in
+            guard scope.contains(s), s.probability >= (perCh[s.channelLabel] ?? thresh), !hidden.contains(s.channelLabel) else { return false }
+            if let focusChannel, s.channelLabel != focusChannel { return false }
+            if let allowedIDs, !allowedIDs.contains(s.id) { return false }
+            switch cellFilter {
+            case .all: return true
+            case .inCell: return s.isInsideCell
+            case .outsideCell: return !s.isInsideCell
+            }
+        }
+        var lines = ["id\tx_px\ty_px\tprobability\tpeak_uint16\tchannel\tcell_id"]
+        lines.reserveCapacity(filtered.count + 1)
+        for s in filtered {
+            let cid = s.cellID.map(String.init) ?? ""
+            let peak = s.peakIntensity.map(String.init) ?? ""
+            lines.append(String(format: "%d\t%.3f\t%.3f\t%.5f\t%@\t%@\t%@",
+                                s.id, s.xPx, s.yPx, s.probability, peak, s.channelLabel, cid))
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(lines.joined(separator: "\n") + "\n", forType: .string)
+        model.flashStatus("Copied \(Fmt.grouped(filtered.count)) filtered spots (TSV) to clipboard")
     }
 }
 

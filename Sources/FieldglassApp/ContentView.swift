@@ -59,9 +59,9 @@ struct ContentView: View {
                         }
                     }
                     if !model.cleanView {
-                        Rectangle().fill(Darkroom.hairline).frame(width: 1)
+                        SidebarResizeDivider(model: model)
                         ChannelSidebarView(model: model)
-                            .frame(width: 344)
+                            .frame(width: model.sidebarWidth)
                             .frame(maxHeight: .infinity)
                             .layoutPriority(1)
                     }
@@ -91,6 +91,11 @@ struct ContentView: View {
                 if let message = model.errorMessage {
                     ErrorBanner(message: message) { model.dismissError() }
                 }
+                if let notice = model.fijiRoundTripNotice {
+                    FijiRoundTripBanner(notice: notice) { action in
+                        model.performFijiRoundTripAction(action)
+                    }
+                }
                 if let status = model.statusMessage {
                     StatusToast(text: status)
                 }
@@ -98,6 +103,7 @@ struct ContentView: View {
             .padding(.top, 34)
             .padding(.horizontal, 24)
             .animation(.easeOut(duration: 0.18), value: model.errorMessage)
+            .animation(.easeOut(duration: 0.18), value: model.fijiRoundTripNotice)
             .animation(.easeOut(duration: 0.18), value: model.statusMessage)
 
             if model.isLoading {
@@ -107,7 +113,7 @@ struct ContentView: View {
         .dropDestination(for: URL.self) { urls, _ in
             let files = urls.filter(\.isFileURL)
             guard !files.isEmpty else { return false }
-            model.reload(urls: files) // re-dropping the same file always reloads cleanly
+            model.handleDroppedURLs(files)
             return true
         } isTargeted: { isDropTargeted = $0 }
         .preferredColorScheme(.dark)
@@ -115,9 +121,54 @@ struct ContentView: View {
     }
 }
 
+// MARK: - Fiji Live Round-Trip Banner
+
+struct FijiRoundTripBanner: View {
+    let notice: FijiRoundTripNotice
+    let onAction: (FijiRoundTripAction) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: notice.kind == .bigWarpLandmarksUpdated ? "scope" : "arrow.triangle.2.circlepath")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
+            Text(verbatim: notice.kind == .bigWarpLandmarksUpdated
+                 ? "Fiji BigWarp synced landmarks (\(notice.label))"
+                 : "Updated in Fiji · \(notice.label)")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Darkroom.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if notice.kind == .imageEdited {
+                Button("Wipe") { onAction(.wipe) }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .help("Compare Fiji result against original with GPU Split Wipe")
+                Button("Residual") { onAction(.residual) }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Inspect signed pixel residual (Original − Fiji result) on GPU")
+                Button("Reload") { onAction(.reload) }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Replace active canvas with Fiji-saved file")
+            }
+            Button { onAction(.dismiss) } label: {
+                Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Darkroom.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Capsule().fill(Color(hex: 0x101826).opacity(0.95)))
+        .overlay(Capsule().strokeBorder(Color(red: 0.14, green: 0.92, blue: 1.0).opacity(0.45)))
+        .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
 // MARK: - Welcome / empty state (with instant Recent Files & Recent Folders)
 
 enum WelcomeRecentTab: String, CaseIterable, Identifiable {
+    case projects = "Projects (.fgproject)"
     case files = "Recent Files"
     case folders = "Recent Folders"
     var id: String { rawValue }
@@ -127,17 +178,18 @@ struct WelcomeView: View {
     let model: AppModel
     let isDropTargeted: Bool
     @ViewState private var recentTab: WelcomeRecentTab = .files
+    @ViewState private var didSelectInitialTab = false
 
     var body: some View {
-        let hasRecents = !model.recentFiles.isEmpty || !model.recentFolders.isEmpty
+        let hasRecents = !model.recentProjects.isEmpty || !model.recentFiles.isEmpty || !model.recentFolders.isEmpty
         ScrollView {
             VStack(spacing: hasRecents ? 18 : 26) {
                 VStack(spacing: 5) {
                     Text("Fieldglass")
                         .font(.system(size: hasRecents ? 26 : 30, weight: .semibold, design: .default))
                         .foregroundStyle(Darkroom.text)
-                    Text("GPU darkroom for multichannel fluorescence · TIFF · OME-TIFF · Imaris .ims")
-                        .font(.system(size: 12.5))
+                    Text("GPU darkroom for multimodal microscopy · TIFF · OME-TIFF · .ims · OME-Zarr · .npy · .nrrd · PNG · .fgspatial · .fgproject")
+                        .font(.system(size: 12))
                         .foregroundStyle(Darkroom.secondary)
                 }
 
@@ -145,14 +197,14 @@ struct WelcomeView: View {
                     Image(systemName: "square.stack.3d.down.right")
                         .font(.system(size: hasRecents ? 28 : 34, weight: .light))
                         .foregroundStyle(isDropTargeted ? Darkroom.text : Darkroom.secondary)
-                    Text("Drop TIFF / OME-TIFF / .ims files or a folder")
-                        .font(.system(size: 14.5, weight: .medium))
+                    Text("Drop any microscopy image, .fgproject, .fgspatial, OME-Zarr, .roi, .lut, or folder")
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(Darkroom.text)
-                    Text("8/16-bit & float channels · Z/T hyperstacks · up to 6 channels · µm calibration")
+                    Text("Up to 12 channels on Metal · Multi-layer CellposeSAM & Mask Stats · Fiji interop · 5D XYCZT · µm calibration")
                         .font(.system(size: 11))
                         .foregroundStyle(Darkroom.tertiary)
                 }
-                .frame(width: 580, height: hasRecents ? 156 : 210)
+                .frame(width: 600, height: hasRecents ? 150 : 210)
                 .background(
                     RoundedRectangle(cornerRadius: 14)
                         .fill(isDropTargeted ? Color.white.opacity(0.05) : Darkroom.card.opacity(0.6))
@@ -166,27 +218,51 @@ struct WelcomeView: View {
                 .onTapGesture { model.presentOpenPanel() }
                 .animation(.easeOut(duration: 0.12), value: isDropTargeted)
 
-                Button {
-                    model.presentOpenPanel()
-                } label: {
-                    Text("Open Files or Folder…  ⌘O")
-                        .font(.system(size: 13, weight: .medium))
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 8)
+                HStack(spacing: 10) {
+                    Button {
+                        model.presentOpenPanel()
+                    } label: {
+                        Text("Open Files or Folder…  ⌘O")
+                            .font(.system(size: 13, weight: .medium))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(prominent: true))
+                    .keyboardShortcut("o", modifiers: .command)
+
+                    Button {
+                        model.presentOpenProjectPanel()
+                    } label: {
+                        Label("Open Project (.fgproject)…", systemImage: "folder.badge.gearshape")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(DarkroomButtonStyle())
                 }
-                .buttonStyle(DarkroomButtonStyle(prominent: true))
-                .keyboardShortcut("o", modifiers: .command)
 
                 if hasRecents {
                     recentPanel
                 }
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, hasRecents ? 36 : 90)
+            .padding(.vertical, hasRecents ? 32 : 84)
             .padding(.horizontal, 24)
         }
         .scrollIndicators(.never)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            if !didSelectInitialTab {
+                didSelectInitialTab = true
+                if !model.recentProjects.isEmpty {
+                    recentTab = .projects
+                } else if !model.recentFiles.isEmpty {
+                    recentTab = .files
+                } else {
+                    recentTab = .folders
+                }
+            }
+        }
     }
 
     private var recentPanel: some View {
@@ -194,7 +270,11 @@ struct WelcomeView: View {
             HStack(spacing: 8) {
                 HStack(spacing: 4) {
                     ForEach(WelcomeRecentTab.allCases) { tab in
-                        let count = tab == .files ? model.recentFiles.count : model.recentFolders.count
+                        let count: Int = switch tab {
+                        case .projects: model.recentProjects.count
+                        case .files: model.recentFiles.count
+                        case .folders: model.recentFolders.count
+                        }
                         Button {
                             recentTab = tab
                         } label: {
@@ -205,12 +285,31 @@ struct WelcomeView: View {
                     }
                 }
                 Spacer()
-                Button("Clear") { model.clearRecentItems() }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Clear recent files and folders list")
+                Button("Clear Tab") {
+                    switch recentTab {
+                    case .projects: model.clearRecentProjects()
+                    case .files: model.clearRecentFiles()
+                    case .folders: model.clearRecentFolders()
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Clear the \(recentTab.rawValue) list")
             }
 
-            if recentTab == .files {
+            if recentTab == .projects {
+                if model.recentProjects.isEmpty {
+                    Text("No saved .fgproject imaging workspaces yet. Use File › Save Multimodal Workspace (.fgproject)… (⌃⌘S) to save all image data, masks & ROIs.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .padding(.vertical, 12)
+                } else {
+                    VStack(spacing: 5) {
+                        ForEach(model.recentProjects.prefix(8)) { proj in
+                            recentProjectRow(proj)
+                        }
+                    }
+                }
+            } else if recentTab == .files {
                 if model.recentFiles.isEmpty {
                     Text("No recent files yet.")
                         .font(.system(size: 11))
@@ -239,20 +338,91 @@ struct WelcomeView: View {
             }
         }
         .padding(12)
-        .frame(width: 580, alignment: .leading)
+        .frame(width: 600, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 12).fill(Darkroom.sidebar.opacity(0.9)))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Darkroom.hairline))
+    }
+
+    private func recentProjectRow(_ item: RecentOpenItem) -> some View {
+        HStack(spacing: 9) {
+            Button {
+                if let path = item.paths.first {
+                    model.openProjectSession(from: URL(fileURLWithPath: path))
+                }
+            } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: "shippingbox.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(WorkbenchPalette.emerald)
+                        .frame(width: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(verbatim: item.title)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Darkroom.text)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text("PROJECT")
+                                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                .foregroundStyle(WorkbenchPalette.emerald)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
+                        }
+                        Text(verbatim: item.parentPath)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 6)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(verbatim: item.detailBadge)
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Darkroom.secondary)
+                            .lineLimit(1)
+                        Text(verbatim: item.relativeTimeString)
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                if let p = item.paths.first { model.revealPathInFinder(p) }
+            } label: {
+                Image(systemName: "folder")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+            .buttonStyle(.plain)
+            .help("Reveal project in Finder")
+
+            Button { model.removeRecentProject(item) } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+            .buttonStyle(.plain)
+            .help("Remove from Recent Projects")
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card.opacity(0.76)))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(WorkbenchPalette.emerald.opacity(0.24)))
     }
 
     private func recentFileRow(_ item: RecentOpenItem) -> some View {
         let iconName: String = switch item.formatBadge {
         case "IMS": "cube.transparent"
+        case "SPATIAL", "FGSPATIAL": "point.3.filled.connected.trianglepath.dotted"
         case "FOLDER": "folder.fill"
         case "STACK", "OME-TIFF": "square.stack.3d.up"
         default: "photo"
         }
         let iconColor: Color = switch item.formatBadge {
         case "IMS": WorkbenchPalette.emerald
+        case "SPATIAL", "FGSPATIAL": Color(red: 0.14, green: 0.92, blue: 1.00)
         case "FOLDER": Darkroom.amber
         case "STACK", "OME-TIFF": Color(red: 0.25, green: 0.86, blue: 0.96)
         default: Darkroom.secondary
@@ -370,7 +540,7 @@ struct WelcomeView: View {
             .help("Open file picker directly inside \(folder.name)")
 
             Button { model.revealPathInFinder(folder.path) } label: {
-                Image(systemName: "arrow.up.forward.square")
+                Image(systemName: "folder")
                     .font(.system(size: 10))
                     .foregroundStyle(Darkroom.tertiary)
             }
@@ -435,9 +605,39 @@ struct InspectorBar: View {
         }
         .font(.system(size: 11))
         .padding(.horizontal, 10)
-        .frame(height: 40)
+        .frame(height: 36)
         .background(Darkroom.sidebar)
         .overlay(alignment: .top) { Rectangle().fill(Darkroom.hairline).frame(height: 1) }
+    }
+}
+
+/// Interactive drag-to-resize vertical divider between canvas and sidebar (280...420 pt; double-click resets to 316 pt).
+private struct SidebarResizeDivider: View {
+    let model: AppModel
+    @ViewState private var dragStartWidth: CGFloat? = nil
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(Darkroom.hairline).frame(width: 1)
+        }
+        .frame(width: 5)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+        }
+        .onTapGesture(count: 2) {
+            model.setSidebarWidth(316)
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { g in
+                    if dragStartWidth == nil { dragStartWidth = model.sidebarWidth }
+                    if let start = dragStartWidth {
+                        model.setSidebarWidth(start - g.translation.width)
+                    }
+                }
+                .onEnded { _ in dragStartWidth = nil }
+        )
     }
 }
 
@@ -445,7 +645,7 @@ struct CursorReadoutView: View {
     let model: AppModel
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             if let p = model.cursor {
                 let samples = model.samples(at: p)
                 let compact = samples.count >= 3
@@ -454,10 +654,57 @@ struct CursorReadoutView: View {
                     .monospacedDigit()
                     .foregroundStyle(Darkroom.secondary)
                     .fixedSize()
+                // Safety-critical badges pinned BEFORE per-channel intensities so they are NEVER clipped!
+                if model.bundle?.isLabelMask != true,
+                   model.bundle?.isStandardRGB != true,
+                   samples.contains(where: { $0.isVisible && $0.value == 65535 }) {
+                    Text("SAT")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5).padding(.vertical, 1.5)
+                        .background(Capsule().fill(Darkroom.clipRed.opacity(0.24)))
+                        .foregroundStyle(Darkroom.clipRed)
+                        .fixedSize()
+                }
+                if model.spatialMaskA != nil || model.spatialMaskB != nil {
+                    let pair = model.labelIDs32(at: p)
+                    if pair.a != nil || pair.b != nil {
+                        let text: String = model.spatialMaskB != nil
+                            ? "A #\(pair.a.map(String.init) ?? "—") · B #\(pair.b.map(String.init) ?? "—")"
+                            : "Cell #\(pair.a ?? pair.b ?? 0)"
+                        Text(verbatim: text)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 6).padding(.vertical, 1.5)
+                            .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.00))
+                            .background(Capsule().fill(Color(red: 0.14, green: 0.92, blue: 1.00).opacity(0.16)))
+                            .overlay(Capsule().strokeBorder(Color(red: 0.14, green: 0.92, blue: 1.00).opacity(0.45)))
+                            .fixedSize()
+                    }
+                } else if let label = model.labelID(at: p) {
+                    CellIDPill(id: label)
+                        .fixedSize()
+                }
+                if model.spatialBundle?.errorMap != nil, let errUm = model.registrationErrorUm(at: p) {
+                    Text(verbatim: String(format: "Δreg %.2f µm", errUm))
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5.5).padding(.vertical, 1.5)
+                        .background(Capsule().fill((errUm > 1.5 ? WorkbenchPalette.red : Darkroom.amber).opacity(0.16)))
+                        .overlay(Capsule().strokeBorder((errUm > 1.5 ? WorkbenchPalette.red : Darkroom.amber).opacity(0.45)))
+                        .foregroundStyle(errUm > 1.5 ? WorkbenchPalette.red : Darkroom.amber)
+                        .fixedSize()
+                }
+                if let sp = model.hoveredSpot {
+                    Text(verbatim: String(format: "Spot #%d · %@ p%.2f", sp.id, sp.channelLabel, sp.probability))
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5.5).padding(.vertical, 1.5)
+                        .background(Capsule().fill(WorkbenchPalette.gold.opacity(0.18)))
+                        .overlay(Capsule().strokeBorder(WorkbenchPalette.gold.opacity(0.55)))
+                        .foregroundStyle(WorkbenchPalette.gold)
+                        .fixedSize()
+                }
                 ForEach(model.bundle?.isLabelMask == true ? [] : samples) { s in
                     let shortLabel = compact ? s.label.replacingOccurrences(of: " nm", with: "") : s.label
-                    HStack(spacing: 4) {
-                        Circle().fill(s.tint.color).frame(width: 7, height: 7)
+                    HStack(spacing: 3.5) {
+                        Circle().fill(s.tint.color).frame(width: 6.5, height: 6.5)
                             .opacity(s.isVisible ? 1 : 0.35)
                         Text(verbatim: "\(shortLabel)\(s.isRaw ? " raw" : ""):")
                             .foregroundStyle(Darkroom.secondary)
@@ -468,32 +715,9 @@ struct CursorReadoutView: View {
                     .monospacedDigit()
                     .fixedSize()
                 }
-                if let label = model.labelID(at: p) {
-                    CellIDPill(id: label)
-                        .fixedSize()
-                }
-                if let sp = model.hoveredSpot {
-                    Text(verbatim: String(format: "Spot #%d · %@ p%.2f", sp.id, sp.channelLabel, sp.probability))
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Capsule().fill(WorkbenchPalette.gold.opacity(0.18)))
-                        .overlay(Capsule().strokeBorder(WorkbenchPalette.gold.opacity(0.55)))
-                        .foregroundStyle(WorkbenchPalette.gold)
-                        .fixedSize()
-                }
-                if model.bundle?.isLabelMask != true,
-                   model.bundle?.isStandardRGB != true,
-                   samples.contains(where: { $0.isVisible && $0.value == 65535 }) {
-                    Text("SAT")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 5).padding(.vertical, 2)
-                        .background(Capsule().fill(Darkroom.clipRed.opacity(0.22)))
-                        .foregroundStyle(Darkroom.clipRed)
-                        .fixedSize()
-                }
             } else {
                 let idleText: String = model.bundle?.isLabelMask == true
-                    ? "Hover for Cell #ID"
+                    ? "Hover for Object #ID"
                     : (model.bundle?.isStandardRGB == true ? "Hover for RGB pixel values" : "Hover for raw uint16 values")
                 Text(verbatim: idleText)
                     .font(Darkroom.mono)
@@ -506,26 +730,55 @@ struct CursorReadoutView: View {
 
 struct ZoomControls: View {
     let model: AppModel
+    @ViewState private var showZoomPopover = false
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 3) {
             Button { model.zoomStep(in: false) } label: { Image(systemName: "minus") }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Zoom out (-)")
-            Button("Fit") { model.fit() }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isFitMode))
-                .help("Fit to window (0)")
-            Button("1:1") { model.actualSize() }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: !model.isFitMode && abs(model.scale - 1.0) < 0.001))
-                .help("Actual size, one image pixel per device pixel (⌘1)")
+            Button {
+                showZoomPopover.toggle()
+            } label: {
+                let pct = model.scale * 100
+                let pctLabel = pct >= 10 ? "\(Int(pct.rounded()))%" : String(format: "%.1f%%", pct)
+                HStack(spacing: 3) {
+                    Text(model.isFitMode ? "Fit (\(pctLabel))" : model.zoomBadge)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                    Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)).foregroundStyle(Darkroom.tertiary)
+                }
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .help("Click for Fit / 1:1 / zoom levels")
+            .popover(isPresented: $showZoomPopover, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Button { model.fit(); showZoomPopover = false } label: {
+                        HStack { Text("Fit to Window"); Spacer(); Text("0").foregroundStyle(Darkroom.tertiary) }
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isFitMode))
+                    Button { model.actualSize(); showZoomPopover = false } label: {
+                        HStack { Text("Actual Size (1:1)"); Spacer(); Text("⌘1").foregroundStyle(Darkroom.tertiary) }
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: !model.isFitMode && abs(model.scale - 1.0) < 0.001))
+                    Divider().overlay(Darkroom.hairline)
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 4) {
+                        ForEach([0.25, 0.5, 1.0, 2.0, 4.0, 8.0], id: \.self) { z in
+                            Button("\(Int((z * 100).rounded()))%") {
+                                model.focus(onImage: model.center, atScale: z)
+                                showZoomPopover = false
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                        }
+                    }
+                }
+                .padding(8)
+                .frame(width: 186)
+                .background(Darkroom.sidebar)
+            }
             Button { model.zoomStep(in: true) } label: { Image(systemName: "plus") }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Zoom in (+)")
-            Text(model.zoomBadge)
-                .font(Darkroom.mono)
-                .monospacedDigit()
-                .foregroundStyle(Darkroom.secondary)
-                .frame(width: 50, alignment: .trailing)
         }
     }
 }
@@ -629,6 +882,7 @@ struct LoadingOverlay: View {
                         if let onCancel {
                             Button("Cancel", action: onCancel)
                                 .buttonStyle(DarkroomButtonStyle(compact: true))
+                                .keyboardShortcut(.cancelAction)
                         }
                     }
 

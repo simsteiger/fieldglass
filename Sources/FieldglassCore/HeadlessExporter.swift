@@ -5,7 +5,162 @@ import ImageIO
 import UniformTypeIdentifiers
 import simd
 
+// MARK: - Export Parity & Adaptive Overlay Types
+
+public enum ExportLabelSize: String, CaseIterable, Sendable, Identifiable {
+    case compact = "Compact"
+    case standard = "Standard"
+    case large = "Large (Talk)"
+
+    public var id: String { rawValue }
+
+    public var multiplier: CGFloat {
+        switch self {
+        case .compact: return 0.78
+        case .standard: return 1.0
+        case .large: return 1.32
+        }
+    }
+}
+
+public struct ExportOverlayMetrics: Sendable, Equatable {
+    public let width: CGFloat
+    public let height: CGFloat
+    public let shortSide: CGFloat
+    public let longSide: CGFloat
+    public let labelSize: ExportLabelSize
+    public let scaleBarFont: CGFloat
+    public let badgeFont: CGFloat
+    public let legendFont: CGFloat
+    public let margin: CGFloat
+    public let barThickness: CGFloat
+    public let strokeHalo: CGFloat
+    public let spotRingRadius: CGFloat
+
+    public init(width: Int, height: Int, labelSize: ExportLabelSize = .standard) {
+        self.init(width: CGFloat(max(1, width)), height: CGFloat(max(1, height)), labelSize: labelSize)
+    }
+
+    public init(width: CGFloat, height: CGFloat, labelSize: ExportLabelSize = .standard) {
+        let w = max(1, width)
+        let h = max(1, height)
+        let s = min(w, h)
+        let l = max(w, h)
+        let mult = labelSize.multiplier
+        self.width = w
+        self.height = h
+        self.shortSide = s
+        self.longSide = l
+        self.labelSize = labelSize
+        self.scaleBarFont = max(9.0, (0.020 * s * mult).rounded())
+        self.badgeFont = max(9.0, (0.022 * s * mult).rounded())
+        self.legendFont = max(8.5, (0.020 * s * mult).rounded())
+        self.margin = max(4.0, (0.018 * s).rounded())
+        self.barThickness = max(2.5, (0.0065 * s * mult).rounded())
+        self.strokeHalo = max(1.5, (0.14 * self.scaleBarFont).rounded())
+        self.spotRingRadius = max(2.8, (0.0045 * l).rounded())
+    }
+}
+
+public struct ExportMaskLayerSpec: Sendable, Equatable {
+    public var plane: TIFFPlane
+    /// ARGB32 color (`0xAARRGGBB`); if `0`, falls back to per-label golden-angle palette.
+    public var colorARGB: UInt32
+    public var opacity: Float
+    /// `0` = outline + subtle 0.14 fill, `1` = outlines only, `2` = solid translucent fill.
+    public var style: Int
+
+    public init(
+        plane: TIFFPlane,
+        colorARGB: UInt32,
+        opacity: Float = 0.85,
+        style: Int = 0
+    ) {
+        self.plane = plane
+        self.colorARGB = colorARGB
+        self.opacity = opacity
+        self.style = style
+    }
+}
+
+public struct ExportThresholdSpec: Sendable, Equatable {
+    public var channelIndex: Int
+    public var lower: UInt16
+    public var upper: UInt16
+    /// `0` = red fill, `1` = over/under (blue below lower, red above upper), `2` = cyan boundary outline.
+    public var mode: Int
+    public var opacity: Float
+    /// Optional ROI bounding box in image pixel coordinates (clipped strictly to this rectangle when set).
+    public var roiBounds: ExportCropRect?
+
+    public init(
+        channelIndex: Int,
+        lower: UInt16,
+        upper: UInt16 = 65535,
+        mode: Int = 0,
+        opacity: Float = 0.55,
+        roiBounds: ExportCropRect? = nil
+    ) {
+        self.channelIndex = channelIndex
+        self.lower = lower
+        self.upper = upper
+        self.mode = mode
+        self.opacity = opacity
+        self.roiBounds = roiBounds
+    }
+}
+
+public enum ExportPartnerMode: Sendable, Equatable {
+    case wipe(position: Double)
+    case anaglyph
+    case partnerOverlay(opacity: Float)
+    case difference(gain: Float)
+    case blinkPartner
+}
+
+public struct ExportPartnerSpec: Sendable, Equatable {
+    public var mode: ExportPartnerMode
+    public var partnerNudge: SpatialManualNudge
+    /// Per-channel display settings matching partner's live sidebar state (`empty` = use partner bundle's own display settings).
+    public var partnerChannelDisplay: [ChannelDisplaySettings]
+    /// Per-channel opacity multipliers (`0...1`) matching `PartnerChannelState.opacity` (`empty` = `1.0`).
+    public var partnerChannelOpacities: [Float]
+    /// When `partner` bundle is `nil`, synthesize partner planes from `bundle.channels[i].rawPlane`.
+    public var useRawSiblingAsPartner: Bool
+    /// Full-image dimensions & crop origin so manual nudge rotation/scale maps identically on cropped exports.
+    public var fullImageWidth: Int?
+    public var fullImageHeight: Int?
+    public var cropOriginX: Int
+    public var cropOriginY: Int
+
+    public init(
+        mode: ExportPartnerMode,
+        partnerNudge: SpatialManualNudge = .identity,
+        partnerChannelDisplay: [ChannelDisplaySettings] = [],
+        partnerChannelOpacities: [Float] = [],
+        useRawSiblingAsPartner: Bool = false,
+        fullImageWidth: Int? = nil,
+        fullImageHeight: Int? = nil,
+        cropOriginX: Int = 0,
+        cropOriginY: Int = 0
+    ) {
+        self.mode = mode
+        self.partnerNudge = partnerNudge
+        self.partnerChannelDisplay = partnerChannelDisplay
+        self.partnerChannelOpacities = partnerChannelOpacities
+        self.useRawSiblingAsPartner = useRawSiblingAsPartner
+        self.fullImageWidth = fullImageWidth
+        self.fullImageHeight = fullImageHeight
+        self.cropOriginX = cropOriginX
+        self.cropOriginY = cropOriginY
+    }
+}
+
+// MARK: - Headless CPU Renderer & Export Primitives
+
 public enum HeadlessExporter {
+    private static let obsidianBG = SIMD3<Float>(0.0431, 0.0549, 0.0745)
+
     // Use the same golden-angle hue walk as the Metal compositor, once per possible ID.
     private static let palette: [SIMD3<Float>] = (0...65535).map { label in
         let id = Float(label)
@@ -20,53 +175,170 @@ public enum HeadlessExporter {
         return SIMD3(component(0), component(2 / 3), component(1 / 3))
     }
 
+    @inline(__always)
+    private static func argbToRGB(_ argb: UInt32) -> SIMD3<Float> {
+        let r = Float((argb >> 16) & 0xFF) / 255.0
+        let g = Float((argb >> 8) & 0xFF) / 255.0
+        let b = Float(argb & 0xFF) / 255.0
+        return SIMD3(r, g, b)
+    }
+
+    @inline(__always)
+    private static func isMaskBorder(_ pixels: [UInt16], at i: Int, id: UInt16, width: Int) -> Bool {
+        let x = i % width
+        return (x > 0 && pixels[i - 1] != id)
+            || (x + 1 < width && pixels[i + 1] != id)
+            || (i >= width && pixels[i - width] != id)
+            || (i + width < pixels.count && pixels[i + width] != id)
+    }
+
     static func labelPixel(_ pixels: [UInt16], at i: Int, width: Int, over base: SIMD3<Float>? = nil) -> SIMD4<UInt8> {
         let id = pixels[i]
         let color: SIMD3<Float>
         if id == 0 {
-            color = base ?? .zero
+            color = base ?? obsidianBG
         } else {
-            let x = i % width
-            let edge = (x > 0 && pixels[i - 1] != id) || (x + 1 < width && pixels[i + 1] != id)
-                || (i >= width && pixels[i - width] != id) || (i + width < pixels.count && pixels[i + width] != id)
+            let edge = isMaskBorder(pixels, at: i, id: id, width: width)
             let label = palette[Int(id)]
             if let base {
-                let alpha: Float = edge ? 0.9 : 0.18
+                // Match Metal's 0.90 border / 0.14 interior fill alpha!
+                let alpha: Float = edge ? 0.90 : 0.14
                 color = base * (1 - alpha) + label * alpha
             } else {
-                color = label * (edge ? 0.56 : 1)
+                // Match Metal's standalone label mask look: #0B0E13 bg, col * 0.78 interior, bright mixed borders!
+                color = edge ? (label * 0.65 + SIMD3(repeating: 0.35)) : (label * 0.78)
             }
         }
-        return SIMD4(SIMD3<UInt8>(color * 255 + 0.5), 255)
+        let clamped = simd_clamp(color, .zero, SIMD3(repeating: 1))
+        return SIMD4(SIMD3<UInt8>(clamped * 255 + 0.5), 255)
+    }
+
+    @inline(__always)
+    private static func applyMaskLayers(
+        _ baseRGB: SIMD3<Float>,
+        at i: Int,
+        width: Int,
+        layers: [ExportMaskLayerSpec]
+    ) -> SIMD3<Float> {
+        var color = baseRGB
+        for layer in layers {
+            guard i < layer.plane.pixels.count else { continue }
+            let id = layer.plane.pixels[i]
+            guard id > 0 else { continue }
+            let edge = isMaskBorder(layer.plane.pixels, at: i, id: id, width: width)
+            let tint = layer.colorARGB == 0 ? palette[Int(id)] : argbToRGB(layer.colorARGB)
+            let k = min(1.0, max(0.0, layer.opacity / 0.85))
+            switch layer.style {
+            case 1: // Outlines only
+                if edge {
+                    let a = min(1.0, 0.92 * k)
+                    color = color * (1 - a) + tint * a
+                }
+            case 2: // Solid translucent fill + brightened edge
+                if edge {
+                    let bright = tint * 0.75 + SIMD3(repeating: 0.25)
+                    let a = min(1.0, 0.95 * k)
+                    color = color * (1 - a) + bright * a
+                } else {
+                    let a = min(1.0, 0.50 * k)
+                    color = color * (1 - a) + tint * a
+                }
+            default: // 0: Outline + Metal's subtle 0.14 interior fill
+                let a = min(1.0, (edge ? 0.90 : 0.14) * k)
+                color = color * (1 - a) + tint * a
+            }
+        }
+        return simd_clamp(color, .zero, SIMD3(repeating: 1))
+    }
+
+    @inline(__always)
+    private static func applyThresholdOverlay(
+        _ baseRGB: SIMD3<Float>,
+        at i: Int,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        plane: [UInt16],
+        spec: ExportThresholdSpec
+    ) -> SIMD3<Float> {
+        if let roi = spec.roiBounds {
+            if x < roi.x || x >= roi.x + roi.width || y < roi.y || y >= roi.y + roi.height {
+                return baseRGB
+            }
+        }
+        let lo = min(spec.lower, spec.upper)
+        let hi = max(spec.lower, spec.upper)
+        let rawV = plane[i]
+        let op = min(0.95, max(0.05, spec.opacity))
+        switch spec.mode {
+        case 1: // Over/Under (blue below lower, red above upper)
+            if rawV < lo {
+                let a = op * 0.72
+                return baseRGB * (1 - a) + SIMD3<Float>(0.14, 0.44, 1.0) * a
+            } else if rawV > hi {
+                let a = op * 0.85
+                return baseRGB * (1 - a) + SIMD3<Float>(1.0, 0.22, 0.18) * a
+            }
+            return baseRGB
+        case 2: // Cyan boundary outline
+            guard rawV >= lo && rawV <= hi else { return baseRGB }
+            var edge = false
+            if x > 0 { let nv = plane[i - 1]; if nv < lo || nv > hi { edge = true } }
+            if !edge && x + 1 < width { let nv = plane[i + 1]; if nv < lo || nv > hi { edge = true } }
+            if !edge && y > 0 { let nv = plane[i - width]; if nv < lo || nv > hi { edge = true } }
+            if !edge && y + 1 < height { let nv = plane[i + width]; if nv < lo || nv > hi { edge = true } }
+            let a = edge ? min(1.0, op * 1.45) : (op * 0.18)
+            return baseRGB * (1 - a) + SIMD3<Float>(0.10, 0.94, 0.96) * a
+        default: // 0: Red fill
+            guard rawV >= lo && rawV <= hi else { return baseRGB }
+            return baseRGB * (1 - op) + SIMD3<Float>(1.0, 0.22, 0.24) * op
+        }
     }
 
     private struct Layer: Sendable {
         let pixels: [UInt16]
+        let width: Int
+        let height: Int
         let lut: [SIMD4<Float>]
         let hasBlackFloor: Bool
+        let isInvertedGray: Bool
+        let opacity: Float
+        let black: Float
+        let invRange: Float
 
-        init(plane: TIFFPlane, settings: ChannelDisplaySettings, overlay: Bool) {
+        init(plane: TIFFPlane, settings: ChannelDisplaySettings, overlay: Bool, opacity: Float = 1.0) {
             pixels = plane.pixels
+            width = plane.width
+            height = plane.height
             hasBlackFloor = settings.blackPoint > 0
+            let customLUT = FijiLUTLibrary.lookup(name: settings.customLUTName, path: settings.customLUTPath)
+            isInvertedGray = (customLUT == nil && settings.lut == .invertedGray)
+            self.opacity = min(1.0, max(0.0, opacity))
             let black = Float(settings.blackPoint)
             let range = max(1, Float(settings.whitePoint) - black)
+            self.black = black
+            self.invRange = 1.0 / range
             let tint = SIMD3<Float>(settings.tint.r, settings.tint.g, settings.tint.b)
             let linear = abs(settings.gamma - 1) < 0.0001
+            let op = self.opacity
             lut = (0...65535).map { value in
                 let t = min(1, max(0, (Float(value) - black) / range))
                 let g = linear ? t : pow(t, settings.gamma)
                 let rgb: SIMD3<Float>
-                switch settings.lut {
-                case .tint: rgb = tint * g
-                case .grayscale: rgb = SIMD3(repeating: g)
-                case .fire: rgb = ChannelLUT.evaluateFire(g)
-                case .viridis: rgb = ChannelLUT.evaluateViridis(g)
-                case .cyanHot: rgb = ChannelLUT.evaluateCyanHot(g)
-                case .invertedGray: rgb = SIMD3(repeating: 1 - g)
+                if let customLUT {
+                    rgb = customLUT.sample(g) * op
+                } else {
+                    switch settings.lut {
+                    case .tint: rgb = tint * (g * op)
+                    case .grayscale: rgb = SIMD3(repeating: g * op)
+                    case .fire: rgb = ChannelLUT.evaluateFire(g) * op
+                    case .viridis: rgb = ChannelLUT.evaluateViridis(g) * op
+                    case .cyanHot: rgb = ChannelLUT.evaluateCyanHot(g) * op
+                    // Store positive signal g*op; compositing resolves pure-inverted vs mixed exactly like Metal!
+                    case .invertedGray: rgb = SIMD3(repeating: g * op)
+                    }
                 }
-                // Encode clip flags in the unused fourth lane:
-                // >= 100 = hardware 65535 saturation, >= 1 = display white-clipped (>= W),
-                // <= -1 = display black-crushed (<= B when B > 0).
                 let clipFlag: Float
                 if !overlay {
                     clipFlag = 0
@@ -82,8 +354,97 @@ public enum HeadlessExporter {
                 return SIMD4(rgb, clipFlag)
             }
         }
+
+        @inline(__always)
+        func sampleBilinear(x: Float, y: Float) -> UInt16? {
+            if x < 0 || y < 0 || x >= Float(width) || y >= Float(height) { return nil }
+            let px = x - 0.5
+            let py = y - 0.5
+            let fx = floor(px)
+            let fy = floor(py)
+            let frX = px - fx
+            let frY = py - fy
+            let x0 = max(0, min(width - 1, Int(fx)))
+            let y0 = max(0, min(height - 1, Int(fy)))
+            let x1 = max(0, min(width - 1, x0 + 1))
+            let y1 = max(0, min(height - 1, y0 + 1))
+            let a = Float(pixels[y0 * width + x0])
+            let b = Float(pixels[y0 * width + x1])
+            let c = Float(pixels[y1 * width + x0])
+            let d = Float(pixels[y1 * width + x1])
+            let top = a + (b - a) * frX
+            let bot = c + (d - c) * frX
+            let v = top + (bot - top) * frY
+            return UInt16(clamping: Int(v.rounded()))
+        }
     }
 
+    @inline(__always)
+    private static func evaluateComposite(
+        layers: [Layer],
+        at pixelIndex: Int,
+        invCount: Int
+    ) -> (rgb: SIMD3<Float>, clipW: Float) {
+        var normalSum = SIMD3<Float>.zero
+        var invSum: Float = 0
+        var clipW: Float = 0
+        for layer in layers {
+            let entry = layer.lut[Int(layer.pixels[pixelIndex])]
+            clipW += entry.w
+            if layer.isInvertedGray {
+                invSum += entry.x
+            } else {
+                normalSum += SIMD3(entry.x, entry.y, entry.z)
+            }
+        }
+        let rgb: SIMD3<Float>
+        if invCount > 0 {
+            if invCount == layers.count {
+                let v = 1.0 - min(1.0, max(0.0, invSum))
+                rgb = SIMD3(repeating: v)
+            } else {
+                rgb = simd_clamp(normalSum + SIMD3(repeating: invSum), .zero, SIMD3(repeating: 1))
+            }
+        } else {
+            rgb = simd_clamp(normalSum, .zero, SIMD3(repeating: 1))
+        }
+        return (rgb, clipW)
+    }
+
+    @inline(__always)
+    private static func evaluatePartnerComposite(
+        layers: [Layer],
+        invCount: Int,
+        x: Float,
+        y: Float,
+        isIdentityNudge: Bool,
+        pixelIndex: Int
+    ) -> SIMD3<Float> {
+        if isIdentityNudge {
+            return evaluateComposite(layers: layers, at: pixelIndex, invCount: invCount).rgb
+        }
+        var normalSum = SIMD3<Float>.zero
+        var invSum: Float = 0
+        for layer in layers {
+            guard let sample = layer.sampleBilinear(x: x, y: y) else { continue }
+            let entry = layer.lut[Int(sample)]
+            if layer.isInvertedGray {
+                invSum += entry.x
+            } else {
+                normalSum += SIMD3(entry.x, entry.y, entry.z)
+            }
+        }
+        if invCount > 0 {
+            if invCount == layers.count {
+                let v = 1.0 - min(1.0, max(0.0, invSum))
+                return SIMD3(repeating: v)
+            }
+            return simd_clamp(normalSum + SIMD3(repeating: invSum), .zero, SIMD3(repeating: 1))
+        }
+        return simd_clamp(normalSum, .zero, SIMD3(repeating: 1))
+    }
+
+    /// Backward-compatible single-call renderer (delegates to the full parity renderer).
     public static func renderCGImage(
         bundle: ChannelBundle,
         showRaw: Bool = false,
@@ -92,20 +453,59 @@ public enum HeadlessExporter {
         showScaleBar: Bool = false,
         showStitchSeams: Bool = false
     ) throws -> CGImage {
+        try renderCGImage(
+            bundle: bundle,
+            showRaw: showRaw,
+            showClipOverlay: showClipOverlay,
+            showMasks: showMasks,
+            showScaleBar: showScaleBar,
+            showStitchSeams: showStitchSeams,
+            maskLayers: [],
+            thresholdOverlay: nil,
+            partner: nil,
+            partnerSpec: nil,
+            labelSize: .standard
+        )
+    }
+
+    /// Full canvas-parity CPU renderer supporting `.invertedGray` compositing, multi-layer custom-colored masks,
+    /// live threshold overlays, and partner comparison modes (wipe, anaglyph, partner overlay, difference, blink)
+    /// with subpixel `SpatialManualNudge` transforms.
+    public static func renderCGImage(
+        bundle: ChannelBundle,
+        showRaw: Bool = false,
+        showClipOverlay: Bool = false,
+        showMasks: Bool = false,
+        showScaleBar: Bool = false,
+        showStitchSeams: Bool = false,
+        maskLayers: [ExportMaskLayerSpec] = [],
+        thresholdOverlay: ExportThresholdSpec? = nil,
+        partner: ChannelBundle? = nil,
+        partnerSpec: ExportPartnerSpec? = nil,
+        labelSize: ExportLabelSize = .standard
+    ) throws -> CGImage {
         let width = bundle.width
         let height = bundle.height
         guard width > 0, height > 0, width <= Int.max / 4 / height else {
             throw FieldglassError.exportFailed("Invalid image dimensions.")
         }
         let count = width * height
-        let labels = bundle.isLabelMask ? bundle.channels.first?.plane : (showMasks ? bundle.maskPlane : nil)
-        if let labels {
-            guard labels.width == width, labels.height == height, labels.pixels.count == count else {
+        let standaloneLabels = bundle.isLabelMask ? bundle.channels.first?.plane : nil
+        if bundle.isLabelMask {
+            guard let sl = standaloneLabels, sl.width == width, sl.height == height, sl.pixels.count == count else {
+                throw FieldglassError.exportFailed("Missing or mismatched label plane.")
+            }
+        }
+        let validCustomMaskLayers: [ExportMaskLayerSpec] = showMasks
+            ? maskLayers.filter { $0.plane.width == width && $0.plane.height == height && $0.plane.pixels.count == count }
+            : []
+        let legacyMaskPlane: TIFFPlane? = (showMasks && !bundle.isLabelMask && validCustomMaskLayers.isEmpty) ? bundle.maskPlane : nil
+        if let lm = legacyMaskPlane {
+            guard lm.width == width, lm.height == height, lm.pixels.count == count else {
                 throw FieldglassError.exportFailed("Invalid mask dimensions.")
             }
-        } else if bundle.isLabelMask {
-            throw FieldglassError.exportFailed("Missing label plane.")
         }
+
         let layers = try (bundle.isLabelMask ? [] : bundle.channels).filter(\.display.isVisible).map { channel in
             let plane = showRaw ? (channel.rawPlane ?? channel.plane) : channel.plane
             guard plane.width == width, plane.height == height, plane.pixels.count == count else {
@@ -113,49 +513,182 @@ public enum HeadlessExporter {
             }
             return Layer(plane: plane, settings: channel.display, overlay: showClipOverlay)
         }
+        let invCount = layers.reduce(0) { $0 + ($1.isInvertedGray ? 1 : 0) }
+        let crushableCount = layers.reduce(0) { $0 + ($1.hasBlackFloor ? 1 : 0) }
+
+        // Build optional partner layers (either external/stage partner bundle OR raw sibling planes)
+        let partnerLayers: [Layer] = {
+            guard let pSpec = partnerSpec, !bundle.isLabelMask else { return [] }
+            if let pBundle = partner {
+                var built: [Layer] = []
+                for (i, ch) in pBundle.channels.enumerated() {
+                    let disp = i < pSpec.partnerChannelDisplay.count ? pSpec.partnerChannelDisplay[i] : ch.display
+                    guard disp.isVisible else { continue }
+                    let op = i < pSpec.partnerChannelOpacities.count ? pSpec.partnerChannelOpacities[i] : 1.0
+                    built.append(Layer(plane: ch.plane, settings: disp, overlay: false, opacity: op))
+                }
+                return built
+            } else if pSpec.useRawSiblingAsPartner || bundle.hasAnyRawSibling {
+                return bundle.channels.filter(\.display.isVisible).compactMap { ch -> Layer? in
+                    guard let rp = ch.rawPlane, rp.width == width, rp.height == height, rp.pixels.count == count else { return nil }
+                    return Layer(plane: rp, settings: ch.display, overlay: false, opacity: 1.0)
+                }
+            }
+            return []
+        }()
+        let partnerInvCount = partnerLayers.reduce(0) { $0 + ($1.isInvertedGray ? 1 : 0) }
+        let effectivePartnerSpec: ExportPartnerSpec? = (!partnerLayers.isEmpty) ? partnerSpec : nil
+
+        let nudge = effectivePartnerSpec?.partnerNudge ?? .identity
+        let refW = Double(effectivePartnerSpec?.fullImageWidth ?? partner?.width ?? width)
+        let refH = Double(effectivePartnerSpec?.fullImageHeight ?? partner?.height ?? height)
+        let (nRow0, nRow1, nRow2) = nudge.inverseMatrixRows(imageWidth: refW, imageHeight: refH)
+        let isIdentityNudge = nudge.isIdentity && (effectivePartnerSpec?.cropOriginX ?? 0) == 0 && (effectivePartnerSpec?.cropOriginY ?? 0) == 0
+            && (partnerLayers.first?.width == width && partnerLayers.first?.height == height)
+        let cropOX = Float(effectivePartnerSpec?.cropOriginX ?? 0)
+        let cropOY = Float(effectivePartnerSpec?.cropOriginY ?? 0)
+        let partnerIsFullUnCropped = (partnerLayers.first.map { $0.width != width || $0.height != height } ?? false)
+
+        // Optional threshold plane
+        let thresholdPlane: [UInt16]? = {
+            guard let th = thresholdOverlay, !bundle.isLabelMask, bundle.channels.indices.contains(th.channelIndex) else { return nil }
+            let ch = bundle.channels[th.channelIndex]
+            let p = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
+            return p.pixels.count == count ? p.pixels : nil
+        }()
 
         var data = Data(count: count * 4)
         data.withUnsafeMutableBytes { bytes in
-            // Each synchronous worker owns a disjoint range, and all finish before Data leaves this scope.
             nonisolated(unsafe) let output = bytes.bindMemory(to: SIMD4<UInt8>.self).baseAddress!
             let chunk = 4096
             let blocks = (count + chunk - 1) / chunk
             let workers = min(ProcessInfo.processInfo.activeProcessorCount, blocks)
+            let negCol = SIMD3<Float>(0.12, 0.56, 1.00)
+            let posCol = SIMD3<Float>(1.00, 0.34, 0.14)
+
             DispatchQueue.concurrentPerform(iterations: workers) { worker in
-                var sums = [SIMD4<Float>](repeating: .zero, count: chunk)
                 for block in (worker * blocks / workers)..<((worker + 1) * blocks / workers) {
                     let start = block * chunk
-                    let length = min(chunk, count - start)
-                    if bundle.isLabelMask, let labels {
-                        for i in start..<(start + length) {
-                            output[i] = labelPixel(labels.pixels, at: i, width: width)
+                    let end = min(start + chunk, count)
+
+                    if bundle.isLabelMask, let sl = standaloneLabels {
+                        for i in start..<end {
+                            output[i] = labelPixel(sl.pixels, at: i, width: width)
                         }
                         continue
                     }
-                    for i in 0..<length { sums[i] = .zero }
-                    for layer in layers {
-                        for i in 0..<length {
-                            sums[i] += layer.lut[Int(layer.pixels[start + i])]
-                        }
-                    }
-                    let crushableCount = layers.reduce(0) { $0 + ($1.hasBlackFloor ? 1 : 0) }
-                    for i in 0..<length {
-                        let sum = sums[i]
-                        if showClipOverlay && sum.w >= 500 {
-                            output[start + i] = SIMD4(255, 20, 184, 255)   // true 65535 sensor saturation
-                        } else if showClipOverlay && sum.w >= 5 {
-                            output[start + i] = SIMD4(255, 61, 26, 255)    // display white-clipped (>= W)
-                        } else if showClipOverlay && crushableCount > 0 && sum.w <= Float(-crushableCount) + 0.5 {
-                            output[start + i] = SIMD4(26, 112, 255, 255)   // display black-crushed (<= B)
-                        } else {
-                            let rgb = simd_clamp(sum, .zero, SIMD4(repeating: 1))
-                            if let labels {
-                                output[start + i] = labelPixel(labels.pixels, at: start + i, width: width, over: SIMD3(rgb.x, rgb.y, rgb.z))
-                                continue
+
+                    for i in start..<end {
+                        let x = i % width
+                        let y = i / width
+
+                        var rgb: SIMD3<Float>
+                        var clipW: Float = 0
+                        var suppressClip = false
+
+                        if let pSpec = effectivePartnerSpec {
+                            let gx = Float(x) + 0.5 + cropOX
+                            let gy = Float(y) + 0.5 + cropOY
+                            var px = nRow0.x * gx + nRow0.y * gy + nRow0.z
+                            var py = nRow1.x * gx + nRow1.y * gy + nRow1.z
+                            let pw = nRow2.x * gx + nRow2.y * gy + nRow2.z
+                            if abs(pw) > 1e-6 && abs(pw - 1.0) > 1e-6 { px /= pw; py /= pw }
+                            if !partnerIsFullUnCropped {
+                                px -= cropOX
+                                py -= cropOY
                             }
-                            var rgba = SIMD4<UInt8>(rgb * 255 + 0.5)
-                            rgba.w = 255
-                            output[start + i] = rgba
+
+                            switch pSpec.mode {
+                            case .wipe(let pos):
+                                let wipeX = Int((Double(width) * min(max(pos, 0.0), 1.0)).rounded())
+                                if x < wipeX {
+                                    rgb = evaluatePartnerComposite(
+                                        layers: partnerLayers, invCount: partnerInvCount,
+                                        x: px, y: py, isIdentityNudge: isIdentityNudge, pixelIndex: i
+                                    )
+                                } else {
+                                    let res = evaluateComposite(layers: layers, at: i, invCount: invCount)
+                                    rgb = res.rgb
+                                    clipW = res.clipW
+                                }
+                                let dxWipe = abs(x - wipeX)
+                                if dxWipe == 0 {
+                                    rgb = rgb * 0.08 + SIMD3(repeating: 0.92)
+                                } else if dxWipe == 1 {
+                                    rgb = rgb * 0.65
+                                }
+
+                            case .anaglyph:
+                                suppressClip = true
+                                let curRGB = evaluateComposite(layers: layers, at: i, invCount: invCount).rgb
+                                let parRGB = evaluatePartnerComposite(
+                                    layers: partnerLayers, invCount: partnerInvCount,
+                                    x: px, y: py, isIdentityNudge: isIdentityNudge, pixelIndex: i
+                                )
+                                let lumCur = min(1, max(0, max(curRGB.x, max(curRGB.y, curRGB.z))))
+                                let lumPar = min(1, max(0, max(parRGB.x, max(parRGB.y, parRGB.z))))
+                                rgb = SIMD3(lumPar, lumCur, max(lumCur, lumPar))
+
+                            case .partnerOverlay(let alpha):
+                                let res = evaluateComposite(layers: layers, at: i, invCount: invCount)
+                                clipW = res.clipW
+                                let parRGB = evaluatePartnerComposite(
+                                    layers: partnerLayers, invCount: partnerInvCount,
+                                    x: px, y: py, isIdentityNudge: isIdentityNudge, pixelIndex: i
+                                )
+                                let clampedAlpha = min(1.0, max(0.0, alpha))
+                                rgb = simd_clamp(res.rgb + parRGB * clampedAlpha, .zero, SIMD3(repeating: 1))
+
+                            case .difference(let gain):
+                                suppressClip = true
+                                let effGain = max(0.5, gain)
+                                let curRGB = evaluateComposite(layers: layers, at: i, invCount: invCount).rgb
+                                let parRGB = evaluatePartnerComposite(
+                                    layers: partnerLayers, invCount: partnerInvCount,
+                                    x: px, y: py, isIdentityNudge: isIdentityNudge, pixelIndex: i
+                                )
+                                let lumCur = min(1, max(0, max(curRGB.x, max(curRGB.y, curRGB.z))))
+                                let lumPar = min(1, max(0, max(parRGB.x, max(parRGB.y, parRGB.z))))
+                                let d = (lumCur - lumPar) * effGain
+                                let mag = min(1, abs(d))
+                                rgb = obsidianBG * (1 - mag) + (d < 0 ? negCol : posCol) * mag
+
+                            case .blinkPartner:
+                                suppressClip = true
+                                rgb = evaluatePartnerComposite(
+                                    layers: partnerLayers, invCount: partnerInvCount,
+                                    x: px, y: py, isIdentityNudge: isIdentityNudge, pixelIndex: i
+                                )
+                            }
+                        } else {
+                            let res = evaluateComposite(layers: layers, at: i, invCount: invCount)
+                            rgb = res.rgb
+                            clipW = res.clipW
+                        }
+
+                        // Apply multi-layer or legacy single-layer segmentation masks
+                        if !validCustomMaskLayers.isEmpty {
+                            rgb = applyMaskLayers(rgb, at: i, width: width, layers: validCustomMaskLayers)
+                        } else if let lm = legacyMaskPlane {
+                            let lp = labelPixel(lm.pixels, at: i, width: width, over: rgb)
+                            rgb = SIMD3(Float(lp.x) / 255.0, Float(lp.y) / 255.0, Float(lp.z) / 255.0)
+                        }
+
+                        // Apply live threshold overlay if enabled
+                        if let th = thresholdOverlay, let tPlane = thresholdPlane {
+                            rgb = applyThresholdOverlay(rgb, at: i, x: x, y: y, width: width, height: height, plane: tPlane, spec: th)
+                        }
+
+                        // Clipping overlay (matches Metal's priority)
+                        if showClipOverlay && !suppressClip && clipW >= 500 {
+                            output[i] = SIMD4(255, 20, 184, 255)   // true 65535 sensor saturation
+                        } else if showClipOverlay && !suppressClip && clipW >= 5 {
+                            output[i] = SIMD4(255, 61, 26, 255)    // display white-clipped (>= W)
+                        } else if showClipOverlay && !suppressClip && crushableCount > 0 && clipW <= Float(-crushableCount) + 0.5 {
+                            output[i] = SIMD4(26, 112, 255, 255)   // display black-crushed (<= B)
+                        } else {
+                            let clamped = simd_clamp(rgb, .zero, SIMD3(repeating: 1))
+                            output[i] = SIMD4(SIMD3<UInt8>(clamped * 255 + 0.5), 255)
                         }
                     }
                 }
@@ -164,9 +697,12 @@ public enum HeadlessExporter {
         if showStitchSeams, let overlay = bundle.stitchOverlay, !overlay.seams.isEmpty {
             drawStitchSeams(overlay, width: width, height: height, data: &data)
         }
-        if showScaleBar, let spec = ScaleBarMath.compute(viewportWidthPx: Double(width), scalePxPerImagePx: 1.0,
-                                                          physicalSizeXUm: bundle.physicalSizeXUm) {
-            try drawScaleBar(spec, width: width, height: height, data: &data)
+        if showScaleBar, let spec = computeAdaptiveScaleBar(
+            viewportWidthPx: Double(width),
+            scalePxPerImagePx: 1.0,
+            physicalSizeXUm: bundle.physicalSizeXUm
+        ) {
+            try drawScaleBar(spec, width: width, height: height, data: &data, labelSize: labelSize)
         }
         guard let provider = CGDataProvider(data: data as CFData),
               let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -180,13 +716,188 @@ public enum HeadlessExporter {
         return image
     }
 
+    // MARK: - Scientifically Accurate Adaptive Scale Bar
+
+    /// Full `1-2-5 × 10^k` scientific scale-bar ladder from `50 nm` (`0.05 µm`) to `100 mm` (`100,000 µm`).
+    /// Never silently clamps `lengthDisplayPixels` without updating the label; adapts minimum pixel width on small crops.
+    public static func computeAdaptiveScaleBar(
+        viewportWidthPx: Double,
+        scalePxPerImagePx: Double,
+        physicalSizeXUm: Double?,
+        maxFraction: Double = 0.24
+    ) -> ScaleBarSpec? {
+        guard let umPerPx = physicalSizeXUm,
+              umPerPx.isFinite, umPerPx > 0,
+              viewportWidthPx.isFinite, viewportWidthPx > 0,
+              scalePxPerImagePx.isFinite, scalePxPerImagePx > 0 else { return nil }
+
+        let ladderUm: [Double] = [
+            0.05, 0.1, 0.2, 0.5,
+            1, 2, 5, 10, 20, 50, 100, 200, 500,
+            1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 100_000
+        ]
+        let adaptiveMinPx = max(12.0, min(32.0, viewportWidthPx * 0.10))
+        let maxDisplayPx = max(adaptiveMinPx, viewportWidthPx * min(max(maxFraction, 0.08), 0.45))
+        let hardMaxPx = viewportWidthPx * 0.44
+
+        var chosen = ladderUm.last { um in
+            let px = (um / umPerPx) * scalePxPerImagePx
+            return px <= maxDisplayPx && px >= adaptiveMinPx
+        }
+        if chosen == nil {
+            chosen = ladderUm.first { um in
+                let px = (um / umPerPx) * scalePxPerImagePx
+                return px >= adaptiveMinPx && px <= hardMaxPx
+            }
+        }
+        if chosen == nil {
+            chosen = ladderUm.last { um in
+                let px = (um / umPerPx) * scalePxPerImagePx
+                return px <= hardMaxPx && px >= 6.0
+            }
+        }
+        guard let um = chosen else { return nil }
+        let imgPx = um / umPerPx
+        let dispPx = imgPx * scalePxPerImagePx
+
+        let label: String
+        if um >= 1000.0 {
+            let mm = um / 1000.0
+            label = abs(mm - mm.rounded()) < 1e-6 ? "\(Int(mm.rounded())) mm" : String(format: "%.1f mm", mm)
+        } else if um < 1.0 {
+            let nm = (um * 1000.0).rounded()
+            label = "\(Int(nm)) nm"
+        } else {
+            label = "\(Int(um.rounded())) µm"
+        }
+        return ScaleBarSpec(lengthUm: um, lengthImagePixels: imgPx, lengthDisplayPixels: dispPx, label: label)
+    }
+
+    static func measureScaleBarRect(
+        _ spec: ScaleBarSpec,
+        in rect: CGRect,
+        corner: ExportScaleBarCorner,
+        showLabel: Bool,
+        labelSize: ExportLabelSize = .standard
+    ) -> CGRect {
+        let m = ExportOverlayMetrics(width: rect.width, height: rect.height, labelSize: labelSize)
+        let length = spec.lengthDisplayPixels.rounded()
+        var boxW = length
+        var boxH = m.barThickness
+        if showLabel {
+            let font = CTFontCreateWithName("Menlo-Bold" as CFString, m.scaleBarFont, nil)
+            let attr = NSAttributedString(string: spec.label, attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font
+            ])
+            let line = CTLineCreateWithAttributedString(attr)
+            let labelW = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            boxW = max(boxW, labelW)
+            boxH += (m.scaleBarFont * 1.38).rounded()
+        }
+        let x: CGFloat = (corner == .bottomLeft || corner == .topLeft)
+            ? (rect.minX + m.margin)
+            : (rect.maxX - m.margin - boxW)
+        let y: CGFloat = (corner == .topLeft || corner == .topRight)
+            ? (rect.maxY - m.margin - boxH)
+            : (rect.minY + m.margin)
+        return CGRect(x: x.rounded(), y: y.rounded(), width: boxW.rounded(), height: boxH.rounded())
+    }
+
+    @discardableResult
+    static func drawScaleBar(
+        ctx: CGContext,
+        spec rawSpec: ScaleBarSpec,
+        in rect: CGRect,
+        scalePxPerImagePx: Double? = nil,
+        physicalSizeXUm: Double? = nil,
+        corner: ExportScaleBarCorner = .bottomRight,
+        showLabel: Bool = true,
+        labelSize: ExportLabelSize = .standard
+    ) -> CGRect {
+        let m = ExportOverlayMetrics(width: rect.width, height: rect.height, labelSize: labelSize)
+        let availW = max(16.0, rect.width - m.margin * 2.0)
+        // Never silently clamp bar length without changing its label! Recompute a smaller clean step if needed.
+        var spec = rawSpec
+        if spec.lengthDisplayPixels > availW,
+           let sp = scalePxPerImagePx, let um = physicalSizeXUm,
+           let smaller = computeAdaptiveScaleBar(
+               viewportWidthPx: Double(rect.width),
+               scalePxPerImagePx: sp,
+               physicalSizeXUm: um,
+               maxFraction: Double(availW / max(1, rect.width))
+           ) {
+            spec = smaller
+        }
+
+        let length = spec.lengthDisplayPixels.rounded()
+        let thickness = m.barThickness
+        let size = m.scaleBarFont
+        let margin = m.margin
+        let isTop = (corner == .topLeft || corner == .topRight)
+        let isLeft = (corner == .bottomLeft || corner == .topLeft)
+
+        let barX: CGFloat = isLeft ? (rect.minX + margin) : (rect.maxX - margin - length)
+        // CGContext origin is bottom-left!
+        // For top corners, place bar cleanly at top margin and label BELOW the bar so top margins match optically.
+        let barY: CGFloat = isTop ? (rect.maxY - margin - thickness) : (rect.minY + margin)
+        let bar = CGRect(x: barX.rounded(), y: max(rect.minY + 2, barY.rounded()), width: length, height: thickness)
+
+        let white = CGColor(gray: 1, alpha: 1)
+        let dark = CGColor(gray: 0, alpha: 0.86)
+        let radius = thickness / 2.0
+        let path = CGPath(roundedRect: bar, cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+        ctx.saveGState()
+        ctx.setStrokeColor(dark)
+        ctx.setLineWidth(m.strokeHalo)
+        ctx.addPath(path)
+        ctx.strokePath()
+        ctx.setFillColor(white)
+        ctx.addPath(path)
+        ctx.fillPath()
+
+        var occupied = bar
+        if showLabel {
+            let font = CTFontCreateWithName("Menlo-Bold" as CFString, size, nil)
+            let label = NSAttributedString(string: spec.label, attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true
+            ])
+            let line = CTLineCreateWithAttributedString(label)
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            let labelWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
+            let x = max(rect.minX + margin, min(bar.midX - labelWidth / 2.0, rect.maxX - labelWidth - margin))
+            let gap = max(2.0, (size * 0.34).rounded())
+            let baselineY: CGFloat = isTop
+                ? (bar.minY - gap - ascent)
+                : (bar.maxY + gap + descent)
+            let baseline = CGPoint(x: x.rounded(), y: baselineY.rounded())
+            ctx.setLineJoin(.round)
+            ctx.setLineWidth(m.strokeHalo)
+            ctx.setStrokeColor(dark)
+            ctx.setFillColor(white)
+            ctx.setTextDrawingMode(.stroke)
+            ctx.textPosition = baseline
+            CTLineDraw(line, ctx)
+            ctx.setTextDrawingMode(.fill)
+            ctx.textPosition = baseline
+            CTLineDraw(line, ctx)
+            let labelRect = CGRect(x: baseline.x, y: baseline.y - descent, width: labelWidth, height: ascent + descent)
+            occupied = occupied.union(labelRect)
+        }
+        ctx.restoreGState()
+        return occupied
+    }
+
     static func drawScaleBar(
         _ spec: ScaleBarSpec,
         width: Int,
         height: Int,
         data: inout Data,
         corner: ExportScaleBarCorner = .bottomRight,
-        showLabel: Bool = true
+        showLabel: Bool = true,
+        labelSize: ExportLabelSize = .standard
     ) throws {
         try data.withUnsafeMutableBytes { bytes in
             guard let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -194,47 +905,14 @@ public enum HeadlessExporter {
                     bitsPerComponent: 8, bytesPerRow: width * 4, space: space,
                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
             else { throw FieldglassError.exportFailed("Could not create the scale bar bitmap.") }
-            let size = min(40, max(10, (CGFloat(width) / 64).rounded()))
-            let margin = min(size, max(4, CGFloat(height) / 14)).rounded()
-            let thickness = max(3, (size / 3).rounded())
-            let length = min(CGFloat(width) * 0.45, spec.lengthDisplayPixels.rounded())
-            let barX: CGFloat = (corner == .bottomLeft || corner == .topLeft) ? margin : (CGFloat(width) - margin - length)
-            // CGContext origin is bottom-left!
-            let barY: CGFloat
-            if corner == .topLeft || corner == .topRight {
-                barY = CGFloat(height) - margin - thickness - (showLabel ? (size * 1.45).rounded() : 0)
-            } else {
-                barY = margin
-            }
-            let bar = CGRect(x: barX, y: max(2, barY), width: length, height: thickness)
-            let white = CGColor(gray: 1, alpha: 1), dark = CGColor(gray: 0, alpha: 0.86)
-            let radius = thickness / 2
-            let path = CGPath(roundedRect: bar, cornerWidth: radius, cornerHeight: radius, transform: nil)
-            context.setStrokeColor(dark)
-            context.setLineWidth(3)
-            context.addPath(path)
-            context.strokePath()
-            context.setFillColor(white)
-            context.addPath(path)
-            context.fillPath()
-            if showLabel {
-                let font = CTFontCreateWithName("Menlo-Bold" as CFString, size, nil)
-                let label = NSAttributedString(string: spec.label, attributes: [
-                    NSAttributedString.Key(kCTFontAttributeName as String): font,
-                    NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true
-                ])
-                let line = CTLineCreateWithAttributedString(label)
-                let labelWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-                let x = max(margin, min(bar.midX - labelWidth / 2, CGFloat(width) - labelWidth - margin))
-                let baseline = CGPoint(x: x.rounded(), y: bar.maxY + (size * 0.45).rounded())
-                context.setLineJoin(.round)
-                context.setTextDrawingMode(.stroke)
-                context.textPosition = baseline
-                CTLineDraw(line, context)
-                context.setTextDrawingMode(.fill)
-                context.textPosition = baseline
-                CTLineDraw(line, context)
-            }
+            drawScaleBar(
+                ctx: context,
+                spec: spec,
+                in: CGRect(x: 0, y: 0, width: width, height: height),
+                corner: corner,
+                showLabel: showLabel,
+                labelSize: labelSize
+            )
         }
     }
 
@@ -303,7 +981,8 @@ public enum HeadlessExporter {
 
             let title = isComposite ? "Composite" : bundle.channels[tileIndex].label
             let tint = isComposite ? ChannelTint.gray : bundle.channels[tileIndex].display.tint
-            drawTileBadge(ctx, in: rect, title: title, tint: tint, isComposite: isComposite)
+            let disp: ChannelDisplaySettings? = isComposite ? nil : bundle.channels[tileIndex].display
+            drawTileBadge(ctx, in: rect, title: title, tint: tint, isComposite: isComposite, display: disp)
         }
         guard let out = ctx.makeImage() else {
             throw FieldglassError.exportFailed("Could not finalize split-grid image.")
@@ -365,7 +1044,7 @@ public enum HeadlessExporter {
             let chunk = 4096
             let blocks = (count + chunk - 1) / chunk
             let workers = min(ProcessInfo.processInfo.activeProcessorCount, blocks)
-            let bg = SIMD3<Float>(0.0431, 0.0549, 0.0745)
+            let bg = obsidianBG
             let neg = SIMD3<Float>(0.12, 0.56, 1.00)
             let pos = SIMD3<Float>(1.00, 0.34, 0.14)
             DispatchQueue.concurrentPerform(iterations: workers) { worker in
@@ -386,8 +1065,9 @@ public enum HeadlessExporter {
                 }
             }
         }
-        if showScaleBar, let spec = ScaleBarMath.compute(viewportWidthPx: Double(width), scalePxPerImagePx: 1.0,
-                                                          physicalSizeXUm: current.physicalSizeXUm) {
+        if showScaleBar, let spec = computeAdaptiveScaleBar(
+            viewportWidthPx: Double(width), scalePxPerImagePx: 1.0, physicalSizeXUm: current.physicalSizeXUm
+        ) {
             try drawScaleBar(spec, width: width, height: height, data: &data)
         }
         guard let provider = CGDataProvider(data: data as CFData),
@@ -512,30 +1192,127 @@ public enum HeadlessExporter {
         }
     }
 
-    static func drawTileBadge(_ ctx: CGContext, in rect: CGRect, title: String, tint: ChannelTint, isComposite: Bool) {
-        let fontSize = min(32, max(12, rect.width / 46.0))
-        let pad = fontSize * 0.55
-        let font = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
-        let attr = NSAttributedString(string: title, attributes: [
-            NSAttributedString.Key(kCTFontAttributeName as String): font,
-            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0.96, alpha: 1)
-        ])
-        let line = CTLineCreateWithAttributedString(attr)
-        let textW = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        let dotSpace = isComposite ? 0 : fontSize * 0.95
-        let pillW = textW + dotSpace + pad * 2
-        let pillH = fontSize * 1.65
-        let pill = CGRect(x: rect.minX + pad, y: rect.maxY - pillH - pad, width: pillW, height: pillH)
-        ctx.setFillColor(red: 0.04, green: 0.06, blue: 0.09, alpha: 0.78)
-        ctx.addPath(CGPath(roundedRect: pill, cornerWidth: pillH * 0.45, cornerHeight: pillH * 0.45, transform: nil))
-        ctx.fillPath()
-        if !isComposite {
-            let dotR = fontSize * 0.30
-            ctx.setFillColor(red: CGFloat(tint.r), green: CGFloat(tint.g), blue: CGFloat(tint.b), alpha: 1)
-            ctx.fillEllipse(in: CGRect(x: pill.minX + pad, y: pill.midY - dotR, width: dotR * 2, height: dotR * 2))
+    /// Draws a mini rounded gradient bar using sampled RGB stops (for scientific/Fiji LUTs in legends & badges).
+    static func drawMiniGradientSwatch(
+        _ ctx: CGContext,
+        in rect: CGRect,
+        stops: [(r: CGFloat, g: CGFloat, b: CGFloat)]
+    ) {
+        guard stops.count >= 2, let space = CGColorSpace(name: CGColorSpace.sRGB) else { return }
+        let cgColors = stops.map { CGColor(red: $0.r, green: $0.g, blue: $0.b, alpha: 1.0) } as CFArray
+        let locations: [CGFloat] = (0..<stops.count).map { CGFloat($0) / CGFloat(stops.count - 1) }
+        guard let gradient = CGGradient(colorsSpace: space, colors: cgColors, locations: locations) else { return }
+        ctx.saveGState()
+        let r = min(rect.height * 0.35, 3.0)
+        let path = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        ctx.addPath(path)
+        ctx.clip()
+        ctx.drawLinearGradient(
+            gradient,
+            start: CGPoint(x: rect.minX, y: rect.midY),
+            end: CGPoint(x: rect.maxX, y: rect.midY),
+            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+        )
+        ctx.restoreGState()
+        ctx.saveGState()
+        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.32)
+        ctx.setLineWidth(0.75)
+        ctx.addPath(path)
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    @discardableResult
+    static func drawTileBadge(
+        _ ctx: CGContext,
+        in rect: CGRect,
+        title: String,
+        tint: ChannelTint,
+        isComposite: Bool,
+        display: ChannelDisplaySettings? = nil,
+        labelSize: ExportLabelSize = .standard
+    ) -> CGRect {
+        let m = ExportOverlayMetrics(width: rect.width, height: rect.height, labelSize: labelSize)
+        var fontSize = m.badgeFont
+        let margin = m.margin
+        let maxPillW = max(32.0, rect.width - margin * 2.0)
+
+        let useGrad = (!isComposite && (display?.usesGradientLUT ?? false))
+        let swatchW: CGFloat = isComposite ? 0 : (useGrad ? (fontSize * 1.45) : (fontSize * 0.62))
+        let swatchGap: CGFloat = isComposite ? 0 : (fontSize * 0.36)
+        let padX = max(5.0, (fontSize * 0.50).rounded())
+
+        func makeLine(_ sz: CGFloat) -> (CTLine, CGFloat, CGFloat, CGFloat) {
+            let font = CTFontCreateWithName("Menlo-Bold" as CFString, sz, nil)
+            let attr = NSAttributedString(string: title, attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0.96, alpha: 1)
+            ])
+            let line = CTLineCreateWithAttributedString(attr)
+            var asc: CGFloat = 0, desc: CGFloat = 0
+            let w = CGFloat(CTLineGetTypographicBounds(line, &asc, &desc, nil))
+            return (line, w, asc, desc)
         }
-        ctx.textPosition = CGPoint(x: pill.minX + pad + dotSpace, y: pill.minY + fontSize * 0.38)
+
+        var (line, textW, asc, desc) = makeLine(fontSize)
+        let maxTextW = max(12.0, maxPillW - padX * 2.0 - swatchW - swatchGap)
+        if textW > maxTextW {
+            let shrunk = max(8.0, fontSize * max(0.74, maxTextW / max(1, textW)))
+            fontSize = shrunk
+            (line, textW, asc, desc) = makeLine(fontSize)
+            if textW > maxTextW {
+                let truncFont = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
+                let ellipsis = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: [
+                    NSAttributedString.Key(kCTFontAttributeName as String): truncFont,
+                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0.96, alpha: 1)
+                ]))
+                if let truncated = CTLineCreateTruncatedLine(line, Double(maxTextW), .end, ellipsis) {
+                    line = truncated
+                    textW = CGFloat(CTLineGetTypographicBounds(line, &asc, &desc, nil))
+                }
+            }
+        }
+
+        let pillW = min(maxPillW, (textW + swatchW + swatchGap + padX * 2.0).rounded())
+        let pillH = max((fontSize * 1.62).rounded(), (asc + desc + fontSize * 0.56).rounded())
+        let pill = CGRect(
+            x: (rect.minX + margin).rounded(),
+            y: (rect.maxY - pillH - margin).rounded(),
+            width: pillW,
+            height: pillH
+        )
+
+        ctx.saveGState()
+        let cornerR = min(pillH * 0.42, max(6.0, fontSize * 0.45))
+        let pillPath = CGPath(roundedRect: pill, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
+        ctx.setFillColor(red: 0.04, green: 0.06, blue: 0.09, alpha: 0.80)
+        ctx.addPath(pillPath)
+        ctx.fillPath()
+        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.16)
+        ctx.setLineWidth(max(0.8, fontSize * 0.05))
+        ctx.addPath(pillPath)
+        ctx.strokePath()
+
+        ctx.addPath(pillPath)
+        ctx.clip()
+
+        if !isComposite {
+            if useGrad, let disp = display {
+                let barH = max(4.0, (fontSize * 0.48).rounded())
+                let barRect = CGRect(x: pill.minX + padX, y: pill.midY - barH * 0.5, width: swatchW, height: barH)
+                drawMiniGradientSwatch(ctx, in: barRect, stops: disp.gradientStopsRGB(count: 8))
+            } else {
+                let rgb = display?.representativeRGB() ?? (CGFloat(tint.r), CGFloat(tint.g), CGFloat(tint.b))
+                let dotR = swatchW * 0.48
+                ctx.setFillColor(red: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1)
+                ctx.fillEllipse(in: CGRect(x: pill.minX + padX, y: pill.midY - dotR, width: dotR * 2, height: dotR * 2))
+            }
+        }
+        let baselineY = pill.midY - (asc - desc) * 0.5
+        ctx.textPosition = CGPoint(x: pill.minX + padX + swatchW + swatchGap, y: baselineY.rounded())
         CTLineDraw(line, ctx)
+        ctx.restoreGState()
+        return pill
     }
 
     private static func writePNG(image: CGImage, to outputURL: URL) throws {

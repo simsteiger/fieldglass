@@ -148,6 +148,27 @@ cat > "${APP}/Contents/Info.plist" <<EOF
 			<key>UTTypeTagSpecification</key>
 			<dict><key>public.filename-extension</key><array><string>ims</string></array></dict>
 		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key><string>de.simonsteiger.fieldglass.spatial</string>
+			<key>UTTypeDescription</key><string>Fieldglass Spatial Companion Bundle</string>
+			<key>UTTypeConformsTo</key><array><string>com.apple.package</string><string>public.directory</string></array>
+			<key>UTTypeTagSpecification</key>
+			<dict><key>public.filename-extension</key><array><string>fgspatial</string></array></dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key><string>de.simonsteiger.fieldglass.project</string>
+			<key>UTTypeDescription</key><string>Fieldglass Multimodal Workspace</string>
+			<key>UTTypeConformsTo</key><array><string>public.json</string></array>
+			<key>UTTypeTagSpecification</key>
+			<dict><key>public.filename-extension</key><array><string>fgproject</string></array></dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key><string>org.openmicroscopy.ome-zarr</string>
+			<key>UTTypeDescription</key><string>OME-Zarr Multiscale Store</string>
+			<key>UTTypeConformsTo</key><array><string>public.directory</string></array>
+			<key>UTTypeTagSpecification</key>
+			<dict><key>public.filename-extension</key><array><string>zarr</string></array></dict>
+		</dict>
 	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
@@ -163,9 +184,13 @@ cat > "${APP}/Contents/Info.plist" <<EOF
 			<array>
 				<string>tif</string>
 				<string>tiff</string>
+				<string>btf</string>
+				<string>tf8</string>
+				<string>qptiff</string>
+				<string>svs</string>
 			</array>
 			<key>CFBundleTypeName</key>
-			<string>TIFF image</string>
+			<string>TIFF / OME-TIFF / BigTIFF image</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
@@ -174,6 +199,72 @@ cat > "${APP}/Contents/Info.plist" <<EOF
 			<array>
 				<string>public.tiff</string>
 			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>png</string>
+				<string>jpg</string>
+				<string>jpeg</string>
+				<string>webp</string>
+				<string>heic</string>
+				<string>bmp</string>
+				<string>jp2</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Standard Image</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.png</string>
+				<string>public.jpeg</string>
+				<string>org.webmproject.webp</string>
+				<string>public.heic</string>
+				<string>com.microsoft.bmp</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>npy</string>
+				<string>nrrd</string>
+				<string>czi</string>
+				<string>nd2</string>
+				<string>lif</string>
+				<string>lsm</string>
+				<string>roi</string>
+				<string>lut</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Scientific Microscopy / Fiji Sidecar</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key><array><string>fgspatial</string></array>
+			<key>CFBundleTypeName</key><string>Fieldglass Spatial Companion Bundle</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Owner</string>
+			<key>LSItemContentTypes</key><array><string>de.simonsteiger.fieldglass.spatial</string></array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key><array><string>fgproject</string></array>
+			<key>CFBundleTypeName</key><string>Fieldglass Multimodal Workspace</string>
+			<key>CFBundleTypeRole</key><string>Editor</string>
+			<key>LSHandlerRank</key><string>Owner</string>
+			<key>LSItemContentTypes</key><array><string>de.simonsteiger.fieldglass.project</string></array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key><array><string>zarr</string></array>
+			<key>CFBundleTypeName</key><string>OME-Zarr Multiscale Store</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key><array><string>org.openmicroscopy.ome-zarr</string></array>
 		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>

@@ -242,8 +242,8 @@ struct HyperstackBar: View {
         HStack(spacing: 6) {
             Text("Z").font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(Darkroom.secondary)
             Button { model.stepZ(-1) } label: { Image(systemName: "chevron.left") }
-                .disabled(model.isMIP || model.displayZ <= 0)
-                .help("Previous Z slice ([)")
+                .disabled(model.isMIPComputing || (!model.isMIP && model.displayZ <= 0))
+                .help(model.isMIP ? "Exit projection to previous Z slice ([)" : "Previous Z slice ([)")
             Slider(
                 value: Binding(get: { Double(model.displayZ + 1) }, set: { model.setZ(Int($0.rounded()) - 1) }),
                 in: 1...Double(max(d.sizeZ, 2)),
@@ -251,24 +251,48 @@ struct HyperstackBar: View {
             )
             .controlSize(.mini)
             .frame(minWidth: 90, maxWidth: 260)
-            .disabled(model.isMIP)
+            .disabled(model.isMIPComputing)
             Button { model.stepZ(1) } label: { Image(systemName: "chevron.right") }
-                .disabled(model.isMIP || model.displayZ >= d.sizeZ - 1)
-                .help("Next Z slice (])")
+                .disabled(model.isMIPComputing || (!model.isMIP && model.displayZ >= d.sizeZ - 1))
+                .help(model.isMIP ? "Exit projection to next Z slice (])" : "Next Z slice (])")
             Text(verbatim: zReadout(d))
                 .font(Darkroom.mono)
                 .monospacedDigit()
                 .foregroundStyle(Darkroom.text)
                 .fixedSize()
-            Button { model.toggleMIP() } label: {
-                HStack(spacing: 4) {
-                    if model.isMIPComputing { ProgressView().controlSize(.mini) }
-                    Text("MIP")
+            HStack(spacing: 2) {
+                Button { model.toggleMIP() } label: {
+                    HStack(spacing: 4) {
+                        if model.isMIPComputing { ProgressView().controlSize(.mini) }
+                        Text(verbatim: model.isMIP ? model.zProjectionMode.shortLabel : "MIP")
+                    }
                 }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isMIP))
+                .disabled(model.isMIPComputing)
+                .help("\(model.zProjectionMode.rawValue) Z-Projection across all \(d.sizeZ) Z slices (P)")
+
+                Menu {
+                    ForEach(ZProjectionKind.allCases) { kind in
+                        Button {
+                            model.setZProjectionMode(kind)
+                        } label: {
+                            if model.isMIP && model.zProjectionMode == kind {
+                                Label(kind.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(verbatim: kind.rawValue)
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 3)
+                }
+                .menuStyle(.borderlessButton)
+                .disabled(model.isMIPComputing)
+                .help("Choose Z-Projection mode: Max (MIP), Mean, Sum, StdDev, or Depth Color")
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isMIP))
-            .disabled(model.isMIPComputing)
-            .help("Max Intensity Projection across all \(d.sizeZ) Z slices (P)")
         }
         .buttonStyle(DarkroomButtonStyle(compact: true))
     }
@@ -300,7 +324,7 @@ struct HyperstackBar: View {
     }
 
     private func zReadout(_ d: StackDimensions) -> String {
-        if model.isMIP { return "MIP of \(d.sizeZ)" }
+        if model.isMIP { return "\(model.zProjectionMode.shortLabel) of \(d.sizeZ)" }
         var s = "\(model.displayZ + 1) / \(d.sizeZ)"
         if let dz = d.spacingZUm, dz > 0 { s += String(format: "  (%.2f µm)", Double(model.displayZ) * dz) }
         return s

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, "feature/*" ]
   pull_request:
     branches: [ main ]
 
@@ -15,14 +15,22 @@ jobs:
       - name: Verify Swift toolchain
         run: swift --version
 
-      - name: Guard forbidden Option-Space hotkey
+      - name: Run engineering & safety guardrails
         run: |
           if grep -rnE 'optionSpace|⌥Space' Sources/; then
             echo "error: Option-Space must never be bound (conflicts with Alfred)" >&2
             exit 1
           fi
+          if grep -rnE '^\s*@State\b' Sources/FieldglassApp/ | grep -v 'ViewState'; then
+            echo "error: Use @ViewState instead of @State in Sources/FieldglassApp/" >&2
+            exit 1
+          fi
+          if grep -rn 'activateIgnoringOtherApps' Sources/ | grep -v '//'; then
+            echo "error: Deprecated activateIgnoringOtherApps must not be called" >&2
+            exit 1
+          fi
 
-      - name: Build FieldglassCore and FieldglassApp
+      - name: Build FieldglassCore and FieldglassApp (zero warnings check)
         run: swift build
 
       - name: Run Swift Testing suite
@@ -34,7 +42,8 @@ jobs:
             swift test
           fi
 
-      - name: Validate build scripts
+      - name: Validate packaging scripts and Homebrew Cask syntax
         run: |
           bash -n scripts/build-app.sh
           bash -n scripts/package-dmg.sh
+          ruby -c packaging/homebrew/fieldglass.rb

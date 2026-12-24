@@ -226,11 +226,12 @@ enum CompositorShader {
         return mix(color, gold, 0.92 * clamp(1.0 - (dev - 1.0) / 2.5, 0.0, 1.0));
     }
 
-    // Additive channel composite of one set of 6 textures with the live windows / gamma / LUTs.
+    // Additive channel composite of one set of 12 textures with the live windows / gamma / LUTs.
     // clipKind: 0 none, 1 display black-crushed (<= B on all visible ch), 2 display white-clipped (>= W), 3 sensor 65535.
-    float3 fg_composite(thread const array<texture2d<uint, access::read>, 6> &t, constant ChannelUniform *ch,
+    float3 fg_composite(thread const array<texture2d<uint, access::read>, 12> &t, constant ChannelUniform *ch,
                         int n, int only, float2 img, uint2 px, uint lod, uint availMask,
-                        bool checkClip, thread uint &clipKind) {
+                        bool checkClip, thread uint &clipKind,
+                        texture2d<float, access::read> lutAtlas, uint lutRowOffset) {
         float3 sum = float3(0.0);
         float invSum = 0.0;
         int visibleCount = 0;
@@ -238,7 +239,7 @@ enum CompositorShader {
         int crushedCount = 0;
         int crushableCount = 0;
         uint hiClip = 0u;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 12; ++i) {
             if (i >= n) { break; }
             ChannelUniform c = ch[i];
             if (only >= 0) {
@@ -276,6 +277,9 @@ enum CompositorShader {
                 sum += fg_viridis(g);
             } else if (c.lutMode == 5u) {
                 sum += fg_cyan_hot(g);
+            } else if (c.lutMode == 6u) {
+                uint lx = uint(clamp(round(g * 255.0), 0.0, 255.0));
+                sum += lutAtlas.read(uint2(lx, lutRowOffset + uint(i))).rgb;
             } else {
                 sum += g * c.tint.rgb;
             }
@@ -301,12 +305,12 @@ enum CompositorShader {
 
     // Signed residual (current - partner) on raw counts, normalised by each channel's window span and amplified by `gain`;
     // the channel with the largest magnitude wins so a single hallucinated / removed channel is never averaged away.
-    float fg_signedResidual(thread const array<texture2d<uint, access::read>, 6> &cur,
-                            thread const array<texture2d<uint, access::read>, 6> &par,
+    float fg_signedResidual(thread const array<texture2d<uint, access::read>, 12> &cur,
+                            thread const array<texture2d<uint, access::read>, 12> &par,
                             constant ChannelUniform *ch, int n, int only, float2 img, uint2 px, uint lod,
                             uint availMask, float gain) {
         float best = 0.0;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 12; ++i) {
             if (i >= n) { break; }
             ChannelUniform c = ch[i];
             if (only >= 0) {
@@ -340,18 +344,223 @@ enum CompositorShader {
         return c;
     }
 
+    // Spatial companion overlay uniform (buffer 3): dual-mask, registration error heatmap, exact 32-bit cell ID,
+    // multi-channel partner overlay controls, and 3x3 inverse-nudge matrix for 60 fps GPU registration adjustment.
+    struct SpatialOverlayUniform {
+        uint dualMaskMode;          // 0 single mask, 1 dual mask (Cyan A, Gold B, Coral disagreement)
+        uint showErrorHeatmap;      // 0 off, 1 on
+        float errorHeatmapOpacity;
+        float errorScaleMaxUm;
+        uint selectedCellID32;      // exact 32-bit selected cell ID (>65,535 supported)
+        uint partnerChannelCount;   // number of partner channels in ptex[0..5]
+        float partnerOverlayAlpha;  // overall partner overlay opacity (0..1)
+        uint partnerUseOwnUniforms; // 1 = use pch[] (external multi-channel partner), 0 = mirror primary ch[]
+        float4 partnerNudgeRow0;    // 3x3 inverse-nudge row 0: (a00, a01, a02, 0)
+        float4 partnerNudgeRow1;    // 3x3 inverse-nudge row 1: (a10, a11, a12, 0)
+        float4 partnerNudgeRow2;    // 3x3 inverse-nudge row 2: (0,   0,   1,   0)
+    };
+
+    // Live GPU Interactive Thresholding uniform (buffer 5): 60 fps zero-copy mask preview over fluorescence.
+    // roiBounds = (minX, minY, maxX, maxY) in image px; when maxX > minX && maxY > minY, clips preview strictly to ROI.
+    struct ThresholdOverlayUniform {
+        uint enabled;       // 0 off, 1 active
+        uint channelIndex;  // 0..11 primary channel
+        uint mode;          // 0 red fill, 1 over/under (blue below lo, red above hi), 2 cyan outline
+        float opacity;      // 0..1
+        float lower;        // inclusive uint16 lower threshold
+        float upper;        // inclusive uint16 upper threshold
+        float pad0;
+        float pad1;
+        float4 roiBounds;   // (minX, minY, maxX, maxY); zero = full image
+    };
+
+    float2 fg_nudgePartnerCoord(float2 img, constant SpatialOverlayUniform &sp) {
+        float3 h = float3(img.x, img.y, 1.0);
+        float px = dot(sp.partnerNudgeRow0.xyz, h);
+        float py = dot(sp.partnerNudgeRow1.xyz, h);
+        float pw = dot(sp.partnerNudgeRow2.xyz, h);
+        if (abs(pw) > 1e-6 && abs(pw - 1.0) > 1e-6) {
+            px /= pw;
+            py /= pw;
+        }
+        return float2(px, py);
+    }
+
+    // Subpixel-accurate partner sampler (exact at integer pixel centers when un-nudged, smooth bilinear when rotated/shifted/scaled).
+    float fg_sample_partner(texture2d<uint, access::read> t, float2 pImg, uint lod, uint W, uint H) {
+        if (pImg.x < 0.0 || pImg.y < 0.0 || pImg.x >= float(W) || pImg.y >= float(H)) {
+            return 0.0;
+        }
+        uint levels = t.get_num_mip_levels();
+        uint l = min(lod, levels > 0u ? levels - 1u : 0u);
+        if (l == 0u) {
+            float2 p = pImg - 0.5;
+            float2 f0 = floor(p);
+            float2 fr = p - f0;
+            int2 maxc = int2(int(W) - 1, int(H) - 1);
+            int2 i0 = clamp(int2(f0), int2(0), maxc);
+            int2 i1 = clamp(int2(f0) + 1, int2(0), maxc);
+            float a = float(t.read(uint2(i0.x, i0.y)).r);
+            float b = float(t.read(uint2(i1.x, i0.y)).r);
+            float c = float(t.read(uint2(i0.x, i1.y)).r);
+            float d = float(t.read(uint2(i1.x, i1.y)).r);
+            return mix(mix(a, b, fr.x), mix(c, d, fr.x), fr.y);
+        }
+        uint lw = t.get_width(l);
+        uint lh = t.get_height(l);
+        float2 p = pImg / float(1u << l) - 0.5;
+        float2 f0 = floor(p);
+        float2 fr = p - f0;
+        int2 maxc = int2(int(lw) - 1, int(lh) - 1);
+        int2 i0 = clamp(int2(f0), int2(0), maxc);
+        int2 i1 = clamp(int2(f0) + 1, int2(0), maxc);
+        float a = float(t.read(uint2(i0.x, i0.y), l).r);
+        float b = float(t.read(uint2(i1.x, i0.y), l).r);
+        float c = float(t.read(uint2(i0.x, i1.y), l).r);
+        float d = float(t.read(uint2(i1.x, i1.y), l).r);
+        return mix(mix(a, b, fr.x), mix(c, d, fr.x), fr.y);
+    }
+
+    // Additive multi-channel partner composite at GPU-nudged coordinate `pImg` using independent partner uniforms (tint.w = opacity).
+    float3 fg_composite_partner(thread const array<texture2d<uint, access::read>, 12> &t,
+                                constant ChannelUniform *ch,
+                                int n, int only, float2 pImg, uint lod, uint availMask,
+                                uint W, uint H, bool useOpacity,
+                                texture2d<float, access::read> lutAtlas, uint lutRowOffset) {
+        if (pImg.x < 0.0 || pImg.y < 0.0 || pImg.x >= float(W) || pImg.y >= float(H)) {
+            return float3(0.0);
+        }
+        float3 sum = float3(0.0);
+        float invSum = 0.0;
+        int visibleCount = 0;
+        int invCount = 0;
+        for (int i = 0; i < 12; ++i) {
+            if (i >= n) { break; }
+            ChannelUniform c = ch[i];
+            if (only >= 0) {
+                if (i != only) { continue; }
+            } else if (c.visible == 0u) {
+                continue;
+            }
+            if (((availMask >> uint(i)) & 1u) == 0u) { continue; }
+            float v = fg_sample_partner(t[i], pImg, lod, W, H);
+            float tt = clamp((v - c.black) / max(1.0, c.white - c.black), 0.0, 1.0);
+            float g = pow(tt, c.gamma);
+            float op = useOpacity ? clamp(c.tint.w, 0.0, 1.0) : 1.0;
+            visibleCount += 1;
+            if (c.lutMode == 1u) {
+                sum += float3(g) * op;
+            } else if (c.lutMode == 2u) {
+                sum += fg_fire(g) * op;
+            } else if (c.lutMode == 3u) {
+                invCount += 1;
+                invSum += g * op;
+            } else if (c.lutMode == 4u) {
+                sum += fg_viridis(g) * op;
+            } else if (c.lutMode == 5u) {
+                sum += fg_cyan_hot(g) * op;
+            } else if (c.lutMode == 6u) {
+                uint lx = uint(clamp(round(g * 255.0), 0.0, 255.0));
+                sum += lutAtlas.read(uint2(lx, lutRowOffset + uint(i))).rgb * op;
+            } else {
+                sum += (g * op) * c.tint.rgb;
+            }
+        }
+        if (invCount > 0) {
+            if (invCount == visibleCount) {
+                sum = float3(1.0 - clamp(invSum, 0.0, 1.0));
+            } else {
+                sum += float3(invSum);
+            }
+        }
+        return clamp(sum, 0.0, 1.0);
+    }
+
+    // Frozen 32-byte GPU transcript record matching Python dips-spatial & Swift SpatialPointGPU bit-for-bit.
+    struct SpatialPointGPU {
+        float x;
+        float y;
+        float z;
+        ushort geneId;
+        ushort qv100;
+        uint cellA;
+        uint cellB;
+        ushort stability1000;
+        ushort flags;
+        uint reserved;
+    };
+
+    struct PointCloudUniform {
+        float4 viewportOriginScale; // (tileW, tileH, viewOriginX, viewOriginY)
+        float4 scaleAndRadius;      // (scale, radiusPx, opacity, colorMode)
+        uint minQV100;
+        uint minStability1000;
+        uint maxStability1000;
+        uint onlyReassigned;
+        uint geneBitmaskWords;
+        uint genePaletteCount;
+        uint filterFlagsMask;
+        uint pad0;
+    };
+
+    struct PointVOut {
+        float4 position [[position]];
+        float2 uv;
+        float4 color;
+        uint flags;
+    };
+
+    float fg_sampleErrorMap(texture2d<float, access::read> errTex, float2 normUV) {
+        uint ew = errTex.get_width();
+        uint eh = errTex.get_height();
+        if (ew == 0u || eh == 0u) { return 0.0; }
+        float2 p = normUV * float2(float(ew), float(eh)) - 0.5;
+        float2 f0 = floor(p);
+        float2 fr = p - f0;
+        int2 maxc = int2(int(ew) - 1, int(eh) - 1);
+        int2 i0 = clamp(int2(f0), int2(0), maxc);
+        int2 i1 = clamp(int2(f0) + 1, int2(0), maxc);
+        float a = errTex.read(uint2(i0.x, i0.y)).r;
+        float b = errTex.read(uint2(i1.x, i0.y)).r;
+        float c = errTex.read(uint2(i0.x, i1.y)).r;
+        float d = errTex.read(uint2(i1.x, i1.y)).r;
+        if (isnan(a) || isnan(b) || isnan(c) || isnan(d) || a < 0.0 || b < 0.0 || c < 0.0 || d < 0.0) {
+            return -1.0;
+        }
+        return mix(mix(a, b, fr.x), mix(c, d, fr.x), fr.y);
+    }
+
+    float3 fg_stabilityTraffic(float s) {
+        float t = clamp(s, 0.0, 1.0);
+        const float3 red = float3(1.00, 0.22, 0.22);
+        const float3 amber = float3(1.00, 0.78, 0.16);
+        const float3 green = float3(0.18, 0.88, 0.54);
+        return t < 0.5 ? mix(red, amber, t * 2.0) : mix(amber, green, (t - 0.5) * 2.0);
+    }
+
     // Uniform block (buffer 0):
-    // u[4] = (compareMode 0 off / 1 wipe / 2 difference, wipeFragX, diffGain, selectedCellID)
-    // u[5] = (signalFilterOn, maskTextureLive, partnerChannelMask, 0)
-    // Textures: 0..5 primary channels, 6 label mask, 7..12 partner-stage channels (placeholder when compare is off).
+    // u[4] = (compareMode 0 off / 1 wipe / 2 difference / 3 anaglyph / 4 partnerOverlay, wipeFragX, diffGain, selectedCellID)
+    // u[5] = (signalFilterOn, maskTextureLive, partnerChannelMask, maskRenderStyle)
+    // Textures: 0..11 primary channels, 12 label mask A (r32Uint), 13..24 partner channels,
+    //           25 label mask B (r32Uint), 26 registration_error_um heatmap (r32Float).
     // Buffer 2: 65536-bit matching-cell bitmap for the active signal-profile filter.
+    // Buffer 3: SpatialOverlayUniform (includes 3x3 inverse-nudge matrix & partner overlay settings).
+    // Buffer 4: Partner ChannelUniform[12] (independent B/W, tint, LUT, visibility, opacity for multi-channel partner).
+    // Buffer 5: ThresholdOverlayUniform (live GPU interactive threshold preview).
+    // Texture 27: 256x24 RGBA8 custom Fiji .lut atlas (rows 0..11 primary, rows 12..23 partner).
     fragment float4 fg_fragment(VOut in [[stage_in]],
                                 constant float4 *u [[buffer(0)]],
                                 constant ChannelUniform *ch [[buffer(1)]],
                                 constant uint *matchBits [[buffer(2)]],
-                                array<texture2d<uint, access::read>, 6> tex [[texture(0)]],
-                                texture2d<uint, access::read> maskTex [[texture(6)]],
-                                array<texture2d<uint, access::read>, 6> ptex [[texture(7)]]) {
+                                constant SpatialOverlayUniform &sp [[buffer(3)]],
+                                constant ChannelUniform *pch [[buffer(4)]],
+                                constant ThresholdOverlayUniform &th [[buffer(5)]],
+                                array<texture2d<uint, access::read>, 12> tex [[texture(0)]],
+                                texture2d<uint, access::read> maskTex [[texture(12)]],
+                                array<texture2d<uint, access::read>, 12> ptex [[texture(13)]],
+                                texture2d<uint, access::read> maskBTex [[texture(25)]],
+                                texture2d<float, access::read> errorTex [[texture(26)]],
+                                texture2d<float, access::read> lutAtlas [[texture(27)]]) {
         float2 frag = in.position.xy - u[3].xy;
         float scale = u[1].x;
         float2 img = (frag - u[0].zw) / scale;
@@ -361,10 +570,11 @@ enum CompositorShader {
         uint compareMode = uint(u[4].x + 0.5);
         float wipeX = u[4].y;
         float diffGain = u[4].z;
-        uint selectedID = uint(u[4].w + 0.5);
+        uint selectedID = sp.selectedCellID32 > 0u ? sp.selectedCellID32 : uint(u[4].w + 0.5);
         bool filterOn = u[5].x > 0.5;
         bool hasMask = u[5].y > 0.5;
         uint partnerMask = uint(u[5].z + 0.5);
+        uint maskStyle = uint(u[5].w + 0.5);
 
         if (img.x < 0.0 || img.y < 0.0 || img.x >= W || img.y >= H) {
             // Darkroom surround #0B0E13 with a barely-there checker and a hairline frame.
@@ -405,41 +615,181 @@ enum CompositorShader {
 
         int n = int(u[1].y);
         int only = int(floor(u[3].z + 0.5));
+        uint tileSource = uint(u[3].w + 0.5);
         bool clipOverlay = u[1].z > 0.5;
         uint clipKind = 0u;
-        uint fullMask = 63u;
+        uint fullMask = 4095u;
         float3 color;
 
-        if (compareMode == 2u) {
-            float d = fg_signedResidual(tex, ptex, ch, n, only, img, px, lod, partnerMask, diffGain);
-            color = fg_diverge(d);
+        bool usePartnerOwn = sp.partnerUseOwnUniforms != 0u;
+        int partnerN = usePartnerOwn ? int(sp.partnerChannelCount) : n;
+        constant ChannelUniform *parCh = usePartnerOwn ? pch : ch;
+        float2 pImg = ((compareMode != 0u || tileSource != 0u) && usePartnerOwn) ? fg_nudgePartnerCoord(img, sp) : img;
+
+        if (tileSource == 1u) {
+            // Cross-Modality Split Grid: dedicated Partner / Confocal channel (or partner composite) tile!
+            color = fg_composite_partner(ptex, parCh, partnerN, only, pImg, lod, partnerMask, iW, iH, only < 0 ? usePartnerOwn : false, lutAtlas, 12u);
+        } else if (tileSource == 2u) {
+            // Cross-Modality Split Grid: Merged Primary + Partner Composite tile!
+            float3 curRGB = fg_composite(tex, ch, n, -1, img, px, lod, fullMask, clipOverlay, clipKind, lutAtlas, 0u);
+            float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, usePartnerOwn, lutAtlas, 12u);
+            color = clamp(curRGB + parRGB * clamp(sp.partnerOverlayAlpha, 0.0, 1.0), 0.0, 1.0);
+        } else if (compareMode == 2u) {
+            if (usePartnerOwn) {
+                uint ignoredClip = 0u;
+                float3 curRGB = fg_composite(tex, ch, n, only, img, px, lod, fullMask, false, ignoredClip, lutAtlas, 0u);
+                float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, true, lutAtlas, 12u);
+                float lumCur = clamp(max(max(curRGB.r, curRGB.g), curRGB.b), 0.0, 1.0);
+                float lumPar = clamp(max(max(parRGB.r, parRGB.g), parRGB.b), 0.0, 1.0);
+                color = fg_diverge((lumCur - lumPar) * diffGain);
+            } else {
+                float d = fg_signedResidual(tex, ptex, ch, n, only, img, px, lod, partnerMask, diffGain);
+                color = fg_diverge(d);
+            }
+        } else if (compareMode == 3u) {
+            // Cyan (primary) vs Magenta (partner) Anaglyph: aligned features read pure white/gray!
+            uint ignoredClip = 0u;
+            float3 curRGB = fg_composite(tex, ch, n, only, img, px, lod, fullMask, false, ignoredClip, lutAtlas, 0u);
+            float3 parRGB = usePartnerOwn
+                ? fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, true, lutAtlas, 12u)
+                : fg_composite(ptex, ch, n, only, img, px, lod, partnerMask, false, ignoredClip, lutAtlas, 12u);
+            float lumCur = clamp(max(max(curRGB.r, curRGB.g), curRGB.b), 0.0, 1.0);
+            float lumPar = clamp(max(max(parRGB.r, parRGB.g), parRGB.b), 0.0, 1.0);
+            color = float3(lumPar, lumCur, max(lumCur, lumPar));
+        } else if (compareMode == 5u) {
+            // Spacebar full-frame Partner blink with independent partner contrast windowing & GPU nudge.
+            color = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, usePartnerOwn, lutAtlas, 12u);
+        } else if (compareMode == 4u) {
+            // Multi-channel Partner Composite Overlay (e.g. Dragonfly 405/488/561/637 on top of Xenium).
+            float3 curRGB = fg_composite(tex, ch, n, only, img, px, lod, fullMask, clipOverlay, clipKind, lutAtlas, 0u);
+            float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, usePartnerOwn, lutAtlas, 12u);
+            color = clamp(curRGB + parRGB * clamp(sp.partnerOverlayAlpha, 0.0, 1.0), 0.0, 1.0);
         } else if (compareMode == 1u && in.position.x < wipeX) {
-            color = fg_composite(ptex, ch, n, only, img, px, lod, partnerMask, clipOverlay, clipKind);
+            if (usePartnerOwn) {
+                color = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, true, lutAtlas, 12u);
+            } else {
+                color = fg_composite(ptex, ch, n, only, img, px, lod, partnerMask, clipOverlay, clipKind, lutAtlas, 12u);
+            }
         } else {
-            color = fg_composite(tex, ch, n, only, img, px, lod, fullMask, clipOverlay, clipKind);
+            color = fg_composite(tex, ch, n, only, img, px, lod, fullMask, clipOverlay, clipKind, lutAtlas, 0u);
         }
 
-        // Cellpose overlay on fluorescence: crisp coloured outline, barely-there interior tint (nearest LOD 0).
-        // An active signal-profile filter outlines only the matching cells (and dims the others when masks are on).
-        uint effMode = (filterOn && hasMask && maskMode == 0u) ? 1u : maskMode;
-        if (effMode == 1u) {
-            uint id = maskTex.read(px).r;
-            if (id > 0u) {
-                float3 col = labelColor(id);
-                float k = maskOpacity / 0.85;
-                if (filterOn) {
-                    bool match = ((matchBits[id >> 5u] >> (id & 31u)) & 1u) != 0u;
-                    if (match) { k = (maskMode == 0u) ? 1.0 : k; } else { k = (maskMode == 0u) ? 0.0 : k * 0.2; }
-                }
-                if (borders && fg_isBorder(maskTex, px, id, iW, iH)) {
-                    color = mix(color, col, clamp(0.90 * k, 0.0, 1.0));
-                } else {
-                    color = mix(color, col, clamp(0.14 * k, 0.0, 1.0));
+        // Optional spatially resolved Registration Error Heatmap (r32Float µm).
+        if (sp.showErrorHeatmap != 0u) {
+            float2 normUV = float2((img.x + 0.5) / max(1.0, W), (img.y + 0.5) / max(1.0, H));
+            float errUm = fg_sampleErrorMap(errorTex, normUV);
+            if (errUm < 0.0) {
+                // Unresolved / uncalibrated region: subtle diagonal hatch tint.
+                float hatch = fmod(floor((frag.x + frag.y) / 6.0), 2.0);
+                float3 unres = mix(float3(0.24, 0.16, 0.34), float3(0.42, 0.24, 0.54), hatch);
+                color = mix(color, unres, clamp(sp.errorHeatmapOpacity * 0.75, 0.0, 0.75));
+            } else {
+                float et = clamp(errUm / max(0.05, sp.errorScaleMaxUm), 0.0, 1.0);
+                float3 heat = fg_fire(et);
+                float alpha = clamp(sp.errorHeatmapOpacity, 0.0, 0.95) * smoothstep(0.01, 0.12, et);
+                color = mix(color, heat, alpha);
+            }
+        }
+
+        // Dual-Mask Bleed-Through & Disagreement overlay (Mask A Cyan outline, Mask B Gold outline, disagreement fill).
+        if (sp.dualMaskMode == 1u && hasMask) {
+            uint idA = maskTex.read(px).r;
+            uint idB = maskBTex.read(px).r;
+            float k = clamp(maskOpacity / 0.85, 0.0, 1.0);
+            const float3 cyanA = float3(0.14, 0.92, 1.00);
+            const float3 goldB = float3(1.00, 0.82, 0.22);
+            const float3 disagreeFill = float3(1.00, 0.28, 0.52);
+            bool bA = (idA > 0u) && borders && fg_isBorder(maskTex, px, idA, iW, iH);
+            bool bB = (idB > 0u) && borders && fg_isBorder(maskBTex, px, idB, iW, iH);
+            if (idA > 0u && idB == 0u) {
+                color = mix(color, cyanA, 0.22 * k);
+            } else if (idA == 0u && idB > 0u) {
+                color = mix(color, goldB, 0.22 * k);
+            } else if (idA > 0u && idB > 0u && idA != idB) {
+                color = mix(color, disagreeFill, 0.16 * k);
+            }
+            if (bA && bB) {
+                color = mix(color, float3(1.0, 0.96, 0.80), clamp(0.95 * k, 0.0, 1.0));
+            } else if (bA) {
+                color = mix(color, cyanA, clamp(0.92 * k, 0.0, 1.0));
+            } else if (bB) {
+                color = mix(color, goldB, clamp(0.92 * k, 0.0, 1.0));
+            }
+        } else {
+            // Single-mask Cellpose / UInt32 overlay on fluorescence:
+            // maskStyle: 0 = Outline + Fill (default), 1 = Outlines Only, 2 = Solid Fill.
+            uint effMode = (filterOn && hasMask && maskMode == 0u) ? 1u : maskMode;
+            if (effMode == 1u && hasMask) {
+                uint id = maskTex.read(px).r;
+                if (id > 0u) {
+                    float3 col = labelColor(id);
+                    float baseOp = maskOpacity;
+                    float k = baseOp / 0.85;
+                    if (filterOn) {
+                        bool match = (id < 65536u) && (((matchBits[id >> 5u] >> (id & 31u)) & 1u) != 0u);
+                        if (match) {
+                            k = (maskMode == 0u) ? 1.0 : k;
+                            baseOp = (maskMode == 0u) ? 0.85 : baseOp;
+                        } else {
+                            k = (maskMode == 0u) ? 0.0 : k * 0.2;
+                            baseOp = (maskMode == 0u) ? 0.0 : baseOp * 0.2;
+                        }
+                    }
+                    bool isEdge = borders && fg_isBorder(maskTex, px, id, iW, iH);
+                    if (maskStyle == 1u) {
+                        if (isEdge) {
+                            color = mix(color, col, clamp(0.90 * k, 0.0, 1.0));
+                        }
+                    } else if (maskStyle == 2u) {
+                        if (isEdge) {
+                            color = mix(color, mix(col, float3(1.0), 0.30), clamp(0.95 * k, 0.0, 1.0));
+                        } else {
+                            color = mix(color, col, clamp(0.52 * baseOp, 0.0, 0.90));
+                        }
+                    } else {
+                        if (isEdge) {
+                            color = mix(color, col, clamp(0.90 * k, 0.0, 1.0));
+                        } else {
+                            color = mix(color, col, clamp(0.14 * k, 0.0, 1.0));
+                        }
+                    }
                 }
             }
         }
+
         if (selectedID > 0u && hasMask) { color = fg_cellHalo(color, maskTex, img, px, selectedID, scale, iW, iH); }
-        if (clipOverlay && clipKind != 0u && compareMode != 2u) {
+
+        // Live GPU Interactive Thresholding preview (Red fill / Over-Under / Cyan boundary outline).
+        // Honors active ROI/Crop scope when th.roiBounds has non-empty area!
+        if (th.enabled != 0u && int(th.channelIndex) < n && (only < 0 || only == int(th.channelIndex))) {
+            bool hasROI = (th.roiBounds.z > th.roiBounds.x + 1.0 && th.roiBounds.w > th.roiBounds.y + 1.0);
+            bool inROI = !hasROI || (img.x >= th.roiBounds.x && img.x <= th.roiBounds.z && img.y >= th.roiBounds.y && img.y <= th.roiBounds.w);
+            if (inROI) {
+                uint tc = min(th.channelIndex, 11u);
+                float rawV = float(tex[tc].read(px).r);
+                float op = clamp(th.opacity, 0.05, 0.95);
+                if (th.mode == 1u) {
+                    if (rawV < th.lower) {
+                        color = mix(color, float3(0.14, 0.44, 1.0), op * 0.72);
+                    } else if (rawV > th.upper) {
+                        color = mix(color, float3(1.0, 0.22, 0.18), op * 0.85);
+                    }
+                } else if (rawV >= th.lower && rawV <= th.upper) {
+                    if (th.mode == 2u) {
+                        bool edge = false;
+                        if (px.x > 0u) { float nv = float(tex[tc].read(uint2(px.x - 1u, px.y)).r); if (nv < th.lower || nv > th.upper) edge = true; }
+                        if (!edge && px.x + 1u < iW) { float nv = float(tex[tc].read(uint2(px.x + 1u, px.y)).r); if (nv < th.lower || nv > th.upper) edge = true; }
+                        if (!edge && px.y > 0u) { float nv = float(tex[tc].read(uint2(px.x, px.y - 1u)).r); if (nv < th.lower || nv > th.upper) edge = true; }
+                        if (!edge && px.y + 1u < iH) { float nv = float(tex[tc].read(uint2(px.x, px.y + 1u)).r); if (nv < th.lower || nv > th.upper) edge = true; }
+                        color = mix(color, float3(0.10, 0.94, 0.96), edge ? min(1.0, op * 1.45) : op * 0.18);
+                    } else {
+                        color = mix(color, float3(1.0, 0.22, 0.24), op);
+                    }
+                }
+            }
+        }
+
+        if (clipOverlay && clipKind != 0u && compareMode != 2u && compareMode != 3u && compareMode != 5u) {
             if (clipKind == 3u) {
                 color = float3(1.0, 0.08, 0.72);       // true 16-bit sensor saturation (65535)
             } else if (clipKind == 2u) {
@@ -451,6 +801,89 @@ enum CompositorShader {
         color = fg_pixelGrid(color, img, scale, grid);
         if (compareMode == 1u) { color = fg_wipeLine(color, in.position.x, wipeX); }
         return float4(color, 1.0);
+    }
+
+    // ---- GPU-Instanced Spatial Transcript Point Cloud (millions of 32-byte SpatialPointGPU records at 60 fps) ----
+
+    vertex PointVOut fg_point_vertex(uint vid [[vertex_id]],
+                                     uint iid [[instance_id]],
+                                     const device SpatialPointGPU *points [[buffer(0)]],
+                                     constant PointCloudUniform &pu [[buffer(1)]],
+                                     constant uint *geneMask [[buffer(2)]],
+                                     const device float4 *genePalette [[buffer(3)]]) {
+        PointVOut out;
+        out.position = float4(2.0, 2.0, 2.0, 1.0);
+        out.uv = float2(0.0);
+        out.color = float4(0.0);
+        out.flags = 0u;
+
+        SpatialPointGPU p = points[iid];
+        uint gid = uint(p.geneId);
+        uint wordIdx = gid >> 5u;
+        if (wordIdx >= pu.geneBitmaskWords) { return out; }
+        if (((geneMask[wordIdx] >> (gid & 31u)) & 1u) == 0u) { return out; }
+        if (uint(p.qv100) < pu.minQV100) { return out; }
+        if (uint(p.stability1000) < pu.minStability1000 || uint(p.stability1000) > pu.maxStability1000) { return out; }
+        bool reassigned = (p.cellA != p.cellB) || ((uint(p.flags) & 1u) != 0u);
+        if (pu.onlyReassigned != 0u && !reassigned) { return out; }
+        if (pu.filterFlagsMask != 0u && ((uint(p.flags) & pu.filterFlagsMask) != pu.filterFlagsMask)) { return out; }
+
+        float tileW = max(1.0, pu.viewportOriginScale.x);
+        float tileH = max(1.0, pu.viewportOriginScale.y);
+        float2 origin = pu.viewportOriginScale.zw;
+        float scale = pu.scaleAndRadius.x;
+        float radius = max(0.9, pu.scaleAndRadius.y);
+        float opacity = clamp(pu.scaleAndRadius.z, 0.05, 1.0);
+        uint colorMode = uint(pu.scaleAndRadius.w + 0.5);
+
+        float2 screen = float2(p.x, p.y) * scale + origin;
+        if (screen.x < -radius || screen.y < -radius || screen.x > tileW + radius || screen.y > tileH + radius) {
+            return out;
+        }
+
+        float2 quad = float2((vid & 1u) != 0u ? 1.0 : -1.0, (vid & 2u) != 0u ? 1.0 : -1.0);
+        float2 posPx = screen + quad * radius;
+        float2 ndc = float2((posPx.x / tileW) * 2.0 - 1.0, 1.0 - (posPx.y / tileH) * 2.0);
+
+        float3 rgb;
+        if (colorMode == 1u) {
+            rgb = fg_stabilityTraffic(float(p.stability1000) / 1000.0);
+        } else if (colorMode == 2u) {
+            if (p.cellA == p.cellB && p.cellA > 0u) {
+                rgb = float3(0.20, 0.86, 0.56);       // invariant assignment
+            } else if (p.cellA == 0u && p.cellB == 0u) {
+                rgb = float3(0.55, 0.60, 0.68);       // unassigned in both
+            } else if (p.cellA > 0u && p.cellB > 0u) {
+                rgb = float3(1.00, 0.76, 0.18);       // switched cell A -> B
+            } else {
+                rgb = float3(1.00, 0.24, 0.24);       // gained / lost cell ownership
+            }
+        } else if (colorMode == 3u) {
+            rgb = fg_viridis(float(p.stability1000) / 1000.0);
+        } else {
+            rgb = (gid < pu.genePaletteCount) ? genePalette[gid].rgb : labelColor(gid + 1u);
+        }
+
+        out.position = float4(ndc, 0.0, 1.0);
+        out.uv = quad;
+        out.color = float4(rgb, opacity);
+        out.flags = uint(p.flags);
+        return out;
+    }
+
+    fragment float4 fg_point_fragment(PointVOut in [[stage_in]]) {
+        float r = length(in.uv);
+        if (r > 1.0) { discard_fragment(); }
+        float edgeAlpha = 1.0 - smoothstep(0.76, 1.0, r);
+        float3 col = in.color.rgb;
+        if ((in.flags & 4u) != 0u) {
+            // Vertical Z-conflict transcript: crisp ring highlight so stacked-nucleus conflicts pop out.
+            if (r < 0.40) { return float4(0.06, 0.08, 0.11, in.color.a * 0.65); }
+            if (r > 0.74) { col = mix(col, float3(1.0), 0.35); }
+        } else if (r > 0.66) {
+            col *= 0.45; // subtle dark rim so bright dots remain legible over bright DAPI
+        }
+        return float4(col, in.color.a * edgeAlpha);
     }
     """
 }
@@ -470,6 +903,48 @@ struct ChannelUniform {
     var pad2: UInt32 = 0
 }
 
+/// Swift mirror of the MSL `SpatialOverlayUniform` (exact 80-byte stride, 16-byte aligned).
+struct SpatialOverlayUniform {
+    var dualMaskMode: UInt32 = 0
+    var showErrorHeatmap: UInt32 = 0
+    var errorHeatmapOpacity: Float = 0.48
+    var errorScaleMaxUm: Float = 2.0
+    var selectedCellID32: UInt32 = 0
+    var partnerChannelCount: UInt32 = 0
+    var partnerOverlayAlpha: Float = 0.85
+    var partnerUseOwnUniforms: UInt32 = 0
+    var partnerNudgeRow0: SIMD4<Float> = SIMD4<Float>(1, 0, 0, 0)
+    var partnerNudgeRow1: SIMD4<Float> = SIMD4<Float>(0, 1, 0, 0)
+    var partnerNudgeRow2: SIMD4<Float> = SIMD4<Float>(0, 0, 1, 0)
+}
+
+/// Swift mirror of the MSL `ThresholdOverlayUniform` (48-byte stride, 16-byte aligned).
+struct ThresholdOverlayUniform {
+    var enabled: UInt32 = 0
+    var channelIndex: UInt32 = 0
+    var mode: UInt32 = 0
+    var opacity: Float = 0.55
+    var lower: Float = 0
+    var upper: Float = 65535
+    var pad0: Float = 0
+    var pad1: Float = 0
+    var roiBounds: SIMD4<Float> = .zero
+}
+
+/// Swift mirror of the MSL `PointCloudUniform` (64-byte stride).
+struct PointCloudUniform {
+    var viewportOriginScale: SIMD4<Float> = .zero
+    var scaleAndRadius: SIMD4<Float> = .zero
+    var minQV100: UInt32 = 0
+    var minStability1000: UInt32 = 0
+    var maxStability1000: UInt32 = 1000
+    var onlyReassigned: UInt32 = 0
+    var geneBitmaskWords: UInt32 = 2048
+    var genePaletteCount: UInt32 = 0
+    var filterFlagsMask: UInt32 = 0
+    var pad0: UInt32 = 0
+}
+
 /// What the uploaded 2D mask texture currently holds (Z/T scrubbing never re-uploads an unchanged mask).
 private struct MaskIdentity: Equatable {
     let url: URL?
@@ -477,6 +952,7 @@ private struct MaskIdentity: Equatable {
     let height: Int
     let cellCount: Int
     let isLabelMask: Bool
+    let spatialGen: Int
 }
 
 /// Compiled MSL objects shared by the main window, the QuickView HUD and the offscreen self-test.
@@ -502,13 +978,31 @@ final class MetalCompositor {
     let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
+    private let pointPipeline: MTLRenderPipelineState
     private let pipelines: CompositorPipelines
     private let placeholder: MTLTexture
+    private let placeholderU32: MTLTexture
+    private let placeholderF32: MTLTexture
 
     private var correctedTextures: [MTLTexture?] = []
     private var rawTextures: [MTLTexture?] = []
+    /// Mask A texture (`.r32Uint`, supporting >65,535 cells).
     private var maskTexture: MTLTexture?
+    /// Optional Mask B texture (`.r32Uint`) for live Dual-Mask Bleed-Through & Disagreement overlay.
+    private var maskBTexture: MTLTexture?
     private var maskIdentity: MaskIdentity?
+    private var uploadedSpatialMaskGen = -1
+    /// Optional spatially resolved Registration Error Heatmap (`.r32Float` µm).
+    private var errorMapTexture: MTLTexture?
+    /// GPU-instanced transcript point cloud buffer (`SpatialPointGPU` 32B records, zero-copy uploaded from mapped `.fgpts`).
+    private var pointBuffer: MTLBuffer?
+    private var pointCount: Int = 0
+    private let geneMaskBuffer: MTLBuffer
+    private var genePaletteBuffer: MTLBuffer?
+    private var genePaletteCount: UInt32 = 0
+    private var uploadedSpatialGen = -1
+    private var uploadedGeneFilterGen = -1
+
     private var uploadedGeneration = -1
     private var rawUploadedGeneration = -1
     private var mipModeIsMax = false
@@ -518,6 +1012,10 @@ final class MetalCompositor {
     /// 65536-bit matching-cell bitmap for the signal-profile filter (buffer 2).
     private let filterBuffer: MTLBuffer
     private var filterKey: String?
+    /// 256×24 RGBA8 1D lookup-table atlas for native Fiji `.lut` rendering (`texture(27)`):
+    /// rows `0..<12` = primary channels, rows `12..<24` = partner channels.
+    private let lutAtlasTexture: MTLTexture
+    private var uploadedLUTSignature: [String] = []
 
     private struct PartnerKey: Equatable {
         let compare: Int
@@ -544,41 +1042,113 @@ final class MetalCompositor {
 
         pipelines = try Self.pipelines(for: device)
         let desc = MTLRenderPipelineDescriptor()
-        desc.label = "Fieldglass r16Uint compositor"
+        desc.label = "Fieldglass r16Uint+r32Uint compositor"
         desc.vertexFunction = pipelines.library.makeFunction(name: "fg_vertex")
         desc.fragmentFunction = pipelines.library.makeFunction(name: "fg_fragment")
         desc.colorAttachments[0].pixelFormat = pixelFormat
         pipeline = try device.makeRenderPipelineState(descriptor: desc)
+
+        let pDesc = MTLRenderPipelineDescriptor()
+        pDesc.label = "Fieldglass instanced transcript point cloud"
+        pDesc.vertexFunction = pipelines.library.makeFunction(name: "fg_point_vertex")
+        pDesc.fragmentFunction = pipelines.library.makeFunction(name: "fg_point_fragment")
+        pDesc.colorAttachments[0].pixelFormat = pixelFormat
+        pDesc.colorAttachments[0].isBlendingEnabled = true
+        pDesc.colorAttachments[0].rgbBlendOperation = .add
+        pDesc.colorAttachments[0].alphaBlendOperation = .add
+        pDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        pDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        pDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        pDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        pointPipeline = try device.makeRenderPipelineState(descriptor: pDesc)
 
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Uint, width: 1, height: 1, mipmapped: false)
         td.usage = .shaderRead
         guard let ph = device.makeTexture(descriptor: td) else {
             throw FieldglassError.exportFailed("Metal: could not allocate placeholder texture")
         }
-        var zero: UInt16 = 0
-        ph.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zero, bytesPerRow: 2)
+        var zero16: UInt16 = 0
+        ph.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zero16, bytesPerRow: 2)
         placeholder = ph
-        guard let fb = device.makeBuffer(length: 8192, options: .storageModeShared) else {
-            throw FieldglassError.exportFailed("Metal: could not allocate filter buffer")
+
+        let td32 = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Uint, width: 1, height: 1, mipmapped: false)
+        td32.usage = .shaderRead
+        guard let ph32 = device.makeTexture(descriptor: td32) else {
+            throw FieldglassError.exportFailed("Metal: could not allocate r32Uint placeholder texture")
+        }
+        var zero32: UInt32 = 0
+        ph32.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zero32, bytesPerRow: 4)
+        placeholderU32 = ph32
+
+        let tdf32 = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: 1, height: 1, mipmapped: false)
+        tdf32.usage = .shaderRead
+        guard let phf32 = device.makeTexture(descriptor: tdf32) else {
+            throw FieldglassError.exportFailed("Metal: could not allocate r32Float placeholder texture")
+        }
+        var zeroF: Float = 0
+        phf32.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeroF, bytesPerRow: 4)
+        placeholderF32 = phf32
+
+        guard let fb = device.makeBuffer(length: 8192, options: .storageModeShared),
+              let gb = device.makeBuffer(length: 8192, options: .storageModeShared) else {
+            throw FieldglassError.exportFailed("Metal: could not allocate filter buffers")
         }
         memset(fb.contents(), 0, 8192)
+        memset(gb.contents(), 0xFF, 8192)
         filterBuffer = fb
+        geneMaskBuffer = gb
+
+        let lutDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: 256, height: AppModel.maxChannels * 2, mipmapped: false
+        )
+        lutDesc.usage = .shaderRead
+        lutDesc.storageMode = .shared
+        guard let lutTex = device.makeTexture(descriptor: lutDesc) else {
+            throw FieldglassError.exportFailed("Metal: could not allocate 256×24 LUT atlas texture")
+        }
+        var defaultRamp = [UInt8](repeating: 255, count: 256 * AppModel.maxChannels * 2 * 4)
+        for row in 0..<(AppModel.maxChannels * 2) {
+            for x in 0..<256 {
+                let off = (row * 256 + x) * 4
+                defaultRamp[off + 0] = UInt8(x)
+                defaultRamp[off + 1] = UInt8(x)
+                defaultRamp[off + 2] = UInt8(x)
+                defaultRamp[off + 3] = 255
+            }
+        }
+        defaultRamp.withUnsafeBytes { raw in
+            lutTex.replace(
+                region: MTLRegionMake2D(0, 0, 256, AppModel.maxChannels * 2),
+                mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: 256 * 4
+            )
+        }
+        lutAtlasTexture = lutTex
     }
 
-    /// Drops every GPU texture immediately (window closed / new image opening): zero stale pixels remain.
+    /// Drops every GPU texture and point buffer immediately (window closed / new image opening): zero stale pixels remain.
     func purge() {
         correctedTextures = []
         rawTextures = []
         maskTexture = nil
+        maskBTexture = nil
         maskIdentity = nil
+        errorMapTexture = nil
+        pointBuffer = nil
+        pointCount = 0
+        genePaletteBuffer = nil
+        genePaletteCount = 0
         partnerTextures = []
         partnerKey = nil
         uploadedGeneration = -1
         rawUploadedGeneration = -1
+        uploadedSpatialGen = -1
+        uploadedSpatialMaskGen = -1
+        uploadedGeneFilterGen = -1
     }
 
     var hasLiveTextures: Bool {
-        !correctedTextures.isEmpty || !rawTextures.isEmpty || maskTexture != nil || !partnerTextures.isEmpty
+        !correctedTextures.isEmpty || !rawTextures.isEmpty || maskTexture != nil || maskBTexture != nil
+            || !partnerTextures.isEmpty || errorMapTexture != nil || pointBuffer != nil
     }
 
     // MARK: Uploads
@@ -603,6 +1173,58 @@ final class MetalCompositor {
         plane.pixels.withUnsafeBytes { buf in
             guard let base = buf.baseAddress else { return }
             tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: base, bytesPerRow: w * 2)
+        }
+        return tex
+    }
+
+    /// Uploads a 32-bit `MaskPlane` into an `.r32Uint` texture (supports >65,535 cells cleanly).
+    private func uploadMaskUInt32(_ mask: MaskPlane, reusing existing: MTLTexture?) -> MTLTexture? {
+        let w = mask.width
+        let h = mask.height
+        guard w > 0, h > 0, mask.labels.count >= w * h else { return nil }
+        var tex = existing
+        if let t = tex, t.width != w || t.height != h || t.pixelFormat != .r32Uint {
+            tex = nil
+        }
+        if tex == nil {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Uint, width: w, height: h, mipmapped: false)
+            td.usage = .shaderRead
+            td.storageMode = device.hasUnifiedMemory ? .shared : .managed
+            tex = device.makeTexture(descriptor: td)
+        }
+        guard let tex else { return nil }
+        mask.labels.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress else { return }
+            tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: base, bytesPerRow: w * 4)
+        }
+        return tex
+    }
+
+    /// Promotes a legacy 16-bit `TIFFPlane` label mask to `.r32Uint` so the shader uses one unified 32-bit mask path.
+    private func uploadMaskFromUInt16(_ plane: TIFFPlane, reusing existing: MTLTexture?) -> MTLTexture? {
+        let promoted = MaskPlane(from: plane)
+        return uploadMaskUInt32(promoted, reusing: existing)
+    }
+
+    /// Uploads a float32 `SpatialErrorMap` (`registration_error_um.f32bin`) into an `.r32Float` texture.
+    private func uploadErrorMap(_ errorMap: SpatialErrorMap, reusing existing: MTLTexture?) -> MTLTexture? {
+        let w = errorMap.width
+        let h = errorMap.height
+        guard w > 0, h > 0, errorMap.valuesUm.count >= w * h else { return nil }
+        var tex = existing
+        if let t = tex, t.width != w || t.height != h || t.pixelFormat != .r32Float {
+            tex = nil
+        }
+        if tex == nil {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: w, height: h, mipmapped: false)
+            td.usage = .shaderRead
+            td.storageMode = device.hasUnifiedMemory ? .shared : .managed
+            tex = device.makeTexture(descriptor: td)
+        }
+        guard let tex else { return nil }
+        errorMap.valuesUm.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress else { return }
+            tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: base, bytesPerRow: w * 4)
         }
         return tex
     }
@@ -647,22 +1269,25 @@ final class MetalCompositor {
 
             let identity: MaskIdentity?
             let maskPlane: TIFFPlane?
-            if bundle.isLabelMask, let first = bundle.channels.first {
+            if model.spatialMaskA != nil {
+                maskPlane = nil
+                identity = nil
+            } else if bundle.isLabelMask, let first = bundle.channels.first {
                 maskPlane = first.plane
                 identity = nil // standalone label mask changes with Z/T: always re-upload
             } else if let mask = bundle.maskPlane, mask.width == bundle.width, mask.height == bundle.height {
                 maskPlane = mask
                 identity = MaskIdentity(url: bundle.maskURL, width: mask.width, height: mask.height,
-                                        cellCount: bundle.maskCellCount, isLabelMask: false)
+                                        cellCount: bundle.maskCellCount, isLabelMask: false, spatialGen: model.spatialMaskGeneration)
             } else {
                 maskPlane = nil
                 identity = nil
             }
             if let maskPlane {
                 if identity == nil || identity != maskIdentity || maskTexture == nil {
-                    maskTexture = upload(maskPlane, reusing: maskTexture, mipmapped: false)
+                    maskTexture = uploadMaskFromUInt16(maskPlane, reusing: maskTexture)
                 }
-            } else {
+            } else if model.spatialMaskA == nil {
                 maskTexture = nil
             }
             maskIdentity = identity
@@ -677,8 +1302,77 @@ final class MetalCompositor {
             mipModeIsMax = peak
         }
 
-        // Partner stage for W / D compare: uploaded only while a compare mode is live, freed the moment it ends.
-        if model.gpuCompareCode != 0 {
+        // Spatial companion 32-bit dual masks (Mask A & Mask B).
+        if uploadedSpatialMaskGen != model.spatialMaskGeneration {
+            if let mA = model.spatialMaskA, mA.width == bundle.width, mA.height == bundle.height {
+                maskTexture = uploadMaskUInt32(mA, reusing: maskTexture)
+                maskIdentity = MaskIdentity(url: mA.url, width: mA.width, height: mA.height,
+                                            cellCount: mA.uniqueCellCount, isLabelMask: false, spatialGen: model.spatialMaskGeneration)
+            } else if model.spatialMaskA == nil, let fallbackMask = bundle.maskPlane,
+                      fallbackMask.width == bundle.width, fallbackMask.height == bundle.height {
+                maskTexture = uploadMaskFromUInt16(fallbackMask, reusing: maskTexture)
+            }
+            if let mB = model.spatialMaskB, mB.width == bundle.width, mB.height == bundle.height {
+                maskBTexture = uploadMaskUInt32(mB, reusing: maskBTexture)
+            } else {
+                maskBTexture = nil
+            }
+            uploadedSpatialMaskGen = model.spatialMaskGeneration
+        }
+
+        // Spatial companion error map, mapped FGPTS001 point cloud buffer & gene palette.
+        if uploadedSpatialGen != model.spatialGeneration {
+            if let errMap = model.spatialBundle?.errorMap {
+                errorMapTexture = uploadErrorMap(errMap, reusing: errorMapTexture)
+            } else {
+                errorMapTexture = nil
+            }
+
+            if let mapped = model.spatialBundle?.points, mapped.pointCount > 0 {
+                pointBuffer = mapped.withRawPointBytes { slice in
+                    guard let base = slice.baseAddress, slice.count > 0 else { return nil }
+                    return device.makeBuffer(bytes: base, length: slice.count, options: .storageModeShared)
+                }
+                pointCount = pointBuffer != nil ? mapped.pointCount : 0
+            } else {
+                pointBuffer = nil
+                pointCount = 0
+            }
+
+            if let genes = model.spatialBundle?.genes, !genes.isEmpty {
+                let maxID = Int(genes.map(\.id).max() ?? 0)
+                let tableCount = max(1, maxID + 1)
+                var palette = [SIMD4<Float>](repeating: SIMD4<Float>(0.35, 0.90, 0.72, 1.0), count: tableCount)
+                for g in genes {
+                    let c = g.rgbFloat
+                    palette[Int(g.id)] = SIMD4<Float>(c.x, c.y, c.z, 1.0)
+                }
+                genePaletteBuffer = palette.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress, raw.count > 0 else { return nil }
+                    return device.makeBuffer(bytes: base, length: raw.count, options: .storageModeShared)
+                }
+                genePaletteCount = UInt32(tableCount)
+            } else {
+                var fallback = SIMD4<Float>(0.35, 0.90, 0.72, 1.0)
+                genePaletteBuffer = device.makeBuffer(bytes: &fallback, length: MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared)
+                genePaletteCount = 0
+            }
+            uploadedSpatialGen = model.spatialGeneration
+        }
+
+        if uploadedGeneFilterGen != model.spatialGeneFilterGeneration {
+            let bits = geneMaskBuffer.contents().bindMemory(to: UInt32.self, capacity: 2048)
+            memset(bits, 0xFF, 8192)
+            for hiddenID in model.spatialHiddenGeneIDs {
+                let idx = Int(hiddenID)
+                bits[idx >> 5] &= ~(UInt32(1) << UInt32(idx & 31))
+            }
+            uploadedGeneFilterGen = model.spatialGeneFilterGeneration
+        }
+
+        // Partner stage for W / D compare or Cross-Modality Split Grid: kept alive while either needs it, freed once idle.
+        let wantsPartnerTextures = model.gpuCompareCode != 0 || (model.splitGrid && model.hasExternalPartnerChannels)
+        if wantsPartnerTextures {
             let key = PartnerKey(compare: model.compareGeneration, texture: model.textureGeneration, raw: model.showRaw)
             if key != partnerKey {
                 let planes = model.partnerPlanes()
@@ -811,28 +1505,37 @@ final class MetalCompositor {
         let channels = Array(bundle.channels.prefix(AppModel.maxChannels))
         var params = [ChannelUniform](repeating: ChannelUniform(), count: AppModel.maxChannels)
         var textures: [MTLTexture?] = Array(repeating: placeholder, count: AppModel.maxChannels)
+        var nextLUTSig = [String](repeating: "", count: AppModel.maxChannels * 2)
+        var resolvedLUTs = [FijiLUT?](repeating: nil, count: AppModel.maxChannels * 2)
         for (i, ch) in channels.enumerated() {
             let d = ch.display
             var tex = i < correctedTextures.count ? correctedTextures[i] : nil
             if model.showRaw, i < rawTextures.count, let raw = rawTextures[i] { tex = raw }
             let visible = d.isVisible && tex != nil
+            let customLUT = FijiLUTLibrary.lookup(name: d.customLUTName, path: d.customLUTPath)
+            if let customLUT {
+                nextLUTSig[i] = customLUT.id
+                resolvedLUTs[i] = customLUT
+            }
             params[i] = ChannelUniform(
                 black: Float(d.blackPoint), white: Float(d.whitePoint), gamma: max(0.01, d.gamma),
-                visible: visible ? 1 : 0, tint: SIMD4(d.tint.r, d.tint.g, d.tint.b, 0), lutMode: d.lut.gpuCode
+                visible: visible ? 1 : 0, tint: SIMD4(d.tint.r, d.tint.g, d.tint.b, 0),
+                lutMode: customLUT != nil ? 6 : d.lut.gpuCode
             )
             textures[i] = tex ?? placeholder
         }
 
         params.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1) }
         enc.setFragmentTextures(textures, range: 0..<AppModel.maxChannels)
-        enc.setFragmentTexture(maskTexture ?? placeholder, index: AppModel.maxChannels)
+        enc.setFragmentTexture(maskTexture ?? placeholderU32, index: AppModel.maxChannels)
         enc.setFragmentBuffer(filterBuffer, offset: 0, index: 2)
 
-        // Partner stage (texture 7…12): placeholders when compare is off, so the off path costs nothing extra.
+        // Partner stage (texture 7…12): placeholders when compare & cross-modality split grid are off.
         var partner: [MTLTexture?] = Array(repeating: placeholder, count: AppModel.maxChannels)
         var partnerMask: UInt32 = 0
         var compareCode = model.gpuCompareCode
-        if compareCode != 0 {
+        let needsPartner = compareCode != 0 || (model.splitGrid && model.hasExternalPartnerChannels)
+        if needsPartner {
             for i in 0..<AppModel.maxChannels where i < partnerTextures.count {
                 if let t = partnerTextures[i] {
                     partner[i] = t
@@ -842,18 +1545,95 @@ final class MetalCompositor {
             if partnerMask == 0 { compareCode = 0 }
         }
         enc.setFragmentTextures(partner, range: (AppModel.maxChannels + 1)..<(2 * AppModel.maxChannels + 1))
+        enc.setFragmentTexture(maskBTexture ?? placeholderU32, index: 2 * AppModel.maxChannels + 1)
+        enc.setFragmentTexture(errorMapTexture ?? placeholderF32, index: 2 * AppModel.maxChannels + 2)
+
+        // Partner channel uniforms (buffer 4): independent B/W, tint, LUT, visibility, opacity for multi-channel partner.
+        var partnerParams = [ChannelUniform](repeating: ChannelUniform(), count: AppModel.maxChannels)
+        let partnerStates = Array(model.partnerChannelStates.prefix(AppModel.maxChannels))
+        let usePartnerOwnUniforms = (model.compareSource == .externalPartner && !partnerStates.isEmpty)
+        for (i, st) in partnerStates.enumerated() {
+            let hasTex = i < partnerTextures.count && partnerTextures[i] != nil
+            let customLUT = FijiLUTLibrary.lookup(name: st.customLUTName, path: st.customLUTPath)
+            if let customLUT {
+                nextLUTSig[AppModel.maxChannels + i] = customLUT.id
+                resolvedLUTs[AppModel.maxChannels + i] = customLUT
+            }
+            partnerParams[i] = ChannelUniform(
+                black: Float(st.blackPoint),
+                white: Float(st.whitePoint),
+                gamma: max(0.01, st.gamma),
+                visible: (st.isVisible && hasTex) ? 1 : 0,
+                tint: SIMD4(st.tint.r, st.tint.g, st.tint.b, st.opacity),
+                lutMode: customLUT != nil ? 6 : st.lut.gpuCode
+            )
+        }
+        partnerParams.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 4) }
+
+        if nextLUTSig != uploadedLUTSignature {
+            for row in 0..<(AppModel.maxChannels * 2) {
+                if let lut = resolvedLUTs[row], (uploadedLUTSignature.indices.contains(row) ? uploadedLUTSignature[row] : "") != nextLUTSig[row] {
+                    lut.rgba256.withUnsafeBytes { raw in
+                        lutAtlasTexture.replace(
+                            region: MTLRegionMake2D(0, row, 256, 1),
+                            mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: 256 * 4
+                        )
+                    }
+                }
+            }
+            uploadedLUTSignature = nextLUTSig
+        }
+        enc.setFragmentTexture(lutAtlasTexture, index: 2 * AppModel.maxChannels + 3)
+
+        let thROI: SIMD4<Float> = {
+            guard let r = model.resolvedAnalysisROIRect else { return .zero }
+            return SIMD4<Float>(Float(r.minX), Float(r.minY), Float(r.maxX), Float(r.maxY))
+        }()
+        var threshU = ThresholdOverlayUniform(
+            enabled: model.thresholdEnabled ? 1 : 0,
+            channelIndex: UInt32(max(0, min(channels.count - 1, model.thresholdChannelIndex))),
+            mode: UInt32(max(0, min(2, model.thresholdOverlayMode))),
+            opacity: model.thresholdOpacity,
+            lower: Float(min(model.thresholdLower, model.thresholdUpper)),
+            upper: Float(max(model.thresholdLower, model.thresholdUpper)),
+            roiBounds: thROI
+        )
+        withUnsafeBytes(of: &threshU) { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 5) }
+
+        let selected32: UInt32 = maskTexture == nil ? 0 : model.activeSelectedCellID32
         let selected: Float = maskTexture == nil ? 0 : Float(model.selectedCellID ?? 0)
         let filterOn: Float = (model.activeSignalProfileFilter != nil && maskTexture != nil && filterKey != nil) ? 1 : 0
+        let dualMaskOn: UInt32 = (model.showDualMaskOverlay && maskTexture != nil && maskBTexture != nil && !model.splitGrid) ? 1 : 0
+        let errHeatmapOn: UInt32 = (model.showRegistrationErrorHeatmap && errorMapTexture != nil && !model.splitGrid) ? 1 : 0
+        let nudgeRows = model.partnerNudgeMatrix3x3()
+
+        var spatialU = SpatialOverlayUniform(
+            dualMaskMode: dualMaskOn,
+            showErrorHeatmap: errHeatmapOn,
+            errorHeatmapOpacity: model.registrationErrorOpacity,
+            errorScaleMaxUm: max(0.05, model.registrationErrorMaxUm),
+            selectedCellID32: selected32,
+            partnerChannelCount: UInt32(partnerStates.count),
+            partnerOverlayAlpha: model.partnerOverlayOpacity,
+            partnerUseOwnUniforms: usePartnerOwnUniforms ? 1 : 0,
+            partnerNudgeRow0: nudgeRows.0,
+            partnerNudgeRow1: nudgeRows.1,
+            partnerNudgeRow2: nudgeRows.2
+        )
+        withUnsafeBytes(of: &spatialU) { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 3) }
 
         let origin = model.viewOrigin
         let content = model.contentPixelSize
         let maskMode: Float = maskTexture == nil ? 0 : Float(model.maskOverlayMode)
+        let drawPoints = model.showSpatialPoints && pointCount > 0 && pointBuffer != nil && !model.splitGrid
+
         for tile in model.renderTiles {
             let x0 = min(max(Int(tile.rect.minX.rounded()), 0), targetW)
             let y0 = min(max(Int(tile.rect.minY.rounded()), 0), targetH)
             let x1 = min(max(Int(tile.rect.maxX.rounded()), 0), targetW)
             let y1 = min(max(Int(tile.rect.maxY.rounded()), 0), targetH)
             guard x1 > x0, y1 > y0 else { continue }
+            enc.setRenderPipelineState(pipeline)
             enc.setViewport(MTLViewport(originX: Double(x0), originY: Double(y0),
                                         width: Double(x1 - x0), height: Double(y1 - y0), znear: 0, zfar: 1))
             enc.setScissorRect(MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0))
@@ -861,12 +1641,40 @@ final class MetalCompositor {
                 SIMD4(Float(content.width), Float(content.height), Float(origin.x), Float(origin.y)),
                 SIMD4(Float(model.scale), Float(channels.count), model.showClipOverlay ? 1 : 0, model.showPixelGrid ? 1 : 0),
                 SIMD4(Float(bundle.width), Float(bundle.height), maskMode, Float(model.maskOpacity)),
-                SIMD4(Float(x0), Float(y0), Float(tile.channelIndex), 0),
+                SIMD4(Float(x0), Float(y0), Float(tile.channelIndex), Float(tile.source.rawValue)),
                 SIMD4(Float(compareCode), Float((model.wipePosition * Double(targetW)).rounded(.down) + 0.5), model.diffGain, selected),
-                SIMD4(filterOn, maskTexture == nil ? 0 : 1, Float(partnerMask), 0),
+                SIMD4(filterOn, maskTexture == nil ? 0 : 1, Float(partnerMask), Float(model.maskRenderStyle)),
             ]
             uniforms.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 0) }
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+            // True Metal GPU-instanced transcript point cloud pass (reads mapped 32-byte SpatialPointGPU buffer).
+            if drawPoints, tile.channelIndex == -1, let ptBuf = pointBuffer, let palBuf = genePaletteBuffer {
+                enc.setRenderPipelineState(pointPipeline)
+                // Zoom-adaptive radius & opacity so overview zoom never turns 280k points into confetti soup.
+                let zoomScaleFactor = Float(max(0.32, min(2.0, sqrt(max(0.01, model.scale)))))
+                let adaptiveRadius = max(1.0, min(12.0, model.spatialPointRadiusPx * zoomScaleFactor))
+                let zoomOpacityFactor: Float = model.scale < 0.6
+                    ? Float(max(0.28, min(1.0, 0.25 + model.scale * 1.25)))
+                    : 1.0
+                let adaptiveOpacity = min(1.0, max(0.08, model.spatialPointOpacity * zoomOpacityFactor))
+                var pu = PointCloudUniform(
+                    viewportOriginScale: SIMD4(Float(x1 - x0), Float(y1 - y0), Float(origin.x), Float(origin.y)),
+                    scaleAndRadius: SIMD4(Float(model.scale), adaptiveRadius, adaptiveOpacity, Float(model.spatialPointColorMode.gpuCode)),
+                    minQV100: UInt32(max(0, min(65535, Int((model.spatialMinQV * 100.0).rounded())))),
+                    minStability1000: UInt32(max(0, min(1000, Int((model.spatialMinStability * 1000.0).rounded())))),
+                    maxStability1000: UInt32(max(0, min(1000, Int((model.spatialMaxStability * 1000.0).rounded())))),
+                    onlyReassigned: model.spatialOnlyReassigned ? 1 : 0,
+                    geneBitmaskWords: 2048,
+                    genePaletteCount: genePaletteCount,
+                    filterFlagsMask: model.spatialOnlyZConflict ? UInt32(SpatialPointGPU.flagVerticalZConflict) : 0
+                )
+                enc.setVertexBuffer(ptBuf, offset: 0, index: 0)
+                withUnsafeBytes(of: &pu) { enc.setVertexBytes($0.baseAddress!, length: $0.count, index: 1) }
+                enc.setVertexBuffer(geneMaskBuffer, offset: 0, index: 2)
+                enc.setVertexBuffer(palBuf, offset: 0, index: 3)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: pointCount)
+            }
         }
     }
 }
@@ -881,6 +1689,9 @@ final class CompositorMTKView: MTKView {
     private var isPanning = false
     private var isMeasuring = false
     private var isDrawingSpotROI = false
+    private var isDrawingManagedROI = false
+    private var isMovingManagedROI = false
+    private var isResizingManagedROI = false
     /// Device point of a mouse-down that may still turn into a click (cell/spot selection) if it never drags.
     private var pendingClickDevice: CGPoint?
 
@@ -888,6 +1699,7 @@ final class CompositorMTKView: MTKView {
         self.model = model
         super.init(frame: .zero, device: MTLCreateSystemDefaultDevice())
         colorPixelFormat = .bgra8Unorm
+        colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         framebufferOnly = true
         clearColor = MTLClearColor(red: 0.0431, green: 0.0549, blue: 0.0745, alpha: 1)
         enableSetNeedsDisplay = true
@@ -1024,9 +1836,19 @@ final class CompositorMTKView: MTKView {
         event.modifierFlags.contains(.option) || CGEventSource.keyState(.combinedSessionState, key: 49)
     }
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let model else { return nil }
+        return model.buildCanvasContextMenu(atDevice: devicePoint(event))
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         let panMod = wantsPan(event)
+        if let model, model.roiDrawTool != .none, !panMod {
+            isDrawingManagedROI = true
+            model.roiToolMouseDown(device: devicePoint(event), clickCount: event.clickCount)
+            return
+        }
         if let model, model.spotROIMode, !panMod {
             isDrawingSpotROI = true
             model.spotROIBegin(device: devicePoint(event))
@@ -1035,6 +1857,26 @@ final class CompositorMTKView: MTKView {
         if let model, model.rulerMode, !panMod {
             isMeasuring = true
             model.rulerPressDown(device: devicePoint(event))
+            return
+        }
+        // Corner resize handles for the currently selected Rect/Oval ROI take priority over whole-ROI drag!
+        if let model, !panMod, model.showManagedROIs,
+           let (hitID, corner) = model.hitTestROICornerHandle(atDevice: devicePoint(event)) {
+            model.beginResizingManagedROI(hitID, corner: corner)
+            isResizingManagedROI = true
+            NSCursor.crosshair.set()
+            return
+        }
+        // Direct on-canvas click-to-select & drag-to-move for managed ROIs (when not panning or in another draw mode).
+        if let model, !panMod, model.showManagedROIs, !model.managedROIs.isEmpty,
+           let hitID = model.hitTestManagedROI(atDevice: devicePoint(event)) {
+            if event.clickCount == 2 {
+                model.zoomToManagedROI(hitID)
+                return
+            }
+            model.beginDraggingManagedROI(hitID, atDevice: devicePoint(event))
+            isMovingManagedROI = true
+            NSCursor.openHand.set()
             return
         }
         // Only double-click to Fit when NOT clicking rapidly on spots in Spotiflow overlay!
@@ -1048,6 +1890,26 @@ final class CompositorMTKView: MTKView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if isResizingManagedROI {
+            let dp = devicePoint(event)
+            model?.resizeManagedROI(toDevice: dp, constrainSquare: event.modifierFlags.contains(.shift))
+            model?.updateCursor(device: dp)
+            return
+        }
+        if isMovingManagedROI {
+            let dp = devicePoint(event)
+            model?.dragManagedROI(toDevice: dp)
+            model?.updateCursor(device: dp)
+            NSCursor.closedHand.set()
+            return
+        }
+        if isDrawingManagedROI {
+            guard let model, model.roiDrawTool != .none else { isDrawingManagedROI = false; return }
+            let dp = devicePoint(event)
+            model.roiToolMouseDragged(device: dp)
+            model.updateCursor(device: dp)
+            return
+        }
         if isDrawingSpotROI {
             guard model?.spotROIMode == true else { isDrawingSpotROI = false; return }
             let dp = devicePoint(event)
@@ -1077,6 +1939,25 @@ final class CompositorMTKView: MTKView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if isResizingManagedROI {
+            isResizingManagedROI = false
+            model?.endResizingManagedROI()
+            NSCursor.crosshair.set()
+            return
+        }
+        if isMovingManagedROI {
+            isMovingManagedROI = false
+            model?.endDraggingManagedROI()
+            NSCursor.crosshair.set()
+            return
+        }
+        if isDrawingManagedROI {
+            isDrawingManagedROI = false
+            if let model, model.roiDrawTool != .none {
+                model.roiToolMouseUp(device: devicePoint(event))
+            }
+            return
+        }
         if isDrawingSpotROI {
             isDrawingSpotROI = false
             if model?.spotROIMode == true {
@@ -1098,7 +1979,8 @@ final class CompositorMTKView: MTKView {
             NSCursor.crosshair.set()
         }
         if !wasPanning, let click = pendingClickDevice {
-            if model?.handleSeamPillClick(atDevice: click) != true,
+            if model?.handleLandmarkClick(atDevice: click) != true,
+               model?.handleSeamPillClick(atDevice: click) != true,
                model?.handleSpotClick(atDevice: click) != true {
                 model?.selectCell(atDevice: click)
             }
@@ -1142,6 +2024,33 @@ final class CompositorMTKView: MTKView {
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53, model?.escapeAction() == true { return } // Esc: clear ruler / leave ruler mode
+        if event.keyCode == 36 || event.keyCode == 76 {
+            if model?.activePolygonPoints.count ?? 0 >= 3 {
+                model?.commitActivePolygonROI()
+                return
+            }
+            if !(model?.activeMultiPoints.isEmpty ?? true) {
+                model?.commitActiveMultiPointROI()
+                return
+            }
+        }
+        if event.keyCode == 51 || event.keyCode == 117 {
+            if model?.selectedROIID != nil || !(model?.selectedROIIDs.isEmpty ?? true) {
+                model?.deleteSelectedManagedROI()
+                return
+            }
+        }
+        // Arrow-key ROI precision nudge (1 px; Shift+Arrow = 10 px) when an ROI is selected!
+        if let model, !model.effectiveSelectedROIIDs.isEmpty {
+            let step: Double = event.modifierFlags.contains(.shift) ? 10.0 : 1.0
+            switch event.keyCode {
+            case 123: model.nudgeSelectedROIs(dx: -step, dy: 0); return // Left
+            case 124: model.nudgeSelectedROIs(dx: step, dy: 0); return  // Right
+            case 125: model.nudgeSelectedROIs(dx: 0, dy: step); return  // Down
+            case 126: model.nudgeSelectedROIs(dx: 0, dy: -step); return // Up
+            default: break
+            }
+        }
         switch event.charactersIgnoringModifiers {
         case "=", "+": model?.zoomStep(in: true)
         case "-", "_": model?.zoomStep(in: false)
@@ -1164,7 +2073,7 @@ final class CompositorMTKView: MTKView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let urls = fileURLs(from: sender)
         guard !urls.isEmpty, let model else { return false }
-        model.reload(urls: urls) // re-dropping the same file always reloads cleanly
+        model.handleDroppedURLs(urls)
         return true
     }
 }

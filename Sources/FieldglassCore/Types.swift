@@ -146,6 +146,115 @@ public struct TIFFPlane: Sendable, Equatable {
     }
 }
 
+/// Multi-resolution TIFF/OME-TIFF pyramid level descriptor (e.g. 10x Xenium `morphology.ome.tif`).
+public struct TIFFPyramidLevel: Identifiable, Sendable, Equatable {
+    public var id: Int { levelIndex }
+    public let levelIndex: Int
+    public let pageIndex: Int
+    public let width: Int
+    public let height: Int
+    public let bitsPerSample: Int
+    public let compression: UInt16
+    public let isSubIFD: Bool
+    public let ifdOffset: UInt64
+
+    public var pixelCount: Int { width * height }
+
+    public init(
+        levelIndex: Int,
+        pageIndex: Int,
+        width: Int,
+        height: Int,
+        bitsPerSample: Int,
+        compression: UInt16,
+        isSubIFD: Bool = false,
+        ifdOffset: UInt64 = 0
+    ) {
+        self.levelIndex = levelIndex
+        self.pageIndex = pageIndex
+        self.width = width
+        self.height = height
+        self.bitsPerSample = bitsPerSample
+        self.compression = compression
+        self.isSubIFD = isSubIFD
+        self.ifdOffset = ifdOffset
+    }
+}
+
+/// Decoded 32-bit integer segmentation label plane (row-major, 0 = background).
+/// Supports >65,535 cells for whole-slide spatial tissues (Xenium Zarr, `.u32bin`, 16-bit PNG, 16/32-bit TIFF).
+public struct MaskPlane: Sendable, Equatable {
+    public let url: URL
+    public let width: Int
+    public let height: Int
+    /// Row-major `UInt32` cell labels (`count == width * height`, 0 = background).
+    public let labels: [UInt32]
+    public let uniqueCellCount: Int
+    public let maxLabelID: UInt32
+    public let sourceFormat: String
+
+    public init(
+        url: URL,
+        width: Int,
+        height: Int,
+        labels: [UInt32],
+        uniqueCellCount: Int? = nil,
+        maxLabelID: UInt32? = nil,
+        sourceFormat: String = "u32bin"
+    ) {
+        self.url = url
+        self.width = width
+        self.height = height
+        self.labels = labels
+        if let uniqueCellCount, let maxLabelID {
+            self.uniqueCellCount = uniqueCellCount
+            self.maxLabelID = maxLabelID
+        } else {
+            let stats = MaskReader.countUniqueLabels(in: labels)
+            self.uniqueCellCount = uniqueCellCount ?? stats.count
+            self.maxLabelID = maxLabelID ?? stats.maxID
+        }
+        self.sourceFormat = sourceFormat
+    }
+
+    /// Promotes an existing 16-bit `TIFFPlane` label mask to a 32-bit `MaskPlane`.
+    public init(from tiffPlane: TIFFPlane) {
+        let converted = tiffPlane.pixels.map { UInt32($0) }
+        let stats = MaskReader.countUniqueLabels(in: converted)
+        self.url = tiffPlane.url
+        self.width = tiffPlane.width
+        self.height = tiffPlane.height
+        self.labels = converted
+        self.uniqueCellCount = stats.count
+        self.maxLabelID = stats.maxID
+        self.sourceFormat = "tiff\(tiffPlane.metadata.bitsPerSample)"
+    }
+
+    @inlinable
+    public func label(x: Int, y: Int) -> UInt32? {
+        guard x >= 0, y >= 0, x < width, y < height else { return nil }
+        return labels[y * width + x]
+    }
+
+    /// Compatibility bridge for legacy `UInt16` callers (lossless up to 65,535; clamps higher IDs cleanly).
+    public func toUInt16TIFFPlane() -> TIFFPlane {
+        let pixels16 = labels.map { UInt16(clamping: $0) }
+        let meta = TIFFMetadata(
+            width: width,
+            height: height,
+            bitsPerSample: 16,
+            samplesPerPixel: 1,
+            compression: 1,
+            photometricInterpretation: 1,
+            isBigEndian: false,
+            ifdOffset: UInt64(0),
+            imageDescription: nil,
+            fileFormat: sourceFormat.uppercased()
+        )
+        return TIFFPlane(url: url, metadata: meta, pixels: pixels16)
+    }
+}
+
 // MARK: - Histogram & Windowing Statistics
 
 public struct ChannelStats: Sendable, Equatable {
@@ -174,6 +283,12 @@ public struct ChannelStats: Sendable, Equatable {
     /// True when the image contains an isolated border-padding spike at exact 0 (e.g. `dips stitch` margins)
     /// separated from the actual camera background floor (`p01 > 32`, `< 5%` zeros).
     public let hasDetachedZeroPadding: Bool
+    /// Precomputed deterministic Smart Brightness window `(B, W, γ)` computed off-main-thread during load
+    /// so clicking Smart is instantaneous (<0.05 ms) even on 16K×16K multichannel stitches.
+    public let smartBlack: UInt16
+    public let smartWhite: UInt16
+    public let smartGamma: Float
+    public let hasPrecomputedSmartWindow: Bool
 
     public var clippedHighFraction: Double {
         guard totalPixels > 0 else { return 0 }
@@ -201,7 +316,10 @@ public struct ChannelStats: Sendable, Equatable {
         adaptiveDomainMax: UInt16? = nil,
         adaptiveBins: [Float]? = nil,
         adaptiveLinearBins: [Float]? = nil,
-        hasDetachedZeroPadding: Bool = false
+        hasDetachedZeroPadding: Bool = false,
+        smartBlack: UInt16? = nil,
+        smartWhite: UInt16? = nil,
+        smartGamma: Float? = nil
     ) {
         self.minValue = minValue
         self.maxValue = maxValue
@@ -220,6 +338,17 @@ public struct ChannelStats: Sendable, Equatable {
         self.adaptiveBins = adaptiveBins ?? displayBins
         self.adaptiveLinearBins = adaptiveLinearBins ?? adaptiveBins ?? displayBins
         self.hasDetachedZeroPadding = hasDetachedZeroPadding
+        if let sb = smartBlack, let sw = smartWhite {
+            self.smartBlack = sb
+            self.smartWhite = sw
+            self.smartGamma = smartGamma ?? 1.0
+            self.hasPrecomputedSmartWindow = true
+        } else {
+            self.smartBlack = p01
+            self.smartWhite = max(p99, p01 &+ 1)
+            self.smartGamma = 1.0
+            self.hasPrecomputedSmartWindow = false
+        }
     }
 }
 
@@ -238,17 +367,88 @@ public struct ChannelTint: Sendable, Equatable, Codable, Hashable {
         self.b = b
     }
 
-    public static let green   = ChannelTint(name: "Green",   r: 0.12, g: 0.96, b: 0.42)
-    public static let magenta = ChannelTint(name: "Magenta", r: 0.98, g: 0.22, b: 0.78)
-    public static let cyan    = ChannelTint(name: "Cyan",    r: 0.14, g: 0.88, b: 0.98)
-    public static let yellow  = ChannelTint(name: "Yellow",  r: 0.98, g: 0.86, b: 0.20)
     public static let blue    = ChannelTint(name: "Blue",    r: 0.28, g: 0.56, b: 1.00)
+    public static let cyan    = ChannelTint(name: "Cyan",    r: 0.14, g: 0.88, b: 0.98)
+    public static let teal    = ChannelTint(name: "Teal",    r: 0.14, g: 0.80, b: 0.72)
+    public static let green   = ChannelTint(name: "Green",   r: 0.12, g: 0.96, b: 0.42)
+    public static let lime    = ChannelTint(name: "Lime",    r: 0.74, g: 0.98, b: 0.16)
+    public static let yellow  = ChannelTint(name: "Yellow",  r: 0.98, g: 0.86, b: 0.20)
     public static let orange  = ChannelTint(name: "Orange",  r: 1.00, g: 0.54, b: 0.16)
+    public static let coral   = ChannelTint(name: "Coral",   r: 1.00, g: 0.30, b: 0.24)
+    public static let magenta = ChannelTint(name: "Magenta", r: 0.98, g: 0.22, b: 0.78)
+    public static let violet  = ChannelTint(name: "Violet",  r: 0.64, g: 0.36, b: 1.00)
+    public static let rose    = ChannelTint(name: "Rose",    r: 1.00, g: 0.52, b: 0.74)
     public static let gray    = ChannelTint(name: "Gray",    r: 1.00, g: 1.00, b: 1.00)
 
+    /// 12 perceptually distinct darkroom fluorescence tints (4×3 picker grid).
     public static let presets: [ChannelTint] = [
-        .green, .magenta, .cyan, .yellow, .blue, .orange, .gray
+        .blue, .cyan, .teal, .green,
+        .lime, .yellow, .orange, .coral,
+        .magenta, .violet, .rose, .gray,
     ]
+
+    /// Assigns non-colliding, high-separation fluorescence colors across Primary (e.g. Xenium) and
+    /// Partner (e.g. Dragonfly confocal) stacks so up to 12 channels stay visually distinguishable in
+    /// Overlay and Cross-Modality Split Grid modes.
+    public static func smartCrossModalityPalettes(
+        primaryLabels: [String],
+        primaryWavelengths: [Int?],
+        partnerLabels: [String],
+        partnerWavelengths: [Int?]
+    ) -> (primary: [ChannelTint], partner: [ChannelTint]) {
+        func isDapiLike(_ label: String, _ nm: Int?) -> Bool {
+            if let nm, (350...449).contains(nm) { return true }
+            let l = label.lowercased()
+            return l.contains("dapi") || l.contains("hoechst") || l.contains("405") || l.contains("nucle")
+        }
+
+        var used = Set<ChannelTint>()
+        func pickFirst(_ candidates: [ChannelTint]) -> ChannelTint {
+            for c in candidates where !used.contains(c) {
+                used.insert(c)
+                return c
+            }
+            for c in presets where !used.contains(c) {
+                used.insert(c)
+                return c
+            }
+            return candidates.first ?? .gray
+        }
+
+        // Primary morphology palette: cool / structural anchors (Blue DAPI, Teal membrane, Violet, Rose, Gray)
+        let primaryOrder: [ChannelTint] = [.teal, .violet, .rose, .green, .gray, .yellow]
+        var primOut: [ChannelTint] = []
+        for i in 0..<primaryLabels.count {
+            let nm = i < primaryWavelengths.count ? primaryWavelengths[i] : nil
+            if isDapiLike(primaryLabels[i], nm) && !used.contains(.blue) {
+                used.insert(.blue)
+                primOut.append(.blue)
+            } else {
+                primOut.append(pickFirst(primaryOrder))
+            }
+        }
+
+        // Partner / Confocal marker palette: vivid high-pop accents strictly avoiding every Primary tint
+        // (Cyan confocal DAPI, Lime 488, Orange/Coral 561, Magenta 637, Yellow, ...)
+        var partOut: [ChannelTint] = []
+        for i in 0..<partnerLabels.count {
+            let label = partnerLabels[i]
+            let lower = label.lowercased()
+            let nm = i < partnerWavelengths.count ? partnerWavelengths[i] : nil
+            if isDapiLike(label, nm) {
+                partOut.append(pickFirst([.cyan, .blue, .teal, .gray]))
+            } else if (nm.map { (450...529).contains($0) } ?? false) || lower.contains("488") || lower.contains("h2ax") || lower.contains("gfp") {
+                partOut.append(pickFirst([.lime, .green, .yellow, .cyan]))
+            } else if (nm.map { (530...609).contains($0) } ?? false) || lower.contains("561") || lower.contains("pml") || lower.contains("568") || lower.contains("594") {
+                partOut.append(pickFirst([.orange, .coral, .yellow, .rose]))
+            } else if (nm.map { (610...679).contains($0) } ?? false) || lower.contains("637") || lower.contains("647") || lower.contains("fish") || lower.contains("alt") {
+                partOut.append(pickFirst([.magenta, .coral, .rose, .violet]))
+            } else {
+                partOut.append(pickFirst([.lime, .orange, .magenta, .yellow, .coral, .cyan]))
+            }
+        }
+        return (primOut, partOut)
+    }
 }
 
 /// Scientific lookup-table rendering mode for a fluorescence channel.
@@ -408,6 +608,10 @@ public struct ChannelDisplaySettings: Sendable, Equatable {
     public var tint: ChannelTint
     public var lut: ChannelLUT
     public var isVisible: Bool
+    /// Optional installed Fiji `.lut` display name (renders via GPU 1D LUT atlas `lutMode == 6`).
+    public var customLUTName: String?
+    /// Optional absolute path to a custom `.lut` file (used if outside `/Applications/Fiji.app/luts/`).
+    public var customLUTPath: String?
 
     public init(
         blackPoint: UInt16,
@@ -415,7 +619,9 @@ public struct ChannelDisplaySettings: Sendable, Equatable {
         gamma: Float = 1.0,
         tint: ChannelTint,
         lut: ChannelLUT = .tint,
-        isVisible: Bool = true
+        isVisible: Bool = true,
+        customLUTName: String? = nil,
+        customLUTPath: String? = nil
     ) {
         self.blackPoint = blackPoint
         self.whitePoint = whitePoint
@@ -423,6 +629,8 @@ public struct ChannelDisplaySettings: Sendable, Equatable {
         self.tint = tint
         self.lut = lut
         self.isVisible = isVisible
+        self.customLUTName = customLUTName
+        self.customLUTPath = customLUTPath
     }
 
     /// True if the current white point sits at or above the uint16 saturation ceiling (65535)
@@ -648,19 +856,27 @@ public struct DIPSDatasetOverview: Sendable, Equatable {
 
 public struct DIPSStitchTile: Identifiable, Sendable, Equatable {
     public let id: Int
+    public let fieldToken: String
     public let gridCol: Int
     public let gridRow: Int
     /// Nominal un-registered tile top-left in mosaic pixels.
     public let nominalX: Double
     public let nominalY: Double
-    /// Global IRLS graph-optimized tile top-left in mosaic pixels.
+    /// Authoritative (`dips-coords/v2`) or IRLS-solved (`v1`) tile top-left in mosaic pixels.
     public let solvedX: Double
     public let solvedY: Double
+    /// Tile pixel dimensions (defaults to 0 when inherited from overlay `tileWidthPx`/`tileHeightPx`).
+    public let widthPx: Int
+    public let heightPx: Int
     /// Normalized `[0, 1]` footprint inside the stitched mosaic.
     public let normX: Double
     public let normY: Double
     public let normW: Double
     public let normH: Double
+    /// Optional physical stage origin `[x_um, y_um]` or `[x_um, y_um, z_um]` from `dips-coords/v2`.
+    public let physicalOriginUm: [Double]?
+    /// Optional per-channel source paths from `dips-coords/v2` (`{"405": "_denoised/..."}`).
+    public let sourceChannelPaths: [String: String]
     /// Pre-stitch source tile TIFFs discovered on disk (one per wavelength channel).
     public let sourceURLs: [URL]
 
@@ -679,20 +895,108 @@ public struct DIPSStitchTile: Identifiable, Sendable, Equatable {
         normY: Double,
         normW: Double,
         normH: Double,
-        sourceURLs: [URL] = []
+        sourceURLs: [URL] = [],
+        fieldToken: String? = nil,
+        widthPx: Int = 0,
+        heightPx: Int = 0,
+        physicalOriginUm: [Double]? = nil,
+        sourceChannelPaths: [String: String] = [:]
     ) {
         self.id = id
+        self.fieldToken = (fieldToken?.isEmpty == false) ? fieldToken! : "F\(id)"
         self.gridCol = gridCol
         self.gridRow = gridRow
         self.nominalX = nominalX
         self.nominalY = nominalY
         self.solvedX = solvedX
         self.solvedY = solvedY
+        self.widthPx = widthPx
+        self.heightPx = heightPx
         self.normX = normX
         self.normY = normY
         self.normW = normW
         self.normH = normH
+        self.physicalOriginUm = physicalOriginUm
+        self.sourceChannelPaths = sourceChannelPaths
         self.sourceURLs = sourceURLs
+    }
+}
+
+public struct DIPSStitchRejectedSeam: Identifiable, Sendable, Equatable {
+    public let id: Int
+    public let tileA: Int
+    public let tileB: Int
+    public let orientation: String
+    public let offsetX: Double
+    public let offsetY: Double
+    public let confidence: Double
+    public let reason: String
+
+    public init(
+        id: Int,
+        tileA: Int,
+        tileB: Int,
+        orientation: String,
+        offsetX: Double,
+        offsetY: Double,
+        confidence: Double,
+        reason: String
+    ) {
+        self.id = id
+        self.tileA = tileA
+        self.tileB = tileB
+        self.orientation = orientation
+        self.offsetX = offsetX
+        self.offsetY = offsetY
+        self.confidence = confidence
+        self.reason = reason
+    }
+}
+
+/// Deterministic pixel-to-source-tile provenance reconstructed from `dips-coords/v2` (or `v1`) stitch coordinates.
+public struct DIPSPixelProvenance: Sendable, Equatable {
+    public let mosaicX: Double
+    public let mosaicY: Double
+    public let tileID: Int
+    public let fieldToken: String
+    public let gridCol: Int
+    public let gridRow: Int
+    public let localX: Double
+    public let localY: Double
+    public let physicalXUm: Double?
+    public let physicalYUm: Double?
+    public let physicalZUm: Double?
+    public let sourceChannelURLs: [String: URL]
+    public let overlappingTileIDs: [Int]
+
+    public init(
+        mosaicX: Double,
+        mosaicY: Double,
+        tileID: Int,
+        fieldToken: String,
+        gridCol: Int,
+        gridRow: Int,
+        localX: Double,
+        localY: Double,
+        physicalXUm: Double? = nil,
+        physicalYUm: Double? = nil,
+        physicalZUm: Double? = nil,
+        sourceChannelURLs: [String: URL] = [:],
+        overlappingTileIDs: [Int] = []
+    ) {
+        self.mosaicX = mosaicX
+        self.mosaicY = mosaicY
+        self.tileID = tileID
+        self.fieldToken = fieldToken
+        self.gridCol = gridCol
+        self.gridRow = gridRow
+        self.localX = localX
+        self.localY = localY
+        self.physicalXUm = physicalXUm
+        self.physicalYUm = physicalYUm
+        self.physicalZUm = physicalZUm
+        self.sourceChannelURLs = sourceChannelURLs
+        self.overlappingTileIDs = overlappingTileIDs
     }
 }
 
@@ -720,6 +1024,8 @@ public struct DIPSStitchSeam: Identifiable, Sendable, Equatable {
     public let solvedStepY: Double
     /// Graph optimization residual error `||solvedStep - measuredStep||` in pixels.
     public let residualPx: Double
+    /// Robust Huber weight recorded by the solver (`1.0` when un-downweighted).
+    public let robustWeight: Double
     /// Exact pixel-overlap corridor (`tileA ∩ tileB`) in normalized `[0, 1]` mosaic coordinates.
     public let overlapX: Double
     public let overlapY: Double
@@ -753,6 +1059,7 @@ public struct DIPSStitchSeam: Identifiable, Sendable, Equatable {
         solvedStepX: Double = 0,
         solvedStepY: Double = 0,
         residualPx: Double = 0,
+        robustWeight: Double = 1.0,
         overlapX: Double = 0,
         overlapY: Double = 0,
         overlapW: Double = 0,
@@ -775,6 +1082,7 @@ public struct DIPSStitchSeam: Identifiable, Sendable, Equatable {
         self.solvedStepX = solvedStepX
         self.solvedStepY = solvedStepY
         self.residualPx = residualPx
+        self.robustWeight = robustWeight
         self.overlapX = overlapX
         self.overlapY = overlapY
         self.overlapW = overlapW
@@ -783,6 +1091,7 @@ public struct DIPSStitchSeam: Identifiable, Sendable, Equatable {
 }
 
 public struct DIPSStitchOverlay: Sendable, Equatable {
+    public let schemaVersion: Int
     public let gridRows: Int
     public let gridCols: Int
     public let tileCount: Int
@@ -791,6 +1100,7 @@ public struct DIPSStitchOverlay: Sendable, Equatable {
     public let meanConfidence: Double?
     public let minConfidence: Double?
     public let seams: [DIPSStitchSeam]
+    public let rejectedSeams: [DIPSStitchRejectedSeam]
     public let tiles: [DIPSStitchTile]
     public let tileWidthPx: Int
     public let tileHeightPx: Int
@@ -801,6 +1111,12 @@ public struct DIPSStitchOverlay: Sendable, Equatable {
     public let channelSources: [Int: String]
     public let mosaicWidthPx: Double
     public let mosaicHeightPx: Double
+    public let originOffsetX: Double
+    public let originOffsetY: Double
+    public let pixelSizeUm: [Double?]
+    public let projection: String?
+    public let offsetConvention: String?
+    public let metadataBaseDirectory: URL?
 
     public var worstSeam: DIPSStitchSeam? {
         seams.min { $0.confidence < $1.confidence }
@@ -811,8 +1127,10 @@ public struct DIPSStitchOverlay: Sendable, Equatable {
     }
 
     public var hasPreStitchTiles: Bool {
-        tiles.contains { !$0.sourceURLs.isEmpty }
+        tiles.contains { !$0.sourceURLs.isEmpty || !$0.sourceChannelPaths.isEmpty }
     }
+
+    public var isAuthoritativeV2: Bool { schemaVersion >= 2 }
 
     public init(
         gridRows: Int,
@@ -832,8 +1150,17 @@ public struct DIPSStitchOverlay: Sendable, Equatable {
         irlsIterations: Int = 0,
         channelSources: [Int: String] = [:],
         mosaicWidthPx: Double = 0,
-        mosaicHeightPx: Double = 0
+        mosaicHeightPx: Double = 0,
+        schemaVersion: Int = 1,
+        rejectedSeams: [DIPSStitchRejectedSeam] = [],
+        originOffsetX: Double = 0,
+        originOffsetY: Double = 0,
+        pixelSizeUm: [Double?] = [],
+        projection: String? = nil,
+        offsetConvention: String? = nil,
+        metadataBaseDirectory: URL? = nil
     ) {
+        self.schemaVersion = schemaVersion
         self.gridRows = gridRows
         self.gridCols = gridCols
         self.tileCount = tileCount
@@ -842,6 +1169,7 @@ public struct DIPSStitchOverlay: Sendable, Equatable {
         self.meanConfidence = meanConfidence
         self.minConfidence = minConfidence
         self.seams = seams
+        self.rejectedSeams = rejectedSeams
         self.tiles = tiles
         self.tileWidthPx = tileWidthPx
         self.tileHeightPx = tileHeightPx
@@ -852,6 +1180,12 @@ public struct DIPSStitchOverlay: Sendable, Equatable {
         self.channelSources = channelSources
         self.mosaicWidthPx = mosaicWidthPx
         self.mosaicHeightPx = mosaicHeightPx
+        self.originOffsetX = originOffsetX
+        self.originOffsetY = originOffsetY
+        self.pixelSizeUm = pixelSizeUm
+        self.projection = projection
+        self.offsetConvention = offsetConvention
+        self.metadataBaseDirectory = metadataBaseDirectory
     }
 }
 
@@ -963,6 +1297,7 @@ public enum DIPSCommandKind: String, CaseIterable, Sendable, Equatable, Codable,
     case denoise
     case stitch
     case segment
+    case cellpose
     case stats
     case spots
     case zproject
@@ -972,11 +1307,144 @@ public enum DIPSCommandKind: String, CaseIterable, Sendable, Equatable, Codable,
         case .process: return "Process (.ims → TIFF)"
         case .denoise: return "Denoise (Noise2Void)"
         case .stitch: return "Stitch (Mosaic)"
-        case .segment: return "Segment (Cellpose)"
+        case .segment: return "DIPS Segment (Folder)"
+        case .cellpose: return "Cellpose (Any Image / ROI)"
         case .stats: return "Stats (Per-Cell CSV)"
         case .spots: return "Spotiflow (Single / Multi-Run Batch)"
         case .zproject: return "Z-Project"
         }
+    }
+}
+
+/// Execution scope shared across Cellpose/SAM, Spotiflow, Mask Stats, and Analysis Studio.
+public enum ROIRunScope: String, CaseIterable, Identifiable, Sendable, Codable {
+    case fullImage = "Full Image"
+    case activeRegion = "Active ROI / Crop"
+    case selectedROIs = "Selected ROIs"
+    case allManagedROIs = "All Managed ROIs"
+    public var id: String { rawValue }
+}
+
+/// How newly generated Cellpose / SAM segmentation masks combine with existing mask layers.
+public enum CellposeOutputMode: String, CaseIterable, Identifiable, Sendable, Codable {
+    case addNewLayer = "Add as New Layer"
+    case mergeIntoActive = "Merge into Active Layer"
+    case replaceActive = "Replace Active Layer"
+    public var id: String { rawValue }
+}
+
+/// Serializable ROI geometry passed to Python CellposeSAM & Spotiflow runners for exact per-ROI execution.
+public struct ROIScopeGeometry: Sendable, Codable, Equatable {
+    public let name: String
+    /// `"rect"`, `"oval"`, or `"polygon"`
+    public let shape: String
+    public let x: Int
+    public let y: Int
+    public let width: Int
+    public let height: Int
+    /// Optional polygon vertices in full-image pixel coordinates (`[[x, y], ...]`).
+    public let polygon: [[Double]]?
+
+    public init(name: String, shape: String = "rect", x: Int, y: Int, width: Int, height: Int, polygon: [[Double]]? = nil) {
+        self.name = name
+        self.shape = shape
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.polygon = polygon
+    }
+
+    public static func from(roi: ImageJROI, imageWidth: Int, imageHeight: Int) -> ROIScopeGeometry? {
+        let x0 = max(0, min(imageWidth - 1, Int(floor(roi.bounds.minX))))
+        let y0 = max(0, min(imageHeight - 1, Int(floor(roi.bounds.minY))))
+        let x1 = max(x0 + 1, min(imageWidth, Int(ceil(roi.bounds.maxX))))
+        let y1 = max(y0 + 1, min(imageHeight, Int(ceil(roi.bounds.maxY))))
+        let w = x1 - x0, h = y1 - y0
+        guard w >= 8, h >= 8 else { return nil }
+        switch roi.type {
+        case .oval:
+            return ROIScopeGeometry(name: roi.name, shape: "oval", x: x0, y: y0, width: w, height: h)
+        case .polygon, .freehand, .traced:
+            let pts = roi.points.count >= 3 ? roi.points.map { [Double($0.x), Double($0.y)] } : nil
+            return ROIScopeGeometry(name: roi.name, shape: pts != nil ? "polygon" : "rect", x: x0, y: y0, width: w, height: h, polygon: pts)
+        default:
+            return ROIScopeGeometry(name: roi.name, shape: "rect", x: x0, y: y0, width: w, height: h)
+        }
+    }
+
+    public static func from(rect: CGRect, name: String = "Crop", imageWidth: Int, imageHeight: Int) -> ROIScopeGeometry? {
+        let x0 = max(0, min(imageWidth - 1, Int(floor(rect.minX))))
+        let y0 = max(0, min(imageHeight - 1, Int(floor(rect.minY))))
+        let x1 = max(x0 + 1, min(imageWidth, Int(ceil(rect.maxX))))
+        let y1 = max(y0 + 1, min(imageHeight, Int(ceil(rect.maxY))))
+        let w = x1 - x0, h = y1 - y0
+        guard w >= 8, h >= 8 else { return nil }
+        return ROIScopeGeometry(name: name, shape: "rect", x: x0, y: y0, width: w, height: h)
+    }
+}
+
+/// Configuration for running standalone Cellpose (v4 CellposeSAM `cpsam` or v3 `cyto3`/`nuclei`/`cyto2`/custom)
+/// directly on any open Fieldglass image (`.ims`, OME-TIFF, BigTIFF, PNG, `.npy`, `.nrrd`), a single ROI, or batch Multi-ROIs!
+public struct CellposeRunConfig: Sendable, Equatable, Codable {
+    public var modelNameOrPath: String
+    /// Optional friendly label for the resulting segmentation mask layer (e.g. `"Nuclei"`, `"Cytoplasm"`, `"Tumor ROIs"`).
+    public var layerName: String
+    /// 0-based channel index for primary segmentation signal (e.g. DAPI for nuclei, membrane for cyto3).
+    public var primaryChannelIndex: Int
+    /// Optional 0-based nuclear helper channel index (`nil` = single-channel segmentation).
+    public var secondaryChannelIndex: Int?
+    /// Cell diameter in pixels (`0` = automatic estimation).
+    public var diameterPx: Double
+    public var flowThreshold: Double
+    public var cellprobThreshold: Double
+    public var minSizePx: Int
+    /// `"auto"` (ALWAYS prefers Apple Silicon MPS / CUDA GPU whenever available), `"mps"`, `"cuda"`, or `"cpu"`.
+    public var device: String
+    /// Full image, Active ROI/Crop, Selected ROIs, or All Managed ROIs.
+    public var roiScope: ROIRunScope
+    /// How the resulting mask attaches to Fieldglass's multi-layer mask stack.
+    public var outputMode: CellposeOutputMode
+    /// Legacy convenience alias kept in sync with `roiScope != .fullImage`.
+    public var restrictToActiveROI: Bool {
+        get { roiScope != .fullImage }
+        set { roiScope = newValue ? .activeRegion : .fullImage }
+    }
+
+    public static let builtinModels: [String] = [
+        "cpsam",
+        "nuclei",
+        "cyto3",
+        "cyto2",
+        "tissuenet_cp3",
+        "livecell_cp3",
+    ]
+
+    public init(
+        modelNameOrPath: String = "cpsam",
+        layerName: String = "",
+        primaryChannelIndex: Int = 0,
+        secondaryChannelIndex: Int? = nil,
+        diameterPx: Double = 0,
+        flowThreshold: Double = 0.4,
+        cellprobThreshold: Double = 0.0,
+        minSizePx: Int = 15,
+        device: String = "auto",
+        roiScope: ROIRunScope = .fullImage,
+        outputMode: CellposeOutputMode = .addNewLayer,
+        restrictToActiveROI: Bool = false
+    ) {
+        self.modelNameOrPath = modelNameOrPath
+        self.layerName = layerName
+        self.primaryChannelIndex = primaryChannelIndex
+        self.secondaryChannelIndex = secondaryChannelIndex
+        self.diameterPx = diameterPx
+        self.flowThreshold = flowThreshold
+        self.cellprobThreshold = cellprobThreshold
+        self.minSizePx = minSizePx
+        self.device = device
+        self.roiScope = restrictToActiveROI ? .activeRegion : roiScope
+        self.outputMode = outputMode
     }
 }
 
@@ -1082,6 +1550,11 @@ public struct ChannelBundle: Sendable, Equatable {
     public let spotiflow: SpotiflowDataset?
     /// All discovered Spotiflow runs under `_spots/` (e.g., `general`, `hybiss`, `synth_complex`) for multi-run comparison.
     public let spotiflowRuns: [SpotiflowRun]
+    /// When a huge stitch (>16,384 px) was opened via pyramid or block-mean overview to fit Metal GPU textures,
+    /// stores the overview downsample factor (`2`, `4`, …) and native full-resolution pixel dimensions.
+    public let overviewDownsampleFactor: Int
+    public let originalWidth: Int?
+    public let originalHeight: Int?
 
     public var hasAnyRawSibling: Bool {
         channels.contains { $0.hasMatchingRawSibling }
@@ -1122,7 +1595,10 @@ public struct ChannelBundle: Sendable, Equatable {
         stitchOverlay: DIPSStitchOverlay? = nil,
         cellTable: DIPSCellTable? = nil,
         spotiflow: SpotiflowDataset? = nil,
-        spotiflowRuns: [SpotiflowRun] = []
+        spotiflowRuns: [SpotiflowRun] = [],
+        overviewDownsampleFactor: Int = 1,
+        originalWidth: Int? = nil,
+        originalHeight: Int? = nil
     ) {
         self.title = title
         self.sourceDirectory = sourceDirectory
@@ -1146,6 +1622,9 @@ public struct ChannelBundle: Sendable, Equatable {
         self.cellTable = cellTable
         self.spotiflow = spotiflow ?? spotiflowRuns.first?.dataset
         self.spotiflowRuns = spotiflowRuns.isEmpty ? (spotiflow.map { [SpotiflowRun(id: "default", name: $0.modelName ?? "default", modelName: $0.modelName, directory: $0.sourceDirectory, dataset: $0)] } ?? []) : spotiflowRuns
+        self.overviewDownsampleFactor = max(1, overviewDownsampleFactor)
+        self.originalWidth = originalWidth
+        self.originalHeight = originalHeight
     }
 }
 

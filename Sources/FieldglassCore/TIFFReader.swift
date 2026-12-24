@@ -338,6 +338,275 @@ public enum TIFFReader {
         return TIFFPlane(url: index.url, metadata: metadata, pixels: maximum)
     }
 
+    /// JPEG 2000 TIFF compression codes (used by 10x Xenium `morphology.ome.tif` pyramids).
+    public static let jpeg2000Compressions: Set<UInt16> = [33003, 33005, 34712]
+
+    /// Inspects multi-resolution pyramid levels inside a TIFF / OME-TIFF (supports both tag 330 SubIFDs
+    /// and sequential reduced-resolution IFDs, sorted from highest resolution to lowest).
+    public static func inspectPyramidLevels(url: URL) throws -> [TIFFPyramidLevel] {
+        let file = try File(url: url)
+        let topOffsets = try file.offsets()
+        guard let firstOffset = topOffsets.first else {
+            throw FieldglassError.invalidTIFFHeader(url, "TIFF contains no image directories.")
+        }
+        let first = try file.directory(at: Int(firstOffset))
+        let w0 = try first.value(256)
+        let h0 = try first.value(257)
+        let b0 = try first.value(258, default: 16)
+        let c0 = UInt16(clamping: try first.value(259, default: 1))
+
+        var levels: [TIFFPyramidLevel] = [
+            TIFFPyramidLevel(
+                levelIndex: 0, pageIndex: 0, width: w0, height: h0,
+                bitsPerSample: b0, compression: c0, isSubIFD: false, ifdOffset: firstOffset
+            )
+        ]
+
+        // 1. Check OME-TIFF / Bio-Formats SubIFDs (tag 330) attached to IFD 0.
+        if let subOffsets = try? first.subIFDOffsets(), !subOffsets.isEmpty {
+            var seen = Set<UInt64>([firstOffset])
+            for subOffset in subOffsets where seen.insert(subOffset).inserted {
+                guard let dir = try? file.directory(at: Int(subOffset)),
+                      let w = try? dir.value(256), let h = try? dir.value(257),
+                      w > 0, h > 0, (w < w0 || h < h0) else { continue }
+                let b = (try? dir.value(258, default: b0)) ?? b0
+                let c = UInt16(clamping: (try? dir.value(259, default: Int(c0))) ?? Int(c0))
+                levels.append(TIFFPyramidLevel(
+                    levelIndex: levels.count, pageIndex: 0, width: w, height: h,
+                    bitsPerSample: b, compression: c, isSubIFD: true, ifdOffset: subOffset
+                ))
+            }
+        }
+
+        // 2. If no SubIFDs were found, check sequential top-level IFDs with strictly decreasing dimensions
+        // (classic pyramidal TIFF / legacy OME-TIFF layout).
+        if levels.count == 1, topOffsets.count > 1 {
+            var prevW = w0
+            var prevH = h0
+            for idx in 1..<topOffsets.count {
+                let off = topOffsets[idx]
+                guard let dir = try? file.directory(at: Int(off)),
+                      let w = try? dir.value(256), let h = try? dir.value(257),
+                      w > 0, h > 0 else { continue }
+                let subfileType = (try? dir.value(254, default: 0)) ?? 0
+                let isReduced = (subfileType & 1) != 0
+                if (w < prevW && h <= prevH) || (h < prevH && w <= prevW) || (isReduced && (w < w0 || h < h0)) {
+                    let b = (try? dir.value(258, default: b0)) ?? b0
+                    let c = UInt16(clamping: (try? dir.value(259, default: Int(c0))) ?? Int(c0))
+                    levels.append(TIFFPyramidLevel(
+                        levelIndex: levels.count, pageIndex: idx, width: w, height: h,
+                        bitsPerSample: b, compression: c, isSubIFD: false, ifdOffset: off
+                    ))
+                    prevW = w
+                    prevH = h
+                }
+            }
+        }
+
+        // Normalize levelIndex sorted descending by pixel area.
+        levels.sort { $0.pixelCount > $1.pixelCount }
+        return levels.enumerated().map { idx, lv in
+            TIFFPyramidLevel(
+                levelIndex: idx, pageIndex: lv.pageIndex, width: lv.width, height: lv.height,
+                bitsPerSample: lv.bitsPerSample, compression: lv.compression,
+                isSubIFD: lv.isSubIFD, ifdOffset: lv.ifdOffset
+            )
+        }
+    }
+
+    /// Reads a specific pyramid level (`0` = full resolution, `1+` = downsampled overview).
+    public static func readPyramidLevel(url: URL, levelIndex: Int) throws -> TIFFPlane {
+        let levels = try inspectPyramidLevels(url: url)
+        guard levels.indices.contains(levelIndex) else {
+            throw FieldglassError.invalidTIFFHeader(url, "Pyramid level \(levelIndex) out of bounds (\(levels.count) levels).")
+        }
+        let target = levels[levelIndex]
+        let file = try File(url: url)
+        let first = try file.directory(at: Int(levels[0].ifdOffset))
+        let baseInfo = try MicroscopeInfo(first: first).info
+        let dir = try file.directory(at: Int(target.ifdOffset))
+        var info = try dir.metadata(target.pageIndex, max(1, levels.count), baseInfo)
+        // Scale physical pixel size proportionally for downsampled pyramid levels.
+        if levelIndex > 0, levels[0].width > 0, target.width > 0 {
+            let scaleX = Double(levels[0].width) / Double(target.width)
+            let scaleY = levels[0].height > 0 && target.height > 0
+                ? Double(levels[0].height) / Double(target.height) : scaleX
+            info = TIFFMetadata(
+                width: info.width, height: info.height, bitsPerSample: info.bitsPerSample,
+                samplesPerPixel: info.samplesPerPixel, compression: info.compression,
+                photometricInterpretation: info.photometricInterpretation,
+                isBigEndian: info.isBigEndian, ifdOffset: info.ifdOffset,
+                imageDescription: info.imageDescription, pageIndex: target.pageIndex,
+                totalPages: levels.count, channelName: info.channelName,
+                omeColorRGBA: info.omeColorRGBA,
+                physicalSizeXUm: baseInfo.physicalSize.map { $0 * scaleX },
+                physicalSizeYUm: (baseInfo.physicalSizeY ?? baseInfo.physicalSize).map { $0 * scaleY },
+                fileFormat: info.fileFormat, isFloat32Source: info.isFloat32Source,
+                floatMin: info.floatMin, floatMax: info.floatMax
+            )
+        }
+        let pixels: [UInt16]
+        if info.isFloat32Source {
+            let result = PixelReduction.normalize(try dir.decodeFloats(info), invert: info.photometricInterpretation == 0)
+            info = try dir.metadata(target.pageIndex, max(1, levels.count), baseInfo, range: result.1)
+            pixels = result.0
+        } else if target.isSubIFD && Self.jpeg2000Compressions.contains(info.compression) {
+            pixels = try decodeGrayscaleWithImageIO(
+                url: url, pageIndex: 0, targetWidth: info.width, targetHeight: info.height,
+                invert: info.photometricInterpretation == 0, useThumbnailResize: true
+            )
+        } else {
+            pixels = try dir.decode(info)
+        }
+        return TIFFPlane(url: url, metadata: info, pixels: pixels)
+    }
+
+    /// Selects the highest-resolution pyramid level whose max dimension fits within `maxDimension`
+    /// (falling back to the smallest available level if every level exceeds `maxDimension`).
+    public static func readOptimalPyramidLevel(
+        url: URL,
+        maxDimension: Int = 8192
+    ) throws -> (plane: TIFFPlane, level: TIFFPyramidLevel, allLevels: [TIFFPyramidLevel]) {
+        let levels = try inspectPyramidLevels(url: url)
+        guard !levels.isEmpty else {
+            throw FieldglassError.invalidTIFFHeader(url, "No pyramid levels found.")
+        }
+        let chosen = levels.first { max($0.width, $0.height) <= maxDimension } ?? levels.last!
+        let plane = try readPyramidLevel(url: url, levelIndex: chosen.levelIndex)
+        return (plane, chosen, levels)
+    }
+
+    /// Reads an 8-, 16-, or 32-bit unsigned integer grayscale TIFF directly into a 32-bit `MaskPlane`
+    /// supporting >65,535 cell IDs without truncating 32-bit labels.
+    public static func readMaskUInt32(url: URL) throws -> MaskPlane {
+        let file = try File(url: url)
+        let offsets = try file.offsets(maxCount: 1)
+        let page = try file.directory(at: Int(offsets[0]))
+        let bits = try page.value(258, default: 16)
+        let format = try page.value(339, default: 1)
+        let samples = try page.value(277, default: 1)
+        let width = try page.value(256)
+        let height = try page.value(257)
+        let compression = UInt16(clamping: try page.value(259, default: 1))
+        guard samples == 1, format == 1, [8, 16, 32].contains(bits) else {
+            throw FieldglassError.unsupportedTIFFFormat(url, "Expected 8-, 16-, or 32-bit unsigned integer grayscale label mask.")
+        }
+        if bits == 32 {
+            let meta = TIFFMetadata(
+                width: width, height: height, bitsPerSample: 32, samplesPerPixel: 1,
+                compression: compression, photometricInterpretation: 1,
+                isBigEndian: file.bigEndian, ifdOffset: offsets[0], imageDescription: nil
+            )
+            let labels = try page.decodeUInt32(meta)
+            return MaskPlane(url: url, width: width, height: height, labels: labels, sourceFormat: "tiff32")
+        }
+        // 8-bit or 16-bit integer label mask: decode exact raw integer labels without 8->16 *257 scaling!
+        if bits == 8 && !Self.jpeg2000Compressions.contains(compression) {
+            let meta = TIFFMetadata(
+                width: width, height: height, bitsPerSample: 8, samplesPerPixel: 1,
+                compression: compression, photometricInterpretation: 1,
+                isBigEndian: file.bigEndian, ifdOffset: offsets[0], imageDescription: nil
+            )
+            let labels = try page.decodeUInt8Labels(meta)
+            return MaskPlane(url: url, width: width, height: height, labels: labels, sourceFormat: "tiff8")
+        }
+        let plane = try read(url: url)
+        let labels = bits == 8 ? plane.pixels.map { UInt32($0 / 257) } : plane.pixels.map { UInt32($0) }
+        return MaskPlane(url: url, width: plane.width, height: plane.height, labels: labels, sourceFormat: "tiff\(bits)")
+    }
+
+    /// ImageIO grayscale decoder fallback for JPEG 2000 compressed / tiled TIFFs (33003 / 33005 / 34712).
+    static func decodeGrayscaleWithImageIO(
+        url: URL,
+        pageIndex: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        invert: Bool,
+        useThumbnailResize: Bool = false
+    ) throws -> [UInt16] {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            throw FieldglassError.fileUnreadable(url, "ImageIO could not open JPEG 2000 TIFF.")
+        }
+        let count = CGImageSourceGetCount(source)
+        let safeIndex = min(max(0, pageIndex), max(0, count - 1))
+        let cgImage: CGImage?
+        if useThumbnailResize {
+            let maxPx = max(targetWidth, targetHeight)
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: false,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPx
+            ]
+            cgImage = CGImageSourceCreateThumbnailAtIndex(source, safeIndex, opts as CFDictionary)
+        } else {
+            let opts: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+            cgImage = CGImageSourceCreateImageAtIndex(source, safeIndex, opts as CFDictionary)
+        }
+        guard let image = cgImage else {
+            throw FieldglassError.fileUnreadable(url, "ImageIO could not decode JPEG 2000 page \(safeIndex).")
+        }
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else {
+            throw FieldglassError.invalidTIFFHeader(url, "Decoded JPEG 2000 image has zero dimensions.")
+        }
+
+        // Fast lossless direct copy for native 16-bit monochrome images (preserves exact uint16 counts!).
+        if image.bitsPerComponent == 16, image.bitsPerPixel == 16, image.alphaInfo == .none,
+           let provider = image.dataProvider, let cfData = provider.data {
+            let raw = cfData as Data
+            let bpr = image.bytesPerRow
+            let isBig = image.bitmapInfo.contains(.byteOrder16Big)
+            let isLittle = image.bitmapInfo.contains(.byteOrder16Little)
+            let needSwap: Bool
+            if isBig {
+                needSwap = (UInt16(bigEndian: 1) != 1)
+            } else if isLittle {
+                needSwap = (UInt16(littleEndian: 1) != 1)
+            } else {
+                needSwap = (UInt16(bigEndian: 1) != 1)
+            }
+            if raw.count >= height * bpr {
+                return raw.withUnsafeBytes { buf in
+                    let base = buf.baseAddress!
+                    return [UInt16](unsafeUninitializedCapacity: width * height) { out, initialized in
+                        for y in 0..<height {
+                            let rowPtr = base + y * bpr
+                            for x in 0..<width {
+                                let v = rowPtr.loadUnaligned(fromByteOffset: x * 2, as: UInt16.self)
+                                let native = needSwap ? v.byteSwapped : v
+                                out[y * width + x] = invert ? ~native : native
+                            }
+                        }
+                        initialized = width * height
+                    }
+                }
+            }
+        }
+
+        // General CoreGraphics 16-bit grayscale render fallback (handles 8-bit, planar, or multi-component JP2).
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        let bitmapInfo = CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.none.rawValue
+        guard let ctx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 16, bytesPerRow: width * 2,
+            space: graySpace, bitmapInfo: bitmapInfo
+        ), let data = ctx.data else {
+            throw FieldglassError.fileUnreadable(url, "Could not allocate 16-bit grayscale bitmap for JPEG 2000 decode.")
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return withExtendedLifetime(ctx) {
+            let ptr = data.assumingMemoryBound(to: UInt16.self)
+            return [UInt16](unsafeUninitializedCapacity: width * height) { out, initialized in
+                for i in 0..<(width * height) {
+                    let s = UInt16(littleEndian: ptr[i])
+                    out[i] = invert ? ~s : s
+                }
+                initialized = width * height
+            }
+        }
+    }
+
     public static func readStandardRGB(url: URL) throws -> [TIFFPlane] {
         let file = try File(url: url)
         let offsets = try file.offsets()
@@ -649,6 +918,18 @@ public enum TIFFReader {
             return try integer(field(tag), 0)
         }
 
+        func subIFDOffsets() throws -> [UInt64] {
+            guard entries[330] != nil else { return [] }
+            let f = try field(330)
+            var out: [UInt64] = []
+            out.reserveCapacity(f.count)
+            for i in 0..<f.count {
+                let off = try integer(f, i)
+                if off > 0 { out.append(UInt64(off)) }
+            }
+            return out
+        }
+
         func descriptionText() throws -> String? {
             guard let entry = entries[270], [1, 2, 7].contains(try file.number(entry + 2, 2)),
                   try file.number(entry + 4, file.slot) > 0 else { return nil }
@@ -714,7 +995,7 @@ public enum TIFFReader {
             guard planar || (samples == 1 && (photo == 0 || photo == 1)) else {
                 throw FieldglassError.unsupportedTIFFFormat(url, "Expected a single grayscale sample per pixel.")
             }
-            guard [1, 5, 8, 32946, 32773].contains(compression) else {
+            guard [1, 5, 8, 32946, 32773, 33003, 33005, 34712].contains(compression) else {
                 throw FieldglassError.unsupportedTIFFFormat(url, "Compression \(compression) is not supported.")
             }
             guard isFloat || ((bits == 8 || bits == 16) && format == 1) else {
@@ -848,6 +1129,13 @@ public enum TIFFReader {
         }
 
         func decode(_ info: TIFFMetadata) throws -> [UInt16] {
+            if TIFFReader.jpeg2000Compressions.contains(info.compression) {
+                return try TIFFReader.decodeGrayscaleWithImageIO(
+                    url: url, pageIndex: info.pageIndex,
+                    targetWidth: info.width, targetHeight: info.height,
+                    invert: info.photometricInterpretation == 0
+                )
+            }
             let horizontal = try value(317, default: 1) == 2
             let stride = info.bitsPerSample / 8
             return try [UInt16](unsafeUninitializedCapacity: pixelCount(info)) { output, initialized in
@@ -860,6 +1148,43 @@ public enum TIFFReader {
                         for row in 0..<block.rows {
                             copy(source + row * block.pitch * stride, to: destination + row * info.width,
                                  count: block.columns, info: info, horizontal: horizontal)
+                        }
+                    }
+                }
+                initialized = output.count
+            }
+        }
+
+        func decodeUInt8Labels(_ info: TIFFMetadata) throws -> [UInt32] {
+            let horizontal = try value(317, default: 1) == 2
+            return try [UInt32](unsafeUninitializedCapacity: pixelCount(info)) { output, initialized in
+                try blocks(info) { source, block in
+                    for row in 0..<block.rows {
+                        let rowPtr = source + row * block.pitch
+                        var prev: UInt8 = 0
+                        for col in 0..<block.columns {
+                            let b = rowPtr.load(fromByteOffset: col, as: UInt8.self)
+                            prev = horizontal ? (prev &+ b) : b
+                            output[block.start + row * info.width + col] = UInt32(prev)
+                        }
+                    }
+                }
+                initialized = output.count
+            }
+        }
+
+        func decodeUInt32(_ info: TIFFMetadata) throws -> [UInt32] {
+            let horizontal = try value(317, default: 1) == 2
+            return try [UInt32](unsafeUninitializedCapacity: pixelCount(info)) { output, initialized in
+                try blocks(info) { source, block in
+                    for row in 0..<block.rows {
+                        let rowPtr = source + row * block.pitch * 4
+                        var prev: UInt32 = 0
+                        for col in 0..<block.columns {
+                            let word = rowPtr.loadUnaligned(fromByteOffset: col * 4, as: UInt32.self)
+                            let native = bigEndian ? UInt32(bigEndian: word) : UInt32(littleEndian: word)
+                            prev = horizontal ? (prev &+ native) : native
+                            output[block.start + row * info.width + col] = prev
                         }
                     }
                 }
@@ -997,5 +1322,60 @@ public enum TIFFReader {
                 output[i] = invert ? ~sample : sample
             }
         }
+    }
+}
+
+extension TIFFPlane {
+    /// Anti-aliased integer block-mean downsampler (parallel across CPU cores) for huge >16,384 px stitches,
+    /// preserving physical pixel calibration (`physicalSizeXUm * factor`, `physicalSizeYUm * factor`).
+    public func downsampledBlockMean(factor: Int) -> TIFFPlane {
+        guard factor > 1, width >= factor, height >= factor else { return self }
+        let dstW = max(1, (width + factor - 1) / factor)
+        let dstH = max(1, (height + factor - 1) / factor)
+        let srcW = width
+        let srcH = height
+        var out = [UInt16](repeating: 0, count: dstW * dstH)
+        pixels.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                guard let sBase = src.baseAddress, let dBase = dst.baseAddress else { return }
+                let sAddr = UInt(bitPattern: sBase)
+                let dAddr = UInt(bitPattern: dBase)
+                DispatchQueue.concurrentPerform(iterations: dstH) { dy in
+                    let sp = UnsafePointer<UInt16>(bitPattern: sAddr)!
+                    let dp = UnsafeMutablePointer<UInt16>(bitPattern: dAddr)!
+                    let sy0 = dy * factor
+                    let sy1 = min(srcH, sy0 + factor)
+                    let rowOff = dy * dstW
+                    for dx in 0..<dstW {
+                        let sx0 = dx * factor
+                        let sx1 = min(srcW, sx0 + factor)
+                        var sum = 0
+                        var cnt = 0
+                        for sy in sy0..<sy1 {
+                            let sRow = sy * srcW
+                            for sx in sx0..<sx1 {
+                                sum &+= Int(sp[sRow + sx])
+                                cnt &+= 1
+                            }
+                        }
+                        dp[rowOff + dx] = UInt16(clamping: (sum + (cnt >> 1)) / max(1, cnt))
+                    }
+                }
+            }
+        }
+        let m = metadata
+        let scaledMeta = TIFFMetadata(
+            width: dstW, height: dstH,
+            bitsPerSample: m.bitsPerSample, samplesPerPixel: m.samplesPerPixel,
+            compression: m.compression, photometricInterpretation: m.photometricInterpretation,
+            isBigEndian: m.isBigEndian, ifdOffset: m.ifdOffset,
+            imageDescription: m.imageDescription, pageIndex: m.pageIndex, totalPages: m.totalPages,
+            channelName: m.channelName, omeColorRGBA: m.omeColorRGBA,
+            physicalSizeXUm: m.physicalSizeXUm.map { $0 * Double(factor) },
+            physicalSizeYUm: m.physicalSizeYUm.map { $0 * Double(factor) },
+            fileFormat: m.fileFormat, isFloat32Source: m.isFloat32Source,
+            floatMin: m.floatMin, floatMax: m.floatMax
+        )
+        return TIFFPlane(url: url, metadata: scaledMeta, pixels: out)
     }
 }

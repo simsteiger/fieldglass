@@ -2,18 +2,23 @@
 
 # Fieldglass
 
-**Native macOS Apple Silicon Metal GPU darkroom, QuickView companion, and `RippeLab/dips` workbench for 16-bit fluorescence microscopy.**
+**Native Apple Silicon Metal GPU darkroom for multimodal fluorescence microscopy, spatial omics, Fiji interoperability, and `RippeLab/dips`.**
 
+[![Documentation](https://img.shields.io/badge/Docs-GitHub%20Pages-34D399?style=flat-square&logo=materialformkdocs&logoColor=white)](https://simsteiger.github.io/fieldglass/)
 [![macOS 14+ Apple Silicon](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0B0E13?style=flat-square&logo=apple&logoColor=white)](#installation)
-[![Swift 6 + Metal](https://img.shields.io/badge/Swift%206-Metal%20r16Uint-34D399?style=flat-square&logo=swift&logoColor=white)](ARCHITECTURE.md)
-[![Formats](https://img.shields.io/badge/Formats-.ims%20%7C%20OME--TIFF%20%7C%20ImageJ%20%7C%20BigTIFF-38BDF8?style=flat-square)](#supported-formats)
+[![Swift 6 + Metal](https://img.shields.io/badge/Swift%206-Metal%2012%2B12ch%20r16Uint-38BDF8?style=flat-square&logo=swift&logoColor=white)](https://simsteiger.github.io/fieldglass/development/architecture/)
+[![CI](https://img.shields.io/github/actions/workflow/status/simsteiger/fieldglass/ci.yml?style=flat-square&label=CI)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 
-*Opens 266 MB Imaris `.ims` Z-stacks natively in half a second, previews 2.2 GB multi-tile `.ims` acquisitions in a stage-calibrated grid in < 1 s, compares denoising/stitching stages live on Metal, investigates Spotiflow detections & Cellpose masks, and hands off cleanly to Fiji.*
+*Opens 2 GB `16K × 16K` stitches in `0.41 s` at `725 fps`, renders up to **12 primary + 12 partner channels** natively on Metal, writes Fiji-native 16-bit **`IJMetadata` Composite TIFFs** (`⇧⌘F`), runs **Multi-Layer Masks & CellposeSAM/v3 MPS/GPU** (`⇧⌘M`) alongside **50 ms native Radial-Symmetry / RS-FISH spot calling**, saves portable **`.fgproject` packages**, and inspects cross-modality **spatial omics** (`.fgspatial`).*
 
 <br>
 
-<img src="docs/assets/hero-split-grid.png" alt="Fieldglass Metal GPU darkroom showing a synchronized 2x2 Split-Channel Grid of a 31-slice native Imaris .ims Max Intensity Projection" width="960">
+[**Full Documentation Site →**](https://simsteiger.github.io/fieldglass/) &nbsp;·&nbsp; [**Fiji Companion Guide**](https://simsteiger.github.io/fieldglass/guides/fiji-companion/) &nbsp;·&nbsp; [**Benchmarks**](https://simsteiger.github.io/fieldglass/reference/benchmarks/) &nbsp;·&nbsp; [**Install**](#installation)
+
+<br>
+
+<img src="docs/assets/hero-split-grid.png" alt="Fieldglass Metal GPU darkroom showing a synchronized Split-Channel Grid of a 31-slice native Imaris .ims Max Intensity Projection" width="960">
 
 </div>
 
@@ -21,52 +26,66 @@
 
 ## Why Fieldglass?
 
-Microscopists spend hours every week opening 16-bit fluorescence TIFFs and Imaris `.ims` stacks just to check focus, audit flat-field / Noise2Void denoising, inspect stitched seams, check Spotiflow detections, or assemble consistent multi-panel figures. macOS Preview renders 16-bit scientific TIFFs near-black; Fiji and napari take 5–12 seconds to spin up a JVM or Python/Qt runtime and still require manual LUT/contrast setup on every open.
+Bioimage analysts and microscopists spend hours every week opening multi-gigabyte 16-bit fluorescence stacks just to verify focus, inspect denoising residuals, audit stitched seams, quantify ROIs, or overlay confocal re-imaging onto spatial transcriptomics data. macOS Preview renders 16-bit TIFFs near-black; Fiji and napari take 5–12 seconds to spin up a JVM or Python/Qt runtime and still require manual LUT/contrast setup on every open.
 
-**Fieldglass is not a replacement for Fiji's plugin ecosystem or napari's Python scripting—it is the instant native darkroom in front of them**, built from scratch in **Swift 6 + Metal (`r16Uint`)** with zero Python/Qt/JVM runtime overhead and one-key macro handoff straight to Fiji (`⇧⌘F`).
+**Fieldglass does not replace Fiji's plugin ecosystem or napari's Python scripting—it is the instant, zero-runtime native GPU darkroom directly in front of them**, written in pure **Swift 6 + Metal (`r16Uint` / `r32Uint` / `r32Float`)** with seamless bidirectional Fiji handoff (`⇧⌘F`) and headless CLI figure reproduction.
 
-| Capability | **Fieldglass** (Native macOS Metal) | **napari** (Python / Qt) | **Fiji / ImageJ** (Java / AWT) |
-|---|---|---|---|
-| **Cold launch** | **< 0.2 s** native binary | 4–10 s Python + Qt | 4–8 s JVM |
-| **Native Imaris `.ims` (HDF5)** | **Built-in** (`libhdf5` bundled, lazy Z/T, `< 1 s`) | External reader plugin | Bio-Formats dialog (5–15 s) |
-| **Pre-stitch multi-tile `.ims` stage grid** | **Built-in** (9 tiles / 2.2 GB in `0.9 s` via pyramid + stage extents) | Manual scripting | Manual Grid/Collection Stitcher |
-| **16-bit GPU downsampling & pixel zoom** | **Compute mean/max mipmaps + integer-snapped `100%–3200%` + pixel grid** | VisPy / bilinear | CPU / nearest |
-| **Stage QC: Split Wipe (`W`) & Residual (`D`)** | **Built-in 60 fps Metal shader (`1×–10×` diverging diff)** | Manual layer math | Image Calculator |
-| **Process QC: Physical FFC & CA Optics (`⌥⌘P`)** | **Built-in** (dark-offset `B₀` + 2D quadratic gain dome `R²`, 3×3 affine CA vector field, per-tile & Full Stitch curtain/morph slider) | None | None |
-| **Stitch Seams, Huber IRLS Graph & Pre-Stitch Slider** | **Built-in** (overlap corridors, `ΔX/ΔY` anaglyph slider, live ZNCC, decluttered dark-glass pills) | None | None |
-| **Spotiflow Subpixel Investigator, Live `p` & Overlap** | **Built-in** (110k+ spot spatial-hashed canvas, live global & per-channel `p` sliders, scoped ROI/Cell crop map, cross-channel colocalization `Overlap` + Dual 8× PSF Loupe, multi-run A↔B compare) | Manual points layer | Manual ROI overlay |
-| **3D Orthogonal Z-View & Oblique Line-Z (`⌥⌘Z`)** | **Built-in** (pixel-aligned XY/XZ/YZ & oblique Line-Z from `.ims`/Z-stack or reverse-mapped 2D stitch, **Cutout-Local Smart** 2-click revert, Merge/Screen/Max/Split modes, per-channel B/W/γ/tint/LUT) | External slicer | Orthogonal Views |
-| **Publication Export & Crop Studio (`⌘E`)** | **Built-in** (interactive crop box, **Color + Channel Name Legend**, calibrated scale bar, Split Grid, Overview + Inset, Per-Channel batch, lossless **Raw 16-bit TIFF**) | Manual script | Flatten + Save |
-| **Native Resizable Multi-Window Darkroom** | **Built-in** (real macOS `NSWindow` subwindows — resize, move across monitors, open Spotiflow + 3D Z side-by-side, instant `⌘Q`/`⌘W`/`Esc`) | Dock widgets | Multi-frame AWT |
-| **Smart Brightness (`⇧A`), Full (`⇧F`), HiLo Clip (`C`) & Histograms** | **Deterministic 2-click Smart & Full toggles, 3-state HiLo+65535 GPU max-mip clip, Fiji linear+log+γ histogram, Welcome Recent Files/Folders** | Manual sliders | Auto B&C |
-| **SMB/NAS Instant Loading & Remote-Safe Quick Look** | **Two-phase async load (image first, DIPS metadata in background + `Skip`), embedded `.ims` thumbs, bottleneck HUD** | Blocks on full scan | Blocks on Bio-Formats |
-| **Cross-FOV Contrast Lock & Reproducible Recipes** | **`⌘K` lock + `.fieldglass.json` + headless CLI** | Manual script | Macro recording |
-| **Instant Finder QuickView + Single-Instance Fiji (`⇧⌘F`)** | **Floating HUD + single-instance port-7 Fiji macro handoff** | None | Native |
+```mermaid
+flowchart LR
+    A["Microscopy & Spatial Data<br/>.ims · OME-TIFF · BigTIFF · OME-Zarr · .npy · .nrrd · .fgspatial"] --> B["FieldglassCore<br/>Pure Swift 6 Codecs & Analysis"]
+    B --> C["Metal GPU Compositor<br/>12+12ch r16Uint · 60–1,200 fps"]
+    C <--> D["Fiji / ImageJ<br/>RoiSet.zip · .lut · BigWarp · Live Watch"]
+    C <--> E["RippeLab/dips & Spatial<br/>Sidecar v1 · Coords v2 · FGPTS001"]
+    C --> F["Publication & Data Outputs<br/>PNG · LZW TIFF · 16-bit IJMetadata · .fgproject · TSV/CSV"]
+```
+
+---
+
+## Highlights at a Glance
+
+| Capability | Fieldglass (Native Swift 6 + Metal) |
+|---|---|
+| **Cold Launch & Large Stitches** | **< 0.2 s** cold start · `16,384 × 16,384 × 4 ch` (2.05 GB) opens in **410 ms**, renders at **725 fps**, `0.000 ms` Smart Brightness · `>16K` stitches auto-open as calibrated GPU overviews (`20K × 20K × 4 ch` 3.2 GB @ **719 fps**) |
+| **Multiplex GPU Compositor** | **12 primary + 12 partner channels** live on Metal with **Compact Channel Cards**, sidebar channel filter, adaptive dual linear+log+γ histograms, 2-click Smart/Full toggles, and peak-preserving max-mip **3-state HiLo + 65535 Clip (`C`)** |
+| **Fiji-Native 16-bit TIFF & Live Bridge** | Writes calibrated **16-bit `IJMetadata` TIFFs** (`50838`/`50839` embedding channel `labl`, `rang`, and 768-byte `luts` with `IFD[0]`-only `ImageDescription`) · native **`.roi` / `RoiSet.zip`**, **`/Applications/Fiji.app/luts/*.lut`** GPU atlas, single-instance `--port7` macro handoff (`⇧⌘F`), lossless **16-bit Crop to Fiji**, **Live BigWarp** CSV sync, and live **`Updated in Fiji`** watcher |
+| **Multi-Layer Masks & CellposeSAM/v3** | **Masks & Cellpose Manager (`⇧⌘M`)** for simultaneous multi-layer segmentation (DIPS, **CellposeSAM `cpsam`**, Cellpose v3 `cyto3`/`nuclei`, GPU Threshold, imported `*_mask.tif`) with collision-free layer merge, **Apple Silicon MPS / CUDA GPU** multi-ROI Rect/Oval/Polygon execution with context padding, and instant $O(W\times H)$ per-object multi-channel stats (TSV/CSV) |
+| **Native 50 ms Spot Calling & Spotiflow** | Pure-Swift **2D DoG + Radial Symmetry** subpixel spot caller directly on 16-bit planes (full image or multi-ROI) with **RS-FISH CSV** export and universal import for **Spotiflow, RS-FISH, TrackMate, Big-FISH (`axis-0,axis-1`), and AirLocalize** inside the 110k+ Spot Investigator (`⌥⌘O`) |
+| **Built-In Explorative Analysis & 5D Curves** | **Multi-ROI Manager (`⇧⌘R`)** (`Rect`, `Oval`, `Polygon`, `Line`, `Points` + raw 16-bit multi-channel `Measure`) · **Live GPU Threshold (`⇧⌘T`)** (`Otsu`, `Triangle`, `Yen`, `Li`, `Moments` + 8-connected Particles) · **2D Colocalization** (`Pearson r`, `Manders M1/M2`, `Li ICQ`) · **5D Time-Series Photobleaching Curves (`F/F₀` + TSV)** · pinnable **9×9 Pixel Matrix** · **5-Mode Z-Projection** |
+| **Cross-Modality Spatial Omics** | Inspect **`.fgspatial`** (Xenium + Confocal re-imaging) or any two files (`⌘D`): **Cross-Modality Split Grid**, 12-color collision-free palette, 60 fps **GPU Registration Nudge**, **GPU-instanced `FGPTS001` transcript cloud**, dual 32-bit masks, registration error heatmap, and click-any-cell forensics |
+| **Universal Formats & Portable `.fgproject`** | Native Imaris **`.ims`** (bundled HDF5), **OME-TIFF / BigTIFF**, pure-Swift **OME-Zarr (NGFF v0.4)**, **NumPy `.npy`**, **NRRD `.nrrd`**, Bio-Formats cache (`.czi/.nd2/.lif`), **Portable `.fgproject` Packages** (with embedded 16-bit calibrated TIFFs, `rois.zip` & `masks/*.tif`), and **Synchronized Multi-Window (`⌘N` / `⇧⌘Y`)** |
+| **Unified Export Studio & Darkroom Ergonomics** | **Export & Crop Studio (`⌘E`)** with publication PNG / LZW TIFF / Fiji-native 16-bit TIFF plus bundled Data/Stats CSV/TSV outputs · **DIPS Process QC (`⌥⌘P`)**, **Stitch Graph (`⌥⌘S`)**, **Raw `.ims` Grid (`⌥⌘I`)**, **3D Z-Ortho (`⌥⌘Z`)** · **Keyboard Shortcuts (`?`)**, **Tabbed Preferences (`⌘,`)**, and native **Undo / Redo (`⌘Z` / `⇧⌘Z`)** |
+
+---
+
+## Apple Silicon Performance Benchmarks
+
+Measured on an **Apple M1 Max (64 GB unified memory)** against real multi-gigabyte calibrated 16-bit BigTIFF stitches rendering into a `2880 × 1800` Retina framebuffer ([full benchmark methodology →](https://simsteiger.github.io/fieldglass/reference/benchmarks/)):
+
+| Stitch Dimensions | File Size | Load + Exact 16-bit Hist | Smart Click | Fit Frame (Metal) | Split Grid (Metal) |
+|---|---:|---:|---:|---:|---:|
+| **`8,192 × 8,192 × 4 ch`** | 512 MB | **273 ms** | **0.000 ms** | **1.33 ms** (752 fps) | **0.58 ms** (1,724 fps) |
+| **`16,384 × 16,384 × 4 ch`** | 2.05 GB | **410 ms** | **0.000 ms** | **1.38 ms** (725 fps) | **0.89 ms** (1,124 fps) |
+| **`20,480 × 20,480 × 4 ch`** *(auto 2× overview)* | 3.20 GB | **772 ms** | **0.001 ms** | **1.39 ms** (719 fps) | **0.48 ms** (2,083 fps) |
+| **`8,192 × 8,192 × 8 ch`** *(all 8 ch live)* | 1.02 GB | **335 ms** | **0.000 ms** | **1.11 ms** (901 fps) | **0.72 ms** (1,389 fps) |
 
 ---
 
 ## Live Demos
 
-### 1. Native Imaris `.ims` 31-Slice Z-Stack & Parallel Max Intensity Projection
-Scrub full 16-bit Imaris `.ims` Z-volumes smoothly and project 31-slice 3-channel MIPs in parallel—zero Bio-Formats wait, zero Python environment.
-
-<p align="center">
-  <img src="docs/assets/demo-zstack-mip.gif" alt="Native 266 MB Imaris .ims 31-slice Z-stack scrubbing into Max Intensity Projection in Fieldglass" width="880">
-</p>
-
-### 2. GPU Split-Curtain Stage Wipe (`W`) & Signed Denoising Residual (`D`)
-Audit Noise2Void denoising or FFC/CA correction in real time on the GPU: wipe `Corrected ◀┃▶ Denoised` at 60 fps, then flip to diverging **Signed Residual** (`Blue = removed noise`, `Amber/Red = positive residual / potential signal amplification`) with `1×–10×` gain.
-
-<p align="center">
-  <img src="docs/assets/demo-stage-wipe-residual.gif" alt="GPU Split-Curtain Stage Wipe and Signed Residual Difference view comparing Corrected vs Denoised stages" width="880">
-</p>
-
-### 3. Interactive Pre-Stitch Seam Alignment & Huber IRLS Graph Optimization
-Slide raw pre-stitch tiles against each other across the exact overlap corridor in **Cyan/Magenta Anaglyph** (aligned structures lock into **crisp white**) or **Split Curtain**, with sub-millisecond live **ZNCC `r`** correlation and 1-click **Nominal → Pairwise → Graph-Optimized** presets.
-
-<p align="center">
-  <img src="docs/assets/demo-prestitch-align.gif" alt="Interactive Pre-Stitch Tile Alignment sliding Cyan Tile A and Magenta Tile B into crisp White Huber IRLS alignment" width="840">
-</p>
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Native 31-Slice Imaris <code>.ims</code> Z-Stack &amp; Parallel MIP</strong><br>
+      Scrub full 16-bit <code>.ims</code> Z-volumes and compute 5-mode Z-projections in parallel with bundled <code>libhdf5</code> — zero Bio-Formats wait.<br><br>
+      <img src="docs/assets/demo-zstack-mip.gif" alt="Native Imaris .ims Z-stack scrubbing into Max Intensity Projection">
+    </td>
+    <td width="50%" valign="top">
+      <strong>GPU Split Wipe (<code>W</code>) &amp; Signed Residual (<code>D</code>)</strong><br>
+      Audit denoising, FFC/CA, Fiji filters, or cross-modality registration at 60 fps with live diverging residuals (<code>1×–10×</code> gain).<br><br>
+      <img src="docs/assets/demo-stage-wipe-residual.gif" alt="GPU Split-Curtain Stage Wipe and Signed Residual Difference view">
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -75,98 +94,85 @@ Slide raw pre-stitch tiles against each other across the exact overlap corridor 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>Process QC: Physical FFC &amp; CA Investigator (<code>⌥⌘P</code>)</strong><br>
-      Audit <code>dips process</code> per tile (<code>F0..F8</code>) or across the <strong>Final Stitch</strong>. Fits dark-offset-subtracted 2D quadratic flat-field domes (<code>I<sub>corr</sub> = g(x,y)·(I<sub>raw</sub> − B₀)</code>, <code>R² ≈ 0.99</code>) and 3×3 gradient-ZNCC chromatic aberration shift vectors with interactive Curtain, Morph, Move, and FFC Gain modes.<br><br>
-      <img src="docs/assets/process-inspector-ffc-ca.png" alt="DIPS Process Correction Investigator showing physical 2D quadratic FFC dome fit and radial chromatic aberration shift vectors">
+      <strong>Multi-ROI Manager &amp; Multi-Channel Measure (<code>⇧⌘R</code>)</strong><br>
+      Draw Rect, Oval, Polygon, Line, or Multi-Point ROIs, quantify raw 16-bit intensity across all Primary + Partner channels in calibrated <code>µm²</code>, copy TSV, or export lossless Fiji <code>RoiSet.zip</code>.<br><br>
+      <img src="docs/assets/roi-manager-measure.png" alt="Fieldglass Multi-ROI Manager and raw 16-bit multi-channel Measure table">
     </td>
     <td width="50%" valign="top">
-      <strong>HiLo Clip (<code>C</code>), Smart Brightness (<code>⇧A</code>) &amp; Dual Histograms</strong><br>
-      GPU peak-preserving max-mipmaps keep crushed blacks (Blue), clipped highlights (Red-Orange), and 65535 sensor saturation (Magenta) visible at any zoom. Histograms pair outlier-capped linear bars with a subtle log ghost, live B→W (<code>γ</code>) curve, and <code>0-pad</code> exclusion.<br><br>
-      <img src="docs/assets/clip-hilo-histograms.png" alt="3-state HiLo Clip overlay, zoom-adaptive Spotiflow micro-dots, and Fiji-style dual linear+log+gamma histograms">
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Raw <code>.ims</code> Pre-Stitch Stage Grid (<code>⌥⌘I</code>)</strong><br>
-      Click <code>IMS</code> in the DIPS stepper to preview all stitchable raw <code>.ims</code> tiles positioned by exact microscope stage extents (<code>ExtMin/ExtMax</code>)—9 tiles (2.23 GB) loaded in <code>0.9 s</code> via Imaris pyramid levels. Click any tile to open its full 3D stack.<br><br>
-      <img src="docs/assets/ims-pre-stitch-grid.png" alt="9 raw Imaris .ims tiles positioned in a 3x3 stage mosaic preview before stitching">
-    </td>
-    <td width="50%" valign="top">
-      <strong>Exact Overlap Corridors &amp; Seam QC (<code>S</code>)</strong><br>
-      Overlays true DIPS column-snake tile footprints (<code>F0..F8</code>), translucent pixel overlap corridors (<code>tileA ∩ tileB</code>), and clickable confidence + Huber IRLS residual pills directly onto multi-channel mosaics.<br><br>
-      <img src="docs/assets/stitch-seams-corridors.png" alt="4-channel stitched mosaic with exact translucent overlap corridors and clickable seam confidence pills">
+      <strong>Live GPU Thresholding, Particles &amp; 2D Colocalization (<code>⇧⌘T</code>)</strong><br>
+      Zero-copy Metal Red/Over-Under/Cyan-Outline threshold preview with Otsu, Triangle, Yen, Li, and Moments auto-thresholders, 8-connected particle counting, and Costes cytofluorograms.<br><br>
+      <img src="docs/assets/analysis-studio-threshold.png" alt="Fieldglass Analysis Studio showing GPU Thresholding and 36 detected particles">
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>Stitch Graph &amp; Pre-Stitch Inspector (<code>⌥⌘S</code>)</strong><br>
-      Inspect the full Huber IRLS global placement graph with <code>4×</code> stage drift vectors, then audit any seam's raw pre-stitch tiles interactively with <code>ΔX / ΔY</code> sliders, Anaglyph/Curtain/Diff modes, and live ZNCC (<code>0.52 → 0.99</code>).<br><br>
-      <img src="docs/assets/stitch-graph-prestitch.png" alt="DIPS Stitch Graph Optimization map alongside live Cyan/Magenta Pre-Stitch Overlap Inspector">
+      <strong>12-Channel Multiplex &amp; Native Fiji <code>.lut</code> GPU Atlas</strong><br>
+      Render up to 12 primary + 12 partner channels natively (here 8-channel <code>.npy</code> with sidebar filter), applying any installed <code>/Applications/Fiji.app/luts/*.lut</code> at 60+ fps on Metal.<br><br>
+      <img src="docs/assets/multiplex-8ch-metal.png" alt="8-channel multiplex NumPy stack rendered live on Metal with sidebar channel filter and Fiji LUT picker">
     </td>
     <td width="50%" valign="top">
-      <strong>Spotiflow Subpixel Investigator (<code>O</code> / <code>⌥⌘O</code>)</strong><br>
-      Auto-discovers <code>_spots/*_spots.csv</code> and <code>*_spots_heatmap.tif</code> (or loads any <code>spotiflow-predict</code> CSV). Filter live with a 32-bin probability histogram, inspect subpixel PSFs in a <code>37×37 px</code> loupe with heatmap blend, rank spots per Cellpose cell, and export filtered CSVs.<br><br>
-      <img src="docs/assets/spotiflow-investigator.png" alt="Spotiflow Subpixel Spot Investigator with 32-bin probability histogram and magnified PSF loupe">
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Calibrated Ruler &amp; Live Line Profile (<code>R</code>)</strong><br>
-      Measure distances in calibrated <code>µm</code>, pixels, and angle with a real-time Bresenham multi-channel raw <code>uint16</code> intensity plot, synchronized hover dot, and one-click <code>Copy CSV</code>.<br><br>
-      <img src="docs/assets/ruler-line-profile.png" alt="Calibrated micrometer ruler and live multi-channel Bresenham intensity line profile">
-    </td>
-    <td width="50%" valign="top">
-      <strong>Cellpose Cell Inspector &amp; GPU Halo (<code>M</code>)</strong><br>
-      Click any segmented cell to highlight it with a crisp GPU halo and inspect morphology, signal profiles, per-channel SNR/bleed from <code>dips stats</code> CSVs, and per-cell Spotiflow spot counts.<br><br>
-      <img src="docs/assets/cell-inspector.png" alt="Click-to-inspect Cellpose cell with GPU halo and per-cell DIPS quantitative statistics card">
+      <strong>Cross-Modality Split Grid &amp; Spatial Companion (<code>.fgspatial</code>)</strong><br>
+      Compare Primary widefield morphology alongside registered multi-channel confocal stacks with 12-color collision-free palettes, GPU nudge, BigWarp sync, and <code>FGPTS001</code> transcript clouds.<br><br>
+      <img src="docs/assets/cross-modality-split-grid.png" alt="Cross-Modality Synchronized Split Grid comparing widefield morphology with 4-channel confocal re-imaging">
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>Pixel-Perfect Zoom &amp; Pixel Grid (<code>100%–3200%</code>)</strong><br>
-      Compute-generated mean/max mipmaps eliminate aliasing when zoomed out; integer-snapped texels at <code>≥ 100%</code> with a crisp 1-px pixel grid at <code>≥ 800%</code> keep raw PSF pixels razor sharp.<br><br>
-      <img src="docs/assets/zoom-1600-pixelgrid.png" alt="1600 percent pixel-perfect zoom with 1-px pixel grid over fluorescence PSF">
+      <strong>Process QC: Physical FFC &amp; CA Optics (<code>⌥⌘P</code>)</strong><br>
+      Dark-offset-subtracted 2D quadratic flat-field domes (<code>R² ≈ 0.99</code>) and 3×3 affine chromatic aberration vectors across single tiles or full stitches.<br><br>
+      <img src="docs/assets/process-inspector-ffc-ca.png" alt="DIPS Process Correction Investigator showing FFC dome fit and CA vectors">
     </td>
     <td width="50%" valign="top">
-      <strong>Instant Floating QuickView HUD</strong><br>
-      Instant 16-bit false-color preview from Finder Services, menu bar, or CLI (<code>--quickview</code>) with LUT/preset switching, sibling channel stacking, Z-scrubbing, and <code>Return</code> promotion into full darkroom mode.<br><br>
-      <img src="docs/assets/quickview-ims.png" alt="Floating QuickView HUD rendering a native Imaris .ims stack with channel and Z controls">
+      <strong>Spotiflow 110k+ Subpixel Investigator (<code>⌥⌘O</code>)</strong><br>
+      Spatial-hashed spot overlay, live global &amp; per-channel probability sliders, scoped ROI crop map, cross-channel Overlap, and dual 8× PSF loupe.<br><br>
+      <img src="docs/assets/spotiflow-investigator.png" alt="Spotiflow Subpixel Spot Investigator with probability histogram and PSF loupe">
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Stitch Graph &amp; Pre-Stitch Anaglyph Slider (<code>⌥⌘S</code>)</strong><br>
+      Inspect Huber IRLS global tile graphs, overlap corridors, and interactive <code>ΔX / ΔY</code> pre-stitch alignment with sub-millisecond live ZNCC.<br><br>
+      <img src="docs/assets/demo-prestitch-align.gif" alt="Interactive Pre-Stitch Tile Alignment in Cyan/Magenta Anaglyph">
+    </td>
+    <td width="50%" valign="top">
+      <strong>Live Cyan Outline Contours, ROIs &amp; 9×9 Pixel Matrix</strong><br>
+      Simultaneous live GPU threshold outlines, multi-shape ImageJ ROIs, calibrated scale bar, and floating <code>9×9</code> raw <code>uint16</code> pixel matrix.<br><br>
+      <img src="docs/assets/gpu-threshold-contours.png" alt="Live Metal GPU threshold cyan outlines with ImageJ ROIs and 9x9 pixel matrix">
     </td>
   </tr>
 </table>
 
 ---
 
-## Supported Formats
-
-- **Imaris `.ims` (HDF5)** — Native C-API reader (`libhdf5` bundled inside `Fieldglass.app`), logical `ImageSizeZ` padding clamp, lazy Z/T hyperslab loading, fast `ResolutionLevel 2` pyramid stage-grid previews, physical XY/Z calibration, excitation wavelengths, and channel colors.
-- **OME-TIFF & ImageJ Hyperstacks (`.tif`, `.tiff`, BigTIFF)** — Classic & 64-bit BigTIFF lazy IFD indexing, `CZT`/`XYZCT` axis parsing, ImageJ `50838/50839` metadata, Deflate/Zlib + horizontal predictor, PackBits, LZW, globally-normalized `Float32` MIP, and standard RGB(A) photo fallback.
-- **Multi-File Channel Stacks** — Auto-discovers wavelength siblings (`405 / 445 / 488 / 514 / 561 / 594 / 637 / 647 nm`) in both stage-first (`_corrected/_405/`) and wavelength-first (`_405/_corrected/`) layouts, with smart 3-channel tinting (637 nm renders Magenta alongside 405 Blue + 488 Green).
-- **Cellpose Label Masks, DIPS Provenance & Spotiflow** — `*_mask.tif` (Glasbey outlines or standalone), `experiment.yaml`, `stitching_metadata.json`, `denoise_qc.csv`, `*_mask_stats.csv`, and `_spots/*_spots.csv` + `*_spots_heatmap.tif`.
-
----
-
 ## Installation
 
-### Option 1 — Download Prebuilt `.dmg` (Apple Silicon)
-Download `Fieldglass-v1.2.0-arm64.dmg` from [Releases](../../releases), open it, and drag **Fieldglass.app** into `/Applications`.
-
-> **First launch (ad-hoc signed open-source build):** Right-click `Fieldglass.app` → **Open**, or run `xattr -dr com.apple.quarantine /Applications/Fieldglass.app`.
->
-> **Intel / AMD-GPU Mac support:** The Metal shaders and discrete-GPU `.managed` readback sync support Intel Macs with AMD Radeon Pro / Vega / W5700X / W6800X GPUs on macOS 14+ (Sonoma). Build a Universal2 binary with `swift build -c release --arch arm64 --arch x86_64` (plus Homebrew `hdf5` in `/usr/local/lib/libhdf5.dylib` for `.ims` files).
-
-### Option 2 — Build from Source (Swift Command Line Tools Only — No Xcode Required)
-Requirements: macOS 14+ (Apple Silicon), Apple Swift 6.0+ Command Line Tools (`xcode-select --install`), and Homebrew `hdf5` (`brew install hdf5`) for native `.ims` bundling.
+### Option 1 — Homebrew Cask (Recommended)
 
 ```bash
-git clone git@github.com:simsteiger/fieldglass.git
+brew install --cask packaging/homebrew/fieldglass.rb
+```
+
+Installs both `/Applications/Fieldglass.app` and the `fieldglass` CLI tool.
+
+### Option 2 — Prebuilt `.dmg` (Apple Silicon)
+
+Download `Fieldglass-v1.3.0-arm64.dmg` from [GitHub Releases](https://github.com/simsteiger/fieldglass/releases), drag **Fieldglass.app** into `/Applications`, and clear quarantine once for the ad-hoc signed open-source build:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Fieldglass.app
+```
+
+### Option 3 — Build from Source (Swift CLT Only — No Xcode Required)
+
+Requires macOS 14+ (Apple Silicon), Swift 6 Command Line Tools (`xcode-select --install`), and Homebrew `hdf5` (`brew install hdf5`):
+
+```bash
+git clone https://github.com/simsteiger/fieldglass.git
 cd fieldglass
 ./scripts/build-app.sh --install
 ```
 
-This compiles `FieldglassCore` + `FieldglassApp` in release mode, bundles and signs `libhdf5.310.dylib` + `libz.1.3.1.dylib` inside `Contents/Frameworks/`, builds both Quick Look extensions, verifies strict code signatures, gracefully stops any older Fieldglass process, and atomically installs `/Applications/Fieldglass.app`.
-
-Install the `fieldglass` CLI symlink from the menu bar (**Fieldglass › Install “fieldglass” CLI Tool…**) or manually:
+Link the CLI from **Fieldglass › Install “fieldglass” CLI Tool…** or:
 
 ```bash
 ln -sf /Applications/Fieldglass.app/Contents/MacOS/Fieldglass /opt/homebrew/bin/fieldglass
@@ -176,76 +182,66 @@ ln -sf /Applications/Fieldglass.app/Contents/MacOS/Fieldglass /opt/homebrew/bin/
 
 ## Headless CLI & Reproducible Display Recipes
 
-Lock contrast across FOVs in the GUI with **`⌘K`**, export your exact B/W bounds, gamma, LUTs, and tints to a **`.fieldglass.json`** recipe (**`⇧⌘S`**), and regenerate identical publication figures from the terminal:
+Lock display settings across FOVs (`⌘K`), save a deterministic **`.fieldglass.json`** recipe (`⇧⌘S`) or full multimodal **`.fgproject`** workspace (`⌥⌘S`), and reproduce figures identically from Terminal:
 
 ```bash
 # Calibrated 31-slice .ims Max Intensity Projection
 fieldglass --export f7_mip.png --mip --scale-bar sample_F7.ims
 
-# Publication 2x2 Split-Channel Grid with a saved Display Recipe
+# Publication Split-Channel Grid with a saved Display Recipe
 fieldglass --export fig1_grid.png --grid --mip --scale-bar \
   --recipe fig1.fieldglass.json sample_F7.ims
 
-# Denoising Signed Residual QC map (current - partner at 4x gain)
+# Diverging Signed Residual QC (current - partner at 4x gain)
 fieldglass --export residual.png --diff corrected_F7.tif --diff-gain 4 \
   --scale-bar denoised_F7.tif
 
-# Stitched mosaic annotated with exact overlap corridors & seam confidence
+# Stitched mosaic annotated with overlap corridors & seam confidence
 fieldglass --export mosaic_seams.png --seams --scale-bar Fused_multichannel.tif
 
-# Instant QuickView HUD from terminal
+# Floating QuickView HUD from Terminal
 fieldglass --quickview sample_F7.ims
 ```
 
 ---
 
-## Keyboard Shortcuts
+## Documentation (Hosted via GitHub Pages)
 
-| Key | Action | Key | Action |
-|---|---|---|---|
-| **`1`–`6`** / **`⌥1`–`⌥6`** | Toggle / Solo channel 1–6 | **`W`** / **`D`** | GPU Stage Wipe / Signed Residual |
-| **`A`** / **`⇧A`** / **`⇧F`** / **`L`** / **`C`** | Auto 1–99% / Smart / Full / Log γ / HiLo Clip | **`Space`** | Blink DIPS Stage or Raw sibling |
-| **`0`** / **`⌘1`** / **`+`** **`-`** | Fit / 1:1 Actual Size / Integer zoom ladder | **`M`** / **`S`** / **`O`** | Masks / Stitch Seams / Spotiflow Spots |
-| **`G`** / **`R`** / **`X`** / **`B`** | Split Grid / Ruler (2-click + 2D) / Crop ROI / Scale Bar | **`⌥⌘I`** / **`⌥⌘S`** / **`⌥⌘O`** / **`⌥⌘P`** / **`⌥⌘Z`** | IMS Grid / Pre-Stitch / Spotiflow / Process QC / 3D Z-View |
-| **`[`** **`]`** / **`{`** **`}`** / **`P`** / **`\`** | Z slice / Time frame / MIP / Cine play | **`⇧⌘D`** / **`i`** | Live DIPS Pipeline Runner / Provenance Popover |
-| **`⌘K`** / **`⇧⌘S`** / **`⌥⌘R`** | Lock Contrast / Save Recipe / Apply Recipe | **`⇧⌘F`** | Open in Fiji (windowless `.ims` / Composite macro) |
-| **`⌘L`** / **`Tab`** / **`Esc`** | Load Siblings / Clean View / Clear overlays or close subwindow | **`⌘E`** / **`⇧⌘E`** / **`⇧⌘C`** | Export & Crop Studio / Quick PNG / Copy Composite |
+The full searchable documentation site is published automatically from `docs/` via [Material for MkDocs](mkdocs.yml) and [GitHub Actions](.github/workflows/docs.yml):
 
-> **Alfred-safe by design:** `⌥Space` is intentionally never registered. Configure an optional global QuickView shortcut (`⌃Space`, `⌥Q`, `⌃⌥Space`, or `Off`) from the menu bar icon.
-
----
-
-## Documentation
-
-- [**User Guide**](docs/USER_GUIDE.md) — Adaptive histograms, LUTs, pixel-perfect zoom, ruler & line profile, cine playback, QuickView HUD, and macro-powered Fiji handoff.
-- [**RippeLab/dips & Spotiflow Workbench Guide**](docs/DIPS_WORKFLOW.md) — 6-step stepper, raw `.ims` stage grid, GPU Wipe/Residual QC, Huber IRLS Stitch Graph & Pre-Stitch Inspector, Spotiflow Investigator, Cellpose Inspector, and live DIPS runner.
-- [**Display Recipes & CLI Reference**](docs/RECIPES_AND_CLI.md) — `.fieldglass.json` schema, batch export flags, and `fieldglass://` URL scheme.
-- [**Open Sidecar Spec v1 & Spatial/Xenium Roadmap**](docs/SIDECAR_AND_ROADMAP.md) — `fieldglass-sidecar/v1` contract for DIPS & external tools, plus the cross-modality spatial transcriptomics + confocal re-imaging QC plan.
-- [**Architecture**](ARCHITECTURE.md) — Module map, runtime MSL Metal pipeline, HDF5 bundling, and CLT build architecture.
+- [**Documentation Home**](https://simsteiger.github.io/fieldglass/)
+- [**Installation & 5-Minute Quickstart**](https://simsteiger.github.io/fieldglass/getting-started/quickstart/)
+- [**Darkroom & Large-Stitch Scale Engine**](https://simsteiger.github.io/fieldglass/guides/darkroom-and-scale/)
+- [**Native Analysis Tools (Multi-ROI, GPU Threshold, 2D Colocalization)**](https://simsteiger.github.io/fieldglass/guides/analysis-tools/)
+- [**Fiji / ImageJ Companion Guide**](https://simsteiger.github.io/fieldglass/guides/fiji-companion/)
+- [**DIPS & Spotiflow Workbench Guide**](https://simsteiger.github.io/fieldglass/guides/dips-workbench/)
+- [**Cross-Modality Spatial Omics Companion (`.fgspatial`)**](https://simsteiger.github.io/fieldglass/guides/spatial-companion/)
+- [**MCP & AI Agent Integration (`fieldglass --mcp`)**](https://simsteiger.github.io/fieldglass/guides/mcp-and-ai-agents/)
+- [**Supported Formats & Workspaces**](https://simsteiger.github.io/fieldglass/guides/formats-and-workspaces/)
+- [**CLI, Recipes, Shortcuts & Open Sidecar Specs**](https://simsteiger.github.io/fieldglass/reference/cli-and-recipes/)
+- [**Architecture & Metal Pipeline**](https://simsteiger.github.io/fieldglass/development/architecture/) · [**Changelog**](CHANGELOG.md) · [**Contributing**](CONTRIBUTING.md)
 
 ---
 
 ## Testing & Verification
 
-Fieldglass includes both a Swift Testing suite (**68 tests across 13 suites**) and an automated **live AppKit + Metal GPU self-test suite** (`--gui-self-test`, **91 checks**) that verifies buffer purging on window close, zero stale frame flash on reopen, native resizable multi-window management & `⌘Q` quit, instant two-phase loading, native `.ims` Z/MIP rendering, Split Grid, 2-click Ruler + 2D Strip Profile, GPU Wipe/Residual, Decoupled Stitch (Huber IRLS) & Physical FFC/CA Process QC, Pre-Stitch Graph Inspector, Raw `.ims` Tile Grid, Per-Channel Spotiflow `p` + Colocalization + Scoped ROI Investigator, 3D Orthogonal Z-View (Cutout-Local Smart + Split Merge) & Line-Z, Publication Export & Crop Studio, HiLo Clip, and single-instance Fiji handoff:
+Fieldglass ships with **93 Swift Testing unit & integration tests** and an automated **live AppKit + Metal GPU self-test suite** (`--gui-self-test`, **T1–T19**) capturing Retina screenshots of every renderer mode and workbench subwindow:
 
 ```bash
-# Run unit & integration tests (Command Line Tools)
-swift test -Xswiftc -load-plugin-library \
-  -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib
+# Run unit & integration tests (0 Swift warnings)
+swift test
 
-# Run live AppKit + Metal GPU self-tests with Retina screenshots
-fieldglass --gui-self-test /tmp/fieldglass-selftest
+# Run live AppKit + Metal GPU self-tests (T1-T19) with Retina captures
+/Applications/Fieldglass.app/Contents/MacOS/Fieldglass --gui-self-test /tmp/fieldglass-selftest
 
 # Package distributable arm64 DMG + SHA-256
-./scripts/package-dmg.sh 1.2.0
+./scripts/package-dmg.sh 1.3.0
 ```
-
-### Note on macOS Finder Quick Look
-Fieldglass ships signed `FieldglassQuickLook.appex` and `FieldglassThumbnail.appex` extensions for `com.bitplane.imaris` and `public.tiff`. On macOS 15+, Apple's built-in `Image.qlgenerator` takes precedence over third-party plugins for `public.tiff`. Use **Finder › Services › QuickView in Fieldglass**, the menu bar companion, or `fieldglass --quickview` for guaranteed instant 16-bit false-color previews with zero Spotlight delay.
 
 ---
 
-## License
+## Citation & License
 
-MIT License — © 2026 Simon Steiger.
+If you use Fieldglass in your microscopy workflow or publication, you can cite it via [`CITATION.cff`](CITATION.cff) (or GitHub's **Cite this repository** button).
+
+Released under the [MIT License](LICENSE) — © 2026 Simon Steiger.

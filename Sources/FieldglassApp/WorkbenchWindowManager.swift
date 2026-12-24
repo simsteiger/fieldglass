@@ -12,28 +12,49 @@ enum WorkbenchWindowKind: String, CaseIterable, Hashable {
     case processInspector
     case zOrtho
     case exportStudio
+    case spatialCompanion
+    case roiManager
+    case maskManager
+    case spotManager
+    case analysisStudio
+    case shortcuts
+    case preferences
 
     var title: String {
         switch self {
-        case .runner: return "DIPS Pipeline Runner"
+        case .runner: return "DIPS & AI Pipeline Runner"
         case .stitchInspector: return "Stitch Graph & Pre-Stitch Inspector"
         case .imsTileGrid: return "Raw Imaris (.ims) Pre-Stitch Tile Grid"
-        case .spotiflowInvestigator: return "Spotiflow Subpixel Spot Investigator"
+        case .spotiflowInvestigator: return "Spotiflow & RS-FISH Spot Investigator"
         case .processInspector: return "DIPS Process Correction Investigator"
         case .zOrtho: return "3D Orthogonal Z-View"
         case .exportStudio: return "Export & Crop Studio"
+        case .spatialCompanion: return "Spatial Companion Workbench"
+        case .roiManager: return "ROI Manager & Multi-Channel Measure"
+        case .maskManager: return "Masks & Cellpose Manager"
+        case .spotManager: return "Spots & RS-FISH Manager"
+        case .analysisStudio: return "Analysis Studio — Threshold & Colocalization"
+        case .shortcuts: return "Keyboard Shortcuts & Gestures"
+        case .preferences: return "Fieldglass Settings"
         }
     }
 
     var defaultSize: NSSize {
         switch self {
-        case .runner: return NSSize(width: 800, height: 680)
+        case .runner: return NSSize(width: 820, height: 700)
         case .stitchInspector: return NSSize(width: 1180, height: 780)
         case .imsTileGrid: return NSSize(width: 1120, height: 760)
         case .spotiflowInvestigator: return NSSize(width: 1260, height: 820)
         case .processInspector: return NSSize(width: 1180, height: 780)
         case .zOrtho: return NSSize(width: 1180, height: 800)
         case .exportStudio: return NSSize(width: 1140, height: 780)
+        case .spatialCompanion: return NSSize(width: 1180, height: 800)
+        case .roiManager: return NSSize(width: 1140, height: 690)
+        case .maskManager: return NSSize(width: 1120, height: 690)
+        case .spotManager: return NSSize(width: 980, height: 620)
+        case .analysisStudio: return NSSize(width: 980, height: 720)
+        case .shortcuts: return NSSize(width: 780, height: 620)
+        case .preferences: return NSSize(width: 720, height: 540)
         }
     }
 
@@ -46,13 +67,20 @@ enum WorkbenchWindowKind: String, CaseIterable, Hashable {
         case .processInspector: return NSSize(width: 940, height: 640)
         case .zOrtho: return NSSize(width: 920, height: 640)
         case .exportStudio: return NSSize(width: 920, height: 640)
+        case .spatialCompanion: return NSSize(width: 900, height: 620)
+        case .roiManager: return NSSize(width: 900, height: 540)
+        case .maskManager: return NSSize(width: 880, height: 540)
+        case .spotManager: return NSSize(width: 780, height: 480)
+        case .analysisStudio: return NSSize(width: 800, height: 580)
+        case .shortcuts: return NSSize(width: 620, height: 480)
+        case .preferences: return NSSize(width: 620, height: 460)
         }
     }
 
     var autosaveName: String { "FieldglassSubwindow_\(rawValue)" }
 
     /// Dataset-bound windows are automatically closed when the main image is closed or replaced.
-    var isDataBound: Bool { self != .runner }
+    var isDataBound: Bool { self != .runner && self != .shortcuts && self != .preferences }
 }
 
 /// Manages real, native, resizable macOS auxiliary `NSWindow`s for all Fieldglass workbench tools.
@@ -126,6 +154,9 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
         )
         win.isReleasedWhenClosed = false
         win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        let isFloating = model.floatingSubwindows.contains(kind)
+        win.level = isFloating ? .floating : .normal
+        win.hidesOnDeactivate = isFloating
         win.delegate = self
         win.contentView = NSHostingView(rootView: makeRootView(for: sheet, model: model))
 
@@ -149,8 +180,19 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
             model?.openWorkbenchWindows.remove(kind)
             return
         }
-        cleanup(kind: kind, window: win)
+        // Detach delegate first, hide immediately, then close & release hosting view cleanly
+        // so closing a floating utility window (ROI Manager / Mask Manager) NEVER stalls or leaves ghosts!
+        win.delegate = nil
+        win.orderOut(nil)
         win.close()
+        cleanup(kind: kind, window: win)
+    }
+
+    func setFloating(_ kind: WorkbenchWindowKind, floating: Bool) {
+        guard let win = windows[kind] else { return }
+        win.level = floating ? .floating : .normal
+        win.hidesOnDeactivate = floating
+        if floating { win.orderFront(nil) }
     }
 
     func closeKeyWorkbenchWindow() -> Bool {
@@ -163,7 +205,7 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
         for kind in Array(windows.keys) {
             if kind.isDataBound {
                 close(kind)
-            } else if !keepRunningRunner || model?.runner.isRunning != true {
+            } else if kind == .runner && (!keepRunningRunner || model?.runner.isRunning != true) {
                 close(kind)
             }
         }
@@ -219,6 +261,20 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
             ZOrthoViewerView(model: model, request: req)
         case .exportStudio(let scope):
             ExportStudioView(model: model, initialScope: scope)
+        case .spatialCompanion:
+            SpatialWorkbenchView(model: model)
+        case .roiManager:
+            ROIManagerView(model: model)
+        case .maskManager:
+            MaskManagerView(model: model)
+        case .spotManager:
+            SpotManagerView(model: model)
+        case .analysisStudio:
+            AnalysisToolsView(model: model)
+        case .shortcuts:
+            ShortcutsOverlayView(model: model)
+        case .preferences:
+            PreferencesView(model: model)
         }
     }
 
@@ -290,6 +346,13 @@ extension ActiveWorkbenchSheet {
         case .processInspector: return .processInspector
         case .zOrtho: return .zOrtho
         case .exportStudio: return .exportStudio
+        case .spatialCompanion: return .spatialCompanion
+        case .roiManager: return .roiManager
+        case .maskManager: return .maskManager
+        case .spotManager: return .spotManager
+        case .analysisStudio: return .analysisStudio
+        case .shortcuts: return .shortcuts
+        case .preferences: return .preferences
         }
     }
 }

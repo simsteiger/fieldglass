@@ -1,0 +1,1291 @@
+import AppKit
+import Metal
+import Observation
+import SwiftUI
+import UniformTypeIdentifiers
+import FieldglassCore
+
+// MARK: - Tabbed Darkroom Preferences / Settings Window
+
+enum PreferencesTab: String, CaseIterable, Identifiable {
+    case general = "General"
+    case sidebarAutoSave = "Sidebar & Auto-Save"
+    case fijiLUTs = "Fiji & LUTs"
+    case pythonGPU = "Python & GPU"
+    case aiMCPCLI = "AI / MCP & CLI"
+
+    var id: String { rawValue }
+
+    var symbol: String {
+        switch self {
+        case .general: return "slider.horizontal.3"
+        case .sidebarAutoSave: return "sidebar.right"
+        case .fijiLUTs: return "paintpalette"
+        case .pythonGPU: return "cpu"
+        case .aiMCPCLI: return "terminal"
+        }
+    }
+}
+
+struct PreferencesView: View {
+    let model: AppModel
+    @ViewState private var activeTab: PreferencesTab = .general
+    @ViewState private var copiedMCPConfig = false
+    @ViewState private var suite = ManagedSuiteController()
+
+    private enum ChannelDensityChoice: Hashable {
+        case auto
+        case detailed
+        case compact
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            tabHeader
+            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    switch activeTab {
+                    case .general:
+                        generalTab
+                    case .sidebarAutoSave:
+                        sidebarAndAutoSaveTab
+                    case .fijiLUTs:
+                        fijiAndLUTsTab
+                    case .pythonGPU:
+                        pythonAndGPUTab
+                    case .aiMCPCLI:
+                        aiMCPAndCLITab
+                    }
+                }
+                .padding(16)
+            }
+
+            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+            footerBar
+        }
+        .frame(minWidth: 620, maxWidth: .infinity, minHeight: 460, maxHeight: .infinity)
+        .background(Darkroom.canvas)
+        .preferredColorScheme(.dark)
+    }
+
+    // MARK: - Top Tab Strip
+
+    private var tabHeader: some View {
+        HStack(spacing: 6) {
+            ForEach(PreferencesTab.allCases) { tab in
+                let selected = activeTab == tab
+                Button {
+                    activeTab = tab
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: tab.symbol)
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(verbatim: tab.rawValue)
+                            .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .foregroundStyle(selected ? Color.black.opacity(0.88) : Darkroom.secondary)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(selected ? Color.white.opacity(0.88) : Color.white.opacity(0.04))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .strokeBorder(selected ? Color.clear : Darkroom.hairline)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Darkroom.sidebar)
+    }
+
+    private var footerBar: some View {
+        HStack(spacing: 10) {
+            Text("All preferences apply live and persist automatically.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(Darkroom.tertiary)
+            Spacer()
+            Button("Done") {
+                model.closeSubwindow(.preferences)
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true))
+            .keyboardShortcut(.cancelAction)
+            .help("Close Fieldglass Settings (Esc)")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Darkroom.sidebar)
+    }
+
+    // MARK: - Tab 1: General
+
+    private var generalTab: some View {
+        let densityChoice: ChannelDensityChoice = {
+            switch model.compactChannelCardsOverride {
+            case nil: return .auto
+            case false?: return .detailed
+            case true?: return .compact
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 12) {
+            settingsCard(title: "Channel Cards & Playback", symbol: "rectangle.stack") {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Channel Card Density")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text("Shortcut ⌥⌘L toggles compact mode live for high-plex stacks.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                    Spacer()
+                    HStack(spacing: 4) {
+                        Button("Auto (≤4 Detailed)") { model.setCompactChannelCards(nil) }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: densityChoice == .auto))
+                        Button("Always Detailed") { model.setCompactChannelCards(false) }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: densityChoice == .detailed))
+                        Button("Always Compact") { model.setCompactChannelCards(true) }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: densityChoice == .compact))
+                    }
+                }
+
+                Divider().overlay(Darkroom.hairline)
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Cine Playback Speed")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text("Frame rate for Z / T hyperstack cine loop (\\).")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                    Spacer()
+                    HStack(spacing: 4) {
+                        ForEach([4, 8, 15], id: \.self) { fps in
+                            Button("\(fps) fps") { model.setCineFPS(fps) }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.cineFPS == fps))
+                        }
+                    }
+                }
+            }
+
+            settingsCard(title: "Canvas Rendering & Overlays", symbol: "sparkles.rectangle.stack") {
+                HStack(alignment: .center, spacing: 10) {
+                    Toggle(isOn: Binding(
+                        get: { model.showScaleBar },
+                        set: { model.setScaleBarDefault($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Calibrated Scale Bar Default (B)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Darkroom.text)
+                            Text("Shown automatically whenever physical µm/px calibration is present.")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Darkroom.tertiary)
+                        }
+                    }
+                    .toggleStyle(.checkbox)
+                    Spacer()
+                }
+
+                Toggle(isOn: Binding(
+                    get: { model.showPixelGrid },
+                    set: { _ in model.togglePixelGrid() }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pixel Grid at ≥800% Zoom")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text("Draws crisp 1-device-pixel boundaries at high magnification (never burned into PNG exports).")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                }
+                .toggleStyle(.checkbox)
+
+                Toggle(isOn: Binding(
+                    get: { model.peakPreservingMip },
+                    set: { _ in model.togglePeakPreservingMip() }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Peak-Preserving Max Mip Downsampling")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text("Preserves diffraction-limited puncta and FISH spots when zoomed out below 100%.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                }
+                .toggleStyle(.checkbox)
+            }
+
+            settingsCard(title: "Floating Utility Panels & QuickView", symbol: "pin") {
+                HStack(spacing: 12) {
+                    floatingToggle("ROI Manager", kind: .roiManager)
+                    floatingToggle("Masks Manager", kind: .maskManager)
+                    floatingToggle("Analysis Studio", kind: .analysisStudio)
+                    Spacer()
+                }
+                Text("Pinned utility windows float cleanly above the darkroom canvas so clicking the image never buries them.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Darkroom.tertiary)
+
+                Divider().overlay(Darkroom.hairline)
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("QuickView Global Hotkey")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text("Configure anytime from the Fieldglass menu bar companion icon.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                    Spacer()
+                    KeyBadge(label: QuickViewHotKeyPreset.stored.title)
+                }
+            }
+        }
+    }
+
+    private func floatingToggle(_ title: String, kind: WorkbenchWindowKind) -> some View {
+        Toggle(title, isOn: Binding(
+            get: { model.isSubwindowFloating(kind) },
+            set: { _ in model.toggleSubwindowFloating(kind) }
+        ))
+        .toggleStyle(.checkbox)
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(Darkroom.text)
+    }
+
+    // MARK: - Tab 2: Sidebar & Auto-Save
+
+    private var sidebarAndAutoSaveTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            settingsCard(title: "Resizable Sidebar Layout", symbol: "arrow.left.and.right") {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Sidebar Width")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text("Drag the divider edge between the canvas and sidebar, or adjust precisely here (280–420 pt).")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                    Spacer()
+                    Text(verbatim: "\(Int(model.sidebarWidth.rounded())) pt")
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(WorkbenchPalette.emerald)
+                        .monospacedDigit()
+                    Button("Reset Width (316 pt)") {
+                        model.setSidebarWidth(316)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(abs(model.sidebarWidth - 316) < 0.5)
+                }
+
+                Slider(
+                    value: Binding(
+                        get: { Double(model.sidebarWidth) },
+                        set: { model.setSidebarWidth(CGFloat($0.rounded())) }
+                    ),
+                    in: 280...420,
+                    step: 2
+                )
+                .controlSize(.small)
+            }
+
+            settingsCard(title: "Default Collapsed Sidebar Modules", symbol: "rectangle.compress.vertical") {
+                Text("Choose which optional workbench modules start collapsed to keep channel histograms front and center:")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.secondary)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    sidebarModuleRow(
+                        id: "pipeline",
+                        title: "DIPS Pipeline & Stepper",
+                        detail: "IMS → Process → Denoise → Stitch → Segment → Stats rail"
+                    )
+                    sidebarModuleRow(
+                        id: "timeseries",
+                        title: "Time-Series / Bleaching",
+                        detail: "Multi-channel T-trajectory plot & photobleaching retention curves"
+                    )
+                    sidebarModuleRow(
+                        id: "spotiflow",
+                        title: "Spotiflow Spots",
+                        detail: "Per-channel spot toggles, probability sliders & Investigator launcher"
+                    )
+                    sidebarModuleRow(
+                        id: "spatial",
+                        title: "Spatial Companion",
+                        detail: "Cross-modality partner controls, transcripts & BigWarp overlay"
+                    )
+                }
+            }
+
+            settingsCard(title: "Auto-Save ROIs & Masks Sidecar", symbol: "externaldrive.badge.checkmark") {
+                HStack(alignment: .top, spacing: 10) {
+                    Toggle(isOn: Binding(
+                        get: { model.autoSaveROIsAndMasks },
+                        set: { model.setAutoSaveROIsAndMasks($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Auto-Save ROIs & Masks Sidecar beside image")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Darkroom.text)
+                            Text("Automatically writes <stem>.fieldglass_rois.zip and any unsaved *_mask.tif layers right beside the source image. Restored automatically ONLY when reopening that exact image — never leaking across other images.")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Darkroom.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .toggleStyle(.checkbox)
+
+                    Spacer(minLength: 6)
+
+                    if model.bundle != nil {
+                        Button("Save Sidecar Now") {
+                            model.saveSidecarROIsAndMasksNow(silent: false)
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Write sidecar ROIs and mask layers beside the active image right now")
+                    }
+                }
+            }
+        }
+    }
+
+    private func sidebarModuleRow(id: String, title: String, detail: String) -> some View {
+        let collapsed = model.isSidebarModuleCollapsed(id)
+        return HStack(spacing: 10) {
+            Toggle(isOn: Binding(
+                get: { collapsed },
+                set: { _ in model.toggleSidebarModule(id) }
+            )) {
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(verbatim: title)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Darkroom.text)
+                    Text(verbatim: detail)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Darkroom.tertiary)
+                }
+            }
+            .toggleStyle(.checkbox)
+            Spacer()
+            statusPill(
+                collapsed ? "Collapsed" : "Expanded",
+                color: collapsed ? Darkroom.secondary : WorkbenchPalette.emerald
+            )
+        }
+    }
+
+    // MARK: - Tab 3: Fiji & LUTs
+
+    private var fijiAndLUTsTab: some View {
+        let fijiURL = FijiBridge.fijiURL()
+        let bigWarpInstalled = FijiBigWarpLauncher.isBigWarpInstalled(in: fijiURL)
+        let rsFishInstalled = FijiRSFishLauncher.isRSFishInstalled(in: fijiURL)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            settingsCard(title: "Fiji / ImageJ Integration", symbol: "arrow.triangle.2.circlepath") {
+                HStack(spacing: 10) {
+                    statusDot(ok: fijiURL != nil)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Fiji.app Installation")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text(verbatim: fijiURL?.path ?? "Not detected in /Applications/Fiji.app — download at fiji.sc")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(fijiURL != nil ? Darkroom.secondary : Darkroom.amber)
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    if let fijiURL {
+                        Button("Reveal") { model.revealPathInFinder(fijiURL.path) }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                    }
+                }
+
+                Divider().overlay(Darkroom.hairline)
+
+                HStack(spacing: 10) {
+                    statusDot(ok: bigWarpInstalled)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("BigWarp Landmark Plugin")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text(bigWarpInstalled
+                             ? "Ready for live TPS / affine landmark round-trip from Spatial Companion."
+                             : "Enable the “BigDataViewer” update site in Fiji (Help › Update…) for BigWarp handoff.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                    Spacer()
+                    statusPill(
+                        bigWarpInstalled ? "Installed" : "Missing",
+                        color: bigWarpInstalled ? WorkbenchPalette.emerald : Darkroom.amber
+                    )
+                }
+
+                Divider().overlay(Darkroom.hairline)
+
+                HStack(spacing: 10) {
+                    statusDot(ok: rsFishInstalled)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("RS-FISH Spot Detection Plugin")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text(rsFishInstalled
+                             ? "Ready for radial-symmetry spot calling & CSV handoff from Fieldglass."
+                             : "Enable the “Radial Symmetry” update site in Fiji (Help › Update…) for RS-FISH handoff.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                    Spacer()
+                    statusPill(
+                        rsFishInstalled ? "Installed" : "Missing",
+                        color: rsFishInstalled ? WorkbenchPalette.emerald : Darkroom.amber
+                    )
+                }
+
+                Divider().overlay(Darkroom.hairline)
+
+                HStack(spacing: 10) {
+                    statusDot(ok: model.fijiAutoRunInstalled)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Fieldglass Companion Bridge Plugin")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text("Adds Plugins › Fieldglass › Send to Fieldglass inside Fiji for 1-click return to Metal.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                    Spacer()
+                    if model.fijiAutoRunInstalled {
+                        Button("Uninstall Bridge") {
+                            model.uninstallFijiBridgePlugin()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                    } else {
+                        Button("Install Bridge") {
+                            model.installFijiBridgePlugin()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                        .disabled(fijiURL == nil)
+                    }
+                }
+            }
+
+            settingsCard(title: "Fiji / ImageJ Lookup Tables (.lut)", symbol: "paintpalette.fill") {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: "\(model.installedFijiLUTs.count) Installed .lut Files")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Darkroom.text)
+                        Text("Auto-discovered from Fiji.app/luts/ and ~/Library/Application Support/Fieldglass/LUTs/.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                    Spacer()
+                    Button {
+                        model.refreshInstalledFijiLUTs()
+                        model.flashStatus("Reloaded \(model.installedFijiLUTs.count) Fiji LUTs")
+                    } label: {
+                        Label("Reload LUTs", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+
+                    Button {
+                        presentImportLUTPanel()
+                    } label: {
+                        Label("Import .lut…", systemImage: "plus")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                }
+            }
+        }
+    }
+
+    private func presentImportLUTPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Fiji / ImageJ Lookup Table (.lut)"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [UTType(filenameExtension: "lut") ?? .data]
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        var installedNames: [String] = []
+        for url in panel.urls {
+            do {
+                let lut = try FijiLUTLibrary.installUserLUT(from: url)
+                installedNames.append(lut.name)
+            } catch {
+                model.errorMessage = error.localizedDescription
+            }
+        }
+        model.refreshInstalledFijiLUTs()
+        if !installedNames.isEmpty {
+            let summary = installedNames.count == 1
+                ? "Imported LUT “\(installedNames[0])”"
+                : "Imported \(installedNames.count) Fiji LUTs"
+            model.flashStatus(summary)
+        }
+    }
+
+    // MARK: - Tab 4: Python & GPU
+
+    private var pythonAndGPUTab: some View {
+        let gpuName = MTLCreateSystemDefaultDevice()?.name ?? "Apple Silicon GPU"
+        return VStack(alignment: .leading, spacing: 12) {
+            unifiedPythonSuiteCard
+
+            settingsCard(title: "External CLI & Python Environments", symbol: "wrench.and.screwdriver") {
+                executableOverrideRow(
+                    title: "DIPS CLI (`dips`)",
+                    resolvedURL: model.runner.executable,
+                    overrideValue: model.runner.executableOverride,
+                    placeholder: model.runner.executable?.path ?? "/path/to/.venv/bin/dips",
+                    onChange: { model.runner.setExecutableOverride($0) },
+                    onBrowse: {
+                        if let path = browseExecutable(title: "Select dips Executable") {
+                            model.runner.setExecutableOverride(path)
+                        }
+                    }
+                )
+
+                Divider().overlay(Darkroom.hairline)
+
+                executableOverrideRow(
+                    title: "Cellpose Python (`cellpose` / `cpsam`)",
+                    resolvedURL: model.runner.cellposePython,
+                    overrideValue: model.runner.cellposePythonOverride,
+                    placeholder: model.runner.cellposePython?.path ?? "/path/to/.venv/bin/python",
+                    onChange: { model.runner.setCellposePythonOverride($0) },
+                    onBrowse: {
+                        if let path = browseExecutable(title: "Select Python with cellpose Installed") {
+                            model.runner.setCellposePythonOverride(path)
+                        }
+                    }
+                )
+
+                Divider().overlay(Darkroom.hairline)
+
+                executableOverrideRow(
+                    title: "Spotiflow Python (`spotiflow`)",
+                    resolvedURL: model.runner.spotiflowPython,
+                    overrideValue: model.runner.spotiflowPythonOverride,
+                    placeholder: model.runner.spotiflowPython?.path ?? "/path/to/.venv/bin/python",
+                    onChange: { model.runner.setSpotiflowPythonOverride($0) },
+                    onBrowse: {
+                        if let path = browseExecutable(title: "Select Python with spotiflow Installed") {
+                            model.runner.setSpotiflowPythonOverride(path)
+                        }
+                    }
+                )
+            }
+
+            settingsCard(title: "Apple Silicon Metal & PyTorch MPS", symbol: "bolt.shield") {
+                HStack(alignment: .top, spacing: 10) {
+                    statusDot(ok: true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(verbatim: gpuName)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Darkroom.text)
+                            statusPill("MPS Active", color: WorkbenchPalette.emerald)
+                        }
+                        Text("Fieldglass runs Metal 16-bit compositing natively on GPU and automatically exports PYTORCH_ENABLE_MPS_FALLBACK=1 for all Cellpose v3/v4 (CellposeSAM) and Spotiflow runs so unsupported PyTorch ops fall back seamlessly without crashing.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        .task {
+            await suite.inspectIfNeeded()
+        }
+    }
+
+    private var unifiedPythonSuiteCard: some View {
+        let st = suite.status
+        let exists = st?.exists ?? false
+        let updatesCount = st?.updatesAvailableCount ?? 0
+        let allCore = st?.allCoreInstalled ?? false
+        let mpsReady = st?.mpsAvailable ?? false
+
+        let statusBadge: (String, Color) = {
+            if suite.isRunning {
+                return ("Installing…", Darkroom.amber)
+            }
+            guard let st else {
+                return ("Inspecting…", Darkroom.secondary)
+            }
+            if !st.exists {
+                return ("Not Installed", Darkroom.amber)
+            }
+            if st.updatesAvailableCount > 0 {
+                return ("\(st.updatesAvailableCount) Update\(st.updatesAvailableCount == 1 ? "" : "s")", Darkroom.amber)
+            }
+            if st.allCoreInstalled {
+                return (st.mpsAvailable ? "Ready · MPS" : "Ready", WorkbenchPalette.emerald)
+            }
+            let coreTotal = ManagedPythonEnvironment.corePackages.filter(\.required).count
+            let coreDone = st.packages.filter { $0.spec.required && $0.isInstalled }.count
+            return ("\(coreDone)/\(coreTotal) Core", Darkroom.amber)
+        }()
+
+        let displayedPackages: [ManagedPackageStatus] = {
+            if let st { return st.packages }
+            return ManagedPythonEnvironment.corePackages.map {
+                ManagedPackageStatus(spec: $0, installedVersion: nil, latestVersion: nil)
+            }
+        }()
+
+        let columns = [
+            GridItem(.flexible(minimum: 180), spacing: 8),
+            GridItem(.flexible(minimum: 180), spacing: 8)
+        ]
+
+        return settingsCard(title: "Unified Python Suite (~/.fieldglass/env)", symbol: "shippingbox.fill") {
+            HStack(spacing: 8) {
+                statusDot(ok: exists && allCore)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: ManagedPythonEnvironment.defaultRootURL.path)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Darkroom.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Text("Shared isolated venv for Fieldglass & DIPSStudio (PyTorch MPS, CellposeSAM, Spotiflow, Scientific I/O, DIPS).")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Darkroom.tertiary)
+                }
+                Spacer(minLength: 6)
+                if let pyVer = st?.pythonVersion {
+                    statusPill("Py \(pyVer)", color: Color(red: 0.30, green: 0.79, blue: 0.94))
+                }
+                statusPill(st?.installerTool ?? (ManagedPythonEnvironment.findUV() != nil ? "uv" : "pip"), color: Darkroom.secondary)
+                statusPill(statusBadge.0, color: statusBadge.1)
+            }
+
+            if let note = st?.note, !note.isEmpty, !suite.isRunning {
+                Text(verbatim: note)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Darkroom.secondary)
+            }
+
+            if let err = suite.errorMessage {
+                Text(verbatim: err)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Darkroom.clipRed)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            // 2-column compact package grid
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 5) {
+                ForEach(displayedPackages) { pkg in
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(pkg.isInstalled ? WorkbenchPalette.emerald : (pkg.spec.required ? Darkroom.clipRed.opacity(0.75) : Darkroom.tertiary.opacity(0.6)))
+                            .frame(width: 6, height: 6)
+                        Text(verbatim: pkg.spec.id)
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Darkroom.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if let installed = pkg.installedVersion {
+                            if pkg.hasUpdate, let latest = pkg.latestVersion {
+                                Text(verbatim: "\(installed) → \(latest)")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(Darkroom.amber)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Darkroom.amber.opacity(0.16)))
+                                    .overlay(Capsule().strokeBorder(Darkroom.amber.opacity(0.35)))
+                                    .lineLimit(1)
+                            } else {
+                                Text(verbatim: installed)
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(WorkbenchPalette.emerald.opacity(0.95))
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            Text(verbatim: pkg.spec.required ? "missing" : "optional")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(Darkroom.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.24)))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(pkg.hasUpdate ? Darkroom.amber.opacity(0.35) : Darkroom.hairline))
+                    .help("\(pkg.spec.id) — \(pkg.spec.role)")
+                }
+            }
+
+            Divider().overlay(Darkroom.hairline)
+
+            // Optional local DIPS repository / wheel path
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Local `dips` Repo (optional)")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Darkroom.secondary)
+                HStack(spacing: 6) {
+                    TextField("Path to local dips checkout (pyproject.toml) or .whl", text: Binding(
+                        get: { suite.dipsLocalSourcePath },
+                        set: { suite.setDipsLocalSourcePath($0) }
+                    ))
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Darkroom.text)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.35)))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+                    .disabled(suite.isRunning)
+
+                    if !suite.dipsLocalSourcePath.trimmingCharacters(in: .whitespaces).isEmpty {
+                        Button("Clear") { suite.setDipsLocalSourcePath("") }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .disabled(suite.isRunning)
+                    }
+
+                    Button("Browse…") {
+                        if let picked = browseDipsLocalSource() {
+                            suite.setDipsLocalSourcePath(picked)
+                        }
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(suite.isRunning)
+                }
+            }
+
+            // Action button bar
+            HStack(spacing: 6) {
+                if suite.isRunning {
+                    Button {
+                        suite.stop()
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .help("Stop running suite installation / update (SIGTERM)")
+
+                    ProgressView().controlSize(.mini)
+                    Text("Running inside ~/.fieldglass/env…")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Darkroom.secondary)
+                } else {
+                    if !exists || !allCore {
+                        Button {
+                            runUnifiedSuiteInstall(upgrade: false)
+                        } label: {
+                            Label("Install Unified Suite", systemImage: "arrow.down.circle.fill")
+                        }
+                        .buttonStyle(EmeraldPillStyle())
+                        .help("Create ~/.fieldglass/env and install PyTorch MPS, CellposeSAM, Spotiflow, and scientific I/O packages")
+                    } else if updatesCount > 0 {
+                        Button {
+                            runUnifiedSuiteInstall(upgrade: true)
+                        } label: {
+                            Label("Update All Packages (\(updatesCount))", systemImage: "arrow.up.circle.fill")
+                        }
+                        .buttonStyle(EmeraldPillStyle())
+                        .help("Upgrade all packages inside ~/.fieldglass/env to the latest PyPI releases")
+                    } else {
+                        Button {
+                            runUnifiedSuiteInstall(upgrade: true)
+                        } label: {
+                            Label("Update All Packages", systemImage: "arrow.up.circle")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                        .help("Upgrade all packages inside ~/.fieldglass/env")
+                    }
+
+                    Button {
+                        Task { @MainActor in
+                            await suite.inspect(checkPyPIUpdates: true)
+                            if let updated = suite.status {
+                                if updated.checkedPyPI {
+                                    let msg = updated.updatesAvailableCount > 0
+                                        ? "\(updated.updatesAvailableCount) PyPI update(s) available in ~/.fieldglass/env"
+                                        : "All checked packages in ~/.fieldglass/env are up to date"
+                                    model.flashStatus(msg)
+                                } else {
+                                    model.flashStatus("Local versions refreshed (PyPI offline)")
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if suite.isCheckingUpdates {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            Text("Check Updates")
+                        }
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(suite.isInspecting)
+                    .help("Probe ~/.fieldglass/env and check PyPI for newer releases")
+
+                    Button {
+                        applyUnifiedEnvOverrides()
+                    } label: {
+                        Label("Use Unified Env", systemImage: "checkmark.seal")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Configure Fieldglass (DIPS, Cellpose, Spotiflow) to use ~/.fieldglass/env")
+
+                    Spacer(minLength: 4)
+
+                    if mpsReady {
+                        Text("MPS")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(WorkbenchPalette.emerald)
+                    }
+
+                    Button {
+                        revealUnifiedEnvInFinder()
+                    } label: {
+                        Label("Reveal", systemImage: "folder")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Reveal ~/.fieldglass/env in Finder")
+                }
+            }
+
+            // Collapsible live streaming console
+            if suite.isRunning || !suite.console.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Button {
+                            suite.showConsole.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: suite.showConsole ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 9, weight: .bold))
+                                Text("Installer Log")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundStyle(Darkroom.secondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        if let code = suite.exitCode, !suite.isRunning {
+                            statusPill(
+                                suite.wasCancelled ? "Stopped" : (code == 0 ? "Completed" : "Exit \(code)"),
+                                color: (code == 0 && !suite.wasCancelled) ? WorkbenchPalette.emerald : Darkroom.clipRed
+                            )
+                        }
+                        Spacer()
+                    }
+
+                    if suite.showConsole {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Text(verbatim: suite.console)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(Color(hex: 0xC8D3E0))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    Color.clear.frame(height: 1).id("suite-console-end")
+                                }
+                                .padding(8)
+                            }
+                            .frame(height: 135)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(Color(hex: 0x070A0E)))
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
+                            .onChange(of: suite.console.count) {
+                                proxy.scrollTo("suite-console-end", anchor: .bottom)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func runUnifiedSuiteInstall(upgrade: Bool) {
+        let appModel = model
+        suite.startInstallOrUpdate(upgrade: upgrade) { code, cancelled in
+            if code == 0, !cancelled {
+                Self.applyUnifiedEnvOverrides(to: appModel, silent: true)
+                appModel.flashStatus(upgrade ? "Updated unified Python suite (~/.fieldglass/env)" : "Installed unified Python suite (~/.fieldglass/env)")
+            } else if cancelled {
+                appModel.flashStatus("Unified Python suite setup stopped")
+            } else {
+                appModel.flashStatus("Unified Python suite setup exited with status \(code)")
+            }
+        }
+    }
+
+    private func applyUnifiedEnvOverrides(silent: Bool = false) {
+        Self.applyUnifiedEnvOverrides(to: model, silent: silent)
+    }
+
+    @MainActor
+    private static func applyUnifiedEnvOverrides(to appModel: AppModel, silent: Bool) {
+        let fm = FileManager.default
+        let pyURL = ManagedPythonEnvironment.defaultPythonURL
+        let dipsURL = ManagedPythonEnvironment.defaultDIPSURL
+        appModel.runner.setCellposePythonOverride(fm.isExecutableFile(atPath: pyURL.path) ? pyURL.path : "")
+        appModel.runner.setSpotiflowPythonOverride(fm.isExecutableFile(atPath: pyURL.path) ? pyURL.path : "")
+        appModel.runner.setExecutableOverride(fm.isExecutableFile(atPath: dipsURL.path) ? dipsURL.path : "")
+        if !silent {
+            if fm.isExecutableFile(atPath: pyURL.path) {
+                appModel.flashStatus("Using unified Python suite at ~/.fieldglass/env")
+            } else {
+                appModel.flashStatus("Cleared custom overrides (install ~/.fieldglass/env to activate unified suite)")
+            }
+        }
+    }
+
+    private func revealUnifiedEnvInFinder() {
+        let fm = FileManager.default
+        let root = ManagedPythonEnvironment.defaultRootURL
+        if fm.fileExists(atPath: root.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([root])
+        } else {
+            let parent = root.deletingLastPathComponent()
+            if fm.fileExists(atPath: parent.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([parent])
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting([fm.homeDirectoryForCurrentUser])
+            }
+        }
+    }
+
+    private func browseDipsLocalSource() -> String? {
+        let panel = NSOpenPanel()
+        panel.title = "Select Local DIPS Repository Folder or .whl File"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = false
+        return panel.runModal() == .OK ? panel.url?.path : nil
+    }
+
+    private func executableOverrideRow(
+        title: String,
+        resolvedURL: URL?,
+        overrideValue: String,
+        placeholder: String,
+        onChange: @escaping (String) -> Void,
+        onBrowse: @escaping () -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                statusDot(ok: resolvedURL != nil)
+                Text(verbatim: title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Darkroom.text)
+                Spacer()
+                statusPill(
+                    resolvedURL != nil ? "Detected" : "Not Found",
+                    color: resolvedURL != nil ? WorkbenchPalette.emerald : Darkroom.clipRed
+                )
+            }
+
+            HStack(spacing: 6) {
+                TextField(placeholder, text: Binding(
+                    get: { overrideValue },
+                    set: { onChange($0) }
+                ))
+                .textFieldStyle(.plain)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(Darkroom.text)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.35)))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+
+                if !overrideValue.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Button("Auto") { onChange("") }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Clear custom override and use automatic detection")
+                }
+
+                Button("Browse…", action: onBrowse)
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+            }
+
+            if let resolvedURL {
+                Text(verbatim: "Resolved: \(resolvedURL.path)")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    private func browseExecutable(title: String) -> String? {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        return panel.runModal() == .OK ? panel.url?.path : nil
+    }
+
+    // MARK: - Tab 5: AI / MCP & CLI
+
+    private var aiMCPAndCLITab: some View {
+        let cliPath: String? = [
+            "/opt/homebrew/bin/fieldglass",
+            "/usr/local/bin/fieldglass",
+        ].first { FileManager.default.fileExists(atPath: $0) }
+        let sampleJSON = FieldglassMCPServer.sampleClientConfigJSON()
+
+        return VStack(alignment: .leading, spacing: 12) {
+            settingsCard(title: "Command-Line Tool (`fieldglass`)", symbol: "apple.terminal") {
+                HStack(spacing: 10) {
+                    statusDot(ok: cliPath != nil)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("CLI Binary Status")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text(verbatim: cliPath ?? "Not symlinked in /opt/homebrew/bin/fieldglass or /usr/local/bin/fieldglass (install via Fieldglass › Install “fieldglass” CLI Tool…)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(cliPath != nil ? Darkroom.secondary : Darkroom.amber)
+                            .textSelection(.enabled)
+                    }
+                    Spacer()
+                    statusPill(
+                        cliPath != nil ? "Installed" : "Not Linked",
+                        color: cliPath != nil ? WorkbenchPalette.emerald : Darkroom.amber
+                    )
+                }
+            }
+
+            settingsCard(title: "Native MCP Server (`fieldglass --mcp`)", symbol: "cpu.fill") {
+                HStack(spacing: 8) {
+                    statusDot(ok: true)
+                    Text("JSON-RPC 2.0 stdio server built directly into FieldglassCore")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Darkroom.text)
+                    Spacer()
+                    statusPill("12 Tools", color: Color(red: 0.14, green: 0.90, blue: 0.96))
+                }
+
+                Text("Exposes inspect_image, render_preview, measure_rois, threshold_and_particles, colocalization, inspect_stitch_seams, inspect_spotiflow, inspect_spatial_bundle, record_spatial_adjudication, create_imagej_rois, list_fiji_luts, and open_in_fieldglass for Claude Desktop, Claude Code, Cursor, Antigravity & Orca.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Darkroom.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text(verbatim: sampleJSON)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Darkroom.text.opacity(0.88))
+                    .textSelection(.enabled)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.42)))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
+
+                HStack {
+                    Spacer()
+                    Button {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setString(sampleJSON, forType: .string)
+                        copiedMCPConfig = true
+                        model.flashStatus("Copied MCP server config JSON (paste into Claude Desktop, Cursor, or .mcp.json)")
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(2.0))
+                            copiedMCPConfig = false
+                        }
+                    } label: {
+                        Label(
+                            copiedMCPConfig ? "Copied MCP Server Config JSON" : "Copy MCP Server Config JSON",
+                            systemImage: copiedMCPConfig ? "checkmark" : "doc.on.doc"
+                        )
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true, active: copiedMCPConfig))
+                }
+            }
+        }
+    }
+
+    // MARK: - Shared Card Chrome
+
+    private func settingsCard<Content: View>(
+        title: String,
+        symbol: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(WorkbenchPalette.emerald)
+                Text(verbatim: title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+            }
+            content()
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Darkroom.card))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Darkroom.hairline))
+    }
+
+    private func statusDot(ok: Bool) -> some View {
+        Circle()
+            .fill(ok ? WorkbenchPalette.emerald : Darkroom.clipRed)
+            .frame(width: 8, height: 8)
+    }
+
+    private func statusPill(_ text: String, color: Color) -> some View {
+        Text(verbatim: text)
+            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .foregroundStyle(color)
+            .background(Capsule().fill(color.opacity(0.15)))
+            .overlay(Capsule().strokeBorder(color.opacity(0.32)))
+    }
+}
+
+// MARK: - Unified Python Suite Controller (Preferences Tab)
+
+@MainActor
+@Observable
+private final class ManagedSuiteController {
+    static let dipsLocalSourceKey = "FGDipsLocalSourcePath"
+
+    var status: ManagedEnvironmentStatus?
+    var isInspecting = false
+    var isCheckingUpdates = false
+    var isRunning = false
+    var console = ""
+    var showConsole = false
+    var exitCode: Int32?
+    var wasCancelled = false
+    var errorMessage: String?
+    var dipsLocalSourcePath: String = UserDefaults.standard.string(forKey: dipsLocalSourceKey) ?? ""
+
+    @ObservationIgnored private var process: DIPSRunningProcess?
+    @ObservationIgnored private var runToken = 0
+    @ObservationIgnored private var hasInitialInspect = false
+
+    func setDipsLocalSourcePath(_ path: String) {
+        dipsLocalSourcePath = path
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.dipsLocalSourceKey)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: Self.dipsLocalSourceKey)
+        }
+    }
+
+    func inspectIfNeeded() async {
+        guard !hasInitialInspect, !isInspecting else { return }
+        hasInitialInspect = true
+        await inspect(checkPyPIUpdates: false)
+    }
+
+    func inspect(checkPyPIUpdates: Bool) async {
+        guard !isInspecting else { return }
+        isInspecting = true
+        if checkPyPIUpdates { isCheckingUpdates = true }
+        defer {
+            isInspecting = false
+            isCheckingUpdates = false
+        }
+        status = await ManagedPythonEnvironment.inspect(checkPyPIUpdates: checkPyPIUpdates)
+    }
+
+    func startInstallOrUpdate(
+        upgrade: Bool,
+        onComplete: (@MainActor @Sendable (Int32, Bool) -> Void)? = nil
+    ) {
+        guard !isRunning else { return }
+        errorMessage = nil
+        exitCode = nil
+        wasCancelled = false
+        console = upgrade
+            ? "$ Updating unified Python suite at \(ManagedPythonEnvironment.defaultRootURL.path)…\n"
+            : "$ Installing unified Python suite at \(ManagedPythonEnvironment.defaultRootURL.path)…\n"
+        showConsole = true
+        isRunning = true
+        runToken += 1
+        let token = runToken
+
+        do {
+            let proc = try ManagedPythonEnvironment.startInstallOrUpdate(
+                upgrade: upgrade,
+                dipsSourcePath: dipsLocalSourcePath
+            ) { [weak self] chunk in
+                Task { @MainActor [weak self] in
+                    self?.appendConsole(chunk, token: token)
+                }
+            }
+            process = proc
+            Task { @MainActor [weak self] in
+                let code = await proc.waitForExit()
+                guard let self, self.runToken == token else { return }
+                self.exitCode = code
+                self.isRunning = false
+                self.process = nil
+                let cancelled = self.wasCancelled
+                if code == 0, !cancelled {
+                    await self.inspect(checkPyPIUpdates: false)
+                }
+                onComplete?(code, cancelled)
+            }
+        } catch {
+            isRunning = false
+            errorMessage = error.localizedDescription
+            console += "\nERROR: \(error.localizedDescription)\n"
+        }
+    }
+
+    func stop() {
+        guard isRunning else { return }
+        wasCancelled = true
+        console += "\n⏹ Stop requested (SIGTERM)…\n"
+        process?.cancel()
+    }
+
+    private func appendConsole(_ raw: String, token: Int) {
+        guard token == runToken else { return }
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        for ch in normalized {
+            if ch == "\r" {
+                if let nl = console.lastIndex(of: "\n") {
+                    console.removeSubrange(console.index(after: nl)...)
+                } else {
+                    console = ""
+                }
+            } else {
+                console.append(ch)
+            }
+        }
+        if console.count > 80_000 {
+            console = "… (older output trimmed)\n" + String(console.suffix(60_000))
+        }
+    }
+}

@@ -73,7 +73,7 @@ enum FinderBridge {
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return false }
         if isDir.boolValue { return true }
         let ext = url.pathExtension.lowercased()
-        return ext == "tif" || ext == "tiff" || ext == "ims"
+        return ["tif", "tiff", "btf", "tf8", "qptiff", "svs", "ims", "png", "jpg", "jpeg", "webp", "heic", "npy", "nrrd", "czi", "nd2", "lif", "fgproject"].contains(ext)
     }
 }
 
@@ -89,6 +89,16 @@ struct FijiOpenRequest: Sendable {
         let lutName: String
         let mergeSlot: Int // ImageJ Merge Channels c1..c7 (1=Red,2=Green,3=Blue,4=Gray,5=Cyan,6=Magenta,7=Yellow)
         let isVisible: Bool
+        let invertLUT: Bool
+
+        init(black: UInt16, white: UInt16, lutName: String, mergeSlot: Int, isVisible: Bool, invertLUT: Bool = false) {
+            self.black = black
+            self.white = white
+            self.lutName = lutName
+            self.mergeSlot = mergeSlot
+            self.isVisible = isVisible
+            self.invertLUT = invertLUT
+        }
     }
 
     let urls: [URL]
@@ -97,6 +107,8 @@ struct FijiOpenRequest: Sendable {
     let physicalSizeXUm: Double?
     let currentZOneBased: Int?
     let isLabelMask: Bool
+    /// Optional ImageJ `RoiSet.zip` or `.roi` path automatically loaded into Fiji's ROI Manager.
+    let roiSetURL: URL?
 
     init(
         urls: [URL],
@@ -104,7 +116,8 @@ struct FijiOpenRequest: Sendable {
         channels: [ChannelSpec] = [],
         physicalSizeXUm: Double? = nil,
         currentZOneBased: Int? = nil,
-        isLabelMask: Bool = false
+        isLabelMask: Bool = false,
+        roiSetURL: URL? = nil
     ) {
         // Always deduplicate file URLs preserving order (multi-channel OME-TIFF & .ims share one URL across channels).
         var seen = Set<String>()
@@ -114,21 +127,26 @@ struct FijiOpenRequest: Sendable {
         self.physicalSizeXUm = physicalSizeXUm
         self.currentZOneBased = currentZOneBased
         self.isLabelMask = isLabelMask
+        self.roiSetURL = roiSetURL
     }
 
     static func lutInfo(for display: ChannelDisplaySettings) -> (name: String, mergeSlot: Int) {
+        if let custom = display.customLUTName, !custom.isEmpty {
+            return (custom, 4)
+        }
         switch display.lut {
         case .grayscale:    return ("Grays", 4)
         case .fire:         return ("Fire", 7)
-        case .viridis:      return ("Viridis", 2)
+        case .viridis:      return ("mpl-viridis", 2)
         case .cyanHot:      return ("Cyan Hot", 5)
         case .invertedGray: return ("Grays", 4)
         case .tint:
             let n = display.tint.name.lowercased()
             if n.contains("blue")    { return ("Blue", 3) }
-            if n.contains("green")   { return ("Green", 2) }
-            if n.contains("magenta") { return ("Magenta", 6) }
-            if n.contains("cyan")    { return ("Cyan", 5) }
+            if n.contains("green") || n.contains("lime") { return ("Green", 2) }
+            if n.contains("magenta") || n.contains("violet") || n.contains("rose") { return ("Magenta", 6) }
+            if n.contains("cyan") || n.contains("teal") { return ("Cyan", 5) }
+            if n.contains("orange") || n.contains("coral") { return ("Orange Hot", 1) }
             if n.contains("yellow") || n.contains("amber") { return ("Yellow", 7) }
             if n.contains("red")     { return ("Red", 1) }
             return ("Grays", 4)
@@ -165,9 +183,49 @@ enum FijiBridge {
         return candidates.first { fm.isExecutableFile(atPath: $0.path) }
     }
 
-    /// Generates an ImageJ macro that opens TIFFs, OME-TIFFs, multi-file stacks, or Imaris `.ims`
-    /// cleanly (using Bio-Formats windowless `series_1` for `.ims`) and restores Fieldglass B/W + LUTs.
-    static func buildMacro(for request: FijiOpenRequest) -> String {
+    /// Resolves a Fiji LUT menu command that is guaranteed to exist in `Fiji.app` so macros never abort with
+    /// `Unrecognized command`. Built-in ImageJ LUTs pass directly; others are verified against `Fiji.app/luts/`.
+    static func safeFijiLUTCommand(_ rawName: String, fijiAppURL: URL? = nil) -> String {
+        let lower = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let aliases: [String: String] = [
+            "viridis": "mpl-viridis",
+            "inferno": "mpl-inferno",
+            "magma": "mpl-magma",
+            "plasma": "mpl-plasma",
+            "gray": "Grays",
+            "grey": "Grays",
+            "grays": "Grays",
+            "greys": "Grays",
+        ]
+        let candidate = aliases[lower] ?? rawName
+        let builtIns: Set<String> = [
+            "Red", "Green", "Blue", "Grays", "Cyan", "Magenta", "Yellow",
+            "Fire", "Ice", "Spectrum", "3-3-2 RGB", "HiLo",
+        ]
+        if builtIns.contains(candidate) { return candidate }
+        if let app = fijiAppURL ?? fijiURL() {
+            let lutFile = app.appendingPathComponent("luts/\(candidate).lut")
+            if FileManager.default.fileExists(atPath: lutFile.path) {
+                return candidate
+            }
+        }
+        // Standard Fiji bundled LUTs safe even without checking disk (e.g. unit tests)
+        let standardFijiLUTs: Set<String> = [
+            "mpl-viridis", "mpl-inferno", "mpl-magma", "mpl-plasma",
+            "Cyan Hot", "Magenta Hot", "Orange Hot", "Red Hot", "Yellow Hot",
+            "Green Fire Blue", "glasbey_on_dark", "glasbey", "Thermal", "Rainbow RGB", "phase", "physics",
+        ]
+        if standardFijiLUTs.contains(candidate) { return candidate }
+        return "Grays"
+    }
+
+    private static let bioFormatsExtensions: Set<String> = [
+        "ims", "czi", "nd2", "lif", "lsm", "oib", "oif", "vsi", "btf", "tf8", "qptiff", "svs", "zarr",
+    ]
+
+    /// Generates an ImageJ macro that opens TIFFs, OME-TIFFs, BigTIFFs, multi-file stacks, or Imaris `.ims`
+    /// cleanly (using Bio-Formats windowless `series_1` for `.ims`/proprietary/BigTIFF) and restores Fieldglass B/W + LUTs + ROIs.
+    static func buildMacro(for request: FijiOpenRequest, fijiAppURL: URL? = nil) -> String {
         func esc(_ path: String) -> String {
             path.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")
@@ -175,27 +233,29 @@ enum FijiBridge {
         func escBF(_ path: String) -> String {
             path.replacingOccurrences(of: "]", with: "\\]")
         }
+        func needsBioFormats(_ url: URL) -> Bool {
+            bioFormatsExtensions.contains(url.pathExtension.lowercased())
+        }
 
         var lines: [String] = []
         lines.append("// Auto-generated by Fieldglass for \(request.title)")
 
         if request.urls.count == 1 {
             let url = request.urls[0]
-            let ext = url.pathExtension.lowercased()
-            if ext == "ims" {
+            if needsBioFormats(url) {
                 lines.append("run(\"Bio-Formats Importer\", \"open=[\(escBF(url.path))] color_mode=Composite rois_import=[ROI manager] view=Hyperstack stack_order=XYCZT series_1\");")
             } else {
                 lines.append("open(\"\(esc(url.path))\");")
             }
-            appendDisplaySetup(&lines, request: request)
+            appendDisplaySetup(&lines, request: request, fijiAppURL: fijiAppURL)
         } else if request.urls.count <= 7 && !request.channels.isEmpty && request.channels.count == request.urls.count {
             // Multiple separate single-channel TIFFs stacked in Fieldglass -> open & merge into a Composite stack!
             var mergeArgs: [String] = []
+            var assigned: [(slot: Int, spec: FijiOpenRequest.ChannelSpec)] = []
             var usedSlots = Set<Int>()
             let fallbackSlots = [3, 2, 6, 5, 1, 7, 4]
             for (idx, url) in request.urls.enumerated() {
-                let ext = url.pathExtension.lowercased()
-                if ext == "ims" {
+                if needsBioFormats(url) {
                     lines.append("run(\"Bio-Formats Importer\", \"open=[\(escBF(url.path))] color_mode=Grayscale view=Hyperstack stack_order=XYCZT series_1\");")
                 } else {
                     lines.append("open(\"\(esc(url.path))\");")
@@ -206,27 +266,45 @@ enum FijiBridge {
                     slot = fallbackSlots.first { !usedSlots.contains($0) } ?? (idx + 1)
                 }
                 usedSlots.insert(slot)
+                assigned.append((slot, request.channels[idx]))
                 mergeArgs.append("c\(slot)=[\" + fg_t\(idx) + \"]")
             }
             let mergeExpr = "\"" + mergeArgs.joined(separator: " ") + " create\""
             lines.append("run(\"Merge Channels...\", \(mergeExpr));")
-            appendDisplaySetup(&lines, request: request, preserveMergedLUTs: true)
+            // ImageJ Merge Channels orders output channels strictly by c1..c7 ascending!
+            let mergedRequest = FijiOpenRequest(
+                urls: request.urls,
+                title: request.title,
+                channels: assigned.sorted { $0.slot < $1.slot }.map(\.spec),
+                physicalSizeXUm: request.physicalSizeXUm,
+                currentZOneBased: request.currentZOneBased,
+                isLabelMask: request.isLabelMask,
+                roiSetURL: request.roiSetURL
+            )
+            appendDisplaySetup(&lines, request: mergedRequest, preserveMergedLUTs: true, fijiAppURL: fijiAppURL)
         } else {
             for url in request.urls {
-                if url.pathExtension.lowercased() == "ims" {
+                if needsBioFormats(url) {
                     lines.append("run(\"Bio-Formats Importer\", \"open=[\(escBF(url.path))] color_mode=Composite rois_import=[ROI manager] view=Hyperstack stack_order=XYCZT series_1\");")
                 } else {
                     lines.append("open(\"\(esc(url.path))\");")
                 }
             }
+            appendROISetup(&lines, roiSetURL: request.roiSetURL)
         }
         return lines.joined(separator: "\n") + "\n"
     }
 
-    private static func appendDisplaySetup(_ lines: inout [String], request: FijiOpenRequest, preserveMergedLUTs: Bool = false) {
+    private static func appendDisplaySetup(
+        _ lines: inout [String],
+        request: FijiOpenRequest,
+        preserveMergedLUTs: Bool = false,
+        fijiAppURL: URL? = nil
+    ) {
         if request.isLabelMask {
             lines.append("run(\"glasbey_on_dark\");")
             lines.append("resetMinAndMax();")
+            appendROISetup(&lines, roiSetURL: request.roiSetURL)
             return
         }
         if let um = request.physicalSizeXUm, um.isFinite, um > 0 {
@@ -236,30 +314,63 @@ enum FijiBridge {
             lines.append("    run(\"Properties...\", \"unit=um pixel_width=\(formatted) pixel_height=\(formatted)\");")
             lines.append("}")
         }
-        guard !request.channels.isEmpty else { return }
-        lines.append("getDimensions(fg_w, fg_h, fg_ch, fg_sl, fg_fr);")
-        lines.append("if (fg_ch > 1) {")
-        lines.append("    Stack.setDisplayMode(\"composite\");")
-        for (i, ch) in request.channels.enumerated() {
-            let c1 = i + 1
-            lines.append("    if (\(c1) <= fg_ch) {")
-            lines.append("        Stack.setChannel(\(c1));")
-            if !preserveMergedLUTs {
-                lines.append("        run(\"\(ch.lutName)\");")
+        if !request.channels.isEmpty {
+            lines.append("getDimensions(fg_w, fg_h, fg_ch, fg_sl, fg_fr);")
+            if request.channels.count > 1 {
+                lines.append("if (fg_ch == 1 && fg_sl == \(request.channels.count) && fg_fr == 1) {")
+                lines.append("    run(\"Stack to Hyperstack...\", \"order=xyczt(default) channels=\(request.channels.count) slices=1 frames=1 display=Composite\");")
+                lines.append("    getDimensions(fg_w, fg_h, fg_ch, fg_sl, fg_fr);")
+                lines.append("}")
             }
-            lines.append("        setMinAndMax(\(ch.black), \(ch.white));")
-            lines.append("    }")
+            lines.append("if (fg_ch > 1) {")
+            lines.append("    Stack.setDisplayMode(\"composite\");")
+            for (i, ch) in request.channels.enumerated() {
+                let c1 = i + 1
+                let safeLUT = safeFijiLUTCommand(ch.lutName, fijiAppURL: fijiAppURL)
+                lines.append("    if (\(c1) <= fg_ch) {")
+                lines.append("        Stack.setChannel(\(c1));")
+                if !preserveMergedLUTs {
+                    lines.append("        run(\"\(safeLUT)\");")
+                }
+                if ch.invertLUT {
+                    lines.append("        run(\"Invert LUT\");")
+                }
+                lines.append("        setMinAndMax(\(ch.black), \(ch.white));")
+                lines.append("    }")
+            }
+            let hasVisible = request.channels.contains(where: \.isVisible)
+            let hasHidden = request.channels.contains(where: { !$0.isVisible })
+            if hasVisible && hasHidden {
+                let bits = request.channels.map { $0.isVisible ? "1" : "0" }.joined()
+                lines.append("    Stack.setActiveChannels(\"\(bits)\");")
+            }
+            let focusCh = (request.channels.firstIndex(where: \.isVisible) ?? 0) + 1
+            lines.append("    Stack.setChannel(\(focusCh));")
+            lines.append("} else {")
+            let first = request.channels[0]
+            if !preserveMergedLUTs {
+                lines.append("    run(\"\(safeFijiLUTCommand(first.lutName, fijiAppURL: fijiAppURL))\");")
+            }
+            if first.invertLUT {
+                lines.append("    run(\"Invert LUT\");")
+            }
+            lines.append("    setMinAndMax(\(first.black), \(first.white));")
+            lines.append("}")
+            if let z1 = request.currentZOneBased, z1 >= 1 {
+                lines.append("if (fg_sl >= \(z1)) { Stack.setSlice(\(z1)); }")
+            }
         }
-        lines.append("} else {")
-        let first = request.channels[0]
-        if !preserveMergedLUTs {
-            lines.append("    run(\"\(first.lutName)\");")
-        }
-        lines.append("    setMinAndMax(\(first.black), \(first.white));")
-        lines.append("}")
-        if let z1 = request.currentZOneBased, z1 >= 1 {
-            lines.append("if (fg_sl >= \(z1)) { Stack.setSlice(\(z1)); }")
-        }
+        appendROISetup(&lines, roiSetURL: request.roiSetURL)
+    }
+
+    private static func appendROISetup(_ lines: inout [String], roiSetURL: URL?) {
+        guard let roiURL = roiSetURL else { return }
+        let escaped = roiURL.path
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        lines.append("roiManager(\"Reset\");")
+        lines.append("roiManager(\"Open\", \"\(escaped)\");")
+        lines.append("roiManager(\"Show All with labels\");")
     }
 
     /// Returns the currently running Fiji application, if any.
@@ -276,24 +387,85 @@ enum FijiBridge {
         }
     }
 
-    /// Checks whether ImageJ2's single-instance RMI server stub (`--port7`) is active on disk.
-    private static func hasSingleInstanceStub(port: Int = 7) -> Bool {
-        let user = NSUserName()
-        let candidates = [
-            (NSTemporaryDirectory() as NSString).appendingPathComponent("ImageJ-\(user)-\(port).stub"),
-            "/tmp/ImageJ-\(user)-\(port).stub",
-        ]
-        return candidates.contains { FileManager.default.fileExists(atPath: $0) }
+    struct LiveStubInfo: Sendable {
+        let url: URL
+        /// Exact `DISPLAY` value to pass so ImageJ2 `SingleInstance.getStubPath()` resolves to this exact stub file (`nil` = unset `DISPLAY`).
+        let matchingDisplayEnv: String?
     }
 
-    /// Opens files inside a **single Fiji instance** (never spawning duplicate Fiji apps):
-    /// - If Fiji is not running yet, launches it once with `--force-single-instance --port7 -macro <ijm>`
-    ///   so Bio-Formats `.ims`, Composite channel merging, and Fieldglass B/W + LUTs apply cleanly AND
-    ///   every subsequent click reuses this exact Fiji instance via ImageJ2's port-7 RMI server.
-    /// - If Fiji is already running WITH its port-7 single-instance stub, forwards `-macro <ijm>` directly
-    ///   into that running Fiji instance and exits the launcher immediately (zero second Dock icon).
-    /// - If Fiji was launched manually outside Fieldglass (no port-7 stub), sends files via `NSWorkspace`
-    ///   directly to the running Fiji instance so no duplicate JVM/app is ever created.
+    private static var lastColdLaunchAt: Date?
+
+    /// Deletes stale `ImageJ-<user>*.stub` files left behind by previously quit/crashed Fiji processes.
+    /// Critical because ImageJ2's `SingleInstance.sendArguments()` skips `startServer()` if a stale stub exists on disk!
+    static func purgeStaleSingleInstanceStubs(port: Int = 7) {
+        guard runningFijiApp() == nil else { return }
+        let user = NSUserName()
+        let prefix = "ImageJ-\(user)-"
+        let suffix = "-\(port).stub"
+        let exact = "ImageJ-\(user)-\(port).stub"
+        let fm = FileManager.default
+        for dir in Set([NSTemporaryDirectory(), "/tmp"]) {
+            guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for name in items where name == exact || (name.hasPrefix(prefix) && name.hasSuffix(suffix)) {
+                let p = (dir as NSString).appendingPathComponent(name)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: p)
+                try? fm.removeItem(atPath: p)
+            }
+        }
+    }
+
+    /// Locates the **live** ImageJ2 `SingleInstance` RMI stub belonging to `existingFiji` (ignoring stale stubs older
+    /// than Fiji's launch time) and extracts the exact `DISPLAY` env string that matches `SingleInstance.getStubPath()`.
+    static func findLiveSingleInstanceStub(for existingFiji: NSRunningApplication?, port: Int = 7) -> LiveStubInfo? {
+        let user = NSUserName()
+        let prefix = "ImageJ-\(user)-"
+        let suffix = "-\(port).stub"
+        let exact = "ImageJ-\(user)-\(port).stub"
+        let fm = FileManager.default
+        let launchCutoff = existingFiji?.launchDate?.addingTimeInterval(-10.0)
+
+        var candidates: [(info: LiveStubInfo, mod: Date)] = []
+        for dir in Set([NSTemporaryDirectory(), "/tmp"]) {
+            guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for name in items {
+                let displaySeg: String?
+                if name == exact {
+                    displaySeg = nil
+                } else if name.hasPrefix(prefix) && name.hasSuffix(suffix) {
+                    let start = name.index(name.startIndex, offsetBy: prefix.count)
+                    let end = name.index(name.endIndex, offsetBy: -suffix.count)
+                    guard start <= end else { continue }
+                    let seg = String(name[start..<end])
+                    displaySeg = seg.isEmpty ? nil : seg
+                } else {
+                    continue
+                }
+                let url = URL(fileURLWithPath: dir).appendingPathComponent(name)
+                let attrs = try? fm.attributesOfItem(atPath: url.path)
+                let mod = (attrs?[.modificationDate] as? Date) ?? .distantPast
+                if let cutoff = launchCutoff, mod < cutoff {
+                    continue // Stale stub from an older dead Fiji process!
+                }
+                candidates.append((LiveStubInfo(url: url, matchingDisplayEnv: displaySeg), mod))
+            }
+        }
+        return candidates.max(by: { $0.mod < $1.mod })?.info
+    }
+
+    static func hasSingleInstanceStub(port: Int = 7) -> Bool {
+        findLiveSingleInstanceStub(for: runningFijiApp(), port: port) != nil
+    }
+
+    /// Opens files inside a **single Fiji instance** (NEVER spawning duplicate Fiji apps):
+    /// 1. When NO Fiji is running: purges any stale `ImageJ-<user>*.stub` files first so the launched Fiji cleanly
+    ///    binds its RMI `SingleInstance` server on startup.
+    /// 2. When Fiji IS already running WITH a verified live `.stub`: forwards `-macro <ijm>` with `DISPLAY` matched
+    ///    to that exact stub file so ImageJ2's RMI client routes straight into the running instance and exits immediately!
+    /// 3. If Fiji just cold-launched (<6s ago) and its `.stub` is still initializing: waits briefly for the stub before
+    ///    forwarding, preventing rapid clicks from spawning two Fiji processes.
+    /// 4. If Fiji IS running WITHOUT a live stub (e.g. launched with `--allow-multiple` or pre-existing stale stub):
+    ///    NEVER spawns a second `ImageJ-macosx` binary; opens via `NSWorkspace` (`createsNewApplicationInstance = false`)
+    ///    which preserves all channel names, LUTs, and B/W display ranges natively via Fieldglass's `IJMetadata` TIFF!
     static func open(request: FijiOpenRequest, report: @escaping @MainActor (String, Bool) -> Void) {
         guard !request.urls.isEmpty else {
             report("Nothing to open in Fiji", true)
@@ -305,75 +477,117 @@ enum FijiBridge {
         }
 
         let existingFiji = runningFijiApp()
-        let stubReady = hasSingleInstanceStub(port: 7)
+        if existingFiji == nil {
+            // Clean up any leftover read-only stale stub before cold-starting Fiji so SingleInstance.startServer() succeeds!
+            purgeStaleSingleInstanceStubs(port: 7)
+            lastColdLaunchAt = Date()
+            spawnFijiMacro(app: app, request: request, existingFiji: nil, liveStub: nil, report: report)
+            return
+        }
 
-        // If Fiji is already running from a manual Finder/Spotlight launch (without --port7 RMI),
-        // route directly to that existing Fiji instance instead of spawning a second Fiji application.
-        if let existingFiji, !stubReady {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            config.createsNewApplicationInstance = false
+        // Fiji is already running! Check for its live RMI stub.
+        if let liveStub = findLiveSingleInstanceStub(for: existingFiji, port: 7) {
+            spawnFijiMacro(app: app, request: request, existingFiji: existingFiji, liveStub: liveStub, report: report)
+            return
+        }
+
+        // If we JUST cold-launched Fiji moments ago, wait briefly for its JVM to publish the SingleInstance stub!
+        if let coldAt = lastColdLaunchAt, Date().timeIntervalSince(coldAt) < 7.0 {
+            report("Waiting for Fiji startup to complete…", false)
             Task { @MainActor in
-                do {
-                    _ = try await NSWorkspace.shared.open(request.urls, withApplicationAt: app, configuration: config)
-                    existingFiji.activate()
-                    let kind = request.urls.count == 1
-                        ? request.urls[0].lastPathComponent
-                        : "\(request.urls.count) files"
-                    report("Opened \(kind) in existing Fiji", false)
-                } catch {
-                    report("Fiji handoff failed: \(error.localizedDescription)", true)
+                for _ in 0..<24 {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    if let fiji = runningFijiApp(), let stub = findLiveSingleInstanceStub(for: fiji, port: 7) {
+                        spawnFijiMacro(app: app, request: request, existingFiji: fiji, liveStub: stub, report: report)
+                        return
+                    }
                 }
+                openViaWorkspaceSingleInstance(app: app, existingFiji: runningFijiApp(), request: request, report: report)
             }
             return
         }
 
-        if let exe = fijiExecutable(in: app) {
-            let macroText = buildMacro(for: request)
-            let macroURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("fieldglass-fiji-\(UUID().uuidString.prefix(8)).ijm")
-            do {
-                try macroText.write(to: macroURL, atomically: true, encoding: .utf8)
-            } catch {
-                report("Could not write Fiji handoff macro: \(error.localizedDescription)", true)
-                return
-            }
+        // Running Fiji has no active SingleInstance RMI server -> NEVER spawn a second ImageJ-macosx process!
+        openViaWorkspaceSingleInstance(app: app, existingFiji: existingFiji, request: request, report: report)
+    }
 
-            let proc = Process()
-            proc.executableURL = exe
-            proc.arguments = ["--no-splash", "--force-single-instance", "--port7", "-macro", macroURL.path]
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-            do {
-                try proc.run()
-                let pid = proc.processIdentifier
-                let alreadyRunning = existingFiji
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(alreadyRunning != nil ? 450 : 900))
-                    if let target = alreadyRunning ?? runningFijiApp() ?? NSRunningApplication(processIdentifier: pid) {
-                        target.activate()
-                    }
-                }
-                let kind = request.urls.count == 1
-                    ? request.urls[0].lastPathComponent
-                    : "\(request.urls.count) channels (Composite)"
-                report(alreadyRunning != nil ? "Opened \(kind) in Fiji" : "Launching Fiji with \(kind)…", false)
-                return
-            } catch {
-                // Fall through to NSWorkspace fallback below
-            }
+    private static func spawnFijiMacro(
+        app: URL,
+        request: FijiOpenRequest,
+        existingFiji: NSRunningApplication?,
+        liveStub: LiveStubInfo?,
+        report: @escaping @MainActor (String, Bool) -> Void
+    ) {
+        guard let exe = fijiExecutable(in: app) else {
+            openViaWorkspaceSingleInstance(app: app, existingFiji: existingFiji, request: request, report: report)
+            return
+        }
+        let macroText = buildMacro(for: request, fijiAppURL: app)
+        let macroURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fieldglass-fiji-\(UUID().uuidString.prefix(8)).ijm")
+        do {
+            try macroText.write(to: macroURL, atomically: true, encoding: .utf8)
+        } catch {
+            report("Could not write Fiji handoff macro: \(error.localizedDescription)", true)
+            return
         }
 
-        // Fallback if executable could not be launched directly
+        let proc = Process()
+        proc.executableURL = exe
+        var env = ProcessInfo.processInfo.environment
+        if let liveStub {
+            // Exact DISPLAY match guarantees SingleInstance.getStubPath() resolves to the running Fiji's stub file!
+            if let disp = liveStub.matchingDisplayEnv {
+                env["DISPLAY"] = disp
+            } else {
+                env.removeValue(forKey: "DISPLAY")
+            }
+        }
+        proc.environment = env
+        // --force-single-instance bypasses ImageJ1's default-off RMI preference so Fiji ALWAYS starts its
+        // SingleInstance server on cold launch and routes subsequent macros into the ONE running instance!
+        proc.arguments = ["--force-single-instance", "--no-splash", "-macro", macroURL.path]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let pid = proc.processIdentifier
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(existingFiji != nil ? 650 : 1200))
+                if let target = existingFiji ?? runningFijiApp() ?? NSRunningApplication(processIdentifier: pid) {
+                    target.activate()
+                }
+            }
+            let kind = request.urls.count == 1
+                ? request.urls[0].lastPathComponent
+                : "\(request.urls.count) channels (Composite)"
+            report(existingFiji != nil ? "Sent \(kind) to running Fiji" : "Launching Fiji with \(kind)…", false)
+        } catch {
+            openViaWorkspaceSingleInstance(app: app, existingFiji: existingFiji, request: request, report: report)
+        }
+    }
+
+    private static func openViaWorkspaceSingleInstance(
+        app: URL,
+        existingFiji: NSRunningApplication?,
+        request: FijiOpenRequest,
+        report: @escaping @MainActor (String, Bool) -> Void
+    ) {
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         config.createsNewApplicationInstance = false
+        var urlsToOpen = request.urls
+        if let roiURL = request.roiSetURL { urlsToOpen.append(roiURL) }
         Task { @MainActor in
             do {
-                _ = try await NSWorkspace.shared.open(request.urls, withApplicationAt: app, configuration: config)
-                report("Sent \(request.urls.count) file\(request.urls.count == 1 ? "" : "s") to Fiji", false)
+                _ = try await NSWorkspace.shared.open(urlsToOpen, withApplicationAt: app, configuration: config)
+                existingFiji?.activate()
+                let kind = request.urls.count == 1
+                    ? request.urls[0].lastPathComponent
+                    : "\(request.urls.count) files"
+                report("Opened \(kind) in existing Fiji", false)
             } catch {
-                report("Fiji launch failed: \(error.localizedDescription)", true)
+                report("Fiji handoff failed: \(error.localizedDescription)", true)
             }
         }
     }

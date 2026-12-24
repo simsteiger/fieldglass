@@ -54,17 +54,23 @@ struct HDF5Bindings: Sendable {
             .deletingLastPathComponent()
             .appendingPathComponent("Frameworks/" + name).path
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let paths: [String?] = [
+        var paths: [String?] = [
             Bundle.main.privateFrameworksURL?.appendingPathComponent(name).path,
             Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks/" + name).path,
             parentFrameworks,
             "/Applications/Fieldglass.app/Contents/Frameworks/" + name,
-            "\(home)/Projekte lokal/dips/.venv/lib/python3.12/site-packages/h5py/.dylibs/" + name,
             "/opt/homebrew/opt/hdf5/lib/libhdf5.dylib",
             "/opt/homebrew/lib/libhdf5.dylib",
             "/usr/local/opt/hdf5/lib/libhdf5.dylib",
-            "/usr/local/lib/libhdf5.dylib"
+            "/usr/local/lib/libhdf5.dylib",
         ]
+        // Also discover h5py's bundled libhdf5 inside the unified ~/.fieldglass/env suite if Homebrew/app-bundle libhdf5 isn't loaded
+        let fgLibDir = "\(home)/.fieldglass/env/lib"
+        if let pyDirs = try? FileManager.default.contentsOfDirectory(atPath: fgLibDir) {
+            for pyDir in pyDirs where pyDir.hasPrefix("python") {
+                paths.append("\(fgLibDir)/\(pyDir)/site-packages/h5py/.dylibs/\(name)")
+            }
+        }
         // Keep the library loaded for the process lifetime, as its function pointers are cached.
         var libraryHandle: UnsafeMutableRawPointer?
         for case let path? in paths where libraryHandle == nil {
