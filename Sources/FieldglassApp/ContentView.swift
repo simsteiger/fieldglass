@@ -244,6 +244,17 @@ struct WelcomeView: View {
                             .padding(.vertical, 8)
                     }
                     .buttonStyle(DarkroomButtonStyle())
+
+                    Button {
+                        model.openSampleDataset()
+                    } label: {
+                        Label("Sample Image", systemImage: "photo.stack")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(DarkroomButtonStyle())
+                    .help("Open built-in 4-channel 16-bit fluorescence sample dataset")
                 }
 
                 if hasRecents {

@@ -336,6 +336,8 @@ final class AppModel {
     @ObservationIgnored private var enrichmentTask: Task<Void, Never>?
     @ObservationIgnored private var neighboursTask: Task<Void, Never>?
     @ObservationIgnored var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var prefetchedFolderEntry: (path: String, bundle: ChannelBundle)?
+    @ObservationIgnored private var prefetchTask: Task<Void, Never>?
     var errorMessage: String? {
         willSet {
             errorActionTitle = nil
@@ -1174,6 +1176,7 @@ final class AppModel {
         spatialLoadToken += 1
         loadTask?.cancel()
         loadTask = nil
+        cancelPrefetch()
         sliceToken += 1
         stageToken += 1
         statusToken += 1
@@ -1253,6 +1256,7 @@ final class AppModel {
         spatialLoadToken += 1
         loadTask?.cancel()
         loadTask = nil
+        cancelPrefetch()
         pendingProjectRestore = nil
         pendingRestoredROIs = nil
         pendingRestoredMaskLayers = nil
@@ -1267,6 +1271,103 @@ final class AppModel {
 
     // MARK: Loading
 
+    private static func canonicalFolderPath(for url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    private func cancelPrefetch() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        prefetchedFolderEntry = nil
+    }
+
+    private func scheduleNextFolderNeighborPrefetch(for loaded: ChannelBundle, loadToken token: Int) {
+        guard folderTIFFs.count > 1,
+              let curIdx = folderIndex,
+              folderTIFFs.indices.contains(curIdx) else { return }
+        let pixelCount = loaded.width * loaded.height
+        guard pixelCount > 0, pixelCount <= 25_000_000 else { return }
+
+        let nextIdx = (curIdx + 1) % folderTIFFs.count
+        guard nextIdx != curIdx else { return }
+        let nextURL = folderTIFFs[nextIdx].standardizedFileURL
+        guard !SpatialCompanionLoader.isSpatialBundle(nextURL) else { return }
+
+        let nextCanonicalPath = Self.canonicalFolderPath(for: nextURL)
+        if prefetchedFolderEntry?.path == nextCanonicalPath { return }
+
+        let currentURL = loaded.channels.first?.plane.url ?? nextURL
+        prefetchTask?.cancel()
+        prefetchTask = Task { [weak self] in
+            let workTask = Task.detached(priority: .utility) { () -> ChannelBundle? in
+                if Task.isCancelled { return nil }
+                if VolumeProbe.isRemoteVolume(currentURL) || VolumeProbe.isRemoteVolume(nextURL) {
+                    return nil
+                }
+                guard let prefetched = try? ChannelLoader.load(urls: [nextURL], includeDIPSContext: false) else {
+                    return nil
+                }
+                if Task.isCancelled { return nil }
+                guard prefetched.width * prefetched.height <= 25_000_000 else { return nil }
+                return prefetched
+            }
+            let prefetched = await withTaskCancellationHandler {
+                await workTask.value
+            } onCancel: {
+                workTask.cancel()
+            }
+            guard !Task.isCancelled, let self, self.loadToken == token else { return }
+            self.prefetchTask = nil
+            if let prefetched {
+                self.prefetchedFolderEntry = (path: nextCanonicalPath, bundle: prefetched)
+            }
+        }
+    }
+
+    func openSampleDataset() {
+        loadTask?.cancel()
+        loadTask = nil
+        cancelPrefetch()
+        dismissError()
+        isFolderStepLoading = false
+        isLoading = true
+        loadToken += 1
+        let token = loadToken
+        loadingState = LoadingState(
+            title: "Sample Dataset",
+            stage: "Preparing sample dataset…",
+            detail: "4-channel 16-bit fluorescence",
+            fraction: 0.25,
+            fileBytes: 0,
+            isRemoteVolume: false,
+            volumeName: nil,
+            startedAt: Date()
+        )
+        loadTask = Task { [weak self] in
+            let workTask = Task.detached(priority: .userInitiated) { () -> Result<SampleDatasetResult, any Error> in
+                if Task.isCancelled { return .failure(CancellationError()) }
+                return Result { try SampleDatasetGenerator.ensureSampleDataset() }
+            }
+            let result = await withTaskCancellationHandler {
+                await workTask.value
+            } onCancel: {
+                workTask.cancel()
+            }
+            guard !Task.isCancelled, let self, self.loadToken == token else { return }
+            switch result {
+            case .success(let sample):
+                self.lastRequestedPaths = []
+                self.open(urls: [sample.firstFieldURL])
+            case .failure(let error):
+                self.isLoading = false
+                self.loadingState = nil
+                if !(error is CancellationError) {
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
     func open(urls rawURLs: [URL], isFolderStep: Bool = false) {
         let urls = rawURLs.map(\.standardizedFileURL)
         guard !urls.isEmpty else { return }
@@ -1275,6 +1376,7 @@ final class AppModel {
                 customBrowseURLs = nil
                 cachedFolderDirectoryPath = nil
             }
+            cancelPrefetch()
             openSpatialBundle(at: urls[0], autoOpenWorkbench: false)
             return
         }
@@ -1288,6 +1390,16 @@ final class AppModel {
         let previousViewport: (scale: Double, center: CGPoint, isFitMode: Bool)? = keepMountedForStep
             ? (scale: scale, center: center, isFitMode: isFitMode)
             : nil
+
+        let prefetchedHit: ChannelBundle?
+        if isFolderStep, urls.count == 1,
+           let cached = prefetchedFolderEntry,
+           cached.path == Self.canonicalFolderPath(for: urls[0]) {
+            prefetchedHit = cached.bundle
+        } else {
+            prefetchedHit = nil
+        }
+        cancelPrefetch()
 
         stopCine()
         cancelSliceLoad()
@@ -1306,6 +1418,21 @@ final class AppModel {
         if !isFolderStep {
             customBrowseURLs = nil
             cachedFolderDirectoryPath = nil
+        }
+
+        if let hitBundle = prefetchedHit {
+            dismissError()
+            loadToken += 1
+            let token = loadToken
+            finishLoad(
+                .success(hitBundle),
+                token: token,
+                timing: nil,
+                isFolderStep: true,
+                previousSize: previousSize,
+                previousViewport: previousViewport
+            )
+            return
         }
 
         if keepMountedForStep {
@@ -1620,6 +1747,7 @@ final class AppModel {
                 }
             }
             requestRedraw()
+            scheduleNextFolderNeighborPrefetch(for: loaded, loadToken: token)
             // Phase 2: asynchronously populate DIPS stepper, masks, seams, cell CSV, stages & Spotiflow
             // WITHOUT blocking the live GPU image!
             if !loaded.isLabelMask && !loaded.isStandardRGB && loaded.dipsOverview == nil && loaded.dipsStages.isEmpty && loaded.stitchOverlay == nil {
@@ -1929,6 +2057,9 @@ final class AppModel {
             self.siblingChannelURLs = siblings
             self.folderTIFFs = list
             self.folderIndex = list.firstIndex { $0.standardizedFileURL.resolvingSymlinksInPath().path == firstResolvedPath }
+            if let cur = self.bundle {
+                self.scheduleNextFolderNeighborPrefetch(for: cur, loadToken: token)
+            }
         }
     }
 
@@ -3864,6 +3995,7 @@ extension AppModel {
         lastRequestedPaths = []
         let target = folderTIFFs[index]
         if SpatialCompanionLoader.isSpatialBundle(target) {
+            cancelPrefetch()
             openSpatialBundle(at: target, autoOpenWorkbench: false)
             return
         }

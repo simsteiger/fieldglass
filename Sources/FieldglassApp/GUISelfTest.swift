@@ -1732,6 +1732,37 @@ enum GUISelfTest {
             }
 
             // ------------------------------------------------------------------
+            // TEST 21: Built-In 4-Channel Sample Dataset Showcase
+            // ------------------------------------------------------------------
+            do {
+                delegate.model.openSampleDataset()
+                let loadedT21 = await waitUntil(timeoutSec: 15.0) {
+                    !delegate.model.isLoading
+                        && delegate.model.bundle != nil
+                        && delegate.model.folderTIFFs.count == 2
+                }
+                let sampleBundle = delegate.model.bundle
+                let chCount = sampleBundle?.channels.count ?? 0
+                let sampleWidth = sampleBundle?.width ?? 0
+                let hasCalib = sampleBundle?.hasValidCalibration ?? false
+                let folderCount = delegate.model.folderTIFFs.count
+                let t21Ok = loadedT21 && chCount == 4 && sampleWidth == 1024 && hasCalib && folderCount == 2
+                try check(
+                    "T21-sample-dataset",
+                    t21Ok,
+                    "ch=\(chCount), w=\(sampleWidth), calib=\(hasCalib), fields=\(folderCount)"
+                )
+                await pump(220)
+                delegate.model.canvas?.reportViewportNow()
+                await pump(160)
+                saveWindowSnapshot(
+                    win: win,
+                    model: delegate.model,
+                    to: outDir.appendingPathComponent("33_sample_dataset_showcase.png")
+                )
+            }
+
+            // ------------------------------------------------------------------
             // TEST 7: Final close window -> verify clean purge + WelcomeView Recent Files snapshot
             // ------------------------------------------------------------------
             win.performClose(nil)

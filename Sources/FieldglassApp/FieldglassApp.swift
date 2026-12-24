@@ -673,6 +673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func menuSaveProject() { activeModel.presentSaveProjectPanel() }
     @objc private func menuOpenProject() { activeModel.presentOpenProjectPanel() }
+    @objc private func menuOpenSampleDataset() { ensureDarkroomWindowVisible().openSampleDataset() }
     @objc private func menuSaveROIsAndMasksPackage() { activeModel.presentSaveROIsAndMasksPackagePanel() }
     @objc private func menuPreferences() {
         let target = quickView.isKeyPanel ? model : activeModel
@@ -913,6 +914,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(file, "Open Spatial Bundle…", #selector(menuOpenSpatialBundle), "b", [.command, .shift])
         add(file, "Save Project…", #selector(menuSaveProject), "s", [.command, .control])
         add(file, "Open Project…", #selector(menuOpenProject), "o", [.command, .control])
+        add(file, "Open Sample Dataset", #selector(menuOpenSampleDataset), "", [])
         add(file, "Save ROIs + Masks Bundle…", #selector(menuSaveROIsAndMasksPackage), "", [])
         file.addItem(.separator())
         add(file, "Lock Contrast Across FOVs", #selector(menuContrastLock), "k")
@@ -1406,7 +1408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return !inQuickView
         case #selector(menuPrevFolderImage), #selector(menuNextFolderImage):
             return model.folderTIFFs.count > 1
-        case #selector(menuNewWindow), #selector(menuOpenProject), #selector(menuPreferences), #selector(menuShortcuts):
+        case #selector(menuNewWindow), #selector(menuOpenProject), #selector(menuOpenSampleDataset), #selector(menuPreferences), #selector(menuShortcuts):
             return true
         case #selector(menuSaveProject), #selector(menuSaveROIsAndMasksPackage):
             return !inQuickView && hasBundle

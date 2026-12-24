@@ -4249,4 +4249,47 @@ struct MultimodalFijiAndUniversalFormatsTests {
         let restoredMask = try #require(restored.maskPlanes.first)
         #expect(restoredMask.plane.labels[0] == 70_001 && restoredMask.plane.labels[1] == 80_002)
     }
+
+    @Test func sampleDatasetGeneratorProducesCalibratedMultichannelFolderAndMask() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("fg-sample-dataset-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let result = try SampleDatasetGenerator.ensureSampleDataset(in: dir)
+        #expect(result.directory.standardizedFileURL == dir.standardizedFileURL)
+        #expect(result.fieldURLs.count == 2)
+        #expect(result.firstFieldURL.lastPathComponent == "field_01_fluorescence.tif")
+        #expect(result.fieldURLs[1].lastPathComponent == "field_02_fluorescence.tif")
+        #expect(result.maskURL.lastPathComponent == "field_01_fluorescence_mask.tif")
+        #expect(result.maskURL.deletingLastPathComponent().lastPathComponent == "_masks")
+
+        for fieldURL in result.fieldURLs {
+            #expect(fm.fileExists(atPath: fieldURL.path))
+        }
+        #expect(fm.fileExists(atPath: result.maskURL.path))
+
+        let bundle = try ChannelLoader.load(urls: [result.firstFieldURL])
+        #expect(bundle.width == 1024)
+        #expect(bundle.height == 1024)
+        #expect(bundle.channels.count == 4)
+        #expect(bundle.hasValidCalibration == true)
+        #expect(abs((bundle.physicalSizeXUm ?? 0) - 0.12) < 0.001)
+        #expect(bundle.channels.map(\.display.tint) == [.blue, .green, .magenta, .cyan])
+
+        let folderImages = ChannelLoader.listTIFFsInDirectory(of: result.firstFieldURL)
+        #expect(folderImages.count == 2)
+        #expect(folderImages.map(\.lastPathComponent) == ["field_01_fluorescence.tif", "field_02_fluorescence.tif"])
+
+        let mask = try MaskReader.read(url: result.maskURL, expectedWidth: 1024, expectedHeight: 1024)
+        #expect(mask.uniqueCellCount > 10)
+        #expect(bundle.maskURL?.standardizedFileURL == result.maskURL.standardizedFileURL)
+        #expect(bundle.maskCellCount == mask.uniqueCellCount)
+
+        // Second call hits cache without regenerating files on disk
+        let mtimeBefore = (try fm.attributesOfItem(atPath: result.firstFieldURL.path)[.modificationDate]) as? Date
+        let cached = try SampleDatasetGenerator.ensureSampleDataset(in: dir)
+        let mtimeAfter = (try fm.attributesOfItem(atPath: cached.firstFieldURL.path)[.modificationDate]) as? Date
+        #expect(cached.firstFieldURL == result.firstFieldURL)
+        #expect(mtimeBefore == mtimeAfter)
+    }
 }
