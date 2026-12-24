@@ -125,8 +125,9 @@ enum GUISelfTest {
                 delegate.model.toggleCompare(.wipe)
                 _ = await wait { !delegate.model.isCompareLoading && delegate.model.activeCompare == .wipe }
                 var frame = 0
-                let sweep: [Double] = (0...18).map { 0.12 + 0.76 * Double($0) / 18.0 }
-                    + (1...17).map { 0.88 - 0.76 * Double($0) / 17.0 }
+                let sweepFwd: [Double] = (0...18).map { 0.12 + 0.76 * Double($0) / 18.0 }
+                let sweepBack: [Double] = (1...17).map { 0.88 - 0.76 * Double($0) / 17.0 }
+                let sweep: [Double] = sweepFwd + sweepBack
                 for pos in sweep {
                     delegate.model.setWipe(fraction: pos)
                     try? await Task.sleep(for: .milliseconds(30))
@@ -1994,7 +1995,9 @@ enum GUISelfTest {
         errBytes.withUnsafeMutableBytes { raw in
             for y in 0..<eh {
                 for x in 0..<ew {
-                    let v = Float(0.15 + 2.2 * Double(x) / Double(ew) + 0.8 * Double(y) / Double(eh))
+                    let fx = 2.2 * Double(x) / Double(ew)
+                    let fy = 0.8 * Double(y) / Double(eh)
+                    let v = Float(0.15 + fx + fy)
                     raw.storeBytes(of: v.bitPattern.littleEndian, toByteOffset: (y * ew + x) * 4, as: UInt32.self)
                 }
             }

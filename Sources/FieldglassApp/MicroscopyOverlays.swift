@@ -941,9 +941,10 @@ private struct RulerOverlay: View {
 
                 if let m = model.rulerMeasurement {
                     let badgeText = Self.badge(m, widthPx: model.rulerLineWidthPx)
-                    let rawX = max(b.x, a.x) + 10
-                    let clampedX = min(max(rawX, 12), max(12, viewW - 190))
-                    let clampedY = min(max((a.y + b.y) / 2 - 10, 42), max(42, viewH - 36))
+                    let rawX: CGFloat = max(b.x, a.x) + 10.0
+                    let clampedX: CGFloat = min(max(rawX, 12.0), max(12.0, viewW - 190.0))
+                    let midY: CGFloat = (a.y + b.y) * 0.5 - 10.0
+                    let clampedY: CGFloat = min(max(midY, 42.0), max(42.0, viewH - 36.0))
                     Text(verbatim: badgeText)
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Darkroom.text)
@@ -1525,11 +1526,13 @@ struct ManagedROIsCanvasOverlay: View {
                                         .foregroundStyle(isPrimary ? Color.white : col)
                                 )
                                 let sz = resolved.measure(in: CGSize(width: 200, height: 20))
+                                let pillX: CGFloat = ox + roi.bounds.minX * pxScale
+                                let pillY: CGFloat = oy + roi.bounds.minY * pxScale - sz.height - 5.0
                                 let pillRect = CGRect(
-                                    x: ox + roi.bounds.minX * pxScale,
-                                    y: oy + roi.bounds.minY * pxScale - sz.height - 5,
-                                    width: sz.width + 8,
-                                    height: sz.height + 3
+                                    x: pillX,
+                                    y: pillY,
+                                    width: sz.width + 8.0,
+                                    height: sz.height + 3.0
                                 )
                                 let pillPath = Path(roundedRect: pillRect, cornerRadius: 4)
                                 layerCtx.fill(pillPath, with: .color(Color.black.opacity(0.80)))
