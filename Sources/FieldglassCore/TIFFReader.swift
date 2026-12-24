@@ -208,6 +208,24 @@ public enum TIFFReader {
         return (width, height)
     }
 
+    /// Lightweight 1-IFD probe returning color/sample tags without running grayscale-only validation.
+    public static func readFirstPageColorInfo(url: URL) -> (
+        photometric: UInt16, samplesPerPixel: Int, planarConfiguration: Int, bitsPerSample: Int, sampleFormat: Int
+    )? {
+        guard let file = try? File(url: url),
+              let offsets = try? file.offsets(maxCount: 1),
+              let firstOffset = offsets.first,
+              let first = try? file.directory(at: Int(firstOffset)) else {
+            return nil
+        }
+        let photo = (try? first.value(262, default: 1)) ?? 1
+        let samples = (try? first.value(277, default: 1)) ?? 1
+        let planar = (try? first.value(284, default: 1)) ?? 1
+        let bits = (try? first.value(258, default: 8)) ?? 8
+        let format = (try? first.value(339, default: 1)) ?? 1
+        return (UInt16(clamping: photo), samples, planar, bits, format)
+    }
+
     public static func inspectStack(url: URL) throws -> TIFFStackIndex {
         try cache.index(url) { try parseStack(url: url) }
     }
@@ -991,6 +1009,7 @@ public enum TIFFReader {
             let photo = try value(262, default: 1)
             let format = try value(339, default: 1)
             let isFloat = bits == 32 && format == 3
+            let isSignedInt16 = bits == 16 && format == 2
             let planar = microscope.planarSamples > 1 && samples == microscope.planarSamples
             guard planar || (samples == 1 && (photo == 0 || photo == 1)) else {
                 throw FieldglassError.unsupportedTIFFFormat(url, "Expected a single grayscale sample per pixel.")
@@ -998,8 +1017,8 @@ public enum TIFFReader {
             guard [1, 5, 8, 32946, 32773, 33003, 33005, 34712].contains(compression) else {
                 throw FieldglassError.unsupportedTIFFFormat(url, "Compression \(compression) is not supported.")
             }
-            guard isFloat || ((bits == 8 || bits == 16) && format == 1) else {
-                throw FieldglassError.unsupportedTIFFFormat(url, "Expected uint8, uint16 or float32 grayscale.")
+            guard isFloat || isSignedInt16 || ((bits == 8 || bits == 16) && format == 1) else {
+                throw FieldglassError.unsupportedTIFFFormat(url, "Expected uint8, uint16, int16 or float32 grayscale.")
             }
             let predictor = try value(317, default: 1)
             guard predictor == 1 || predictor == (isFloat ? 3 : 2) else {
@@ -1137,17 +1156,18 @@ public enum TIFFReader {
                 )
             }
             let horizontal = try value(317, default: 1) == 2
+            let signedInt16 = try info.bitsPerSample == 16 && value(339, default: 1) == 2
             let stride = info.bitsPerSample / 8
             return try [UInt16](unsafeUninitializedCapacity: pixelCount(info)) { output, initialized in
-                let native = !horizontal && stride == 2 && !bigEndian && info.photometricInterpretation == 1
+                let native = !horizontal && !signedInt16 && stride == 2 && !bigEndian && info.photometricInterpretation == 1
                 try blocks(info, direct: native ? output.baseAddress : nil) { source, block in
                     let destination = output.baseAddress! + block.start
                     if block.pitch == info.width && !horizontal {
-                        copy(source, to: destination, count: block.rows * info.width, info: info)
+                        copy(source, to: destination, count: block.rows * info.width, info: info, signedInt16: signedInt16)
                     } else {
                         for row in 0..<block.rows {
                             copy(source + row * block.pitch * stride, to: destination + row * info.width,
-                                 count: block.columns, info: info, horizontal: horizontal)
+                                 count: block.columns, info: info, horizontal: horizontal, signedInt16: signedInt16)
                         }
                     }
                 }
@@ -1297,15 +1317,15 @@ public enum TIFFReader {
         }
 
         private func copy(_ source: UnsafeRawPointer, to output: UnsafeMutablePointer<UInt16>,
-                          count: Int, info: TIFFMetadata, horizontal: Bool = false) {
+                          count: Int, info: TIFFMetadata, horizontal: Bool = false, signedInt16: Bool = false) {
             let invert = info.photometricInterpretation == 0
             let swap = bigEndian != (UInt16(bigEndian: 1) == 1)
-            if info.bitsPerSample == 16 && !swap && !invert && !horizontal {
+            if info.bitsPerSample == 16 && !swap && !invert && !horizontal && !signedInt16 {
                 memcpy(output, source, count * 2)
                 return
             }
             // Predictor 2 resets at each scanline, wraps at the source bit depth, and
-            // precedes both WhiteIsZero inversion and promotion of 8-bit values.
+            // precedes signed-to-unsigned offset, WhiteIsZero inversion, and promotion of 8-bit values.
             var previous: UInt16 = 0
             for i in 0..<count {
                 let sample: UInt16
@@ -1317,7 +1337,8 @@ public enum TIFFReader {
                     let value = source.loadUnaligned(fromByteOffset: i * 2, as: UInt16.self)
                     let native = swap ? value.byteSwapped : value
                     previous = horizontal ? previous &+ native : native
-                    sample = previous
+                    // Monotonic offset mapping Int16 [-32768, 32767] -> UInt16 [0, 65535] (Int(s) - Int(Int16.min)).
+                    sample = signedInt16 ? (previous ^ 0x8000) : previous
                 }
                 output[i] = invert ? ~sample : sample
             }

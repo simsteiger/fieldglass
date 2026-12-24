@@ -20,6 +20,7 @@ struct MaskManagerView: View {
     let model: AppModel
     @ViewState private var editingLayerID: UUID?
     @ViewState private var renameDraft = ""
+    @FocusState private var renameFieldFocused: Bool
     @ViewState private var colorPickerLayerID: UUID?
     @ViewState private var objectFilterText = ""
     @ViewState private var sortKey: MaskObjectSortKey = .id
@@ -40,37 +41,37 @@ struct MaskManagerView: View {
         .background(Darkroom.canvas)
         .onAppear {
             model.syncMaskLayersFromBundle()
-            if model.lastMaskStats == nil && !model.maskLayers.isEmpty {
+            if model.lastMaskStats == nil && !model.maskLayers.isEmpty && !model.isExtractingMaskStats {
                 model.extractActiveMaskStats()
             }
         }
-        .onChange(of: model.textureGeneration) {
-            model.lastMaskStats = nil
-        }
         .onChange(of: model.showRaw) {
-            model.lastMaskStats = nil
+            if !model.maskLayers.isEmpty && !model.isExtractingMaskStats {
+                model.extractActiveMaskStats()
+            }
         }
     }
 
     private var headerBar: some View {
         let isPinned = model.isSubwindowFloating(.maskManager)
-        return HStack(spacing: 8) {
+        return HStack(spacing: 7) {
             Image(systemName: "circle.hexagongrid.fill")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(WorkbenchPalette.emerald)
-            Text("Masks & Cellpose Manager")
+            Text("Masks Manager")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Darkroom.text)
+                .lineLimit(1)
 
             Divider().frame(height: 16).overlay(Darkroom.hairline)
 
             Button {
                 model.openCellposeForActiveRegion(restrictToROI: false, scope: model.managedROIs.isEmpty ? .fullImage : .allManagedROIs)
             } label: {
-                Label("Run Cellpose / SAM…", systemImage: "brain.head.profile")
+                Label("Cellpose / SAM…", systemImage: "brain.head.profile")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-            .help("Launch CellposeSAM / Cellpose v3 on Full Image, Active ROI, or All Managed ROIs (MPS/GPU)")
+            .help("Run Cellpose / SAM on Full Image or ROIs")
 
             Button {
                 model.presentImportMaskLayerPanel()
@@ -78,23 +79,14 @@ struct MaskManagerView: View {
                 Label("Import Mask…", systemImage: "square.and.arrow.down")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
-            .help("Load any uint16 label mask TIFF (*_mask.tif) as a new layer")
+            .help("Import a label mask TIFF (*_mask.tif)")
 
             Spacer(minLength: 6)
-
-            Toggle("Auto-Save", isOn: Binding(
-                get: { model.autoSaveROIsAndMasks },
-                set: { model.setAutoSaveROIsAndMasks($0) }
-            ))
-            .toggleStyle(.checkbox)
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(Darkroom.secondary)
-            .help("Automatically save ROIs & Mask Layers as sidecar files beside the image")
 
             Button {
                 model.presentSaveROIsAndMasksPackagePanel()
             } label: {
-                Label("Save ROIs + Masks…", systemImage: "externaldrive.badge.plus")
+                Label("Save All…", systemImage: "externaldrive.badge.plus")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .help("Export RoiSet.zip + all Mask Layers + Stats CSVs together")
@@ -102,11 +94,11 @@ struct MaskManagerView: View {
             Button {
                 ExportDataBridge.presentDataBundleFolderExport(model: model)
             } label: {
-                Label("Data Bundle…", systemImage: "folder.badge.plus")
+                Label("Export Measurements…", systemImage: "folder.badge.plus")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .disabled(model.bundle == nil)
-            .help("Export complete Data & Stats bundle folder (Mask CSVs + 16-bit Mask TIFFs + ROI stats + Spots + Manifest JSON)")
+            .help("Export measurements folder (mask CSVs, 16-bit mask TIFFs, ROI stats, spots & manifest JSON)")
 
             Button {
                 model.toggleSubwindowFloating(.maskManager)
@@ -120,6 +112,7 @@ struct MaskManagerView: View {
             Button("Done") { model.closeSubwindow(.maskManager) }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .keyboardShortcut(.cancelAction)
+                .help("Close Masks Manager (Esc)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
@@ -132,21 +125,30 @@ struct MaskManagerView: View {
         VStack(spacing: 0) {
             // Mask Visualizer style bar
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
+                HStack(spacing: 5) {
                     Text(verbatim: "MASK LAYERS (\(model.maskLayers.count))")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .tracking(0.6)
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                        .tracking(0.5)
                         .foregroundStyle(Darkroom.secondary)
-                    Spacer()
-                    Button(model.showMasks ? "Overlay ON" : "Overlay OFF") {
+                    Spacer(minLength: 4)
+                    Button {
+                        model.setAutoSaveROIsAndMasks(!model.autoSaveROIsAndMasks)
+                    } label: {
+                        Label("Auto-Save", systemImage: model.autoSaveROIsAndMasks ? "checkmark.circle.fill" : "circle")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.autoSaveROIsAndMasks))
+                    .help("Automatically save ROIs & Mask Layers as sidecar files beside the image")
+
+                    Button(model.showMasks ? "Show" : "Hidden") {
                         model.toggleMasks()
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMasks))
                     .disabled(model.maskLayers.isEmpty)
+                    .help("Toggle segmentation mask overlay on canvas (M)")
                 }
 
                 HStack(spacing: 4) {
-                    Text("Style").font(.system(size: 9.5)).foregroundStyle(Darkroom.tertiary)
+                    Text("Style").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
                     ForEach([(0, "Outline + Fill"), (1, "Outlines"), (2, "Solid")], id: \.0) { code, label in
                         Button(label) {
                             model.maskRenderStyle = code
@@ -160,7 +162,7 @@ struct MaskManagerView: View {
                 }
 
                 HStack(spacing: 6) {
-                    Text("Opacity").font(.system(size: 9.5)).foregroundStyle(Darkroom.tertiary)
+                    Text("Opacity").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
                     Slider(
                         value: Binding(
                             get: { Double(model.maskOpacity) },
@@ -173,9 +175,9 @@ struct MaskManagerView: View {
                     )
                     .controlSize(.mini)
                     Text(verbatim: "\(Int((model.maskOpacity * 100).rounded()))%")
-                        .font(.system(size: 9.5, design: .monospaced))
+                        .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(Darkroom.secondary)
-                        .frame(width: 32, alignment: .trailing)
+                        .frame(width: 36, alignment: .trailing)
                 }
             }
             .padding(.horizontal, 10)
@@ -192,7 +194,7 @@ struct MaskManagerView: View {
                     Text("No segmentation masks loaded")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Darkroom.secondary)
-                    Text("Run CellposeSAM (Full Image, Active ROI, or All Managed ROIs), create a GPU Threshold mask in Analysis Studio, or import any *_mask.tif.")
+                    Text("Run Cellpose / SAM, threshold in Analysis Studio, or import a *_mask.tif file.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(Darkroom.tertiary)
                         .multilineTextAlignment(.center)
@@ -245,11 +247,11 @@ struct MaskManagerView: View {
                                 model.selectMaskLayer(active.id)
                                 model.presentExportPanel()
                             } label: {
-                                Label("Export Figure…", systemImage: "photo.badge.arrow.down")
+                                Label("Export Image…", systemImage: "photo.badge.arrow.down")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("Open Export & Crop Studio with “\(active.name)” selected")
+                            .help("Open Export with “\(active.name)” selected")
 
                             Button {
                                 model.runner.cellposeConfig.outputMode = .mergeIntoActive
@@ -277,8 +279,8 @@ struct MaskManagerView: View {
             }
 
             Divider().overlay(Darkroom.hairline)
-            Text("Masks render at 60 fps on Metal · Extract Object Stats quantifies 10,000+ objects directly without creating slow canvas ROIs")
-                .font(.system(size: 9.5))
+            Text("Double-click to rename · Click row to focus")
+                .font(.system(size: 10.5))
                 .foregroundStyle(Darkroom.tertiary)
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -333,9 +335,16 @@ struct MaskManagerView: View {
                     TextField("Layer name", text: $renameDraft)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11.5, weight: .semibold))
+                        .focused($renameFieldFocused)
+                        .onAppear { renameFieldFocused = true }
                         .onSubmit {
                             model.renameMaskLayer(layer.id, to: renameDraft)
                             editingLayerID = nil
+                            renameFieldFocused = false
+                        }
+                        .onExitCommand {
+                            editingLayerID = nil
+                            renameFieldFocused = false
                         }
                 } else {
                     HStack(spacing: 5) {
@@ -352,15 +361,16 @@ struct MaskManagerView: View {
                     .onTapGesture(count: 2) {
                         renameDraft = layer.name
                         editingLayerID = layer.id
+                        renameFieldFocused = true
                     }
                 }
                 HStack(spacing: 6) {
                     Text(verbatim: "\(Fmt.grouped(layer.objectCount)) objects")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(WorkbenchPalette.emerald)
                     if let scope = layer.roiScopeLabel {
                         Text(verbatim: "· \(scope)")
-                            .font(.system(size: 9.5, design: .monospaced))
+                            .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(Darkroom.tertiary)
                             .lineLimit(1)
                     }
@@ -383,14 +393,14 @@ struct MaskManagerView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(Darkroom.secondary)
-            .help("Save \(layer.name) as 16-bit label TIFF")
+            .help("Save \(layer.name) as label TIFF")
 
             Button { model.toggleMaskLayerVisibility(layer.id) } label: {
-                Image(systemName: (isActive ? model.showMasks : layer.isVisible) ? "eye" : "eye.slash")
+                Image(systemName: (layer.isVisible && model.showMasks) ? "eye" : "eye.slash")
                     .font(.system(size: 10.5))
             }
             .buttonStyle(.plain)
-            .foregroundStyle((isActive ? model.showMasks : layer.isVisible) ? Darkroom.secondary : Darkroom.tertiary)
+            .foregroundStyle((layer.isVisible && model.showMasks) ? Darkroom.secondary : Darkroom.tertiary)
             .help("Toggle mask visibility")
 
             Button { model.removeMaskLayer(layer.id) } label: {
@@ -436,30 +446,21 @@ struct MaskManagerView: View {
         let hasSpots = objects.contains { $0.spotCount != nil }
 
         return VStack(spacing: 0) {
-            HStack(spacing: 7) {
-                Text("DIRECT MASK OBJECT STATS")
-                    .font(.system(size: 10, weight: .bold, design: .rounded))
+            // Row 1: Title + count pill + Extract / Copy TSV / CSV
+            HStack(spacing: 6) {
+                Text("OBJECT STATS")
+                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
                     .tracking(0.6)
                     .foregroundStyle(Darkroom.secondary)
-
-                Picker("", selection: Binding(
-                    get: { model.maskStatsScope },
-                    set: { model.extractActiveMaskStats(scope: $0) }
-                )) {
-                    ForEach(ROIRunScope.allCases) { sc in
-                        Text(sc.rawValue).tag(sc)
-                    }
-                }
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(width: 146)
+                    .lineLimit(1)
 
                 if let s = stats {
                     Text(verbatim: "\(Fmt.grouped(s.objectCount)) objs · \(String(format: "%.0f ms", s.elapsedMs))")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 6.5).padding(.vertical, 2)
                         .foregroundStyle(WorkbenchPalette.emerald)
                         .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
+                        .lineLimit(1)
                 }
 
                 Spacer(minLength: 4)
@@ -491,11 +492,23 @@ struct MaskManagerView: View {
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(Darkroom.sidebar.opacity(0.6))
 
-            // Filter + Sort bar
-            HStack(spacing: 8) {
-                HStack(spacing: 5) {
+            // Row 2: Scope + Filter + compact Sort Picker + conditional Promote
+            HStack(spacing: 6) {
+                Picker("", selection: Binding(
+                    get: { model.maskStatsScope },
+                    set: { model.extractActiveMaskStats(scope: $0) }
+                )) {
+                    ForEach(ROIRunScope.allCases) { sc in
+                        Text(sc.rawValue).tag(sc)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 126)
+
+                HStack(spacing: 4) {
                     Image(systemName: "magnifyingglass").font(.system(size: 9.5)).foregroundStyle(Darkroom.tertiary)
-                    TextField("Filter by Object #ID or ROI name…", text: $objectFilterText)
+                    TextField("Filter #ID or ROI…", text: $objectFilterText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 10.5))
                         .foregroundStyle(Darkroom.text)
@@ -507,21 +520,27 @@ struct MaskManagerView: View {
                     }
                 }
                 .padding(.horizontal, 7).padding(.vertical, 3.5)
-                .frame(maxWidth: 230)
+                .frame(minWidth: 96, maxWidth: 180)
                 .background(RoundedRectangle(cornerRadius: 5).fill(Color.black.opacity(0.28)))
                 .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Darkroom.hairline))
 
-                Text("Sort").font(.system(size: 9.5)).foregroundStyle(Darkroom.tertiary)
-                ForEach(MaskObjectSortKey.allCases) { sk in
-                    Button(sk.rawValue) { sortKey = sk }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: sortKey == sk))
+                Picker("", selection: $sortKey) {
+                    ForEach(MaskObjectSortKey.allCases) { sk in
+                        Text(sk.rawValue).tag(sk)
+                    }
                 }
-                Spacer(minLength: 0)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 104)
+                .help("Sort mask objects")
+
+                Spacer(minLength: 4)
+
                 if let selID = selectedObjectID, let obj = objects.first(where: { $0.id == selID }) {
                     Button {
                         model.promoteMaskCellToROI(cellID: obj.id)
                     } label: {
-                        Label("Promote #\(obj.id) → ROI", systemImage: "selection.pin.in.out")
+                        Label("#\(obj.id) → ROI", systemImage: "selection.pin.in.out")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .help("Convert just Object #\(obj.id) into an editable Polygon ROI")
@@ -535,7 +554,7 @@ struct MaskManagerView: View {
             if objects.isEmpty {
                 VStack(spacing: 8) {
                     Text(stats == nil
-                         ? "Click “Extract” above to quantify every segmented object across all channels in milliseconds."
+                         ? "Click Extract to measure segmented objects across all channels."
                          : "No objects match the current scope or filter.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Darkroom.secondary)
@@ -583,7 +602,7 @@ struct MaskManagerView: View {
                 .frame(width: 80, alignment: .trailing)
             }
         }
-        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
         .foregroundStyle(Darkroom.secondary)
         .padding(.horizontal, 12).padding(.vertical, 6)
         .background(Darkroom.sidebar)
@@ -617,7 +636,7 @@ struct MaskManagerView: View {
                     .frame(width: 80, alignment: .trailing)
             }
         }
-        .font(.system(size: 10, design: .monospaced))
+        .font(.system(size: 11, design: .monospaced))
         .monospacedDigit()
         .foregroundStyle(Darkroom.secondary)
         .padding(.horizontal, 12).padding(.vertical, 5)

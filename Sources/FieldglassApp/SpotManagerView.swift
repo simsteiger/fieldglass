@@ -20,11 +20,13 @@ struct SpotManagerView: View {
     let model: AppModel
     @ViewState private var editingRunID: String?
     @ViewState private var renameDraft = ""
+    @FocusState private var renameFieldFocused: Bool
     @ViewState private var colorPickerRunID: String?
     @ViewState private var spotFilterText = ""
     @ViewState private var sortKey: SpotTableSortKey = .probDesc
     @ViewState private var spotRunScope: ROIRunScope = .fullImage
-    @ViewState private var selectedSpotID: Int?
+    @ViewState private var instantSigma: Double = 1.5
+    @ViewState private var instantSNR: Double = 5.0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -32,17 +34,36 @@ struct SpotManagerView: View {
             Divider().overlay(Darkroom.hairline)
             HStack(spacing: 0) {
                 layersPane
-                    .frame(width: 356)
+                    .frame(width: 336)
                 Divider().overlay(Darkroom.hairline)
                 spotExplorerPane
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .frame(minWidth: 900, maxWidth: .infinity, minHeight: 520, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
-        .onAppear {
-            selectedSpotID = model.selectedSpotID
+    }
+
+    private func runInstantDetect(scope: ROIRunScope) {
+        let clampedSigma = min(max(instantSigma, 0.8), 5.0)
+        let clampedSNR = min(max(instantSNR, 1.5), 20.0)
+        instantSigma = clampedSigma
+        instantSNR = clampedSNR
+        model.runInstantRadialSymmetryLayer(scope: scope, sigma: clampedSigma, snr: clampedSNR)
+    }
+
+    private func filteredCount(for run: SpotiflowRun) -> Int {
+        model.filteredSpots(in: run.dataset, ignoringImageSync: false, applyColocFilter: false).count
+    }
+
+    private func exportFilteredRSFishCSV(for run: SpotiflowRun) {
+        let count = filteredCount(for: run)
+        guard count > 0 else {
+            model.flashStatus(String(format: "0 spots pass p ≥ %.2f in “%@” — lower threshold to export", model.spotProbThreshold, model.spotLayerDisplayName(run)))
+            return
         }
+        model.exportSpotLayerRSFishCSV(run.id)
     }
 
     private func colorFromARGB(_ argb: UInt32) -> Color {
@@ -57,36 +78,21 @@ struct SpotManagerView: View {
 
     private var headerBar: some View {
         let isPinned = model.isSubwindowFloating(.spotManager)
-        return HStack(spacing: 8) {
+        return HStack(spacing: 7) {
             Image(systemName: "sparkles")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(WorkbenchPalette.emerald)
-            Text("Spots & RS-FISH Manager")
+            Text("Spots Manager")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Darkroom.text)
+                .lineLimit(1)
 
             Divider().frame(height: 16).overlay(Darkroom.hairline)
 
             Button {
-                model.runInstantRadialSymmetryLayer(scope: spotRunScope)
-            } label: {
-                HStack(spacing: 4) {
-                    if model.isRunningInstantSpots {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "bolt.circle.fill")
-                    }
-                    Text("Instant Spots (~50 ms)")
-                }
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-            .disabled(model.isRunningInstantSpots || model.bundle == nil)
-            .help("Detect subpixel diffraction-limited spots right now using Fieldglass's native 2D DoG + Radial Symmetry engine")
-
-            Button {
                 model.openRunner(.spots)
             } label: {
-                Label("Run Spotiflow…", systemImage: "play.rectangle")
+                Label("Spotiflow…", systemImage: "play.rectangle")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .disabled(model.bundle == nil)
@@ -99,27 +105,27 @@ struct SpotManagerView: View {
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .disabled(model.bundle == nil)
-            .help("Import Spotiflow, Fiji RS-FISH, TrackMate, or Big-FISH CSV detections as a new spot layer")
+            .help("Import Fiji RS-FISH, TrackMate, Big-FISH, or Spotiflow CSV detections as a new spot layer")
 
             Button {
                 model.openSpotiflowInvestigator()
             } label: {
-                Label("Investigator…", systemImage: "scope")
+                Label("Spot Inspector…", systemImage: "scope")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .disabled(model.effectiveSpotiflow == nil)
-            .help("Open 8× PSF Loupe, Probability Histogram & Cross-Channel Overlap Investigator (⌥⌘O)")
+            .help("Open Spot Inspector (PSF loupe, probability histogram & overlap, ⌥⌘O)")
 
             Spacer(minLength: 6)
 
             Button {
                 ExportDataBridge.presentDataBundleFolderExport(model: model)
             } label: {
-                Label("Data Bundle…", systemImage: "folder.badge.plus")
+                Label("Export Measurements…", systemImage: "folder.badge.plus")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .disabled(model.bundle == nil)
-            .help("Export complete Data & Stats bundle folder (Spots + Mask CSVs + ROI stats + Manifest JSON)")
+            .help("Export measurements folder (spots, mask stats, ROI stats & manifest JSON)")
 
             Button {
                 model.toggleSubwindowFloating(.spotManager)
@@ -133,6 +139,7 @@ struct SpotManagerView: View {
             Button("Done") { model.closeSubwindow(.spotManager) }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .keyboardShortcut(.cancelAction)
+                .help("Close Spots Manager (Esc)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
@@ -168,9 +175,9 @@ struct SpotManagerView: View {
 
                 HStack(spacing: 4) {
                     Text("Style")
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(Darkroom.tertiary)
-                        .frame(width: 34, alignment: .leading)
+                        .frame(width: 38, alignment: .leading)
                     ForEach([(0, "Rings"), (1, "Dots"), (2, "Crosshairs")], id: \.0) { code, label in
                         Button(label) {
                             model.spotMarkerStyle = code
@@ -184,9 +191,9 @@ struct SpotManagerView: View {
 
                 HStack(spacing: 4) {
                     Text("Color")
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(Darkroom.tertiary)
-                        .frame(width: 34, alignment: .leading)
+                        .frame(width: 38, alignment: .leading)
                     ForEach(SpotColorMode.allCases, id: \.self) { mode in
                         Button(mode.rawValue) {
                             model.spotColorMode = mode
@@ -203,6 +210,66 @@ struct SpotManagerView: View {
 
             Divider().overlay(Darkroom.hairline)
 
+            // Instant Detection Controls (Scope, σ, SNR, Detect) neatly docked in Left Pane
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "bolt.circle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(WorkbenchPalette.amber)
+                    Text("INSTANT DETECTION")
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .tracking(0.5)
+                        .foregroundStyle(Darkroom.secondary)
+                    Spacer(minLength: 4)
+                    Picker("", selection: $spotRunScope) {
+                        ForEach(ROIRunScope.allCases) { sc in
+                            Text(verbatim: sc.rawValue).tag(sc)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.mini)
+                    .frame(width: 124)
+                }
+
+                HStack(spacing: 6) {
+                    HStack(spacing: 3) {
+                        Text("σ").font(.system(size: 9.5, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
+                        TextField("1.5", value: $instantSigma, format: .number.precision(.fractionLength(1)))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 10, design: .monospaced))
+                            .frame(width: 42)
+                    }
+                    HStack(spacing: 3) {
+                        Text("SNR").font(.system(size: 9.5, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
+                        TextField("5.0", value: $instantSNR, format: .number.precision(.fractionLength(1)))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 10, design: .monospaced))
+                            .frame(width: 42)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        runInstantDetect(scope: spotRunScope)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if model.isRunningInstantSpots {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "bolt.fill")
+                            }
+                            Text("Find Spots")
+                        }
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .disabled(model.isRunningInstantSpots || model.bundle == nil)
+                    .help("Find subpixel spots with native 2D DoG + Radial Symmetry")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Darkroom.card.opacity(0.45))
+
+            Divider().overlay(Darkroom.hairline)
+
             if runs.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "sparkles")
@@ -211,18 +278,18 @@ struct SpotManagerView: View {
                     Text("No spot layers loaded")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Darkroom.secondary)
-                    Text("Detect diffraction-limited spots instantly with native DoG + Radial Symmetry (~50 ms), run Spotiflow on MPS/GPU, or import RS-FISH / TrackMate / CSV detections.")
+                    Text("Run instant detection, launch Spotiflow, or import a CSV (RS-FISH, TrackMate, Big-FISH, Spotiflow).")
                         .font(.system(size: 10.5))
                         .foregroundStyle(Darkroom.tertiary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 18)
                     VStack(spacing: 6) {
                         Button {
-                            model.runInstantRadialSymmetryLayer(scope: spotRunScope)
+                            runInstantDetect(scope: spotRunScope)
                         } label: {
                             HStack(spacing: 5) {
                                 if model.isRunningInstantSpots { ProgressView().controlSize(.mini) }
-                                Label("Detect Spots Now (~50 ms)", systemImage: "bolt.circle.fill")
+                                Label("Find Spots", systemImage: "bolt.circle.fill")
                             }
                             .frame(maxWidth: 224)
                         }
@@ -261,6 +328,7 @@ struct SpotManagerView: View {
 
                 // Active Layer Quick Actions Footer
                 if let active = model.activeSpotiflowRun {
+                    let activeFilteredCount = filteredCount(for: active)
                     Divider().overlay(Darkroom.hairline)
                     VStack(alignment: .leading, spacing: 6) {
                         Text(verbatim: "ACTIVE: \(model.spotLayerDisplayName(active).uppercased())")
@@ -273,37 +341,41 @@ struct SpotManagerView: View {
                             Button {
                                 model.openSpotiflowInvestigator()
                             } label: {
-                                Label("Investigate (PSF)…", systemImage: "scope")
+                                Label("Spot Inspector…", systemImage: "scope")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
 
                             Button {
-                                model.exportSpotLayerRSFishCSV(active.id)
+                                exportFilteredRSFishCSV(for: active)
                             } label: {
                                 Label("RS-FISH CSV…", systemImage: "square.and.arrow.down")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .disabled(activeFilteredCount == 0)
+                            .help(activeFilteredCount == 0
+                                  ? "0 spots pass the current threshold/filter — lower threshold to export"
+                                  : "Export filtered spots in “\(model.spotLayerDisplayName(active))” as Fiji RS-FISH CSV")
 
                             Button {
                                 model.presentExportPanel()
                             } label: {
-                                Label("Export Figure…", systemImage: "photo.badge.arrow.down")
+                                Label("Export Image…", systemImage: "photo.badge.arrow.down")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("Open Export & Crop Studio with current spot overlays")
+                            .help("Open Export with current spot overlays")
 
                             Button {
-                                model.runInstantRadialSymmetryLayer(scope: .activeRegion)
+                                runInstantDetect(scope: .activeRegion)
                             } label: {
-                                Label("Run on Active ROI", systemImage: "bolt.circle")
+                                Label("Find in Active ROI", systemImage: "bolt.circle")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(DarkroomButtonStyle(compact: true))
                             .disabled(model.isRunningInstantSpots || model.bundle == nil)
-                            .help("Detect instant Radial Symmetry spots scoped to the active ROI / Crop Box")
+                            .help("Find spots scoped to the active ROI or crop box")
                         }
                     }
                     .padding(9)
@@ -312,8 +384,8 @@ struct SpotManagerView: View {
             }
 
             Divider().overlay(Darkroom.hairline)
-            Text("Toggle multiple spot layers simultaneously · Double-click any layer name to rename · Click any spot row to zoom 8×")
-                .font(.system(size: 9.5))
+            Text("Double-click to rename · Click row to focus")
+                .font(.system(size: 10.5))
                 .foregroundStyle(Darkroom.tertiary)
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -368,9 +440,16 @@ struct SpotManagerView: View {
                     TextField("Layer name", text: $renameDraft)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11.5, weight: .semibold))
+                        .focused($renameFieldFocused)
+                        .onAppear { renameFieldFocused = true }
                         .onSubmit {
                             model.renameSpotLayer(run.id, to: renameDraft)
                             editingRunID = nil
+                            renameFieldFocused = false
+                        }
+                        .onExitCommand {
+                            editingRunID = nil
+                            renameFieldFocused = false
                         }
                 } else {
                     HStack(spacing: 5) {
@@ -390,6 +469,7 @@ struct SpotManagerView: View {
                     .onTapGesture(count: 2) {
                         renameDraft = displayName
                         editingRunID = run.id
+                        renameFieldFocused = true
                     }
                 }
                 HStack(spacing: 5) {
@@ -423,14 +503,18 @@ struct SpotManagerView: View {
                 .help(isCompareB ? "Stop A↔B comparison with \(displayName)" : "Compare active layer A against \(displayName) (B)")
             }
 
+            let runFilteredCount = filteredCount(for: run)
             Button {
-                model.exportSpotLayerRSFishCSV(run.id)
+                exportFilteredRSFishCSV(for: run)
             } label: {
                 Image(systemName: "square.and.arrow.down").font(.system(size: 10))
             }
             .buttonStyle(.plain)
-            .foregroundStyle(Darkroom.secondary)
-            .help("Save \(displayName) as Fiji RS-FISH CSV")
+            .foregroundStyle(runFilteredCount == 0 ? Darkroom.tertiary.opacity(0.5) : Darkroom.secondary)
+            .disabled(runFilteredCount == 0)
+            .help(runFilteredCount == 0
+                  ? "0 spots pass current threshold — lower threshold to export \(displayName)"
+                  : "Save filtered \(displayName) spots as Fiji RS-FISH CSV")
 
             Button {
                 model.toggleSpotLayerVisibility(run.id)
@@ -502,26 +586,55 @@ struct SpotManagerView: View {
         let totalCount = activeDS?.totalCount ?? 0
 
         return VStack(spacing: 0) {
-            // Top filter / threshold / export bar
+            // Row 1: Layer Title + Count Badge + Export Actions (zero overflow at 900w!)
             HStack(spacing: 6) {
                 Text(verbatim: activeRun.map { model.spotLayerDisplayName($0) } ?? "No Active Layer")
                     .font(.system(size: 10.5, weight: .bold, design: .rounded))
                     .foregroundStyle(Darkroom.text)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(minWidth: 72, maxWidth: 150, alignment: .leading)
+                    .frame(minWidth: 72, maxWidth: 190, alignment: .leading)
 
                 if activeRun != nil {
                     Text(verbatim: "\(Fmt.grouped(spots.count))/\(Fmt.grouped(totalCount))")
                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .padding(.horizontal, 6).padding(.vertical, 2)
-                        .foregroundStyle(WorkbenchPalette.emerald)
-                        .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
+                        .foregroundStyle(spots.isEmpty ? WorkbenchPalette.amber : WorkbenchPalette.emerald)
+                        .background(Capsule().fill((spots.isEmpty ? WorkbenchPalette.amber : WorkbenchPalette.emerald).opacity(0.14)))
                         .fixedSize()
                 }
 
-                Divider().frame(height: 14).overlay(Darkroom.hairline)
+                Spacer(minLength: 4)
 
+                Button {
+                    if let id = activeRun?.id { model.copySpotLayerTSV(id) }
+                } label: {
+                    Label("Copy TSV", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .fixedSize()
+                .disabled(activeRun == nil || spots.isEmpty)
+                .help(spots.isEmpty
+                      ? "0 spots pass current filter/threshold — lower threshold to copy"
+                      : "Copy filtered spots as TSV (Excel / Prism / R)")
+
+                Button {
+                    if let run = activeRun { exportFilteredRSFishCSV(for: run) }
+                } label: {
+                    Label("RS-FISH CSV…", systemImage: "tablecells")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .fixedSize()
+                .disabled(activeRun == nil || spots.isEmpty)
+                .help(spots.isEmpty
+                      ? "0 spots pass current filter/threshold — lower threshold to export"
+                      : "Export filtered spots as Fiji RS-FISH CSV")
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(Darkroom.sidebar.opacity(0.6))
+
+            // Row 2: Threshold Slider + Cell Filter + Search + Compact Sort Picker
+            HStack(spacing: 6) {
                 HStack(spacing: 4) {
                     Text(verbatim: String(format: "p≥%.2f", model.spotProbThreshold))
                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
@@ -550,34 +663,7 @@ struct SpotManagerView: View {
                 }
                 .fixedSize()
 
-                Spacer(minLength: 2)
-
-                Button {
-                    if let id = activeRun?.id { model.copySpotLayerTSV(id) }
-                } label: {
-                    Label("Copy", systemImage: "doc.on.doc")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                .fixedSize()
-                .disabled(activeRun == nil || spots.isEmpty)
-                .help("Copy filtered spots as TSV (Excel / Prism / R)")
-
-                Button {
-                    if let id = activeRun?.id { model.exportSpotLayerRSFishCSV(id) }
-                } label: {
-                    Label("CSV…", systemImage: "tablecells")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .fixedSize()
-                .disabled(activeRun == nil || spots.isEmpty)
-                .help("Export active spot layer as Fiji RS-FISH CSV")
-            }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(Darkroom.sidebar.opacity(0.6))
-
-            // Second bar: Search + Sort + Instant Scope Picker
-            HStack(spacing: 6) {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: "magnifyingglass").font(.system(size: 9.5)).foregroundStyle(Darkroom.tertiary)
                     TextField("Filter channel, cell…", text: $spotFilterText)
                         .textFieldStyle(.plain)
@@ -591,39 +677,48 @@ struct SpotManagerView: View {
                     }
                 }
                 .padding(.horizontal, 7).padding(.vertical, 3.5)
-                .frame(minWidth: 110, maxWidth: 165)
+                .frame(minWidth: 92, maxWidth: 160)
                 .background(RoundedRectangle(cornerRadius: 5).fill(Color.black.opacity(0.28)))
                 .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Darkroom.hairline))
 
-                Text("Sort").font(.system(size: 9.5)).foregroundStyle(Darkroom.tertiary).fixedSize()
-                HStack(spacing: 3) {
+                Spacer(minLength: 2)
+
+                Picker("", selection: $sortKey) {
                     ForEach(SpotTableSortKey.allCases) { sk in
-                        Button(sk.rawValue) { sortKey = sk }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: sortKey == sk))
+                        Text(sk.rawValue).tag(sk)
                     }
                 }
-                .fixedSize()
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: 4) {
-                    Text("Scope")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(Darkroom.tertiary)
-                        .fixedSize()
-                    Picker("", selection: $spotRunScope) {
-                        ForEach(ROIRunScope.allCases) { sc in
-                            Text(verbatim: sc.rawValue).tag(sc)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: 114)
-                }
-                .fixedSize()
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 102)
+                .help("Sort spots")
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
             .background(Darkroom.sidebar.opacity(0.35))
+
+            if let cmp = model.activeSpotiflowComparison() {
+                HStack(spacing: 8) {
+                    Text(verbatim: "A↔B: \(cmp.runAName) vs \(cmp.runBName)")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(WorkbenchPalette.amber)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(verbatim: String(format: "F1 %.2f · J %.2f · ✓%d  A+%d  B+%d",
+                                          cmp.f1Score, cmp.jaccard, cmp.sharedCount, cmp.onlyInA.count, cmp.onlyInB.count))
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Darkroom.text)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("Stop A↔B") {
+                        model.compareSpotiflowRunID = nil
+                        model.spotCompareFilter = .all
+                        model.invalidateSpotCaches()
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                }
+                .padding(.horizontal, 12).padding(.vertical, 5)
+                .background(WorkbenchPalette.amber.opacity(0.10))
+            }
 
             // Per-channel spot visibility bar when active dataset has multiple channels
             if let ds = activeDS, ds.channels.count > 1 {
@@ -671,8 +766,8 @@ struct SpotManagerView: View {
             if spots.isEmpty {
                 VStack(spacing: 8) {
                     Text(activeRun == nil
-                         ? "Click “Instant Spots (~50 ms)” above to detect spots immediately, or import any Spotiflow / RS-FISH / TrackMate CSV."
-                         : "No spots match the current threshold, channel, cell, or search filter.")
+                         ? "Run detection on the left or import a spot CSV."
+                         : "No spots pass the current threshold (p ≥ \(String(format: "%.2f", model.spotProbThreshold))) or filter.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Darkroom.secondary)
                         .multilineTextAlignment(.center)
@@ -720,7 +815,7 @@ struct SpotManagerView: View {
     }
 
     private func spotRow(_ spot: SpotiflowSpot) -> some View {
-        let isSel = (selectedSpotID == spot.id) || (model.selectedSpotID == spot.id)
+        let isSel = (model.selectedSpotID == spot.id)
         let chCol = model.spotChannelColor(wavelengthNm: spot.wavelengthNm, label: spot.channelLabel)
         let probCol: Color = spot.probability >= 0.85
             ? WorkbenchPalette.emerald
@@ -761,20 +856,23 @@ struct SpotManagerView: View {
         .background(isSel ? Color.white.opacity(0.09) : Color.clear)
         .contentShape(Rectangle())
         .onTapGesture {
-            selectedSpotID = spot.id
             model.selectedSpotID = spot.id
             model.zoomToSpot(spot)
         }
         .contextMenu {
             Button("Zoom to Spot #\(spot.id)") {
-                selectedSpotID = spot.id
                 model.selectedSpotID = spot.id
                 model.zoomToSpot(spot)
             }
-            Button("Inspect PSF in Investigator…") {
-                selectedSpotID = spot.id
+            Button("Open in Spot Inspector…") {
                 model.selectedSpotID = spot.id
                 model.openSpotiflowInvestigator(scope: .spotNeighborhood(spotID: spot.id, centerX: spot.xPx, centerY: spot.yPx, radiusPx: 64))
+            }
+            if model.canOpenZOrtho {
+                Button("3D Z-View around Spot #\(spot.id)") {
+                    model.selectedSpotID = spot.id
+                    model.openZOrthoForScope(.spotNeighborhood(spotID: spot.id, centerX: spot.xPx, centerY: spot.yPx, radiusPx: 72))
+                }
             }
             Button("Create ROI Around Spot #\(spot.id)") {
                 model.createROIAroundSpot(spot)

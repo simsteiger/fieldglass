@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Fiji-inspired dual Linear + subtle Log-silhouette histogram with a live B→W (γ) transfer ramp
@@ -22,12 +23,19 @@ struct HistogramControlView: View {
     let p01: UInt16
     let p99: UInt16
     var compact: Bool = false
+    var onDragStart: (() -> Void)? = nil
     let onChange: (UInt16, UInt16) -> Void
 
-    private enum Handle { case black, white }
+    private enum Handle { case black, white, pan }
     @ViewState private var active: Handle?
+    @ViewState private var hoveredHandle: Handle?
+    @ViewState private var isHovering = false
     /// Axis frozen for the duration of a drag (prevents the domain chasing the handle).
     @ViewState private var dragDomain: ClosedRange<Double>?
+    @ViewState private var panStartBlack: Double = 0
+    @ViewState private var panStartWhite: Double = 1
+    @ViewState private var panStartValue: Double = 0
+    @ViewState private var didNotifyDragStart = false
 
     private var controlHeight: CGFloat { compact ? 18 : 52 }
     /// Dragging past this fraction of the width keeps extending the adaptive axis toward 0 / 65535.
@@ -50,14 +58,29 @@ struct HistogramControlView: View {
             let d = domain
             let xb = x(for: black, width: w, domain: d)
             let xw = x(for: white, width: w, domain: d)
+            let pills = separatedPillPositions(xb: xb, xw: xw, width: w)
 
             ZStack(alignment: .topLeading) {
                 Canvas { ctx, size in
                     drawHistogram(ctx: &ctx, size: size, domain: d, xb: xb, xw: xw)
                 }
 
-                handle(at: xb, totalWidth: w, height: h, label: "B", highlighted: active == .black)
-                handle(at: xw, totalWidth: w, height: h, label: "W", highlighted: active == .white)
+                handle(
+                    at: xb,
+                    pillX: pills.b,
+                    totalWidth: w,
+                    height: h,
+                    label: "B",
+                    highlighted: active == .black || active == .pan || hoveredHandle == .black
+                )
+                handle(
+                    at: xw,
+                    pillX: pills.w,
+                    totalWidth: w,
+                    height: h,
+                    label: "W",
+                    highlighted: active == .white || active == .pan || hoveredHandle == .white
+                )
 
                 if !compact && hasDetachedZeroPadding && !useFullAxis {
                     Text("0-pad")
@@ -71,12 +94,43 @@ struct HistogramControlView: View {
                 }
             }
             .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let loc):
+                    if !isHovering {
+                        isHovering = true
+                        NSCursor.resizeLeftRight.set()
+                    }
+                    let nearB = abs(loc.x - xb)
+                    let nearW = abs(loc.x - xw)
+                    if abs(xb - xw) <= 2 {
+                        hoveredHandle = loc.x <= xb ? .black : .white
+                    } else if xw - xb >= 32, loc.x > xb + 10, loc.x < xw - 10 {
+                        hoveredHandle = .pan
+                    } else {
+                        hoveredHandle = nearB <= nearW ? .black : .white
+                    }
+                case .ended:
+                    if isHovering {
+                        isHovering = false
+                        NSCursor.arrow.set()
+                    }
+                    hoveredHandle = nil
+                }
+            }
+            .onDisappear {
+                if isHovering {
+                    isHovering = false
+                    NSCursor.arrow.set()
+                }
+            }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { g in dragChanged(g, width: w) }
                     .onEnded { _ in
                         active = nil
                         dragDomain = nil
+                        didNotifyDragStart = false
                     }
             )
         }
@@ -85,8 +139,8 @@ struct HistogramControlView: View {
         .clipShape(RoundedRectangle(cornerRadius: 5))
         .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Darkroom.hairline))
         .help(hasDetachedZeroPadding
-              ? "Linear + log-ghost histogram (stitch 0-padding excluded from adaptive axis). Drag B / W to adjust window."
-              : "Linear + log-ghost histogram with live γ ramp. Drag B / W to adjust; hold W at right edge to extend axis.")
+              ? "Linear + log-ghost histogram (stitch 0-padding excluded from adaptive axis). Drag B / W to adjust window; Option-drag or mid-band drag to pan."
+              : "Linear + log-ghost histogram with live γ ramp. Drag B / W to adjust; drag W past right edge to extend axis; Option-drag to pan.")
     }
 
     // MARK: Drag
@@ -98,11 +152,42 @@ struct HistogramControlView: View {
             let xb = x(for: black, width: w, domain: d)
             let xw = x(for: white, width: w, domain: d)
             let sx = g.startLocation.x
-            if abs(sx - xb) == abs(sx - xw) {
-                active = g.location.x < sx ? .black : .white
+            let isOptionPan = NSEvent.modifierFlags.contains(.option)
+            let isMidBandPan = (xw - xb >= 32) && (sx > xb + 10) && (sx < xw - 10)
+            if isOptionPan || isMidBandPan {
+                active = .pan
+                panStartBlack = Double(black)
+                panStartWhite = Double(white)
+                panStartValue = exactValue(for: sx, width: w, domain: d)
+            } else if abs(xb - xw) <= 2.0 || abs(sx - xb) == abs(sx - xw) {
+                if sx < xb - 1.0 {
+                    active = .black
+                } else if sx > xw + 1.0 {
+                    active = .white
+                } else if abs(g.location.x - sx) >= 1.0 {
+                    active = g.location.x < sx ? .black : .white
+                } else {
+                    return
+                }
             } else {
                 active = abs(sx - xb) < abs(sx - xw) ? .black : .white
             }
+            if !didNotifyDragStart {
+                didNotifyDragStart = true
+                onDragStart?()
+            }
+        }
+
+        if active == .pan {
+            let curVal = exactValue(for: g.location.x, width: w, domain: d)
+            let span = max(1.0, panStartWhite - panStartBlack)
+            var delta = curVal - panStartValue
+            if panStartBlack + delta < 0 { delta = -panStartBlack }
+            if panStartWhite + delta > 65535 { delta = 65535 - panStartWhite }
+            let nb = UInt16(min(max((panStartBlack + delta).rounded(), 0), 65534))
+            let nw = UInt16(min(max((Double(nb) + span).rounded(), Double(nb) + 1), 65535))
+            onChange(nb, nw)
+            return
         }
 
         if !useFullAxis {
@@ -120,7 +205,7 @@ struct HistogramControlView: View {
         switch active {
         case .black: onChange(min(v, white > 0 ? white - 1 : 0), white)
         case .white: onChange(black, max(v, black < 65535 ? black + 1 : 65535))
-        case nil: break
+        case .pan, nil: break
         }
     }
 
@@ -131,10 +216,29 @@ struct HistogramControlView: View {
         return CGFloat((Double(v) - d.lowerBound) / span) * width
     }
 
-    private func value(for x: CGFloat, width: CGFloat, domain d: ClosedRange<Double>) -> UInt16 {
+    private func exactValue(for x: CGFloat, width: CGFloat, domain d: ClosedRange<Double>) -> Double {
         let t = min(max(Double(x / width), 0), 1)
-        let v = d.lowerBound + t * (d.upperBound - d.lowerBound)
+        return d.lowerBound + t * (d.upperBound - d.lowerBound)
+    }
+
+    private func value(for x: CGFloat, width: CGFloat, domain d: ClosedRange<Double>) -> UInt16 {
+        let v = exactValue(for: x, width: width, domain: d)
         return UInt16(min(max(v.rounded(), 0), 65535))
+    }
+
+    private func separatedPillPositions(xb: CGFloat, xw: CGFloat, width w: CGFloat) -> (b: CGFloat, w: CGFloat) {
+        let maxW = max(w - 13, 14)
+        var pb = min(max(xb - 6, 1), max(w - 26, 1))
+        var pw = min(max(xw - 6, 14), maxW)
+        if pw - pb < 13 {
+            let mid = (pb + pw) * 0.5
+            pb = min(max(mid - 6.5, 1), max(w - 26, 1))
+            pw = min(maxW, pb + 13)
+            if pw - pb < 13 {
+                pb = max(1, pw - 13)
+            }
+        }
+        return (pb, pw)
     }
 
     // MARK: Drawing
@@ -236,21 +340,29 @@ struct HistogramControlView: View {
     }
 
     @ViewBuilder
-    private func handle(at x: CGFloat, totalWidth w: CGFloat, height h: CGFloat, label: String, highlighted: Bool) -> some View {
+    private func handle(at x: CGFloat, pillX: CGFloat, totalWidth w: CGFloat, height h: CGFloat, label: String, highlighted: Bool) -> some View {
         let clampedLineX = min(max(x, 0.75), max(w - 0.75, 0.75))
-        let clampedPillX = min(max(x - 6, 1), max(w - 13, 1))
         ZStack(alignment: .topLeading) {
             Rectangle()
                 .fill(Color.white.opacity(highlighted ? 1 : 0.85))
                 .frame(width: highlighted ? 2 : 1.5, height: h)
                 .offset(x: clampedLineX - (highlighted ? 1 : 0.75))
-            if !compact {
+            if compact {
+                Path { p in
+                    let tx = min(max(clampedLineX, 3), max(w - 3, 3))
+                    p.move(to: CGPoint(x: tx - 3, y: 0))
+                    p.addLine(to: CGPoint(x: tx + 3, y: 0))
+                    p.addLine(to: CGPoint(x: tx, y: 4.5))
+                    p.closeSubpath()
+                }
+                .fill(Color.white.opacity(highlighted ? 1 : 0.88))
+            } else {
                 Text(label)
                     .font(.system(size: 8, weight: .bold, design: .rounded))
                     .foregroundStyle(Color.black.opacity(0.85))
                     .frame(width: 12, height: 11)
                     .background(RoundedRectangle(cornerRadius: 2.5).fill(Color.white.opacity(highlighted ? 1 : 0.85)))
-                    .offset(x: clampedPillX, y: 1)
+                    .offset(x: pillX, y: 1)
             }
         }
         .frame(width: w, height: h, alignment: .topLeading)

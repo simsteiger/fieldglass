@@ -11,6 +11,14 @@ final class QuickViewController: NSObject, NSWindowDelegate {
     private var panel: NSPanel?
     private var keyMonitor: Any?
 
+    override init() {
+        super.init()
+        model.isQuickView = true
+        model.onPromoteFromQuickView = { [weak self] in
+            self?.promote()
+        }
+    }
+
     /// Promotes the HUD's bundle and full view state into the main window (wired by AppDelegate).
     var onPromote: ((ViewStateSnapshot) -> Void)?
 
@@ -157,6 +165,7 @@ final class QuickViewController: NSObject, NSWindowDelegate {
             switch chars {
             case "f": openInFiji(); return true
             case "c": model.copyCompositeToPasteboard(); return true
+            case "=", "+": model.zoomStep(in: true); return true
             default: return false
             }
         }
@@ -165,6 +174,8 @@ final class QuickViewController: NSObject, NSWindowDelegate {
             case "l": model.loadSiblingStack(); return true
             case "w": close(); return true
             case "1": model.actualSize(); return true
+            case "=", "+": model.zoomStep(in: true); return true
+            case "-": model.zoomStep(in: false); return true
             default: return false
             }
         }
@@ -188,11 +199,18 @@ final class QuickViewController: NSObject, NSWindowDelegate {
         guard mods.isEmpty else { return false }
 
         switch Int(event.keyCode) {
-        case 53:                                                 // Escape: dismiss error, then ruler, then close
+        case 53:                                                 // Escape: cancel load, dismiss error, then ruler, then close
+            if model.isLoading { model.cancelLoad(); return true }
             if model.errorMessage != nil { model.dismissError(); return true }
             if !model.escapeAction() { close() }
             return true
         case 49:                                                 // Space
+            // While a draw/ruler tool is active, Space is strictly for temporary panning (never blink or dismiss!).
+            if model.hasActiveDrawTool {
+                model.isSpacePanning = true
+                return true
+            }
+            if event.isARepeat { return true }
             // DIPS stage blink, else raw blink, else dismiss.
             if model.canSpaceBlink { model.spaceAction() } else { close() }
             return true

@@ -111,18 +111,55 @@ public struct DisplayRecipe: Codable, Sendable, Equatable {
         )
     }
 
-    /// Applies recipe channel settings to `bundle`, matching by wavelength first and index second.
+    /// Applies recipe channel settings to `bundle`, matching by wavelength first and falling back to
+    /// channel index ONLY when both the recipe entry and target channel have no wavelength (`nil`).
     public func applied(to bundle: ChannelBundle) -> ChannelBundle {
         var out = bundle
         for i in out.channels.indices {
             let ch = out.channels[i]
-            let match = channels.first { ch.wavelengthNm != nil && $0.wavelengthNm == ch.wavelengthNm }
-                ?? channels.first { $0.index == i }
+            let match: DisplayRecipeChannel?
+            if let nm = ch.wavelengthNm {
+                match = channels.first { $0.wavelengthNm == nm }
+            } else {
+                match = channels.first { $0.wavelengthNm == nil && !$0.label.isEmpty && $0.label == ch.label }
+                    ?? channels.first { $0.wavelengthNm == nil && $0.index == i }
+            }
             if let match {
                 out.channels[i].display = match.displaySettings
             }
         }
         return out
+    }
+
+    /// Merges `newer.channels` into `self.channels` by `wavelengthNm` (or `label` when `wavelengthNm == nil`),
+    /// preserving existing entries for wavelengths absent in `newer` so visiting a 2-channel image
+    /// never discards locked contrast settings for channels 3 & 4.
+    public func merging(with newer: DisplayRecipe) -> DisplayRecipe {
+        var merged = channels
+        for incoming in newer.channels {
+            let matchIndex: Int?
+            if let nm = incoming.wavelengthNm {
+                matchIndex = merged.firstIndex { $0.wavelengthNm == nm }
+            } else if !incoming.label.isEmpty {
+                matchIndex = merged.firstIndex { $0.wavelengthNm == nil && $0.label == incoming.label }
+            } else {
+                matchIndex = merged.firstIndex { $0.wavelengthNm == nil && $0.index == incoming.index }
+            }
+            if let idx = matchIndex {
+                merged[idx] = incoming
+            } else {
+                merged.append(incoming)
+            }
+        }
+        return DisplayRecipe(
+            schemaVersion: max(schemaVersion, newer.schemaVersion),
+            createdAt: newer.createdAt,
+            sourceTitle: newer.sourceTitle ?? sourceTitle,
+            showScaleBar: newer.showScaleBar,
+            showMasks: newer.showMasks,
+            showClipOverlay: newer.showClipOverlay,
+            channels: merged
+        )
     }
 
     public func encodeJSON() throws -> Data {

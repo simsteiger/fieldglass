@@ -31,7 +31,7 @@ jobs:
           fi
 
       - name: Build FieldglassCore and FieldglassApp (zero warnings check)
-        run: swift build
+        run: swift build -Xswiftc -warnings-as-errors
 
       - name: Run Swift Testing suite
         run: |

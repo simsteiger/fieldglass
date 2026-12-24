@@ -9,7 +9,7 @@ struct IMSTileGridView: View {
     let urls: [URL]
 
     enum DisplayMode: String, CaseIterable {
-        case stageMosaic = "Stage Mosaic (Pre-Stitch)"
+        case stageMosaic = "Stage Mosaic"
         case tileCards = "Tile Grid"
     }
 
@@ -76,6 +76,7 @@ struct IMSTileGridView: View {
                 Text("Raw Imaris (.ims) Pre-Stitch Tile Grid")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
+                    .lineLimit(1)
                 if let grid {
                     Text(verbatim: String(
                         format: "%@ · %d×%d stage grid (%d tiles · %.2f GB raw) · %.1f%% stage overlap%@",
@@ -85,6 +86,8 @@ struct IMSTileGridView: View {
                     ))
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Darkroom.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 }
             }
             Spacer(minLength: 0)
@@ -116,27 +119,28 @@ struct IMSTileGridView: View {
 
             Divider().frame(height: 16).overlay(Darkroom.hairline)
 
-            // Per-channel visibility toggles
-            HStack(spacing: 5) {
-                ForEach(Array(grid.channelLabels.enumerated()), id: \.offset) { idx, label in
-                    let on = idx < visibleChannels.count ? visibleChannels[idx] : true
-                    let tint = idx < grid.channelTints.count ? grid.channelTints[idx].color : .white
-                    Button {
-                        guard idx < visibleChannels.count else { return }
-                        visibleChannels[idx].toggle()
-                        rerender(grid)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Circle().fill(tint).frame(width: 7, height: 7).opacity(on ? 1 : 0.25)
-                            Text(verbatim: label)
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            // Per-channel visibility toggles (horizontally scrollable for ≥6-channel .ims files)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(Array(grid.channelLabels.enumerated()), id: \.offset) { idx, label in
+                        let on = idx < visibleChannels.count ? visibleChannels[idx] : true
+                        let tint = idx < grid.channelTints.count ? grid.channelTints[idx].color : .white
+                        Button {
+                            guard idx < visibleChannels.count else { return }
+                            visibleChannels[idx].toggle()
+                            rerender(grid)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Circle().fill(tint).frame(width: 7, height: 7).opacity(on ? 1 : 0.25)
+                                Text(verbatim: label)
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            }
                         }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: on))
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: on))
                 }
             }
-
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
                 useMIP.toggle()

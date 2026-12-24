@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import FieldglassCore
 
 // MARK: - Synchronized Multi-Window Manager (Fiji "Synchronize Windows" Parity at 60 fps)
 
@@ -27,6 +28,12 @@ final class WindowSyncManager {
 
     func unregister(_ model: AppModel) {
         entries.removeAll { $0.model == nil || $0.model === model }
+        for entry in entries {
+            if entry.model?.remoteSyncedCursor != nil {
+                entry.model?.remoteSyncedCursor = nil
+                entry.model?.requestRedraw()
+            }
+        }
     }
 
     var liveWindowCount: Int {
@@ -39,6 +46,10 @@ final class WindowSyncManager {
         prune()
         for entry in entries {
             entry.model?.syncWindowsEnabled = enabled
+            if !enabled, entry.model?.remoteSyncedCursor != nil {
+                entry.model?.remoteSyncedCursor = nil
+                entry.model?.requestRedraw()
+            }
         }
     }
 
@@ -51,9 +62,11 @@ final class WindowSyncManager {
         isBroadcasting = true
         defer { isBroadcasting = false }
         prune()
+        let logicalScale = scale / max(source.backingScale, 0.5)
         for entry in entries {
             guard let target = entry.model, target !== source, target.bundle != nil else { continue }
-            target.applySyncedViewport(center: center, scale: scale, isFitMode: isFitMode)
+            let targetDeviceScale = logicalScale * max(target.backingScale, 0.5)
+            target.applySyncedViewport(center: center, scale: targetDeviceScale, isFitMode: isFitMode)
         }
     }
 
@@ -76,6 +89,31 @@ final class WindowSyncManager {
         for entry in entries {
             guard let target = entry.model, target !== source else { continue }
             target.setT(t)
+        }
+    }
+
+    func broadcastMIP(from source: AppModel, isMIP: Bool, projectionKind: ZProjectionKind) {
+        guard syncEnabled, !isBroadcasting else { return }
+        isBroadcasting = true
+        defer { isBroadcasting = false }
+        prune()
+        for entry in entries {
+            guard let target = entry.model, target !== source else { continue }
+            target.applySyncedMIP(isMIP: isMIP, projectionKind: projectionKind)
+        }
+    }
+
+    func broadcastCursor(from source: AppModel, imageCoord: PixelCoord?) {
+        guard syncEnabled, !isBroadcasting else { return }
+        isBroadcasting = true
+        defer { isBroadcasting = false }
+        prune()
+        for entry in entries {
+            guard let target = entry.model, target !== source, target.bundle != nil else { continue }
+            if target.remoteSyncedCursor != imageCoord {
+                target.remoteSyncedCursor = imageCoord
+                target.requestRedraw()
+            }
         }
     }
 

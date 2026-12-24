@@ -29,6 +29,22 @@ extension AppModel {
         return maskLayers.first
     }
 
+    /// Visible mask layers matching the active image dimensions for live WYSIWYG compositing.
+    var visibleMaskLayersForLiveComposite: [SegmentationMaskLayer] {
+        guard showMasks, let b = bundle, !b.isLabelMask, spatialMaskA == nil else { return [] }
+        return maskLayers.filter { $0.isVisible && $0.plane.width == b.width && $0.plane.height == b.height }
+    }
+
+    /// True whenever multiple mask layers are visible simultaneously, a non-active layer is visible,
+    /// or any visible layer uses an explicit custom tint color (matches Export Studio WYSIWYG!).
+    var usesMultiLayerMaskComposite: Bool {
+        let vis = visibleMaskLayersForLiveComposite
+        guard !vis.isEmpty else { return false }
+        if vis.count > 1 { return true }
+        if vis[0].id != activeMaskLayerID { return true }
+        return customColoredMaskLayerIDs.contains(vis[0].id)
+    }
+
     // MARK: Auto-Discovery of All Mask Layers for Stacks, DIPS & Combined Datasets
 
     /// Synchronizes the primary mask plane already attached to `bundle` into `maskLayers` (idempotent).
@@ -91,17 +107,21 @@ extension AppModel {
                 var seenDirs = Set<String>()
                 searchDirs = searchDirs.filter { seenDirs.insert($0.standardizedFileURL.path).inserted }
 
+                guard !stem.isEmpty else { return [] }
                 var candidateURLs: [URL] = []
                 for sd in searchDirs {
                     guard let entries = try? fm.contentsOfDirectory(at: sd, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else { continue }
-                    let folderLower = sd.lastPathComponent.lowercased()
                     for url in entries {
                         let lower = url.lastPathComponent.lowercased()
                         guard (lower.hasSuffix(".tif") || lower.hasSuffix(".tiff")), !lower.hasPrefix("._") else { continue }
                         let isMaskName = lower.contains("_mask") || lower.contains("_cp_masks") || lower.contains("_seg_mask")
                         guard isMaskName else { continue }
-                        let matchesFolder = folderLower == "_masks" || (folderLower == "_fieldglass_masks" && (stem.isEmpty || lower.contains(stem)))
-                        guard lower.contains(stem) || matchesFolder else { continue }
+                        let baseLower = url.deletingPathExtension().lastPathComponent.lowercased()
+                        let matchesStem = baseLower == stem
+                            || baseLower.hasPrefix(stem + "_")
+                            || baseLower.hasPrefix(stem + "-")
+                            || baseLower.hasPrefix(stem + ".")
+                        guard matchesStem else { continue }
                         let std = url.standardizedFileURL.path
                         guard !alreadyLoaded.contains(std) else { continue }
                         // Skip huge (>80 MB) remote masks in automatic scan to keep load instant
@@ -154,9 +174,7 @@ extension AppModel {
                     self.maskLayers.append(layer)
                     added += 1
                 }
-                if self.activeMaskLayerID == nil, let first = self.maskLayers.first {
-                    self.selectMaskLayer(first.id)
-                }
+                // Never auto-activate discovered secondary mask layers over the bundle's own mask.
                 if added > 0 {
                     self.flashStatus("Discovered \(added) additional mask layer\(added == 1 ? "" : "s")")
                 }
@@ -184,16 +202,23 @@ extension AppModel {
         switch mode {
         case .mergeIntoActive:
             if let activeID = activeMaskLayerID,
-               let idx = maskLayers.firstIndex(where: { $0.id == activeID }),
-               let merged = SegmentationMaskLayer.merge(base: maskLayers[idx].plane, incoming: plane) {
-                maskLayers[idx].plane = merged.plane
-                maskLayers[idx].objectCount = merged.objectCount
-                maskLayers[idx].url = url ?? maskLayers[idx].url
-                attachMaskPlane(merged.plane, url: maskLayers[idx].url ?? plane.url, cellCount: merged.objectCount)
-                lastMaskStats = nil
-                scheduleAutoSaveSidecarIfEnabled()
-                flashStatus("Merged into “\(maskLayers[idx].name)” (\(Fmt.grouped(merged.objectCount)) objects total)")
-                return
+               let idx = maskLayers.firstIndex(where: { $0.id == activeID }) {
+                let maxBase = Int(maskLayers[idx].plane.pixels.max() ?? 0)
+                let maxInc = Int(plane.pixels.max() ?? 0)
+                if maxBase + maxInc > Int(UInt16.max) {
+                    errorMessage = "Cannot merge into “\(maskLayers[idx].name)”: combined label IDs (\(Fmt.grouped(maxBase + maxInc))) exceed the 65,535 limit for 16-bit masks."
+                    return
+                }
+                if let merged = SegmentationMaskLayer.merge(base: maskLayers[idx].plane, incoming: plane) {
+                    maskLayers[idx].plane = merged.plane
+                    maskLayers[idx].objectCount = merged.objectCount
+                    maskLayers[idx].url = url ?? maskLayers[idx].url
+                    attachMaskPlane(merged.plane, url: maskLayers[idx].url ?? plane.url, cellCount: merged.objectCount)
+                    lastMaskStats = nil
+                    scheduleAutoSaveSidecarIfEnabled()
+                    flashStatus("Merged into “\(maskLayers[idx].name)” (\(Fmt.grouped(merged.objectCount)) objects total)")
+                    return
+                }
             }
             // Fall through to add new layer if no active layer exists
             fallthrough
@@ -236,22 +261,29 @@ extension AppModel {
     }
 
     func selectMaskLayer(_ id: UUID) {
-        guard let layer = maskLayers.first(where: { $0.id == id }) else { return }
+        guard let idx = maskLayers.firstIndex(where: { $0.id == id }) else { return }
+        let layer = maskLayers[idx]
         activeMaskLayerID = id
+        if !layer.isVisible { maskLayers[idx].isVisible = true }
         selectedCellID = nil
         lastMaskStats = nil
         attachMaskPlane(layer.plane, url: layer.url ?? layer.plane.url, cellCount: layer.objectCount)
         if !showMasks { showMasks = true }
         if !managedROIs.isEmpty { measureManagedROIs() }
+        bumpDisplayRevision()
         requestRedraw()
     }
 
     func toggleMaskLayerVisibility(_ id: UUID) {
         guard let idx = maskLayers.firstIndex(where: { $0.id == id }) else { return }
         maskLayers[idx].isVisible.toggle()
-        if id == activeMaskLayerID {
-            showMasks = maskLayers[idx].isVisible
+        let anyVisible = maskLayers.contains(where: \.isVisible)
+        if maskLayers[idx].isVisible && !showMasks {
+            showMasks = true
+        } else if !anyVisible && showMasks {
+            showMasks = false
         }
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -264,11 +296,16 @@ extension AppModel {
     func setMaskLayerColor(_ id: UUID, argb: UInt32) {
         guard let idx = maskLayers.firstIndex(where: { $0.id == id }) else { return }
         maskLayers[idx].colorARGB = argb
+        customColoredMaskLayerIDs.insert(id)
+        if !maskLayers[idx].isVisible { maskLayers[idx].isVisible = true }
+        if !showMasks { showMasks = true }
+        bumpDisplayRevision()
         requestRedraw()
     }
 
     func removeMaskLayer(_ id: UUID) {
         maskLayers.removeAll { $0.id == id }
+        customColoredMaskLayerIDs.remove(id)
         if maskLayers.isEmpty {
             activeMaskLayerID = nil
             lastMaskStats = nil
@@ -277,6 +314,8 @@ extension AppModel {
             selectMaskLayer(next.id)
         }
         scheduleAutoSaveSidecarIfEnabled()
+        bumpDisplayRevision()
+        requestRedraw()
         flashStatus("Removed mask layer")
     }
 
@@ -288,6 +327,12 @@ extension AppModel {
             flashStatus("Select a different active mask layer to merge into")
             return
         }
+        let maxBase = Int(maskLayers[activeIdx].plane.pixels.max() ?? 0)
+        let maxInc = Int(incoming.plane.pixels.max() ?? 0)
+        if maxBase + maxInc > Int(UInt16.max) {
+            errorMessage = "Cannot merge “\(incoming.name)” into “\(maskLayers[activeIdx].name)”: combined label IDs (\(Fmt.grouped(maxBase + maxInc))) exceed the 65,535 limit for 16-bit masks."
+            return
+        }
         guard let merged = SegmentationMaskLayer.merge(base: maskLayers[activeIdx].plane, incoming: incoming.plane) else {
             flashStatus("Could not merge mask layers (dimension mismatch)")
             return
@@ -297,6 +342,7 @@ extension AppModel {
         attachMaskPlane(merged.plane, url: maskLayers[activeIdx].url ?? merged.plane.url, cellCount: merged.objectCount)
         lastMaskStats = nil
         scheduleAutoSaveSidecarIfEnabled()
+        bumpDisplayRevision()
         flashStatus("Merged “\(incoming.name)” into “\(maskLayers[activeIdx].name)” (\(Fmt.grouped(merged.objectCount)) objects total)")
     }
 
@@ -315,21 +361,57 @@ extension AppModel {
 
     func saveMaskLayer(_ id: UUID) {
         guard let layer = maskLayers.first(where: { $0.id == id }) else { return }
+        let matchingMask32: MaskPlane? = {
+            if let mA = spatialMaskA, mA.width == layer.plane.width, mA.height == layer.plane.height,
+               layer.url == nil || mA.url.standardizedFileURL == layer.url?.standardizedFileURL {
+                return mA
+            }
+            return nil
+        }()
+        let needs32Bit = (matchingMask32?.maxLabelID ?? 0) > UInt32(UInt16.max)
+        if !needs32Bit && layer.objectCount > Int(UInt16.max) {
+            errorMessage = "Mask “\(layer.name)” has \(Fmt.grouped(layer.objectCount)) objects (>65,535) and cannot be saved losslessly as 16-bit TIFF without merging labels."
+            return
+        }
         let panel = NSSavePanel()
-        panel.title = "Save Segmentation Mask Layer (16-bit Label TIFF)"
+        panel.title = needs32Bit ? "Save Segmentation Mask Layer (32-bit Label TIFF)" : "Save Segmentation Mask Layer (16-bit Label TIFF)"
         let safe = layer.name.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
         panel.nameFieldStringValue = "\(bundle?.title ?? "Fieldglass")_\(safe)_mask.tif"
         panel.allowedContentTypes = [.tiff]
         guard panel.runModal() == .OK, let dest = panel.url else { return }
         do {
-            try Self.writeUint16LabelTIFF(plane: layer.plane, physicalSizeXUm: bundle?.physicalSizeXUm, to: dest)
+            if let mask32 = matchingMask32, mask32.maxLabelID > UInt32(UInt16.max) {
+                try Self.writeUint32LabelTIFF(
+                    labels: mask32.labels,
+                    width: mask32.width,
+                    height: mask32.height,
+                    physicalSizeXUm: bundle?.physicalSizeXUm,
+                    to: dest
+                )
+            } else {
+                try Self.writeUint16LabelTIFF(plane: layer.plane, physicalSizeXUm: bundle?.physicalSizeXUm, to: dest)
+            }
             if let idx = maskLayers.firstIndex(where: { $0.id == id }) {
                 maskLayers[idx].url = dest
             }
-            flashStatus("Saved mask “\(layer.name)” -> \(dest.lastPathComponent)")
+            flashStatus("Saved \(needs32Bit ? "32-bit " : "")mask “\(layer.name)” → \(dest.lastPathComponent)")
         } catch {
             errorMessage = "Mask save failed: \(error.localizedDescription)"
         }
+    }
+
+    static func writeLabelTIFF(maskPlane: MaskPlane, physicalSizeXUm: Double?, to dest: URL) throws {
+        if maskPlane.maxLabelID > UInt32(UInt16.max) {
+            try writeUint32LabelTIFF(
+                labels: maskPlane.labels,
+                width: maskPlane.width,
+                height: maskPlane.height,
+                physicalSizeXUm: physicalSizeXUm,
+                to: dest
+            )
+            return
+        }
+        try writeUint16LabelTIFF(plane: maskPlane.toUInt16TIFFPlane(), physicalSizeXUm: physicalSizeXUm, to: dest)
     }
 
     static func writeUint16LabelTIFF(plane: TIFFPlane, physicalSizeXUm: Double?, to dest: URL) throws {
@@ -349,6 +431,101 @@ extension AppModel {
             maskCellCount: DIPSInspector.countUniqueLabels(in: plane.pixels)
         )
         try HeadlessExporter.writeRaw16BitTIFF(bundle: b, to: dest, showRaw: false, preserveAllChannels: true)
+    }
+
+    /// Writes a lossless uncompressed 32-bit unsigned integer (`UInt32`) classic TIFF for label masks exceeding 65,535 objects.
+    static func writeUint32LabelTIFF(
+        labels: [UInt32],
+        width: Int,
+        height: Int,
+        physicalSizeXUm: Double?,
+        to dest: URL
+    ) throws {
+        let pixelCount = width * height
+        guard width > 0, height > 0, labels.count >= pixelCount else {
+            throw FieldglassError.exportFailed("Invalid 32-bit mask dimensions (\(width)×\(height)).")
+        }
+        let stripByteCount = UInt64(pixelCount) * 4
+        guard stripByteCount < 3_900_000_000 else {
+            throw FieldglassError.exportFailed("32-bit label mask (\(width)×\(height)) exceeds the 4 GB classic TIFF limit.")
+        }
+
+        let hasCal = (physicalSizeXUm ?? 0) > 0
+        let descStr: String? = hasCal ? "ImageJ=1.54f\nunit=um\n" : nil
+        let descBytes: Data? = descStr.map { Data(($0 + "\0").utf8) }
+
+        var entryCount: UInt16 = 11 // standard uncompressed uint32 TIFF tags
+        if hasCal { entryCount += 3 } // XResolution, YResolution, ResolutionUnit
+        if descBytes != nil { entryCount += 1 }
+
+        let headerSize = 8
+        let ifdOffset: UInt32 = UInt32(headerSize)
+        let ifdSize = 2 + Int(entryCount) * 12 + 4
+        var cursor = headerSize + ifdSize
+
+        let xResOffset = UInt32(cursor)
+        if hasCal { cursor += 8 }
+        let yResOffset = UInt32(cursor)
+        if hasCal { cursor += 8 }
+        let descOffset = UInt32(cursor)
+        if let descBytes { cursor += descBytes.count }
+        if cursor % 4 != 0 { cursor += 4 - (cursor % 4) }
+        let pixelDataOffset = UInt32(cursor)
+
+        var out = Data(capacity: Int(pixelDataOffset) + Int(stripByteCount))
+        func appendU16(_ v: UInt16) { var le = v.littleEndian; out.append(Data(bytes: &le, count: 2)) }
+        func appendU32(_ v: UInt32) { var le = v.littleEndian; out.append(Data(bytes: &le, count: 4)) }
+        func appendTag(_ tag: UInt16, type: UInt16, count: UInt32, value: UInt32) {
+            appendU16(tag); appendU16(type); appendU32(count); appendU32(value)
+        }
+
+        // Little-endian classic TIFF header
+        out.append(contentsOf: [0x49, 0x49]) // "II"
+        appendU16(42)
+        appendU32(ifdOffset)
+
+        // IFD entries MUST be strictly sorted by ascending tag ID.
+        appendU16(entryCount)
+        appendTag(256, type: 4, count: 1, value: UInt32(width))             // ImageWidth
+        appendTag(257, type: 4, count: 1, value: UInt32(height))            // ImageLength
+        appendTag(258, type: 3, count: 1, value: 32)                        // BitsPerSample = 32
+        appendTag(259, type: 3, count: 1, value: 1)                         // Compression = None
+        appendTag(262, type: 3, count: 1, value: 1)                         // Photometric = MinIsBlack
+        if let descBytes {
+            appendTag(270, type: 2, count: UInt32(descBytes.count), value: descOffset) // ImageDescription
+        }
+        appendTag(273, type: 4, count: 1, value: pixelDataOffset)           // StripOffsets
+        appendTag(277, type: 3, count: 1, value: 1)                         // SamplesPerPixel = 1
+        appendTag(278, type: 4, count: 1, value: UInt32(height))            // RowsPerStrip
+        appendTag(279, type: 4, count: 1, value: UInt32(stripByteCount))    // StripByteCounts
+        if hasCal {
+            appendTag(282, type: 5, count: 1, value: xResOffset)            // XResolution
+            appendTag(283, type: 5, count: 1, value: yResOffset)            // YResolution
+        }
+        appendTag(284, type: 3, count: 1, value: 1)                         // PlanarConfiguration = Chunky
+        if hasCal {
+            appendTag(296, type: 3, count: 1, value: 1)                     // ResolutionUnit = None (ImageJ µm)
+        }
+        appendTag(339, type: 3, count: 1, value: 1)                         // SampleFormat = Unsigned Integer
+        appendU32(0)                                                        // Next IFD = 0
+
+        if let um = physicalSizeXUm, um > 0 {
+            let pxPerUm = 1.0 / um
+            let denom: UInt32 = 1_000_000
+            let numer = UInt32(min(Double(UInt32.max), max(1.0, (pxPerUm * Double(denom)).rounded())))
+            appendU32(numer); appendU32(denom)
+            appendU32(numer); appendU32(denom)
+        }
+        if let descBytes { out.append(descBytes) }
+        while out.count < Int(pixelDataOffset) { out.append(0) }
+
+        labels.prefix(pixelCount).withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                out.append(contentsOf: UnsafeBufferPointer(start: base.assumingMemoryBound(to: UInt8.self), count: Int(stripByteCount)))
+            }
+        }
+        try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try out.write(to: dest, options: .atomic)
     }
 
     // MARK: Direct Mask Object Quantification (NO ROI conversion required!)

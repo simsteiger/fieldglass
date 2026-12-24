@@ -610,17 +610,29 @@ public enum RadialSymmetrySpotCaller {
         )
     }
 
-    /// Exports detected spots in standard Fiji RS-FISH CSV format (`x,y,z,t,c,intensity`)
+    /// Formats detected spots in standard Fiji RS-FISH CSV format (`x,y,z,t,c,intensity`)
     /// for direct round-tripping with Fiji RS-FISH, Big-FISH, and Python analysis pipelines.
-    public static func exportRSFishCSV(spots: [SpotiflowSpot], to url: URL, zIndex: Int = 0) throws {
-        // Assign deterministic 1-based channel indices (`c`) matching Fiji RS-FISH hyperstack convention.
-        var channelMap: [String: Int] = [:]
+    /// When `channelIndexByLabel` is supplied (mapping channel label to 1-based bundle channel index),
+    /// `c` uses that true hyperstack channel index and falls back to deterministic 1-based ordering otherwise.
+    public static func formatRSFishCSV(
+        spots: [SpotiflowSpot],
+        zIndex: Int = 0,
+        channelIndexByLabel: [String: Int] = [:]
+    ) -> String {
+        var fallbackMap: [String: Int] = [:]
         var nextChannel = 1
+        let reserved = Set(channelIndexByLabel.values.filter { $0 > 0 })
+        func allocateFallbackIndex() -> Int {
+            while reserved.contains(nextChannel) { nextChannel += 1 }
+            let idx = nextChannel
+            nextChannel += 1
+            return idx
+        }
         for s in spots {
+            if let mapped = channelIndexByLabel[s.channelLabel], mapped > 0 { continue }
             let key = s.wavelengthNm.map { "nm:\($0)" } ?? "lbl:\(s.channelLabel)"
-            if channelMap[key] == nil {
-                channelMap[key] = nextChannel
-                nextChannel += 1
+            if fallbackMap[key] == nil {
+                fallbackMap[key] = allocateFallbackIndex()
             }
         }
 
@@ -630,16 +642,32 @@ public enum RadialSymmetrySpotCaller {
 
         let defaultZ = Double(zIndex)
         for s in spots {
-            let key = s.wavelengthNm.map { "nm:\($0)" } ?? "lbl:\(s.channelLabel)"
-            let c = channelMap[key] ?? 1
+            let c: Int
+            if let mapped = channelIndexByLabel[s.channelLabel], mapped > 0 {
+                c = mapped
+            } else {
+                let key = s.wavelengthNm.map { "nm:\($0)" } ?? "lbl:\(s.channelLabel)"
+                c = fallbackMap[key] ?? 1
+            }
             let z = s.zPx ?? defaultZ
             let intensity = s.peakIntensity.map(Double.init) ?? s.probability
             lines.append(String(format: "%.4f,%.4f,%.4f,1,%d,%.4f", s.xPx, s.yPx, z, c, intensity))
         }
+        return lines.joined(separator: "\n") + "\n"
+    }
 
+    /// Exports detected spots in standard Fiji RS-FISH CSV format (`x,y,z,t,c,intensity`)
+    /// for direct round-tripping with Fiji RS-FISH, Big-FISH, and Python analysis pipelines.
+    public static func exportRSFishCSV(
+        spots: [SpotiflowSpot],
+        to url: URL,
+        zIndex: Int = 0,
+        channelIndexByLabel: [String: Int] = [:]
+    ) throws {
+        let csv = formatRSFishCSV(spots: spots, zIndex: zIndex, channelIndexByLabel: channelIndexByLabel)
         let parentDir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
-        try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+        try csv.write(to: url, atomically: true, encoding: .utf8)
     }
 
     // MARK: - Separable 1D Gaussian Kernel & Blur

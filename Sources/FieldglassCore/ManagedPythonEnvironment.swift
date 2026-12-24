@@ -8,12 +8,27 @@ public struct ManagedPackageSpec: Identifiable, Sendable, Equatable {
     public let importName: String
     public let role: String
     public let required: Bool
+    /// Optional PEP 440 version constraint applied during install/upgrade (e.g. `">=4,<5"`).
+    public let versionConstraint: String?
 
-    public init(id: String, importName: String, role: String, required: Bool = true) {
+    /// Package specifier passed to `uv pip install` / `pip install`.
+    public var pipRequirement: String {
+        guard let versionConstraint, !versionConstraint.isEmpty else { return id }
+        return "\(id)\(versionConstraint)"
+    }
+
+    public init(
+        id: String,
+        importName: String,
+        role: String,
+        required: Bool = true,
+        versionConstraint: String? = nil
+    ) {
         self.id = id
         self.importName = importName
         self.role = role
         self.required = required
+        self.versionConstraint = versionConstraint
     }
 }
 
@@ -111,15 +126,15 @@ public enum ManagedPythonEnvironment {
     public static let corePackages: [ManagedPackageSpec] = [
         ManagedPackageSpec(id: "torch", importName: "torch", role: "PyTorch + Apple Silicon MPS", required: true),
         ManagedPackageSpec(id: "torchvision", importName: "torchvision", role: "Vision ops for Cellpose / Spotiflow", required: true),
-        ManagedPackageSpec(id: "cellpose", importName: "cellpose", role: "CellposeSAM v4 & v3 Segmentation", required: true),
-        ManagedPackageSpec(id: "spotiflow", importName: "spotiflow", role: "Subpixel Spot Detection", required: true),
+        ManagedPackageSpec(id: "cellpose", importName: "cellpose", role: "CellposeSAM v4 & v3 Segmentation", required: true, versionConstraint: ">=4,<5"),
+        ManagedPackageSpec(id: "spotiflow", importName: "spotiflow", role: "Subpixel Spot Detection", required: true, versionConstraint: ">=0.5,<2"),
         ManagedPackageSpec(id: "tifffile", importName: "tifffile", role: "16-bit OME-TIFF / BigTIFF I/O", required: true),
         ManagedPackageSpec(id: "imagecodecs", importName: "imagecodecs", role: "LZW / Deflate / Zstd TIFF Codecs", required: true),
         ManagedPackageSpec(id: "numpy", importName: "numpy", role: "Array Computing", required: true),
         ManagedPackageSpec(id: "scipy", importName: "scipy", role: "Signal & Spatial Math", required: true),
         ManagedPackageSpec(id: "scikit-image", importName: "skimage", role: "Morphology & Filtering", required: true),
-        ManagedPackageSpec(id: "h5py", importName: "h5py", role: "Imaris .ims / HDF5 Reader", required: true),
-        ManagedPackageSpec(id: "pandas", importName: "pandas", role: "Tabular Stats & CSV I/O", required: true),
+        ManagedPackageSpec(id: "h5py", importName: "h5py", role: "Imaris .ims / HDF5 Reader", required: true, versionConstraint: ">=3,<4"),
+        ManagedPackageSpec(id: "pandas", importName: "pandas", role: "Tabular Stats & CSV I/O", required: true, versionConstraint: ">=2,<4"),
         ManagedPackageSpec(id: "dips", importName: "dips", role: "DIPS Pipeline CLI", required: false)
     ]
 
@@ -267,7 +282,7 @@ public enum ManagedPythonEnvironment {
             throw ManagedPythonEnvironmentError.failedToPrepareScript(error.localizedDescription)
         }
 
-        let corePyPI = corePackages.filter(\.required).map(\.id)
+        let corePyPI = corePackages.filter(\.required).map(\.pipRequirement)
         let trimmedDips = dipsSourcePath?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let expandedDips = trimmedDips.isEmpty
@@ -484,6 +499,8 @@ public enum ManagedPythonEnvironment {
         export PYTHONUNBUFFERED=1
 
         ENV_ROOT=\(qRoot)
+        ENV_PARENT="$(dirname "$ENV_ROOT")"
+        LOCK_DIR="$ENV_PARENT/.env.lock"
         PYTHON="$ENV_ROOT/bin/python"
         DIPS_BIN="$ENV_ROOT/bin/dips"
         UV_BIN=\(qUV)
@@ -491,7 +508,50 @@ public enum ManagedPythonEnvironment {
         DIPS_SRC=\(qDipsSrc)
 
         echo "==> Unified Python Suite target: $ENV_ROOT"
-        mkdir -p "$(dirname "$ENV_ROOT")"
+        mkdir -p "$ENV_PARENT"
+
+        # Atomic mkdir-based lock preventing concurrent Fieldglass / DIPSStudio installs from corrupting the venv.
+        acquire_env_lock() {
+            local waited=0
+            local max_wait=300
+            while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+                local stale=0
+                local lock_pid=""
+                if [ -f "$LOCK_DIR/pid" ]; then
+                    lock_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+                    if [ -n "$lock_pid" ] && ! kill -0 "$lock_pid" 2>/dev/null; then
+                        stale=1
+                    fi
+                fi
+                if [ "$stale" -eq 0 ] && [ -d "$LOCK_DIR" ]; then
+                    local lock_mtime now_epoch age
+                    lock_mtime="$(stat -f %m "$LOCK_DIR" 2>/dev/null || echo 0)"
+                    now_epoch="$(date +%s)"
+                    age=$((now_epoch - lock_mtime))
+                    if [ "$lock_mtime" -gt 0 ] && [ "$age" -gt 7200 ]; then
+                        stale=1
+                    fi
+                fi
+                if [ "$stale" -eq 1 ]; then
+                    echo "==> Recovering stale environment lock ($LOCK_DIR)..."
+                    rm -f "$LOCK_DIR/pid" 2>/dev/null || true
+                    rmdir "$LOCK_DIR" 2>/dev/null || true
+                    continue
+                fi
+                if [ "$waited" -ge "$max_wait" ]; then
+                    echo "ERROR: Timed out waiting for environment lock $LOCK_DIR (held by PID ${lock_pid:-unknown})." >&2
+                    exit 1
+                fi
+                if [ "$waited" -eq 0 ]; then
+                    echo "==> Waiting for another Fieldglass / DIPSStudio installer (PID ${lock_pid:-unknown}) to finish..."
+                fi
+                sleep 2
+                waited=$((waited + 2))
+            done
+            printf '%s\n' "$$" > "$LOCK_DIR/pid"
+            trap 'rm -f "$LOCK_DIR/pid" 2>/dev/null || true; rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+        }
+        acquire_env_lock
 
         if [ ! -x "$PYTHON" ]; then
             echo "==> Creating isolated virtual environment..."

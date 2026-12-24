@@ -177,6 +177,7 @@ struct SpatialCellForensics: Sendable {
 struct SpatialCanvasTopRibbon: View {
     let model: AppModel
     let spatial: SpatialBundle?
+    var maxWidth: CGFloat? = nil
 
     private var activeROIIndex: Int? {
         guard let spatial, let sel = model.selectedPriorityROIID else { return nil }
@@ -184,6 +185,31 @@ struct SpatialCanvasTopRibbon: View {
     }
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            ribbonRow
+                .fixedSize()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Color.black.opacity(0.82)))
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14)))
+                .shadow(color: .black.opacity(0.50), radius: 10, y: 3)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                ribbonRow
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .background(Capsule().fill(Color.black.opacity(0.82)))
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14)))
+            .shadow(color: .black.opacity(0.50), radius: 10, y: 3)
+            .frame(maxWidth: maxWidth ?? .infinity)
+        }
+        .frame(maxWidth: maxWidth)
+    }
+
+    @ViewBuilder
+    private var ribbonRow: some View {
         let hasSpatialOnlyPills = spatial != nil && (model.canShowDualMask || model.canShowSpatialPoints || model.canShowErrorHeatmap)
         let hasMiddlePills = hasSpatialOnlyPills || !model.bigWarpLandmarks.isEmpty
         HStack(spacing: 6) {
@@ -254,8 +280,8 @@ struct SpatialCanvasTopRibbon: View {
                         stepROI(delta: -1)
                     } label: {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: 9, weight: .bold))
-                            .frame(width: 16, height: 18)
+                            .font(.system(size: 10, weight: .bold))
+                            .frame(width: 18, height: 18)
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(Darkroom.text)
@@ -271,7 +297,7 @@ struct SpatialCanvasTopRibbon: View {
                         let labelStr = activeROIIndex.map { "ROI #\($0 + 1)/\(spatial.priorityROIs.count)" }
                             ?? "\(spatial.priorityROIs.count) ROIs"
                         Text(verbatim: labelStr)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(Color(red: 0.22, green: 0.86, blue: 0.98))
                     }
                     .buttonStyle(.plain)
@@ -281,8 +307,8 @@ struct SpatialCanvasTopRibbon: View {
                         stepROI(delta: 1)
                     } label: {
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .bold))
-                            .frame(width: 16, height: 18)
+                            .font(.system(size: 10, weight: .bold))
+                            .frame(width: 18, height: 18)
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(Darkroom.text)
@@ -295,16 +321,15 @@ struct SpatialCanvasTopRibbon: View {
                 Button {
                     model.openSpatialWorkbench(tab: .registration)
                 } label: {
-                    Text(verbatim: String(format: "Nudged %.0f,%.0f", model.partnerNudge.dxPx, model.partnerNudge.dyPx))
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    Text(verbatim: String(format: "Offset %.0f,%.0f", model.partnerNudge.dxPx, model.partnerNudge.dyPx))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(Capsule().fill(Darkroom.amber.opacity(0.24)))
-                        .overlay(Capsule().strokeBorder(Darkroom.amber.opacity(0.6)))
+                        .background(Capsule().fill(Darkroom.amber.opacity(0.20)))
                         .foregroundStyle(Darkroom.amber)
                 }
                 .buttonStyle(.plain)
-                .help("Active GPU registration nudge — open Registration Studio to save or reset")
+                .help("Active registration offset — open Spatial Imaging to save or reset alignment")
             }
 
             Divider().frame(height: 14).overlay(Darkroom.hairline)
@@ -312,32 +337,26 @@ struct SpatialCanvasTopRibbon: View {
             Button {
                 model.openSpatialWorkbench()
             } label: {
-                Label("Workbench", systemImage: "slider.horizontal.3")
-                    .font(.system(size: 10, weight: .semibold))
+                Label("Spatial Imaging", systemImage: "slider.horizontal.3")
+                    .font(.system(size: 11, weight: .semibold))
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpatialWorkbench))
-            .help("Open Spatial Companion Workbench (⌥⌘X)")
+            .help("Open Spatial Imaging (⌥⌘X)")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Capsule().fill(Color.black.opacity(0.80)))
-        .overlay(Capsule().strokeBorder(Color(red: 0.14, green: 0.92, blue: 1.00).opacity(0.32)))
-        .shadow(color: .black.opacity(0.55), radius: 10, y: 3)
-        .fixedSize()
     }
 
     private func ribbonPill(_ title: String, shortcut: String?, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 Text(title)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                 if let shortcut {
                     Text(shortcut)
-                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundStyle(active ? Color.black.opacity(0.65) : Darkroom.tertiary)
                 }
             }
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(Capsule().fill(active ? Color.white.opacity(0.92) : Color.white.opacity(0.08)))
             .foregroundStyle(active ? Color.black : Darkroom.text)
@@ -395,10 +414,10 @@ struct SpatialCellInspectorCard: View {
                         .truncationMode(.middle)
                     HStack(spacing: 6) {
                         Text(verbatim: forensics.matchStatus)
-                            .font(.system(size: 9, weight: .bold, design: .rounded))
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(statusColor)
                             .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Capsule().fill(statusColor.opacity(0.16)))
+                            .background(Capsule().fill(statusColor.opacity(0.14)))
                             .lineLimit(1)
                         Text(verbatim: "(\(Int(forensics.clickX)), \(Int(forensics.clickY)))")
                         if let err = forensics.errorUm {
@@ -406,7 +425,7 @@ struct SpatialCellInspectorCard: View {
                                 .foregroundStyle(err > 1.5 ? WorkbenchPalette.red : WorkbenchPalette.emerald)
                         }
                     }
-                    .font(.system(size: 9.5, design: .monospaced))
+                    .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Darkroom.secondary)
                 }
                 Spacer(minLength: 4)
@@ -414,9 +433,9 @@ struct SpatialCellInspectorCard: View {
                     model.clearSpatialCellSelection()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(.system(size: 10.5, weight: .bold))
                         .foregroundStyle(Darkroom.secondary)
-                        .frame(width: 20, height: 20)
+                        .frame(width: 22, height: 22)
                         .background(Circle().fill(Color.white.opacity(0.08)))
                 }
                 .buttonStyle(.plain)
@@ -431,15 +450,14 @@ struct SpatialCellInspectorCard: View {
             }
 
             if !forensics.topGenes.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("TOP GENES")
-                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                            .tracking(0.6)
-                            .foregroundStyle(Darkroom.tertiary)
+                        Text("Top Genes")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Darkroom.secondary)
                         Spacer()
-                        Text("A  /  B")
-                            .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        Text("A / B")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(Darkroom.tertiary)
                     }
                     let maxCnt = max(1, forensics.topGenes.map { max($0.countA, $0.countB) }.max() ?? 1)
@@ -449,7 +467,7 @@ struct SpatialCellInspectorCard: View {
                                 .fill(Color(hex: g.colorHex))
                                 .frame(width: 6, height: 6)
                             Text(verbatim: g.name)
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
                                 .foregroundStyle(Darkroom.text)
                                 .lineLimit(1)
                                 .frame(width: 82, alignment: .leading)
@@ -467,26 +485,25 @@ struct SpatialCellInspectorCard: View {
                             }
                             .frame(height: 9)
                             Text(verbatim: "\(g.countA) / \(g.countB)")
-                                .font(.system(size: 9.5, design: .monospaced))
+                                .font(.system(size: 10.5, design: .monospaced))
                                 .monospacedDigit()
                                 .foregroundStyle(g.countA != g.countB ? Darkroom.amber : Darkroom.secondary)
-                                .frame(width: 56, alignment: .trailing)
+                                .frame(width: 58, alignment: .trailing)
                         }
                     }
                 }
-                .padding(7)
+                .padding(8)
                 .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.035)))
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 4) {
-                    Text("ADJUDICATE")
-                        .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                        .tracking(0.6)
-                        .foregroundStyle(Darkroom.tertiary)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text("Adjudicate")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Darkroom.secondary)
                     if let v = existingVerdict {
                         Text(verbatim: "✓ \(v.label)")
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(WorkbenchPalette.emerald)
                     }
                 }
@@ -499,20 +516,20 @@ struct SpatialCellInspectorCard: View {
                 }
             }
         }
-        .padding(11)
-        .frame(width: 312)
-        .background(RoundedRectangle(cornerRadius: 11).fill(Darkroom.sidebar.opacity(0.94)))
-        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Color(red: 0.14, green: 0.92, blue: 1.00).opacity(0.32)))
-        .shadow(color: .black.opacity(0.6), radius: 14, y: 5)
+        .padding(12)
+        .frame(width: 320)
+        .background(RoundedRectangle(cornerRadius: 11).fill(Darkroom.sidebar.opacity(0.95)))
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Darkroom.hairline))
+        .shadow(color: .black.opacity(0.55), radius: 14, y: 5)
     }
 
     private func miniKPI(_ title: String, _ value: String, _ accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(.system(size: 8.5, weight: .medium))
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(Darkroom.tertiary)
             Text(verbatim: value)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                 .foregroundStyle(accent)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -534,10 +551,10 @@ struct SpatialCellInspectorCard: View {
             )
         } label: {
             Text(title)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 10.5, weight: .semibold))
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 4)
-                .background(RoundedRectangle(cornerRadius: 5).fill(active ? WorkbenchPalette.emerald.opacity(0.28) : Color.white.opacity(0.08)))
+                .padding(.vertical, 4.5)
+                .background(RoundedRectangle(cornerRadius: 5).fill(active ? WorkbenchPalette.emerald.opacity(0.24) : Color.white.opacity(0.08)))
                 .foregroundStyle(active ? WorkbenchPalette.emerald : Darkroom.text)
         }
         .buttonStyle(.plain)

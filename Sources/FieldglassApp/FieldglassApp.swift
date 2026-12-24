@@ -36,10 +36,11 @@ enum FieldglassMain {
         let paths = HeadlessCLI.existingPathURLs(from: args)
         let quickView = args.contains("--quickview")
         let background = args.contains("--background")
+        let openWithSeams = args.contains("--seams")
         MainActor.assumeIsolated {
             let app = NSApplication.shared
             let delegate = AppDelegate(initialURLs: quickView ? [] : paths, quickViewURLs: quickView ? paths : [],
-                                       startInBackground: background)
+                                       startInBackground: background, openWithSeams: openWithSeams)
             AppDelegate.shared = delegate // NSApplication.delegate is weak
             app.delegate = delegate
             app.setActivationPolicy(.regular)
@@ -256,15 +257,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var statusItem: NSStatusItem?
     private var hotKey: GlobalHotKey?
     private var mainKeyMonitor: Any?
+    private var keyUpMonitor: Any?
     private var openRecentMenu: NSMenu?
     private let initialURLs: [URL]
     private let quickViewURLs: [URL]
     private let startInBackground: Bool
+    private let openWithSeams: Bool
 
-    init(initialURLs: [URL], quickViewURLs: [URL] = [], startInBackground: Bool = false) {
+    init(initialURLs: [URL], quickViewURLs: [URL] = [], startInBackground: Bool = false, openWithSeams: Bool = false) {
         self.initialURLs = initialURLs
         self.quickViewURLs = quickViewURLs
         self.startInBackground = startInBackground
+        self.openWithSeams = openWithSeams
         super.init()
     }
 
@@ -293,26 +297,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
         applyHotKeyPreset(QuickViewHotKeyPreset.stored, announceConflict: false)
-        // Window-level `?` & Esc monitor:
-        // - Plain `?` (not editing text) opens Keyboard Shortcuts & Gestures.
-        // - Inside floating utility workbench windows (ROI Manager, Mask Manager, Analysis Studio), Esc first
-        //   cancels active drawing/ruler tools on the owning darkroom model, and only closes the window if idle.
-        // - Inside other workbench subwindows, Esc closes that subwindow cleanly.
-        // - Inside the main or secondary darkroom window, Esc dismisses errors or cancels active tools/overlays.
+        // Clear temporary Space-pan state cleanly on keyUp across all windows (including QuickView).
+        keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            guard let self, event.keyCode == 49 else { return event }
+            if self.model.isSpacePanning {
+                self.model.isSpacePanning = false
+                self.model.canvas?.refreshCanvasCursor()
+            }
+            if self.quickView.model.isSpacePanning {
+                self.quickView.model.isSpacePanning = false
+                self.quickView.model.canvas?.refreshCanvasCursor()
+            }
+            for extra in self.extraDarkroomWindows where extra.model.isSpacePanning {
+                extra.model.isSpacePanning = false
+                extra.model.canvas?.refreshCanvasCursor()
+            }
+            return event
+        }
+        // Window-level `?`, Space-pan, Zoom, Floating-Utility forwarding & Esc monitor:
+        // - Never steals keys while a modal dialog/sheet is active.
+        // - Esc while editing text blurs the focused TextField instead of closing the whole floating window!
+        // - Esc while loading immediately calls cancelLoad() (1 press even if cleanView was active).
+        // - Inside floating utility windows (ROI/Mask/Spot/Analysis Studio), Esc cancels active draw tools ONLY
+        //   (preserving Threshold/Cell/ROI state), then closes the window; plain channel/zoom/view shortcuts forward cleanly!
+        // - Plain `?` opens Keyboard Shortcuts (routing QuickView to main model's windowManager).
         mainKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, !self.isEditingText else { return event }
-            if event.charactersIgnoringModifiers == "?",
-               event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
-                self.activeModel.openShortcuts()
+            guard let self else { return event }
+            guard NSApp.modalWindow == nil, NSApp.keyWindow?.attachedSheet == nil else { return event }
+
+            // Esc while editing text: blur first responder instead of letting `.cancelAction` close the whole window!
+            if event.keyCode == 53, self.isEditingText {
+                NSApp.keyWindow?.makeFirstResponder(nil)
                 return nil
             }
-            guard event.keyCode == 53 else { return event }
+            guard !self.isEditingText else { return event }
             guard let key = NSApp.keyWindow else { return event }
+
+            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            let nonShiftMods = mods.intersection([.command, .control, .option])
+            let rawChars = event.charactersIgnoringModifiers ?? ""
+            let lowerChars = rawChars.lowercased()
+
+            // `?` opens Shortcuts overlay (even from QuickView via main `self.model`).
+            if rawChars == "?", nonShiftMods.isEmpty {
+                let targetModel = self.quickView.isKeyPanel ? self.model : self.activeModel
+                targetModel.openShortcuts()
+                return nil
+            }
 
             let ownerWindow: NSWindow?
             let ownerModel: AppModel
-            let ownerWorkbench: WorkbenchWindowManager
-            if let extra = self.extraDarkroomWindows.first(where: { $0.window === key || $0.workbench.isWorkbenchWindow(key) }) {
+            let ownerWorkbench: WorkbenchWindowManager?
+            if self.quickView.isKeyPanel {
+                ownerWindow = self.quickView.hudPanel
+                ownerModel = self.quickView.model
+                ownerWorkbench = nil
+            } else if let extra = self.extraDarkroomWindows.first(where: { $0.window === key || $0.workbench.isWorkbenchWindow(key) }) {
                 ownerWindow = extra.window
                 ownerModel = extra.model
                 ownerWorkbench = extra.workbench
@@ -322,20 +362,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 ownerWorkbench = self.workbenchWindows
             }
 
-            if let kind = ownerWorkbench.kind(for: key) {
-                let isFloatingUtility = (kind == .roiManager || kind == .maskManager || kind == .spotManager || kind == .analysisStudio)
-                if isFloatingUtility, ownerModel.escapeAction() {
+            // Spacebar: during any active draw/ruler/crop/landmark mode, Space strictly activates temporary pan
+            // (NEVER fires Blink or closes QuickView!). Outside draw tools, suppress key-repeat strobing!
+            if event.keyCode == 49, nonShiftMods.isEmpty {
+                if ownerModel.hasActiveDrawTool {
+                    ownerModel.isSpacePanning = true
+                    ownerModel.canvas?.refreshCanvasCursor()
                     return nil
                 }
-                ownerWorkbench.close(kind)
+                if event.isARepeat { return nil }
+            }
+
+            // Universal ⌘= / ⌘+ / ⌘- zoom support (in addition to unshifted = / -).
+            if mods == [.command] || mods == [.command, .shift] {
+                if rawChars == "=" || rawChars == "+" {
+                    if ownerModel.bundle != nil { ownerModel.zoomStep(in: true); return nil }
+                } else if rawChars == "-" {
+                    if ownerModel.bundle != nil { ownerModel.zoomStep(in: false); return nil }
+                }
+            }
+
+            // Esc handling: LoadingOverlay cancel takes absolute top priority!
+            if event.keyCode == 53 {
+                if ownerModel.isLoading {
+                    ownerModel.cancelLoad()
+                    return nil
+                }
+                if let wb = ownerWorkbench, let kind = wb.kind(for: key) {
+                    let isFloatingUtility = (kind == .roiManager || kind == .maskManager || kind == .spotManager || kind == .analysisStudio)
+                    if isFloatingUtility, ownerModel.cancelActiveDrawToolOnly() {
+                        return nil
+                    }
+                    wb.close(kind)
+                    return nil
+                }
+                guard key === ownerWindow, key.attachedSheet == nil else { return event }
+                if ownerModel.errorMessage != nil {
+                    ownerModel.dismissError()
+                    return nil
+                }
+                return ownerModel.escapeAction() ? nil : event
+            }
+
+            // Forward common channel/zoom/view shortcuts when a floating utility window is key and not editing text!
+            if let wb = ownerWorkbench, let kind = wb.kind(for: key),
+               (kind == .roiManager || kind == .maskManager || kind == .spotManager || kind == .analysisStudio) {
+                if mods == [.option], let n = Int(lowerChars), (1...9).contains(n) {
+                    ownerModel.solo(n - 1)
+                    return nil
+                }
+                if nonShiftMods.isEmpty {
+                    if mods.isEmpty, let n = Int(lowerChars), (1...9).contains(n) {
+                        ownerModel.toggleVisibility(n - 1)
+                        return nil
+                    }
+                    switch rawChars {
+                    case "0": ownerModel.fit(); return nil
+                    case "=", "+": ownerModel.zoomStep(in: true); return nil
+                    case "-": ownerModel.zoomStep(in: false); return nil
+                    case "[": ownerModel.stepZ(-1); return nil
+                    case "]": ownerModel.stepZ(1); return nil
+                    default: break
+                    }
+                    if mods.isEmpty {
+                        switch lowerChars {
+                        case "m": ownerModel.toggleMasks(); return nil
+                        case "o": ownerModel.toggleSpots(); return nil
+                        default: break
+                        }
+                        if kind == .roiManager, (event.keyCode == 51 || event.keyCode == 117),
+                           ownerModel.showManagedROIs, !ownerModel.effectiveSelectedROIIDs.isEmpty {
+                            ownerModel.deleteSelectedManagedROI()
+                            return nil
+                        }
+                    }
+                }
+            }
+
+            // Plain ← / → folder & drop-queue browsing in Simple Mode (works even if canvas lost first responder!).
+            if key === ownerWindow, mods.isEmpty, (event.keyCode == 123 || event.keyCode == 124),
+               ownerModel.isSimpleMode, ownerModel.effectiveSelectedROIIDs.isEmpty,
+               ownerModel.folderTIFFs.count > 1 {
+                ownerModel.stepFolder(by: event.keyCode == 123 ? -1 : 1)
                 return nil
             }
-            guard key === ownerWindow, key.attachedSheet == nil else { return event }
-            if ownerModel.errorMessage != nil {
-                ownerModel.dismissError()
+
+            // Main/secondary darkroom fallback for Shift+= (`+`) and unshifted `=` when canvas isn't first responder.
+            if key === ownerWindow, nonShiftMods.isEmpty, (rawChars == "=" || rawChars == "+"), ownerModel.bundle != nil {
+                ownerModel.zoomStep(in: true)
                 return nil
             }
-            return ownerModel.escapeAction() ? nil : event
+            return event
         }
         quickView.onPromote = { [weak self] state in
             self?.promoteFromQuickView(state)
@@ -349,6 +466,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if startInBackground && initialURLs.isEmpty { return }
         showMainWindow()
         if !initialURLs.isEmpty {
+            if openWithSeams { model.pendingOpenWithSeams = true }
             model.open(urls: initialURLs)
         }
     }
@@ -517,7 +635,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func menuNewWindow() {
         let m = AppModel()
-        let wm = WorkbenchWindowManager(model: m)
+        let wm = WorkbenchWindowManager(model: m, isSecondaryWindow: true)
         m.windowManager = wm
         WindowSyncManager.shared.register(m)
         let win = NSWindow(
@@ -556,8 +674,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuSaveProject() { activeModel.presentSaveProjectPanel() }
     @objc private func menuOpenProject() { activeModel.presentOpenProjectPanel() }
     @objc private func menuSaveROIsAndMasksPackage() { activeModel.presentSaveROIsAndMasksPackagePanel() }
-    @objc private func menuPreferences() { activeModel.openPreferences() }
-    @objc private func menuShortcuts() { activeModel.openShortcuts() }
+    @objc private func menuPreferences() {
+        let target = quickView.isKeyPanel ? model : activeModel
+        target.openPreferences()
+    }
+    @objc private func menuShortcuts() {
+        let target = quickView.isKeyPanel ? model : activeModel
+        target.openShortcuts()
+    }
+    @objc private func menuToggleWorkspaceMode() { activeModel.toggleWorkspaceMode() }
+    @objc private func menuPrevFolderImage() { activeModel.stepFolder(by: -1) }
+    @objc private func menuNextFolderImage() { activeModel.stepFolder(by: 1) }
     @objc private func menuToggleCompactChannelCards() { activeModel.toggleCompactChannelCards() }
     /// Ensures a darkroom window is visible without stealing focus from an active secondary darkroom window.
     private func ensureDarkroomWindowVisible() -> AppModel {
@@ -597,10 +724,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private func handleSchemeURL(_ url: URL) {
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let paths = (comps?.queryItems ?? [])
+        let queryItems = comps?.queryItems ?? []
+        let paths = queryItems
             .filter { $0.name == "path" }
             .compactMap(\.value)
             .map(HeadlessCLI.resolve)
+        let wantsSeams: Bool = queryItems
+            .first(where: { $0.name == "seams" })?.value
+            .map { ["1", "true", "yes"].contains($0.lowercased()) } ?? false
         let action = (url.host ?? comps?.path ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !paths.isEmpty else {
             showError("fieldglass://\(action) needs at least one ?path=<percent-encoded path>")
@@ -609,11 +740,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         switch action {
         case "open":
             showMainWindow()
+            if wantsSeams { model.pendingOpenWithSeams = true }
             model.reload(urls: paths)
         case "quickview":
             quickView.show(urls: paths)
         case "open-stack":
             showMainWindow()
+            if wantsSeams { model.pendingOpenWithSeams = true }
             if paths.count == 1 {
                 let first = paths[0]
                 Task { [weak self] in
@@ -656,7 +789,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let menu = NSMenu()
         let qv = add(menu, "QuickView Finder Selection", #selector(menuQuickViewFinder), "")
         qv.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: nil)
-        add(menu, "Open Files or Folder…", #selector(menuOpen), "o")
+        add(menu, "Open…", #selector(menuOpen), "o")
         add(menu, "Show Fieldglass Window", #selector(menuShowWindow), "")
         menu.addItem(.separator())
         let hotKeyMenu = NSMenu(title: "QuickView Hotkey")
@@ -776,10 +909,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         file.addItem(recentItem)
         add(file, "QuickView Finder Selection", #selector(menuQuickViewFinder), "")
         add(file, "Load Sibling Channels", #selector(menuLoadSiblings), "l")
-        add(file, "Compare Partner Image…", #selector(menuComparePartner), "d")
+        add(file, "Compare with…", #selector(menuComparePartner), "d")
         add(file, "Open Spatial Bundle…", #selector(menuOpenSpatialBundle), "b", [.command, .shift])
-        add(file, "Save Multimodal Workspace (.fgproject)…", #selector(menuSaveProject), "s", [.command, .control])
-        add(file, "Open Multimodal Workspace (.fgproject)…", #selector(menuOpenProject), "o", [.command, .option])
+        add(file, "Save Project…", #selector(menuSaveProject), "s", [.command, .control])
+        add(file, "Open Project…", #selector(menuOpenProject), "o", [.command, .control])
         add(file, "Save ROIs + Masks Bundle…", #selector(menuSaveROIsAndMasksPackage), "", [])
         file.addItem(.separator())
         add(file, "Lock Contrast Across FOVs", #selector(menuContrastLock), "k")
@@ -787,7 +920,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(file, "Apply Display Recipe…", #selector(menuApplyRecipe), "r", [.command, .option])
         add(file, "Copy Display Recipe JSON", #selector(menuCopyRecipe), "", [])
         file.addItem(.separator())
-        add(file, "Export & Crop Studio…", #selector(menuExport), "e")
+        add(file, "Export…", #selector(menuExport), "e")
         add(file, "Quick Export Composite PNG…", #selector(menuQuickExport), "e", [.command, .shift])
         add(file, "Copy Composite", #selector(menuCopy), "c", [.command, .shift])
         add(file, "Open Active Stack in Fiji", #selector(menuFiji), "f", [.command, .shift])
@@ -826,8 +959,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let view = NSMenu(title: "View")
         add(view, "Fit to Window", #selector(menuFit), "0", [])
         add(view, "Actual Size (1:1)", #selector(menuActualSize), "1")
-        add(view, "Zoom In", #selector(menuZoomIn), "+", [])
+        add(view, "Zoom In", #selector(menuZoomIn), "=", [])
         add(view, "Zoom Out", #selector(menuZoomOut), "-", [])
+        add(view, "Previous Image in Folder", #selector(menuPrevFolderImage), String(UnicodeScalar(NSLeftArrowFunctionKey)!), [.option])
+        add(view, "Next Image in Folder", #selector(menuNextFolderImage), String(UnicodeScalar(NSRightArrowFunctionKey)!), [.option])
         add(view, "Pixel Grid at ≥ 800%", #selector(menuPixelGrid), "", [])
         add(view, "Peak-Preserving Downsampling (Max Mip)", #selector(menuPeakMip), "", [])
         view.addItem(.separator())
@@ -840,14 +975,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(view, "Blink DIPS Stage / Raw", #selector(menuSpace), " ", [])
         add(view, "Toggle Segmentation Masks", #selector(menuMasks), "m", [])
         view.addItem(.separator())
-        add(view, "Split-Curtain Stage Wipe", #selector(menuWipe), "w", [])
+        add(view, "Wipe", #selector(menuWipe), "w", [])
         add(view, "Residual / Difference Stage View", #selector(menuDiff), "d", [])
         add(view, "Cyan/Magenta Anaglyph Compare", #selector(menuAnaglyph), "", [])
         add(view, "Partner Composite Overlay", #selector(menuPartnerOverlay), "", [])
         add(view, "Registration Error Heatmap", #selector(menuErrorHeatmap), "", [])
         add(view, "Dual-Mask Disagreement Overlay", #selector(menuDualMask), "", [])
         add(view, "Spatial Transcript Point Cloud", #selector(menuSpatialPoints), "", [])
-        add(view, "Spatial Companion Workbench…", #selector(menuSpatialWorkbench), "", [])
+        add(view, "Spatial Imaging…", #selector(menuSpatialWorkbench), "", [])
         add(view, "Stitching Seam Overlay", #selector(menuSeams), "s", [])
         add(view, "Spotiflow Spot Overlay", #selector(menuSpots), "o", [])
         view.addItem(.separator())
@@ -865,6 +1000,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(view, "Play Z / T", #selector(menuCine), "\\", [])
         view.addItem(.separator())
         add(view, "Toggle Clean View (Hide Panels)", #selector(menuCleanView), "\t", [])
+        add(view, "Simple Mode", #selector(menuToggleWorkspaceMode), "e", [.command, .option])
         add(view, "Compact Channel Cards", #selector(menuToggleCompactChannelCards), "l", [.command, .option])
         add(view, "Toggle DIPS Provenance Info", #selector(menuProvenance), "i", [])
         view.addItem(.separator())
@@ -874,8 +1010,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         // DIPS (Investigators & Pipeline Runners)
         let dips = NSMenu(title: "DIPS")
-        add(dips, "Spotiflow & PSF Investigator…", #selector(menuSpotiflowInvestigator), "o", [.command, .option])
-        add(dips, "Spatial Companion Workbench…", #selector(menuSpatialWorkbench), "x", [.command, .option])
+        add(dips, "Spot Inspector…", #selector(menuSpotiflowInvestigator), "o", [.command, .option])
+        add(dips, "Spatial Imaging…", #selector(menuSpatialWorkbench), "x", [.command, .option])
         add(dips, "Stitch Graph & Pre-Stitch Inspector…", #selector(menuStitchInspector), "s", [.command, .option])
         add(dips, "Process Correction Investigator (FFC & CA)…", #selector(menuProcessInspector), "p", [.command, .option])
         add(dips, "Raw .ims Pre-Stitch Tile Grid…", #selector(menuIMSTileGrid), "i", [.command, .option])
@@ -897,7 +1033,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         analyze.addItem(.separator())
         add(analyze, "Add Selection to ROI Manager", #selector(menuAddSelectionToROI), "t", [])
         add(analyze, "Measure ROIs", #selector(menuMeasureROIs), "m", [.command, .option])
-        add(analyze, "Run Instant Radial-Symmetry Spots (~50 ms)", #selector(menuRunInstantRadialSymmetry), "", [])
+        add(analyze, "Find Spots…", #selector(menuRunInstantRadialSymmetry), "", [])
         analyze.addItem(.separator())
         add(analyze, "Analysis Studio (Threshold & Colocalization)…", #selector(menuAnalysisStudio), "t", [.command, .shift])
         add(analyze, "Run Cellpose / SAM…", #selector(menuRunCellpose), "c", [.command, .option])
@@ -991,12 +1127,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuQuickExport() { activeModel.presentQuickExportPNGPanel() }
     @objc private func menuOpenRecentFile(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String,
-              let item = model.recentFiles.first(where: { $0.id == id }) else { return }
+              let item = RecentItemsStore.loadFiles().first(where: { $0.id == id }) else { return }
         ensureDarkroomWindowVisible().openRecent(item)
+    }
+    @objc private func menuOpenRecentProject(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let item = RecentItemsStore.loadProjects().first(where: { $0.id == id }) else { return }
+        ensureDarkroomWindowVisible().openRecentProject(item)
     }
     @objc private func menuOpenRecentFolder(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String,
-              let folder = model.recentFolders.first(where: { $0.path == path }) else { return }
+              let folder = RecentItemsStore.loadFolders().first(where: { $0.path == path }) else { return }
         ensureDarkroomWindowVisible().openRecentFolder(folder, browseInPanel: false)
     }
     @objc private func menuClearRecent() { model.clearRecentItems() }
@@ -1004,13 +1145,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === openRecentMenu else { return }
         menu.removeAllItems()
-        let files = model.recentFiles
-        let folders = model.recentFolders
-        if files.isEmpty && folders.isEmpty {
-            let empty = NSMenuItem(title: "No Recent Files or Folders", action: nil, keyEquivalent: "")
+        let projects = RecentItemsStore.loadProjects()
+        let files = RecentItemsStore.loadFiles()
+        let folders = RecentItemsStore.loadFolders()
+        if projects.isEmpty && files.isEmpty && folders.isEmpty {
+            let empty = NSMenuItem(title: "No Recent Files, Projects or Folders", action: nil, keyEquivalent: "")
             empty.isEnabled = false
             menu.addItem(empty)
             return
+        }
+        if !projects.isEmpty {
+            let header = NSMenuItem(title: "Recent Projects (.fgproject)", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            for item in projects.prefix(6) {
+                let mi = NSMenuItem(title: "📦 \(item.title)  (\(item.detailBadge))", action: #selector(menuOpenRecentProject(_:)), keyEquivalent: "")
+                mi.target = self
+                mi.representedObject = item.id
+                menu.addItem(mi)
+            }
+            if !files.isEmpty || !folders.isEmpty { menu.addItem(.separator()) }
         }
         for item in files.prefix(10) {
             let mi = NSMenuItem(title: "\(item.title)  (\(item.formatBadge))", action: #selector(menuOpenRecentFile(_:)), keyEquivalent: "")
@@ -1244,8 +1398,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(menuOpen), #selector(menuShowWindow), #selector(menuQuickViewFinder),
              #selector(menuFijiFinderSelection), #selector(menuRestorePreviewDefault),
              #selector(menuInstallCLI), #selector(menuOpenRecentFile(_:)),
+             #selector(menuOpenRecentProject(_:)),
              #selector(menuOpenRecentFolder(_:)), #selector(menuClearRecent):
             return true
+        case #selector(menuToggleWorkspaceMode):
+            item.state = model.isSimpleMode ? .on : .off
+            return !inQuickView
+        case #selector(menuPrevFolderImage), #selector(menuNextFolderImage):
+            return model.folderTIFFs.count > 1
         case #selector(menuNewWindow), #selector(menuOpenProject), #selector(menuPreferences), #selector(menuShortcuts):
             return true
         case #selector(menuSaveProject), #selector(menuSaveROIsAndMasksPackage):

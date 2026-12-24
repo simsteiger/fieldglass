@@ -67,10 +67,11 @@ enum GUISelfTest {
         try? fm.createDirectory(at: zDir, withIntermediateDirectories: true)
         try? fm.createDirectory(at: wipeDir, withIntermediateDirectories: true)
 
-        let home = fm.homeDirectoryForCurrentUser
-        let base = home.appendingPathComponent("Projekte lokal/dips/Test_SAS_2/20251201_Dragonfly_test/reimage_PFAfixed_IF_m6A_C23_RNaseActrl_20251105")
-        let f7IMS = base.appendingPathComponent("reimage_PFAfixed_IF_m6A_C23_RNaseActrl_2025-12-01_13.39.11_F7.ims")
-        let dipsF7 = base.appendingPathComponent("_TIF_MaxProj 2/_405/_corrected/405nm_MAX_corr_reimage_PFAfixed_IF_m6A_C23_RNaseActrl_2025-12-01_13.39.11_F7.tif")
+        let env = ProcessInfo.processInfo.environment
+        let dipsRoot = env["FIELDGLASS_TEST_DIPS_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let base = dipsRoot?.appendingPathComponent("sample_zstack") ?? outDir.appendingPathComponent("__none__")
+        let f7IMS = env["FIELDGLASS_TEST_IMS"].map { URL(fileURLWithPath: $0) } ?? base.appendingPathComponent("sample.ims")
+        let dipsF7 = env["FIELDGLASS_TEST_DIPS_TILE"].map { URL(fileURLWithPath: $0) } ?? base.appendingPathComponent("_TIF_MaxProj/_405/_corrected/405nm_sample.tif")
 
         func wait(_ timeout: Double = 10.0, _ pred: () -> Bool) async -> Bool {
             let end = Date().addingTimeInterval(timeout)
@@ -147,7 +148,7 @@ enum GUISelfTest {
         }
 
         // Sequence 3: Pre-Stitch Tile Alignment Sweep (Nominal Cyan/Magenta drift -> Graph-Optimized crisp white lock)
-        let stitchedMosaic = home.appendingPathComponent("Projekte lokal/dips/Test_SAS/_TIF_MaxProj/_stitched/NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32/NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32_Fused_multichannel.tif")
+        let stitchedMosaic = env["FIELDGLASS_TEST_STITCHED"].map { URL(fileURLWithPath: $0) } ?? outDir.appendingPathComponent("__none_stitched__.tif")
         if fm.fileExists(atPath: stitchedMosaic.path),
            let ov = DIPSPipeline.readStitchOverlay(for: [stitchedMosaic], imageWidth: 2860, imageHeight: 2868),
            let seam = ov.seams.first(where: { $0.orientation == "vertical" && $0.tileA == 2 && $0.tileB == 3 }) ?? ov.seams.first,
@@ -212,14 +213,14 @@ enum GUISelfTest {
         let fm = FileManager.default
         try? fm.createDirectory(at: outDir, withIntermediateDirectories: true)
 
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let base = home.appendingPathComponent("Projekte lokal/dips/Test_SAS_2/20251201_Dragonfly_test/reimage_PFAfixed_IF_m6A_C23_RNaseActrl_20251105")
-        let scratch = home.appendingPathComponent("Library/Application Support/orca/chat-scratch/55a89ae9f6f70bc462b1a5746d924ff2")
+        let env = ProcessInfo.processInfo.environment
+        let dipsRoot = env["FIELDGLASS_TEST_DIPS_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) } ?? outDir.appendingPathComponent("__none_dips__")
+        let scratch = env["FIELDGLASS_TEST_SCRATCH_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) } ?? outDir.appendingPathComponent("__none_scratch__")
 
-        let imgAZStack = scratch.appendingPathComponent("f7-zstack-imagej/_TIF_Stack/_uncorrected/_multichannel/_UNCORRECTED_STACK_F7.tif")
-        let imgBRGB = base.appendingPathComponent("_TIF_MaxProj/report/composite/reimage_PFAfixed_IF_m6A_C23_RNaseActrl_2025-12-01_13.39.11_F7_corrected_composite.tif")
-        let f7IMS = base.appendingPathComponent("reimage_PFAfixed_IF_m6A_C23_RNaseActrl_2025-12-01_13.39.11_F7.ims")
-        let dipsLayout2 = base.appendingPathComponent("_TIF_MaxProj 2/_405/_corrected/405nm_MAX_corr_reimage_PFAfixed_IF_m6A_C23_RNaseActrl_2025-12-01_13.39.11_F7.tif")
+        let imgAZStack = env["FIELDGLASS_TEST_ZSTACK"].map { URL(fileURLWithPath: $0) } ?? scratch.appendingPathComponent("sample_zstack.tif")
+        let imgBRGB = env["FIELDGLASS_TEST_RGB"].map { URL(fileURLWithPath: $0) } ?? dipsRoot.appendingPathComponent("sample_rgb_composite.tif")
+        let f7IMS = env["FIELDGLASS_TEST_IMS"].map { URL(fileURLWithPath: $0) } ?? dipsRoot.appendingPathComponent("sample.ims")
+        let dipsLayout2 = env["FIELDGLASS_TEST_DIPS_TILE"].map { URL(fileURLWithPath: $0) } ?? dipsRoot.appendingPathComponent("_TIF_MaxProj/_405/_corrected/405nm_sample.tif")
 
         var passed = 0
         var failures: [String] = []
@@ -250,11 +251,91 @@ enum GUISelfTest {
             let rssStart = currentRSSMB()
             print(String(format: "  INFO  Baseline RSS: %.1f MB", rssStart))
 
+            // Auto-generate deterministic synthetic fixtures when optional external fixtures are not configured
+            let synthDir = outDir.appendingPathComponent("_synthetic_fixtures", isDirectory: true)
+            try? fm.createDirectory(at: synthDir, withIntermediateDirectories: true)
+            let effectiveImageA: URL
+            let isRealZStack: Bool
+            if fm.fileExists(atPath: imgAZStack.path) {
+                effectiveImageA = imgAZStack
+                isRealZStack = true
+            } else {
+                isRealZStack = false
+                let dst = synthDir.appendingPathComponent("synthetic_3ch_fluorescence.tif")
+                let sw = 512, sh = 512
+                let tints: [ChannelTint] = [.blue, .green, .magenta]
+                let labels = ["405 nm", "488 nm", "561 nm"]
+                let wls = [405, 488, 561]
+                var chs: [LoadedChannel] = []
+                for c in 0..<3 {
+                    var px = [UInt16](repeating: 150, count: sw * sh)
+                    for k in 0..<18 {
+                        let cx = 64 + ((k * 97 + c * 53) % (sw - 128))
+                        let cy = 64 + ((k * 73 + c * 61) % (sh - 128))
+                        let r = 24 + (k % 3) * 10
+                        let y0 = max(0, cy - r), y1 = min(sh - 1, cy + r)
+                        let x0 = max(0, cx - r), x1 = min(sw - 1, cx + r)
+                        for y in y0...y1 {
+                            for x in x0...x1 {
+                                let d2 = Double((x - cx) * (x - cx) + (y - cy) * (y - cy))
+                                let v = 200.0 + 48000.0 * exp(-d2 / Double(r * r / 3))
+                                let cur = Int(px[y * sw + x])
+                                px[y * sw + x] = UInt16(min(65535, max(cur, Int(v))))
+                            }
+                        }
+                    }
+                    let meta = TIFFMetadata(width: sw, height: sh, bitsPerSample: 16, samplesPerPixel: 1,
+                                            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+                                            ifdOffset: 0, imageDescription: nil, pageIndex: c, totalPages: 3,
+                                            channelName: labels[c], physicalSizeXUm: 0.212, physicalSizeYUm: 0.212,
+                                            fileFormat: "ImageJ")
+                    let plane = TIFFPlane(url: dst, metadata: meta, pixels: px)
+                    let stats = HistogramMath.computeStats(pixels: px)
+                    let disp = ChannelDisplaySettings(blackPoint: 120, whitePoint: 36000, gamma: 1.0,
+                                                      tint: tints[c], lut: .tint, isVisible: true)
+                    chs.append(LoadedChannel(index: c, label: labels[c], wavelengthNm: wls[c],
+                                             plane: plane, stats: stats,
+                                             rawSiblingURL: nil, rawPlane: nil, display: disp))
+                }
+                let b = ChannelBundle(title: "synthetic_3ch_fluorescence", sourceDirectory: synthDir,
+                                      width: sw, height: sh, channels: chs,
+                                      physicalSizeXUm: 0.212, physicalSizeYUm: 0.212,
+                                      fileFormat: "ImageJ", sourceURLs: [dst])
+                try HeadlessExporter.writeRaw16BitTIFF(bundle: b, to: dst, showRaw: false, preserveAllChannels: true)
+                effectiveImageA = dst
+            }
+
+            let effectiveImageB: URL
+            if fm.fileExists(atPath: imgBRGB.path) {
+                effectiveImageB = imgBRGB
+            } else {
+                let dst = synthDir.appendingPathComponent("synthetic_rgb_composite.png")
+                let sw = 256, sh = 256
+                var rgba = [UInt8](repeating: 0, count: sw * sh * 4)
+                for y in 0..<sh {
+                    for x in 0..<sw {
+                        let o = (y * sw + x) * 4
+                        rgba[o] = UInt8((x * 255) / sw)
+                        rgba[o + 1] = UInt8((y * 255) / sh)
+                        rgba[o + 2] = UInt8(((x ^ y) & 0xFF))
+                        rgba[o + 3] = 255
+                    }
+                }
+                let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+                let ctx = CGContext(data: &rgba, width: sw, height: sh, bitsPerComponent: 8, bytesPerRow: sw * 4,
+                                    space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                let cg = ctx.makeImage()!
+                let dest = CGImageDestinationCreateWithURL(dst as CFURL, UTType.png.identifier as CFString, 1, nil)!
+                CGImageDestinationAddImage(dest, cg, nil)
+                CGImageDestinationFinalize(dest)
+                effectiveImageB = dst
+            }
+
             // ------------------------------------------------------------------
-            // TEST 1: Open Image A (31-slice DIPS ImageJ Z-stack) via Finder open path
+            // TEST 1: Open Image A via Finder open path
             // ------------------------------------------------------------------
-            try check("fixture-imageA-exists", fm.fileExists(atPath: imgAZStack.path))
-            delegate.application(NSApp, open: [imgAZStack])
+            try check("fixture-imageA-exists", fm.fileExists(atPath: effectiveImageA.path))
+            delegate.application(NSApp, open: [effectiveImageA])
             let loadedA = await waitUntil { !delegate.model.isLoading && delegate.model.bundle != nil }
             try check("T1-open-imageA", loadedA, delegate.model.bundle?.title ?? "nil")
             guard let win = delegate.mainWindow else { throw Failure(description: "mainWindow is nil") }
@@ -264,8 +345,10 @@ enum GUISelfTest {
             delegate.model.canvas?.reportViewportNow()
             await pump(150)
 
-            try check("T1-imageA-zstack-dims", delegate.model.bundle?.stackDimensions?.sizeZ == 31,
-                      "sizeZ=\(delegate.model.bundle?.stackDimensions?.sizeZ ?? -1)")
+            if isRealZStack {
+                try check("T1-imageA-zstack-dims", delegate.model.bundle?.stackDimensions?.sizeZ == 31,
+                          "sizeZ=\(delegate.model.bundle?.stackDimensions?.sizeZ ?? -1)")
+            }
             try check("T1-imageA-calibration", delegate.model.bundle?.hasValidCalibration == true,
                       String(format: "%.4f µm/px", delegate.model.bundle?.physicalSizeXUm ?? 0))
             try check("T1-imageA-gpu-textures-live", delegate.model.canvas?.hasLiveTextures == true || renderAndCheck(delegate.model))
@@ -293,11 +376,11 @@ enum GUISelfTest {
             // ------------------------------------------------------------------
             // TEST 3: Open Image B right after close -> verify ZERO Image A flash & fresh Metal buffer!
             // ------------------------------------------------------------------
-            try check("fixture-imageB-exists", fm.fileExists(atPath: imgBRGB.path))
-            delegate.application(NSApp, open: [imgBRGB])
+            try check("fixture-imageB-exists", fm.fileExists(atPath: effectiveImageB.path))
+            delegate.application(NSApp, open: [effectiveImageB])
             // Immediately after triggering open (before async decode finishes), bundle MUST NOT be Image A!
             try check("T3-zero-stale-flash-before-decode",
-                      delegate.model.bundle == nil || delegate.model.bundle?.title == imgBRGB.lastPathComponent,
+                      delegate.model.bundle == nil || delegate.model.bundle?.title == effectiveImageB.lastPathComponent || delegate.model.bundle?.title == effectiveImageB.deletingPathExtension().lastPathComponent,
                       "immediate bundle=\(delegate.model.bundle?.title ?? "nil")")
             let loadedB = await waitUntil { !delegate.model.isLoading && delegate.model.bundle != nil }
             try check("T3-open-imageB", loadedB, delegate.model.bundle?.title ?? "nil")
@@ -314,37 +397,40 @@ enum GUISelfTest {
             saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("02_image_b_after_close.png"))
 
             // ------------------------------------------------------------------
-            // TEST 4: Native 266 MB F7.ims -> Z-scrub, MIP, Split Grid, Ruler + Line Profile, 1600% Pixel Grid
+            // TEST 4: Optional .ims Z-scrub/MIP + Split Grid, Ruler + Line Profile, 1600% Pixel Grid
             // ------------------------------------------------------------------
-            try check("fixture-f7ims-exists", fm.fileExists(atPath: f7IMS.path))
-            delegate.application(NSApp, open: [f7IMS])
+            let t4Target = fm.fileExists(atPath: f7IMS.path) ? f7IMS : effectiveImageA
+            let t4IsIMS = fm.fileExists(atPath: f7IMS.path)
+            delegate.application(NSApp, open: [t4Target])
             let loadedIMS = await waitUntil { !delegate.model.isLoading && delegate.model.bundle != nil }
-            try check("T4-open-f7-ims", loadedIMS, delegate.model.bundle?.title ?? "nil")
+            try check("T4-open-multichannel", loadedIMS, delegate.model.bundle?.title ?? "nil")
             await pump(200)
             delegate.model.canvas?.reportViewportNow()
             await pump(150)
 
-            try check("T4-ims-format-badge", delegate.model.bundle?.fileFormat == "IMS",
-                      "format=\(delegate.model.bundle?.fileFormat ?? "nil")")
-            try check("T4-ims-logical-z31-not-32", delegate.model.bundle?.stackDimensions?.sizeZ == 31,
-                      "sizeZ=\(delegate.model.bundle?.stackDimensions?.sizeZ ?? -1)")
-            try check("T4-ims-3-channels", delegate.model.bundle?.channels.count == 3,
-                      delegate.model.bundle?.channels.map(\.label).joined(separator: ", ") ?? "")
-            try check("T4-ims-calibration", delegate.model.bundle?.hasValidCalibration == true,
-                      String(format: "%.4f µm/px", delegate.model.bundle?.physicalSizeXUm ?? 0))
+            if t4IsIMS {
+                try check("T4-ims-format-badge", delegate.model.bundle?.fileFormat == "IMS",
+                          "format=\(delegate.model.bundle?.fileFormat ?? "nil")")
+                try check("T4-ims-logical-z31-not-32", delegate.model.bundle?.stackDimensions?.sizeZ == 31,
+                          "sizeZ=\(delegate.model.bundle?.stackDimensions?.sizeZ ?? -1)")
+                try check("T4-ims-3-channels", delegate.model.bundle?.channels.count == 3,
+                          delegate.model.bundle?.channels.map(\.label).joined(separator: ", ") ?? "")
+                try check("T4-ims-calibration", delegate.model.bundle?.hasValidCalibration == true,
+                          String(format: "%.4f µm/px", delegate.model.bundle?.physicalSizeXUm ?? 0))
 
-            // Z-scrub +2 slices
-            let z0 = delegate.model.displayZ
-            delegate.model.stepZ(2)
-            let zMoved = await waitUntil { !delegate.model.isSliceLoading && delegate.model.bundle?.stackDimensions?.currentZ == z0 + 2 }
-            try check("T4-ims-z-scrub", zMoved, "z \(z0 + 1) -> \(delegate.model.displayZ + 1)")
+                // Z-scrub +2 slices
+                let z0 = delegate.model.displayZ
+                delegate.model.stepZ(2)
+                let zMoved = await waitUntil { !delegate.model.isSliceLoading && delegate.model.bundle?.stackDimensions?.currentZ == z0 + 2 }
+                try check("T4-ims-z-scrub", zMoved, "z \(z0 + 1) -> \(delegate.model.displayZ + 1)")
 
-            // Toggle MIP
-            delegate.model.toggleMIP()
-            let mipReady = await waitUntil { !delegate.model.isMIPComputing && delegate.model.isMIP }
-            try check("T4-ims-mip", mipReady, "MIP of \(delegate.model.bundle?.stackDimensions?.sizeZ ?? 0)")
-            await pump(200)
-            saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("03_f7_ims_mip_scalebar.png"))
+                // Toggle MIP
+                delegate.model.toggleMIP()
+                let mipReady = await waitUntil { !delegate.model.isMIPComputing && delegate.model.isMIP }
+                try check("T4-ims-mip", mipReady, "MIP of \(delegate.model.bundle?.stackDimensions?.sizeZ ?? 0)")
+                await pump(200)
+                saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("03_f7_ims_mip_scalebar.png"))
+            }
 
             // 2x2 Split-Channel Grid (G)
             delegate.model.toggleSplitGrid()
@@ -360,17 +446,19 @@ enum GUISelfTest {
             // Distance Ruler + Bresenham Multi-Channel Line Intensity Profile (R)
             delegate.model.toggleRulerMode()
             try check("T4-ruler-mode-on", delegate.model.rulerMode)
-            let pStart = delegate.model.viewPoint(fromImage: CGPoint(x: 340.5, y: 340.5))
-            let pEnd = delegate.model.viewPoint(fromImage: CGPoint(x: 680.5, y: 520.5))
+            let rw = Double(delegate.model.bundle?.width ?? 512)
+            let rh = Double(delegate.model.bundle?.height ?? 512)
+            let pStart = delegate.model.viewPoint(fromImage: CGPoint(x: rw * 0.25, y: rh * 0.30))
+            let pEnd = delegate.model.viewPoint(fromImage: CGPoint(x: rw * 0.75, y: rh * 0.65))
             let bs = delegate.model.backingScale
             delegate.model.rulerBegin(device: CGPoint(x: pStart.x * bs, y: pStart.y * bs))
             delegate.model.rulerDrag(device: CGPoint(x: pEnd.x * bs, y: pEnd.y * bs))
             await pump(200)
             let m = delegate.model.rulerMeasurement
             let prof = delegate.model.lineProfile
-            try check("T4-ruler-calibrated-um", (m?.um ?? 0) > 30 && (m?.um ?? 0) < 60,
+            try check("T4-ruler-calibrated-um", (m?.um ?? 0) > 10 && (m?.um ?? 0) < 200,
                       String(format: "%.2f µm (%.1f px)", m?.um ?? 0, m?.px ?? 0))
-            try check("T4-line-profile-samples", (prof?.points.count ?? 0) > 300 && (prof?.values.count ?? 0) == 3,
+            try check("T4-line-profile-samples", (prof?.points.count ?? 0) > 100 && (prof?.values.count ?? 0) == 3,
                       "pts=\(prof?.points.count ?? 0), series=\(prof?.values.count ?? 0)")
             saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("05_f7_ims_ruler_profile.png"))
             delegate.model.escapeAction()
@@ -387,50 +475,47 @@ enum GUISelfTest {
             await pump(120)
 
             // ------------------------------------------------------------------
-            // TEST 5: DIPS Layout 2 (_TIF_MaxProj 2/_405/_corrected) -> Masks + Stages + Race test
+            // TEST 5 & 8: Optional DIPS Layout 2 -> Masks + Stages + Wipe/Residual
             // ------------------------------------------------------------------
-            try check("fixture-dips2-exists", fm.fileExists(atPath: dipsLayout2.path))
-            delegate.application(NSApp, open: [dipsLayout2])
-            let loadedDips = await waitUntil { !delegate.model.isLoading && !delegate.model.isEnrichingDIPS && delegate.model.bundle != nil }
-            try check("T5-open-dips-layout2", loadedDips)
-            let siblingsReady = await waitUntil(timeoutSec: 5.0) { delegate.model.siblingChannelURLs.count == 3 }
-            try check("T5-siblings-wavelength-first", siblingsReady, "siblings=\(delegate.model.siblingChannelURLs.count)")
-            try check("T5-masks-discovered", delegate.model.bundle?.hasMaskOverlay == true && delegate.model.bundle?.maskCellCount == 7,
-                      "cells=\(delegate.model.bundle?.maskCellCount ?? 0)")
-            try check("T5-stages-discovered", (delegate.model.bundle?.dipsStages.count ?? 0) >= 2,
-                      delegate.model.bundle?.dipsStages.map(\.displayName).joined(separator: " | ") ?? "")
-            await pump(180)
-            saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("07_dips_masks_stages.png"))
+            if fm.fileExists(atPath: dipsLayout2.path) {
+                delegate.application(NSApp, open: [dipsLayout2])
+                let loadedDips = await waitUntil { !delegate.model.isLoading && !delegate.model.isEnrichingDIPS && delegate.model.bundle != nil }
+                try check("T5-open-dips-layout2", loadedDips)
+                let siblingsReady = await waitUntil(timeoutSec: 5.0) { delegate.model.siblingChannelURLs.count == 3 }
+                try check("T5-siblings-wavelength-first", siblingsReady, "siblings=\(delegate.model.siblingChannelURLs.count)")
+                try check("T5-masks-discovered", delegate.model.bundle?.hasMaskOverlay == true && delegate.model.bundle?.maskCellCount == 7,
+                          "cells=\(delegate.model.bundle?.maskCellCount ?? 0)")
+                try check("T5-stages-discovered", (delegate.model.bundle?.dipsStages.count ?? 0) >= 2,
+                          delegate.model.bundle?.dipsStages.map(\.displayName).joined(separator: " | ") ?? "")
+                await pump(180)
+                saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("07_dips_masks_stages.png"))
 
-            // Rapid stage switch & verify isStageLoading settles to false (never locks up!)
-            if let denoised = delegate.model.bundle?.dipsStages.first(where: { !$0.isCurrent }) {
-                delegate.model.switchStage(to: denoised)
-                let stageDone = await waitUntil { !delegate.model.isStageLoading }
-                try check("T5-stage-switch-no-lockup", stageDone && !delegate.model.isStageLoading,
-                          "stage=\(delegate.model.currentStage?.displayName ?? "?")")
+                if let denoised = delegate.model.bundle?.dipsStages.first(where: { !$0.isCurrent }) {
+                    delegate.model.switchStage(to: denoised)
+                    let stageDone = await waitUntil { !delegate.model.isStageLoading }
+                    try check("T5-stage-switch-no-lockup", stageDone && !delegate.model.isStageLoading,
+                              "stage=\(delegate.model.currentStage?.displayName ?? "?")")
+                }
+
+                delegate.model.toggleCompare(.wipe)
+                let wipeReady = await waitUntil { !delegate.model.isCompareLoading && delegate.model.activeCompare == .wipe }
+                try check("T8-stage-wipe-ready", wipeReady, "labels=\(delegate.model.compareLabels)")
+                delegate.model.setWipe(fraction: 0.52)
+                await pump(180)
+                saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("10_dips_stage_wipe.png"))
+
+                delegate.model.toggleCompare(.difference)
+                let diffReady = await waitUntil { !delegate.model.isCompareLoading && delegate.model.activeCompare == .difference }
+                try check("T8-stage-residual-ready", diffReady, "gain=\(delegate.model.diffGain)x")
+                await pump(180)
+                saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("11_dips_stage_residual.png"))
+                delegate.model.setCompare(.off)
             }
 
             // ------------------------------------------------------------------
-            // TEST 8: GPU Split-Curtain Stage Wipe (W) & Signed Residual Difference (D)
+            // TEST 9: Interactive Cell Inspector + GPU Halo + DIPS Stats CSV (optional external fixture)
             // ------------------------------------------------------------------
-            delegate.model.toggleCompare(.wipe)
-            let wipeReady = await waitUntil { !delegate.model.isCompareLoading && delegate.model.activeCompare == .wipe }
-            try check("T8-stage-wipe-ready", wipeReady, "labels=\(delegate.model.compareLabels)")
-            delegate.model.setWipe(fraction: 0.52)
-            await pump(180)
-            saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("10_dips_stage_wipe.png"))
-
-            delegate.model.toggleCompare(.difference)
-            let diffReady = await waitUntil { !delegate.model.isCompareLoading && delegate.model.activeCompare == .difference }
-            try check("T8-stage-residual-ready", diffReady, "gain=\(delegate.model.diffGain)x")
-            await pump(180)
-            saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("11_dips_stage_residual.png"))
-            delegate.model.setCompare(.off)
-
-            // ------------------------------------------------------------------
-            // TEST 9: Interactive Cell Inspector + GPU Halo + DIPS Stats CSV (verify_tiled F7)
-            // ------------------------------------------------------------------
-            let verifyF7 = home.appendingPathComponent("Projekte lokal/dips/verify_tiled/_TIF_MaxProj/_denoised/_405/405nm_MAX_reimage_PFAfixed_IF_m6A_C23_RNaseActrl_2025-12-01_13.39.11_F7_denoised.tif")
+            let verifyF7 = env["FIELDGLASS_TEST_DENOISED_TILE"].map { URL(fileURLWithPath: $0) } ?? dipsRoot.appendingPathComponent("__none_denoised__.tif")
             if fm.fileExists(atPath: verifyF7.path) {
                 delegate.application(NSApp, open: [verifyF7])
                 let loadedVerify = await waitUntil { !delegate.model.isLoading && !delegate.model.isEnrichingDIPS && delegate.model.bundle != nil }
@@ -452,9 +537,9 @@ enum GUISelfTest {
             }
 
             // ------------------------------------------------------------------
-            // TEST 10: Stitching Seam QC Overlay (S) + Worst-Seam Jump (Test_SAS 3x3 mosaic)
+            // TEST 10: Stitching Seam QC Overlay (S) + Worst-Seam Jump (optional external 3x3 mosaic)
             // ------------------------------------------------------------------
-            let stitchedMosaic = home.appendingPathComponent("Projekte lokal/dips/Test_SAS/_TIF_MaxProj/_stitched/NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32/NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32_Fused_multichannel.tif")
+            let stitchedMosaic = env["FIELDGLASS_TEST_STITCHED"].map { URL(fileURLWithPath: $0) } ?? dipsRoot.appendingPathComponent("__none_stitched__.tif")
             if fm.fileExists(atPath: stitchedMosaic.path) {
                 delegate.application(NSApp, open: [stitchedMosaic])
                 let loadedMosaic = await waitUntil { !delegate.model.isLoading && !delegate.model.isEnrichingDIPS && delegate.model.bundle != nil }
@@ -559,9 +644,9 @@ enum GUISelfTest {
             }
 
             // ------------------------------------------------------------------
-            // TEST 14: Spotiflow Subpixel Spot Overlay & Investigator (real Spotiflow MPS demo)
+            // TEST 14: Spotiflow Subpixel Spot Overlay & Investigator (optional external fixture)
             // ------------------------------------------------------------------
-            let spotDemoDir = home.appendingPathComponent("Library/Application Support/orca/chat-scratch/55a89ae9f6f70bc462b1a5746d924ff2/spotiflow-demo")
+            let spotDemoDir = scratch.appendingPathComponent("spotiflow-demo")
             let spotDemoFiles = ((try? fm.contentsOfDirectory(at: spotDemoDir, includingPropertiesForKeys: nil)) ?? [])
                 .filter { $0.pathExtension.lowercased() == "tif" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
             if spotDemoFiles.count == 3 {
@@ -821,8 +906,8 @@ enum GUISelfTest {
             delegate.model.toggleContrastLock()
             try check("T13-contrast-lock-on", delegate.model.isContrastLocked)
 
-            // Also capture Process Correction Investigator + 3D Ortho & Line-Z on single tile F7.ims!
-            delegate.model.reload(urls: [f7IMS])
+            // Also capture Process Correction Investigator + 3D Ortho & Line-Z (when available on target)
+            delegate.model.reload(urls: [t4Target])
             _ = await waitUntil { !delegate.model.isLoading && !delegate.model.isEnrichingDIPS && delegate.model.bundle != nil }
             await pump(200)
             try check("T13-contrast-lock-persisted-across-open", delegate.model.isContrastLocked)
@@ -875,7 +960,7 @@ enum GUISelfTest {
             // ------------------------------------------------------------------
             // TEST 6: QuickView -> "Open in Fieldglass" Promotion (full controls + HUD memory purge!)
             // ------------------------------------------------------------------
-            delegate.quickView.show(urls: [f7IMS])
+            delegate.quickView.show(urls: [t4Target])
             let qvLoaded = await waitUntil { !delegate.quickView.model.isLoading && delegate.quickView.model.bundle != nil }
             try check("T6-quickview-loaded", qvLoaded, delegate.quickView.model.bundle?.title ?? "nil")
             await pump(220)
@@ -890,7 +975,7 @@ enum GUISelfTest {
             try check("T6-quickview-hidden-and-purged", !delegate.quickView.isVisible && delegate.quickView.model.bundle == nil,
                       "qvVisible=\(delegate.quickView.isVisible), qvBundle=\(delegate.quickView.model.bundle == nil ? "nil" : "LEAKED")")
             try check("T6-promoted-main-has-full-controls",
-                      delegate.model.bundle?.title == f7IMS.lastPathComponent && !delegate.model.cleanView && win.isVisible,
+                      (delegate.model.bundle?.title == t4Target.lastPathComponent || delegate.model.bundle?.title == t4Target.deletingPathExtension().lastPathComponent) && !delegate.model.cleanView && win.isVisible,
                       "cleanView=\(delegate.model.cleanView), title=\(delegate.model.bundle?.title ?? "nil")")
             delegate.model.canvas?.reportViewportNow()
             await pump(180)
@@ -1153,7 +1238,7 @@ enum GUISelfTest {
             delegate.model.showBigWarpLandmarks = false
             await pump(80)
             let beforeLUTImg = delegate.model.canvas?.snapshotOffscreenMetalCGImage()
-            let syntheticLUTURL = outDir.appendingPathComponent("TestHot.lut")
+            let syntheticLUTURL = outDir.appendingPathComponent("HotLUT.lut")
             var lutBytes = Data(count: 768)
             for i in 0..<256 {
                 lutBytes[i] = UInt8(min(255, i * 2))           // R
@@ -1181,7 +1266,7 @@ enum GUISelfTest {
             let reloadedROIs = try ImageJROICodec.load(from: roiZipURL)
             let macroWithROIs = FijiBridge.buildMacro(for: FijiOpenRequest(
                 urls: delegate.model.activeFileURLs, title: "T16",
-                channels: [FijiOpenRequest.ChannelSpec(black: 0, white: 65535, lutName: "TestHot", mergeSlot: 4, isVisible: true)],
+                channels: [FijiOpenRequest.ChannelSpec(black: 0, white: 65535, lutName: "HotLUT", mergeSlot: 4, isVisible: true)],
                 roiSetURL: roiZipURL
             ))
             try check("T16-roi-manager-measure-and-roiset-zip",
@@ -1389,7 +1474,7 @@ enum GUISelfTest {
             delegate.model.clearUndoHistory()
             let roiCountStart = delegate.model.managedROIs.count
             delegate.model.addManagedROI(ImageJROI.rectangle(
-                name: "UndoVerifyROI", rect: CGRect(x: 32, y: 32, width: 64, height: 64), colorARGB: 0xFF34D399
+                name: "Nucleus 1", rect: CGRect(x: 32, y: 32, width: 64, height: 64), colorARGB: 0xFF34D399
             ))
             let roiCountAdded = delegate.model.managedROIs.count
             delegate.model.performUndo()
@@ -1431,18 +1516,25 @@ enum GUISelfTest {
             delegate.model.pinnedPixelMatrixCoord = nil
             await pump(60)
 
-            // 19f: Keyboard Shortcuts Overlay -> capture -> close
+            // 19f: Interactive Visual Keyboard Overlay Visualizer -> capture -> close
             delegate.model.openShortcuts()
             await pump(120)
             try check("T19-shortcuts-overlay-open", delegate.model.openWorkbenchWindows.contains(.shortcuts))
             await renderSwiftUISheetSnapshot(
                 ShortcutsOverlayView(model: delegate.model),
-                size: CGSize(width: 780, height: 620),
+                size: CGSize(width: 860, height: 640),
                 waitMs: 180,
                 to: outDir.appendingPathComponent("shortcuts_overlay.png")
             )
+            await renderSwiftUISheetSnapshot(
+                ShortcutsOverlayView(model: delegate.model, initialMode: .keyboardMap),
+                size: CGSize(width: 860, height: 640),
+                waitMs: 180,
+                to: outDir.appendingPathComponent("shortcuts_keyboard_map.png")
+            )
             try check("T19-shortcuts-overlay-snapshot",
-                      fm.fileExists(atPath: outDir.appendingPathComponent("shortcuts_overlay.png").path))
+                      fm.fileExists(atPath: outDir.appendingPathComponent("shortcuts_overlay.png").path)
+                      && fm.fileExists(atPath: outDir.appendingPathComponent("shortcuts_keyboard_map.png").path))
             delegate.model.closeSubwindow(.shortcuts)
             await pump(80)
             try check("T19-shortcuts-overlay-closed",
@@ -1542,6 +1634,101 @@ enum GUISelfTest {
 
             delegate.model.clearAllManagedROIs()
             delegate.model.clearUndoHistory()
+
+            // ------------------------------------------------------------------
+            // TEST 20: Simple | Advanced Mode + Folder Image Scrubber + 1020x660 Min-Size Audit
+            // ------------------------------------------------------------------
+            let folderDir = outDir.appendingPathComponent("t20_folder_eval", isDirectory: true)
+            try? fm.removeItem(at: folderDir)
+            try? fm.createDirectory(at: folderDir, withIntermediateDirectories: true)
+            do {
+                let tw = 256, th = 256
+                var createdURLs: [URL] = []
+                for idx in 1...3 {
+                    var planes: [[UInt16]] = []
+                    for ch in 0..<4 {
+                        var px = [UInt16](repeating: 120, count: tw * th)
+                        let cx = 64 + ((idx * 47 + ch * 31) % 128)
+                        let cy = 64 + ((idx * 29 + ch * 43) % 128)
+                        for y in 0..<th {
+                            for x in 0..<tw {
+                                let dx = Double(x - cx), dy = Double(y - cy)
+                                let r2 = dx * dx + dy * dy
+                                let val = 180.0 + 42000.0 * exp(-r2 / Double(180 + ch * 90))
+                                px[y * tw + x] = UInt16(min(65535, Int(val)))
+                            }
+                        }
+                        planes.append(px)
+                    }
+                    let tints: [ChannelTint] = [.blue, .green, .magenta, .cyan]
+                    let labels = ["405 nm", "488 nm", "561 nm", "637 nm"]
+                    let wls = [405, 488, 561, 637]
+                    let dst = folderDir.appendingPathComponent(String(format: "sample_%02d_multichannel.tif", idx))
+                    var loadedChannels: [LoadedChannel] = []
+                    for ch in 0..<4 {
+                        let meta = TIFFMetadata(width: tw, height: th, bitsPerSample: 16, samplesPerPixel: 1,
+                                                compression: 1, photometricInterpretation: 1, isBigEndian: false,
+                                                ifdOffset: 0, imageDescription: nil, pageIndex: ch, totalPages: 4,
+                                                channelName: labels[ch], physicalSizeXUm: 0.212, physicalSizeYUm: 0.212,
+                                                fileFormat: "ImageJ")
+                        let plane = TIFFPlane(url: dst, metadata: meta, pixels: planes[ch])
+                        let stats = HistogramMath.computeStats(pixels: planes[ch])
+                        let display = ChannelDisplaySettings(blackPoint: 100, whitePoint: 28000, gamma: 1.0,
+                                                             tint: tints[ch], lut: .tint, isVisible: true)
+                        loadedChannels.append(LoadedChannel(index: ch, label: labels[ch], wavelengthNm: wls[ch],
+                                                            plane: plane, stats: stats,
+                                                            rawSiblingURL: nil, rawPlane: nil, display: display))
+                    }
+                    let synthBundle = ChannelBundle(
+                        title: dst.deletingPathExtension().lastPathComponent,
+                        sourceDirectory: folderDir,
+                        width: tw, height: th,
+                        channels: loadedChannels,
+                        physicalSizeXUm: 0.212, physicalSizeYUm: 0.212,
+                        fileFormat: "ImageJ",
+                        sourceURLs: [dst]
+                    )
+                    try HeadlessExporter.writeRaw16BitTIFF(bundle: synthBundle, to: dst, showRaw: false, preserveAllChannels: true)
+                    createdURLs.append(dst)
+                }
+                let prevPref = delegate.model.workspaceModePreference
+                delegate.model.setWorkspaceModePreference(.auto)
+                delegate.application(NSApp, open: [createdURLs[0]])
+                let loadedT20 = await waitUntil { !delegate.model.isLoading && delegate.model.bundle != nil && delegate.model.folderTIFFs.count == 3 }
+                try check("T20-folder-open-and-auto-simple",
+                          loadedT20 && delegate.model.isSimpleMode && delegate.model.folderTIFFs.count == 3 && delegate.model.folderIndex == 0,
+                          "mode=\(delegate.model.workspaceMode.rawValue), folder=\(delegate.model.folderPositionLabel ?? "nil")")
+                await pump(180)
+                delegate.model.canvas?.reportViewportNow()
+                await pump(140)
+                saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("30_simple_mode_folder_scrubber.png"))
+
+                delegate.model.stepFolder(by: 1)
+                let stepped = await waitUntil { !delegate.model.isLoading && delegate.model.folderIndex == 1 }
+                try check("T20-folder-step-next", stepped && delegate.model.folderIndex == 1)
+
+                delegate.model.openFolderImage(at: 2)
+                let jumped = await waitUntil { !delegate.model.isLoading && delegate.model.folderIndex == 2 }
+                try check("T20-folder-jump-index", jumped && delegate.model.folderIndex == 2)
+
+                let savedFrame = win.frame
+                win.setContentSize(NSSize(width: 1020, height: 660))
+                await pump(180)
+                delegate.model.canvas?.reportViewportNow()
+                await pump(140)
+                saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("31_narrow_1020x660_simple.png"))
+
+                delegate.model.toggleWorkspaceMode()
+                await pump(180)
+                delegate.model.canvas?.reportViewportNow()
+                await pump(140)
+                try check("T20-toggle-to-advanced", !delegate.model.isSimpleMode && delegate.model.workspaceMode == .advanced)
+                saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("32_narrow_1020x660_advanced.png"))
+
+                win.setFrame(savedFrame, display: true)
+                delegate.model.setWorkspaceModePreference(prevPref)
+                try? fm.removeItem(at: folderDir)
+            }
 
             // ------------------------------------------------------------------
             // TEST 7: Final close window -> verify clean purge + WelcomeView Recent Files snapshot

@@ -60,20 +60,20 @@ enum WorkbenchWindowKind: String, CaseIterable, Hashable {
 
     var minSize: NSSize {
         switch self {
-        case .runner: return NSSize(width: 680, height: 540)
+        case .runner: return NSSize(width: 760, height: 600)
         case .stitchInspector: return NSSize(width: 940, height: 640)
         case .imsTileGrid: return NSSize(width: 860, height: 620)
         case .spotiflowInvestigator: return NSSize(width: 980, height: 660)
         case .processInspector: return NSSize(width: 940, height: 640)
         case .zOrtho: return NSSize(width: 920, height: 640)
-        case .exportStudio: return NSSize(width: 920, height: 640)
+        case .exportStudio: return NSSize(width: 960, height: 660)
         case .spatialCompanion: return NSSize(width: 900, height: 620)
         case .roiManager: return NSSize(width: 900, height: 540)
         case .maskManager: return NSSize(width: 880, height: 540)
-        case .spotManager: return NSSize(width: 780, height: 480)
-        case .analysisStudio: return NSSize(width: 800, height: 580)
+        case .spotManager: return NSSize(width: 900, height: 520)
+        case .analysisStudio: return NSSize(width: 860, height: 580)
         case .shortcuts: return NSSize(width: 620, height: 480)
-        case .preferences: return NSSize(width: 620, height: 460)
+        case .preferences: return NSSize(width: 680, height: 500)
         }
     }
 
@@ -92,12 +92,15 @@ enum WorkbenchWindowKind: String, CaseIterable, Hashable {
 @MainActor
 final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
     private weak var model: AppModel?
+    private let isSecondaryWindow: Bool
     private var windows: [WorkbenchWindowKind: NSWindow] = [:]
     private var windowKinds: [ObjectIdentifier: WorkbenchWindowKind] = [:]
     private var activeRequests: [WorkbenchWindowKind: ActiveWorkbenchSheet] = [:]
+    private var lastIMSTileGridURLs: [URL] = []
 
-    init(model: AppModel) {
+    init(model: AppModel, isSecondaryWindow: Bool = false) {
         self.model = model
+        self.isSecondaryWindow = isSecondaryWindow
         super.init()
     }
 
@@ -123,14 +126,19 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
         let kind = sheet.windowKind
 
         if let existing = windows[kind] {
-            let needsFreshContent = activeRequests[kind] != sheet || kind == .zOrtho || kind == .exportStudio || kind == .imsTileGrid
+            // Preserve SwiftUI hosting views for reactive windows so Export Studio settings, 3D Z-View
+            // presets, Spatial Workbench state, and Preferences tabs are NEVER wiped on re-open.
+            let preserveHostingView = (kind == .exportStudio || kind == .zOrtho || kind == .spatialCompanion || kind == .preferences)
+            let imsChanged = (kind == .imsTileGrid && model.imsTileGridURLs != lastIMSTileGridURLs)
+            let needsFreshContent = !preserveHostingView && (activeRequests[kind] != sheet || imsChanged)
+            activeRequests[kind] = sheet
+            existing.title = windowTitle(for: sheet, model: model)
             if needsFreshContent {
-                activeRequests[kind] = sheet
-                existing.title = windowTitle(for: sheet)
+                if kind == .imsTileGrid { lastIMSTileGridURLs = model.imsTileGridURLs }
                 existing.contentView = NSHostingView(rootView: makeRootView(for: sheet, model: model))
             }
             if existing.isMiniaturized { existing.deminiaturize(nil) }
-            ensureOnScreen(existing, minSize: kind.minSize, defaultSize: kind.defaultSize)
+            ensureOnScreen(existing, minSize: existing.minSize, defaultSize: kind.defaultSize)
             NSApp.activate()
             existing.makeKeyAndOrderFront(nil)
             model.openWorkbenchWindows.insert(kind)
@@ -145,7 +153,7 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = windowTitle(for: sheet)
+        win.title = windowTitle(for: sheet, model: model)
         win.appearance = NSAppearance(named: .darkAqua)
         win.backgroundColor = NSColor(srgbRed: 0x0B / 255, green: 0x0E / 255, blue: 0x13 / 255, alpha: 1)
         win.minSize = NSSize(
@@ -156,13 +164,17 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
         win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         let isFloating = model.floatingSubwindows.contains(kind)
         win.level = isFloating ? .floating : .normal
-        win.hidesOnDeactivate = isFloating
+        win.hidesOnDeactivate = false
         win.delegate = self
+        if kind == .imsTileGrid { lastIMSTileGridURLs = model.imsTileGridURLs }
         win.contentView = NSHostingView(rootView: makeRootView(for: sheet, model: model))
 
-        let restored = win.setFrameAutosaveName(kind.autosaveName)
+        let restored = isSecondaryWindow ? false : win.setFrameAutosaveName(kind.autosaveName)
         if !restored {
             positionWindow(win, relativeTo: model.window, on: screen, cascadeIndex: windows.count)
+        }
+        if isSecondaryWindow {
+            cascadeIfOverlappingExistingWindow(win, on: screen)
         }
         ensureOnScreen(win, minSize: win.minSize, defaultSize: desired)
 
@@ -191,8 +203,19 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
     func setFloating(_ kind: WorkbenchWindowKind, floating: Bool) {
         guard let win = windows[kind] else { return }
         win.level = floating ? .floating : .normal
-        win.hidesOnDeactivate = floating
+        win.hidesOnDeactivate = false
         if floating { win.orderFront(nil) }
+    }
+
+    func refreshDataBoundTitles(model: AppModel) {
+        for (kind, win) in windows where kind.isDataBound {
+            if let req = activeRequests[kind] {
+                win.title = windowTitle(for: req, model: model)
+            } else {
+                let ds = model.bundle?.title
+                win.title = (ds?.isEmpty == false) ? "\(kind.title) — \(ds!)" : kind.title
+            }
+        }
     }
 
     func closeKeyWorkbenchWindow() -> Bool {
@@ -236,11 +259,25 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
 
     // MARK: - View Factory & Smart Placement
 
-    private func windowTitle(for sheet: ActiveWorkbenchSheet) -> String {
+    private func windowTitle(for sheet: ActiveWorkbenchSheet, model: AppModel) -> String {
+        let dataset = model.bundle?.title.trimmingCharacters(in: .whitespacesAndNewlines)
         switch sheet {
-        case .zOrtho(.cell(_, _, let title)): return "3D Orthogonal Z-View — \(title)"
-        case .zOrtho(.line): return "3D Oblique Line-Z Cross-Section"
-        default: return sheet.windowKind.title
+        case .zOrtho(.cell(_, _, let title)):
+            if let dataset, !dataset.isEmpty, dataset != title {
+                return "3D Orthogonal Z-View — \(title) (\(dataset))"
+            }
+            return "3D Orthogonal Z-View — \(title)"
+        case .zOrtho(.line):
+            if let dataset, !dataset.isEmpty {
+                return "3D Oblique Line-Z Cross-Section — \(dataset)"
+            }
+            return "3D Oblique Line-Z Cross-Section"
+        default:
+            let base = sheet.windowKind.title
+            if sheet.windowKind.isDataBound, let dataset, !dataset.isEmpty {
+                return "\(base) — \(dataset)"
+            }
+            return base
         }
     }
 
@@ -299,6 +336,25 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
             win.setFrame(NSRect(x: clampedX, y: clampedY, width: size.width, height: size.height), display: false)
         } else {
             win.center()
+        }
+    }
+
+    private func cascadeIfOverlappingExistingWindow(_ win: NSWindow, on screen: NSRect?) {
+        var frame = win.frame
+        let others = NSApp.windows.filter { $0 !== win && $0.isVisible }
+        var attempts = 0
+        while attempts < 8,
+              others.contains(where: { hypot($0.frame.minX - frame.minX, $0.frame.maxY - frame.maxY) < 16 }) {
+            frame.origin.x += 26
+            frame.origin.y -= 26
+            if let screen {
+                if frame.maxX > screen.maxX - 12 { frame.origin.x = screen.minX + 24 }
+                if frame.minY < screen.minY + 12 { frame.origin.y = max(screen.minY + 12, screen.maxY - frame.height - 24) }
+            }
+            attempts += 1
+        }
+        if attempts > 0 {
+            win.setFrame(frame, display: false)
         }
     }
 

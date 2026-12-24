@@ -158,20 +158,27 @@ enum FijiAutoRunInstaller {
     """
 
     static let sendToFieldglassScript = """
-    // Fieldglass Companion Plugin: saves active Fiji image (+ ROI Manager if non-empty) and opens in Fieldglass.
+    // Fieldglass Companion Plugin: exports a duplicate of the active Fiji image (+ ROI Manager) to Fieldglass
+    // without renaming or modifying the original Fiji window's save path.
     if (nImages == 0) {
         exit("No image open in Fiji to send to Fieldglass.");
     }
     home = getDirectory("home");
     outDir = home + "Library/Caches/Fieldglass/FijiReturn/";
     File.makeDirectory(outDir);
+    origID = getImageID();
     title = getTitle();
     clean = replace(title, "[^A-Za-z0-9._-]", "_");
     if (!endsWith(toLowerCase(clean), ".tif") && !endsWith(toLowerCase(clean), ".tiff")) {
         clean = clean + ".tif";
     }
     outTif = outDir + clean;
+    setBatchMode(true);
+    run("Duplicate...", "title=FG_Export_Tmp duplicate");
     saveAs("Tiff", outTif);
+    close();
+    selectImage(origID);
+    setBatchMode(false);
     if (roiManager("count") > 0) {
         outRoi = outDir + replace(clean, "\\\\.tiff?$", "_RoiSet.zip");
         roiManager("Save", outRoi);

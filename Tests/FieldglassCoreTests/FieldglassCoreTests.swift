@@ -1024,8 +1024,9 @@ struct ExtendedTIFFTests {
     }
 
     @Test func liveDIPSOMEAndFolderChannelsAgree() throws {
-        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projekte lokal/dips/verify_single/_TIF_MaxProj/_uncorrected")
-        let stem = "MAX_NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32_F0.tif"
+        guard let dipsEnv = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_DIPS_DIR"] else { return }
+        let root = URL(fileURLWithPath: dipsEnv, isDirectory: true).appendingPathComponent("verify_single/_TIF_MaxProj/_uncorrected")
+        let stem = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_STEM"] ?? "MAX_sample_F0.tif"
         let multi = root.appendingPathComponent("_multichannel/_UNCORRECTED_" + stem)
         let anchor = root.appendingPathComponent("_405/405nm_" + stem)
         guard FileManager.default.fileExists(atPath: multi.path), FileManager.default.fileExists(atPath: anchor.path) else { return }
@@ -1173,11 +1174,14 @@ struct DIPSStackTests {
 }
 
 @Suite(.serialized) struct LiveDIPSStackTests {
-    private let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projekte lokal/dips")
-    private let stem = "NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32"
+    private var root: URL? {
+        ProcessInfo.processInfo.environment["FIELDGLASS_TEST_DIPS_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+    }
+    private let stem = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_MOSAIC_STEM"] ?? "sample_mosaic"
 
     @Test func liveDIPSStitchedMaskAndFolder() throws {
-        let folder = root.appendingPathComponent("Test_SAS/_TIF_MaxProj")
+        guard let root else { return }
+        let folder = root.appendingPathComponent("mosaic_sample/_TIF_MaxProj")
         guard FileManager.default.fileExists(atPath: folder.path) else { return }
         let bundle = try ChannelLoader.load(urls: [folder])
         #expect(bundle.channels.map(\.label) == ["637 nm", "561 nm", "488 nm", "405 nm"])
@@ -1191,7 +1195,8 @@ struct DIPSStackTests {
     }
 
     @Test func liveDIPSDenoisedStagesAndSidecars() throws {
-        let url = root.appendingPathComponent("Test_SAS/_TIF_MaxProj/_denoised/_405/405nm_corr_MAX_\(stem)_F0_denoised.tif")
+        guard let root else { return }
+        let url = root.appendingPathComponent("mosaic_sample/_TIF_MaxProj/_denoised/_405/405nm_corr_MAX_\(stem)_F0_denoised.tif")
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         let bundle = try ChannelLoader.load(urls: [url])
         #expect(bundle.dipsStages.map(\.token) == ["_corrected", "_denoised"])
@@ -1208,6 +1213,7 @@ struct DIPSStackTests {
     }
 
     @Test func liveDIPSUncorrectedStackAndSynchronizedChannels() throws {
+        guard let root else { return }
         let dir = root.appendingPathComponent("verify_zstack/_TIF_Stack/_uncorrected")
         let url = dir.appendingPathComponent("_multichannel/_UNCORRECTED_STACK_\(stem)_F0.tif")
         guard FileManager.default.fileExists(atPath: url.path) else { return }
@@ -1233,6 +1239,7 @@ struct DIPSStackTests {
     }
 
     @Test func liveDIPSLargeDeflateStack() throws {
+        guard let root else { return }
         let url = root.appendingPathComponent("verify_zstack/_TIF_Stack/_stitched/\(stem)/\(stem)_Fused_multichannel.tif")
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         let index = try TIFFReader.inspectStack(url: url)
@@ -1245,6 +1252,7 @@ struct DIPSStackTests {
     }
 
     @Test func liveDIPSTileMaskAtStageLevel() throws {
+        guard let root else { return }
         let stage = root.appendingPathComponent("verify_tiled/_TIF_MaxProj/_denoised")
         guard FileManager.default.fileExists(atPath: stage.path) else { return }
         let tile = try ChannelLoader.load(urls: [stage])
@@ -1254,6 +1262,7 @@ struct DIPSStackTests {
     }
 
     @Test func liveDIPSTimeSeriesAndFormats() throws {
+        guard let root else { return }
         let series = root.appendingPathComponent("verify_timeseries/_TIF_Series")
         if FileManager.default.fileExists(atPath: series.path) {
             let time = try ChannelLoader.load(urls: [series], tIndex: 2)
@@ -1279,13 +1288,16 @@ struct DIPSStackTests {
 
 
 @Suite(.serialized) struct NativeMicroscopyTests {
-    private let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projekte lokal/dips")
-    private var run: URL {
-        root.appendingPathComponent("Test_SAS_2/20251201_Dragonfly_test/reimage_PFAfixed_IF_m6A_C23_RNaseActrl_20251105")
+    private var root: URL? {
+        ProcessInfo.processInfo.environment["FIELDGLASS_TEST_DIPS_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
     }
-    private let stem = "reimage_PFAfixed_IF_m6A_C23_RNaseActrl_2025-12-01_13.39.11_F7"
+    private var run: URL? {
+        ProcessInfo.processInfo.environment["FIELDGLASS_TEST_IMS_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+    }
+    private let stem = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_IMS_STEM"] ?? "sample_tile"
 
     @Test func imarisF7SlicesAndProjection() throws {
+        guard let run else { return }
         let url = run.appendingPathComponent(stem + ".ims")
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         ChannelLoader.invalidateCaches()
@@ -1329,7 +1341,9 @@ struct DIPSStackTests {
     }
 
     @Test func imarisF0LogicalDepth() throws {
-        let url = root.appendingPathComponent("Test_SAS/NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32_F0.ims")
+        guard let root else { return }
+        let mosaicStem = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_MOSAIC_STEM"] ?? "sample_mosaic"
+        let url = root.appendingPathComponent("mosaic_sample/\(mosaicStem)_F0.ims")
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         let image = try ChannelLoader.load(urls: [url], zIndex: 31)
         #expect(image.channels.map(\.wavelengthNm) == [637, 561, 488, 405])
@@ -1339,7 +1353,8 @@ struct DIPSStackTests {
 
     @Test(arguments: ["imagej", "ome"])
     func freshDIPSStacks(format: String) throws {
-        let base = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/orca/chat-scratch/55a89ae9f6f70bc462b1a5746d924ff2")
+        guard let scratchEnv = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_SCRATCH_DIR"] else { return }
+        let base = URL(fileURLWithPath: scratchEnv, isDirectory: true)
         let folder = base.appendingPathComponent("f7-zstack-\(format)")
         guard FileManager.default.fileExists(atPath: folder.path) else { return }
         let image = try ChannelLoader.load(urls: [folder], zIndex: 0)
@@ -1356,6 +1371,7 @@ struct DIPSStackTests {
     }
 
     @Test func wavelengthFirstDIPS() throws {
+        guard let run else { return }
         let folder = run.appendingPathComponent("_TIF_MaxProj 2")
         guard FileManager.default.fileExists(atPath: folder.path) else { return }
         let file = folder.appendingPathComponent("_405/_corrected/405nm_MAX_corr_\(stem).tif")
@@ -1374,6 +1390,7 @@ struct DIPSStackTests {
     }
 
     @Test func oneFieldPerFolder() throws {
+        guard let run else { return }
         let folder = run.appendingPathComponent("_TIF_MaxProj/_corrected/_405")
         guard FileManager.default.fileExists(atPath: folder.path) else { return }
         let image = try ChannelLoader.load(urls: [folder])
@@ -1455,12 +1472,14 @@ struct DIPSStackTests {
 }
 
 @Suite(.serialized) struct DIPSIntegrationTests {
-    private let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projekte lokal/dips")
-    private var sas2: URL {
-        root.appendingPathComponent("Test_SAS_2/20251201_Dragonfly_test/reimage_PFAfixed_IF_m6A_C23_RNaseActrl_20251105")
+    private var root: URL? {
+        ProcessInfo.processInfo.environment["FIELDGLASS_TEST_DIPS_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
     }
-    private let sas2Stem = "reimage_PFAfixed_IF_m6A_C23_RNaseActrl_2025-12-01_13.39.11_F7"
-    private let sasStem = "NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32"
+    private var sas2: URL? {
+        ProcessInfo.processInfo.environment["FIELDGLASS_TEST_IMS_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+    }
+    private let sas2Stem = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_IMS_STEM"] ?? "sample_tile"
+    private let sasStem = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_MOSAIC_STEM"] ?? "sample_mosaic"
 
     private func step(_ overview: DIPSDatasetOverview, _ id: DIPSStepID) -> DIPSPipelineStep? {
         overview.steps.first { $0.step == id }
@@ -1509,8 +1528,9 @@ struct DIPSStackTests {
     }
 
     @Test func liveExperimentOverview() throws {
+        guard let root, let sas2 else { return }
         let ims = sas2.appendingPathComponent(sas2Stem + ".ims")
-        let fused = root.appendingPathComponent("Test_SAS/_TIF_MaxProj/_stitched/\(sasStem)/\(sasStem)_Fused_multichannel.tif")
+        let fused = root.appendingPathComponent("mosaic_sample/_TIF_MaxProj/_stitched/\(sasStem)/\(sasStem)_Fused_multichannel.tif")
         let denoised = root.appendingPathComponent(
             "verify_tiled/_TIF_MaxProj/_denoised/_405/405nm_MAX_\(sas2Stem)_denoised.tif")
         guard FileManager.default.fileExists(atPath: ims.path),
@@ -1534,7 +1554,7 @@ struct DIPSStackTests {
         #expect(process.openURLs.count == 3)
 
         let fromMosaic = try #require(DIPSPipeline.inspectOverview(for: [fused], currentMaskURL: nil, currentMaskCellCount: 0))
-        #expect(fromMosaic.experimentRoot.lastPathComponent == "Test_SAS")
+        #expect(fromMosaic.experimentRoot.lastPathComponent == "mosaic_sample")
         #expect(fromMosaic.projectionRoot?.lastPathComponent == "_TIF_MaxProj")
         let stitch = try #require(step(fromMosaic, .stitch))
         #expect(stitch.isPresent && stitch.isCurrent)
@@ -1558,7 +1578,8 @@ struct DIPSStackTests {
     }
 
     @Test func liveStitchSeamTopology() throws {
-        let fused = root.appendingPathComponent("Test_SAS/_TIF_MaxProj/_stitched/\(sasStem)/\(sasStem)_Fused_multichannel.tif")
+        guard let root, let sas2 else { return }
+        let fused = root.appendingPathComponent("mosaic_sample/_TIF_MaxProj/_stitched/\(sasStem)/\(sasStem)_Fused_multichannel.tif")
         let denoisedStitch = sas2.appendingPathComponent("_stitched_denoised/stitched_ch405.tif")
         guard FileManager.default.fileExists(atPath: fused.path),
               FileManager.default.fileExists(atPath: denoisedStitch.path) else { return }
@@ -1591,7 +1612,7 @@ struct DIPSStackTests {
         #expect(vert.orientation == "vertical")
         #expect(vert.overlapH > vert.overlapW)
 
-        // Interactive Pre-Stitch Seam Loader on real Test_SAS tiles
+        // Interactive Pre-Stitch Seam Loader on optional external tiles
         let pair = try PreStitchSeamLoader.loadPair(overlay: overlay, seam: vert)
         let solvedMetrics = PreStitchSeamLoader.evaluateAlignment(pair: pair, stepX: vert.solvedStepX, stepY: vert.solvedStepY)
         let shiftedMetrics = PreStitchSeamLoader.evaluateAlignment(pair: pair, stepX: vert.solvedStepX + 25, stepY: vert.solvedStepY + 25)
@@ -1613,7 +1634,7 @@ struct DIPSStackTests {
     }
 
     @Test func liveIMSTileGridStageMosaic() throws {
-        let dir = sas2
+        guard let dir = sas2 else { return }
         guard FileManager.default.fileExists(atPath: dir.path),
               let entries = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
         let tiles = IMSTileGridLoader.discoverStitchableTiles(from: entries)
@@ -1683,6 +1704,7 @@ struct DIPSStackTests {
     }
 
     @Test func liveCellTableAndChannelAttachment() throws {
+        guard let root else { return }
         let csv = root.appendingPathComponent(
             "verify_tiled/_TIF_MaxProj/_denoised/_statistics/405nm_MAX_\(sas2Stem)_denoised_mask_stats.csv")
         let image = root.appendingPathComponent(
@@ -1878,8 +1900,9 @@ struct DIPSStackTests {
     }
 
     @Test func processCorrectionAnalyzerAndRemoteSafeQuickLook() throws {
-        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projekte lokal/dips")
-        let f7IMS = root.appendingPathComponent("Test_SAS_2/20251201_Dragonfly_test/reimage_PFAfixed_IF_m6A_C23_RNaseActrl_20251105/reimage_PFAfixed_IF_m6A_C23_RNaseActrl_2025-12-01_13.39.11_F7.ims")
+        guard let dipsEnv = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_DIPS_DIR"] else { return }
+        let root = URL(fileURLWithPath: dipsEnv, isDirectory: true)
+        let f7IMS = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_IMS"].map { URL(fileURLWithPath: $0) } ?? root.appendingPathComponent("sample.ims")
         if FileManager.default.fileExists(atPath: f7IMS.path) {
             // Verify embedded Imaris thumbnail & single-open remote-safe Quick Look composite
             let embedded = IMSReader.readEmbeddedThumbnail(url: f7IMS)
@@ -1903,8 +1926,8 @@ struct DIPSStackTests {
             }
         }
 
-        // Verify Process Correction Analyzer on Test_SAS Final Stitched Mosaic!
-        let fused = root.appendingPathComponent("Test_SAS/_TIF_MaxProj/_stitched/NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32/NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32_Fused_multichannel.tif")
+        // Verify Process Correction Analyzer on optional stitched mosaic
+        let fused = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_STITCHED"].map { URL(fileURLWithPath: $0) } ?? root.appendingPathComponent("__none_stitched__.tif")
         if FileManager.default.fileExists(atPath: fused.path) {
             let firstPage = try TIFFReader.readFirstPageIfWithinBudget(url: fused, pixelLimit: 12_000_000)
             #expect(firstPage != nil && firstPage?.width == 2860)
@@ -2113,8 +2136,9 @@ struct DIPSStackTests {
     }
 
     @Test func zOrthoExtractorIMSSubvolumeLineZAndStitchedReverseMap() throws {
-        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projekte lokal/dips")
-        let f7IMS = root.appendingPathComponent("Test_SAS_2/20251201_Dragonfly_test/reimage_PFAfixed_IF_m6A_C23_RNaseActrl_20251105/reimage_PFAfixed_IF_m6A_C23_RNaseActrl_2025-12-01_13.39.11_F7.ims")
+        guard let dipsEnv = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_DIPS_DIR"] else { return }
+        let root = URL(fileURLWithPath: dipsEnv, isDirectory: true)
+        let f7IMS = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_IMS"].map { URL(fileURLWithPath: $0) } ?? root.appendingPathComponent("sample.ims")
         if FileManager.default.fileExists(atPath: f7IMS.path) {
             let bundle = try ChannelLoader.load(urls: [f7IMS])
             let src = try #require(ZOrthoExtractor.resolveZSource(for: bundle, targetImagePoint: CGPoint(x: 512, y: 512)))
@@ -2140,8 +2164,8 @@ struct DIPSStackTests {
             #expect(ZOrthoExtractor.renderLineZ(section: lineSec, visibleChannelIDs: vis) != nil)
         }
 
-        // Reverse-map a 2D stitched mosaic coordinate straight back into its original `F<k>.ims` tile!
-        let fused = root.appendingPathComponent("Test_SAS/_TIF_MaxProj/_stitched/NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32/NIH3T3_HybRISS_satRepeats_2023-07-13_13.58.32_Fused_multichannel.tif")
+        // Reverse-map a 2D stitched mosaic coordinate straight back into its original `F<k>.ims` tile
+        let fused = ProcessInfo.processInfo.environment["FIELDGLASS_TEST_STITCHED"].map { URL(fileURLWithPath: $0) } ?? root.appendingPathComponent("__none_stitched__.tif")
         if FileManager.default.fileExists(atPath: fused.path) {
             let bundle = try ChannelLoader.load(urls: [fused])
             let src = try #require(ZOrthoExtractor.resolveZSource(for: bundle, targetImagePoint: CGPoint(x: 1430, y: 1434)))
@@ -4140,5 +4164,89 @@ struct MultimodalFijiAndUniversalFormatsTests {
         #expect(resolvedSpecOut.standardizedFileURL != existingDIPSMaskURL.standardizedFileURL)
         #expect(resolvedSpecOut.deletingLastPathComponent().lastPathComponent != "_masks" || resolvedSpecOut.lastPathComponent != "sample_mask.tif")
         #expect((try Data(contentsOf: existingDIPSMaskURL)).count == 42)
+    }
+
+    @Test func v131MultiFileSiblingsRecipeMergeAndAtomicProject() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("fg-v131-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        // 1. Two 2-channel TIFFs with 3-digit numbers in 350...850 must NOT auto-stack as single-FOV wavelength siblings
+        let w = 16, h = 16
+        func writeMulti(_ name: String) throws -> URL {
+            let url = dir.appendingPathComponent(name)
+            let px = [UInt16](repeating: 300, count: w * h)
+            let meta0 = TIFFMetadata(width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+                                     compression: 1, photometricInterpretation: 1, isBigEndian: false,
+                                     ifdOffset: 0, imageDescription: nil, pageIndex: 0, totalPages: 2)
+            let meta1 = TIFFMetadata(width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+                                     compression: 1, photometricInterpretation: 1, isBigEndian: false,
+                                     ifdOffset: 0, imageDescription: nil, pageIndex: 1, totalPages: 2)
+            let c0 = LoadedChannel(index: 0, label: "405 nm", wavelengthNm: 405,
+                                   plane: TIFFPlane(url: url, metadata: meta0, pixels: px),
+                                   stats: HistogramMath.computeStats(pixels: px),
+                                   rawSiblingURL: nil, rawPlane: nil,
+                                   display: ChannelDisplaySettings(blackPoint: 100, whitePoint: 4000, tint: .blue))
+            let c1 = LoadedChannel(index: 1, label: "488 nm", wavelengthNm: 488,
+                                   plane: TIFFPlane(url: url, metadata: meta1, pixels: px),
+                                   stats: HistogramMath.computeStats(pixels: px),
+                                   rawSiblingURL: nil, rawPlane: nil,
+                                   display: ChannelDisplaySettings(blackPoint: 200, whitePoint: 8000, tint: .green))
+            let b = ChannelBundle(title: name, sourceDirectory: dir, width: w, height: h,
+                                  channels: [c0, c1], fileFormat: "ImageJ", sourceURLs: [url])
+            try HeadlessExporter.writeRaw16BitTIFF(bundle: b, to: url, showRaw: false, preserveAllChannels: true)
+            return url
+        }
+        let m1 = try writeMulti("slide_405.tif")
+        let m2 = try writeMulti("slide_488.tif")
+        #expect(!ChannelLoader.shouldStackAsMultiChannelSiblings([m1, m2]))
+
+        // 2. DisplayRecipe.merging preserves wavelengths absent from a smaller 2-ch visit
+        let fourCh = DisplayRecipe(
+            showScaleBar: true, showMasks: true, showClipOverlay: false,
+            channels: [
+                .init(index: 0, wavelengthNm: 405, label: "405 nm", blackPoint: 100, whitePoint: 2000, gamma: 1.0, tint: .blue, lut: .tint, isVisible: true),
+                .init(index: 1, wavelengthNm: 488, label: "488 nm", blackPoint: 150, whitePoint: 3000, gamma: 1.0, tint: .green, lut: .tint, isVisible: true),
+                .init(index: 2, wavelengthNm: 561, label: "561 nm", blackPoint: 200, whitePoint: 4000, gamma: 1.0, tint: .magenta, lut: .tint, isVisible: true),
+                .init(index: 3, wavelengthNm: 637, label: "637 nm", blackPoint: 250, whitePoint: 5000, gamma: 1.0, tint: .cyan, lut: .tint, isVisible: true),
+            ]
+        )
+        let twoCh = DisplayRecipe(
+            showScaleBar: true, showMasks: true, showClipOverlay: false,
+            channels: [
+                .init(index: 0, wavelengthNm: 405, label: "405 nm", blackPoint: 111, whitePoint: 2222, gamma: 1.0, tint: .blue, lut: .tint, isVisible: true),
+                .init(index: 1, wavelengthNm: 488, label: "488 nm", blackPoint: 160, whitePoint: 3333, gamma: 1.0, tint: .green, lut: .tint, isVisible: true),
+            ]
+        )
+        let merged = fourCh.merging(with: twoCh)
+        #expect(merged.channels.count == 4)
+        #expect(merged.channels.first(where: { $0.wavelengthNm == 405 })?.whitePoint == 2222)
+        #expect(merged.channels.first(where: { $0.wavelengthNm == 637 })?.whitePoint == 5000)
+
+        // 3. Atomic .fgproject save preserves high-ID 32-bit masks (>65535) cleanly
+        let pkgURL = dir.appendingPathComponent("atomic_test.fgproject", isDirectory: true)
+        let loadedBundle = try ChannelLoader.load(urls: [m1])
+        var highLabels = [UInt32](repeating: 0, count: w * h)
+        highLabels[0] = 70_001
+        highLabels[1] = 80_002
+        let maskPlane32 = MaskPlane(url: dir.appendingPathComponent("mask32.tif"), width: w, height: h, labels: highLabels, uniqueCellCount: 2, maxLabelID: 80_002)
+        let maskMeta = TIFFMetadata(width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+                                    compression: 1, photometricInterpretation: 1, isBigEndian: false,
+                                    ifdOffset: 0, imageDescription: nil)
+        let maskLayer = SegmentationMaskLayer(
+            name: "WholeSlide32", source: .cellpose, url: nil,
+            plane: TIFFPlane(url: dir.appendingPathComponent("mask32.tif"), metadata: maskMeta, pixels: [UInt16](repeating: 0, count: w * h)),
+            objectCount: 2, isVisible: true, colorARGB: 0xFF34D399
+        )
+        let session = FieldglassProjectSession(primaryPaths: [m1.path])
+        try FieldglassProjectSession.savePackage(
+            session: session, primaryBundle: loadedBundle, partnerBundle: nil,
+            maskLayers: [maskLayer], maskPlanes32: ["WholeSlide32": maskPlane32],
+            embedImageData: true, to: pkgURL
+        )
+        let restored = try FieldglassProjectSession.loadPackage(from: pkgURL)
+        let restoredMask = try #require(restored.maskPlanes.first)
+        #expect(restoredMask.plane.labels[0] == 70_001 && restoredMask.plane.labels[1] == 80_002)
     }
 }

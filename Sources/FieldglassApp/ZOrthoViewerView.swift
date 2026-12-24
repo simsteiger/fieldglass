@@ -133,9 +133,18 @@ struct ZOrthoViewerView: View {
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
         .onAppear {
-            activeRequest = request
-            if case .line(_, _, let w) = request { activeLineWidth = max(1, w) }
+            let initialReq = model.pendingZOrthoRequest ?? request
+            activeRequest = initialReq
+            if case .line(_, _, let w) = initialReq { activeLineWidth = max(1, w) }
             loadRequest()
+        }
+        .onChange(of: model.zOrthoRequestToken) { _, _ in
+            guard let nextReq = model.pendingZOrthoRequest else { return }
+            if nextReq != activeRequest {
+                activeRequest = nextReq
+                if case .line(_, _, let w) = nextReq { activeLineWidth = max(1, w) }
+                loadRequest(preserveViewSettings: true)
+            }
         }
     }
 
@@ -175,7 +184,8 @@ struct ZOrthoViewerView: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: 10) {
+        let isPinned = model.isSubwindowFloating(.zOrtho)
+        return HStack(spacing: 10) {
             Image(systemName: volume != nil ? "cube" : "waveform.path.ecg")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(WorkbenchPalette.emerald)
@@ -225,17 +235,27 @@ struct ZOrthoViewerView: View {
                     Label("Copy PNG", systemImage: "doc.on.doc")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
-                .keyboardShortcut("c", modifiers: .command)
-                .help("Copy 3D orthogonal view PNG directly to clipboard (⌘C)")
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .help("Copy 3D orthogonal view PNG directly to clipboard (⇧⌘C)")
 
                 Button { exportPNG() } label: {
                     Label("Export PNG…", systemImage: "square.and.arrow.up")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
             }
+            Button {
+                model.toggleSubwindowFloating(.zOrtho)
+            } label: {
+                Image(systemName: isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 10.5))
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: isPinned))
+            .help(isPinned ? "Pinned above canvas" : "Pin 3D Orthogonal Z-View above canvas")
+
             Button("Done") { model.closeSubwindow(.zOrtho) }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                 .keyboardShortcut(.cancelAction)
+                .help("Close 3D Orthogonal Z-View (Esc)")
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .background(Darkroom.sidebar)
@@ -481,9 +501,10 @@ struct ZOrthoViewerView: View {
                         Button {
                             orthoMIP.toggle(); rerenderOrtho(vol)
                         } label: {
-                            Label(orthoMIP ? "Ortho MIP On" : "Ortho MIP", systemImage: "square.stack.3d.up")
+                            Label(orthoMIP ? "MIP On" : "MIP", systemImage: "square.stack.3d.up")
                         }
                         .buttonStyle(DarkroomButtonStyle(compact: true, active: orthoMIP))
+                        .help("Toggle Orthogonal Maximum Intensity Projection across all Z slices")
 
                         if vol.highlightCellID != nil && vol.maskCrop != nil {
                             Button {
@@ -909,6 +930,35 @@ struct ZOrthoViewerView: View {
                                 var hLine = Path(); hLine.move(to: CGPoint(x: 0, y: fy)); hLine.addLine(to: CGPoint(x: size.width, y: fy))
                                 ctx.stroke(vLine, with: .color(Color(red: 0.14, green: 0.88, blue: 0.98).opacity(0.75)), lineWidth: 1)
                                 ctx.stroke(hLine, with: .color(WorkbenchPalette.gold.opacity(0.65)), lineWidth: 1)
+
+                                if showSpotsOverlay && !vol.localSpots.isEmpty && vol.sizeZ > 0 {
+                                    let visChannels = vol.channels.filter { visibleChannelIDs.contains($0.id) }
+                                    for sp in vol.localSpots {
+                                        guard let sz = sp.z else { continue }
+                                        let dist = abs(sp.x - Double(crossX))
+                                        guard orthoMIP || dist <= 2.5 else { continue }
+                                        let matchedCh = visChannels.first { ch in
+                                            if let cNm = ch.wavelengthNm, let sNm = sp.nm { return cNm == sNm }
+                                            return ch.label.lowercased() == sp.channelLabel.lowercased()
+                                        }
+                                        let anyChMatch = vol.channels.contains { ch in
+                                            if let cNm = ch.wavelengthNm, let sNm = sp.nm { return cNm == sNm }
+                                            return ch.label.lowercased() == sp.channelLabel.lowercased()
+                                        }
+                                        if anyChMatch && matchedCh == nil { continue }
+                                        let spotColor = matchedCh.map { effectiveDisplay(for: $0).tint.color }
+                                            ?? model.spotChannelColor(wavelengthNm: sp.nm, label: sp.channelLabel)
+                                        let alpha = orthoMIP ? 0.88 : max(0.35, 0.92 - dist * 0.22)
+                                        let sx = CGFloat(sz + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.width
+                                        let sy = CGFloat(sp.y + 0.5) / CGFloat(max(1, vol.height)) * size.height
+                                        let r: CGFloat = 4.0
+                                        ctx.stroke(
+                                            Path(ellipseIn: CGRect(x: sx - r, y: sy - r, width: r * 2, height: r * 2)),
+                                            with: .color(spotColor.opacity(alpha)),
+                                            lineWidth: 1.3
+                                        )
+                                    }
+                                }
                             }
                             .allowsHitTesting(false)
                         }
@@ -944,6 +994,35 @@ struct ZOrthoViewerView: View {
                                 var hLine = Path(); hLine.move(to: CGPoint(x: 0, y: fz)); hLine.addLine(to: CGPoint(x: size.width, y: fz))
                                 ctx.stroke(vLine, with: .color(WorkbenchPalette.gold.opacity(0.65)), lineWidth: 1)
                                 ctx.stroke(hLine, with: .color(Color(red: 0.14, green: 0.88, blue: 0.98).opacity(0.75)), lineWidth: 1)
+
+                                if showSpotsOverlay && !vol.localSpots.isEmpty && vol.sizeZ > 0 {
+                                    let visChannels = vol.channels.filter { visibleChannelIDs.contains($0.id) }
+                                    for sp in vol.localSpots {
+                                        guard let sz = sp.z else { continue }
+                                        let dist = abs(sp.y - Double(crossY))
+                                        guard orthoMIP || dist <= 2.5 else { continue }
+                                        let matchedCh = visChannels.first { ch in
+                                            if let cNm = ch.wavelengthNm, let sNm = sp.nm { return cNm == sNm }
+                                            return ch.label.lowercased() == sp.channelLabel.lowercased()
+                                        }
+                                        let anyChMatch = vol.channels.contains { ch in
+                                            if let cNm = ch.wavelengthNm, let sNm = sp.nm { return cNm == sNm }
+                                            return ch.label.lowercased() == sp.channelLabel.lowercased()
+                                        }
+                                        if anyChMatch && matchedCh == nil { continue }
+                                        let spotColor = matchedCh.map { effectiveDisplay(for: $0).tint.color }
+                                            ?? model.spotChannelColor(wavelengthNm: sp.nm, label: sp.channelLabel)
+                                        let alpha = orthoMIP ? 0.88 : max(0.35, 0.92 - dist * 0.22)
+                                        let sx = CGFloat(sp.x + 0.5) / CGFloat(max(1, vol.width)) * size.width
+                                        let sy = CGFloat(sz + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.height
+                                        let r: CGFloat = 4.0
+                                        ctx.stroke(
+                                            Path(ellipseIn: CGRect(x: sx - r, y: sy - r, width: r * 2, height: r * 2)),
+                                            with: .color(spotColor.opacity(alpha)),
+                                            lineWidth: 1.3
+                                        )
+                                    }
+                                }
                             }
                             .allowsHitTesting(false)
                         }
@@ -1077,20 +1156,38 @@ struct ZOrthoViewerView: View {
                     if let yz { Image(nsImage: yz).resizable().interpolation(.none) }
                     Canvas { ctx, size in
                         let fz = (CGFloat(crossZ) + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.width
+                        let fy = (CGFloat(crossY) + 0.5) / CGFloat(max(1, vol.height)) * size.height
                         var vL = Path(); vL.move(to: CGPoint(x: fz, y: 0)); vL.addLine(to: CGPoint(x: fz, y: size.height))
+                        var hL = Path(); hL.move(to: CGPoint(x: 0, y: fy)); hL.addLine(to: CGPoint(x: size.width, y: fy))
                         ctx.stroke(vL, with: .color(Color(red: 0.14, green: 0.88, blue: 0.98).opacity(0.7)), lineWidth: 0.9)
+                        ctx.stroke(hL, with: .color(WorkbenchPalette.gold.opacity(0.55)), lineWidth: 0.9)
                     }
                     .allowsHitTesting(false)
                 }
                 .frame(width: zBand, height: xyH)
                 .background(Color(hex: 0x05070B))
                 .clipShape(RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { val in
+                    let nz = min(max(val.location.x / max(1, zBand), 0), 0.9999)
+                    let ny = min(max(val.location.y / max(1, xyH), 0), 0.9999)
+                    let nextZ = Int(nz * Double(vol.sizeZ))
+                    let nextY = Int(ny * Double(vol.height))
+                    if nextZ != crossZ || nextY != crossY || orthoMIP {
+                        orthoMIP = false
+                        crossZ = nextZ; crossY = nextY
+                        rerenderOrtho(vol)
+                    }
+                })
             }
             ZStack {
                 if let xz { Image(nsImage: xz).resizable().interpolation(.none) }
                 Canvas { ctx, size in
+                    let fx = (CGFloat(crossX) + 0.5) / CGFloat(max(1, vol.width)) * size.width
                     let fz = (CGFloat(crossZ) + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.height
+                    var vL = Path(); vL.move(to: CGPoint(x: fx, y: 0)); vL.addLine(to: CGPoint(x: fx, y: size.height))
                     var hL = Path(); hL.move(to: CGPoint(x: 0, y: fz)); hL.addLine(to: CGPoint(x: size.width, y: fz))
+                    ctx.stroke(vL, with: .color(WorkbenchPalette.gold.opacity(0.55)), lineWidth: 0.9)
                     ctx.stroke(hL, with: .color(Color(red: 0.14, green: 0.88, blue: 0.98).opacity(0.7)), lineWidth: 0.9)
                 }
                 .allowsHitTesting(false)
@@ -1098,6 +1195,18 @@ struct ZOrthoViewerView: View {
             .frame(width: xyW, height: zBand)
             .background(Color(hex: 0x05070B))
             .clipShape(RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { val in
+                let nx = min(max(val.location.x / max(1, xyW), 0), 0.9999)
+                let nz = min(max(val.location.y / max(1, zBand), 0), 0.9999)
+                let nextX = Int(nx * Double(vol.width))
+                let nextZ = Int(nz * Double(vol.sizeZ))
+                if nextX != crossX || nextZ != crossZ || orthoMIP {
+                    orthoMIP = false
+                    crossX = nextX; crossZ = nextZ
+                    rerenderOrtho(vol)
+                }
+            })
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 9).fill(Darkroom.card))
@@ -1130,21 +1239,25 @@ struct ZOrthoViewerView: View {
                     rerenderLineZ(sec)
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: visibleChannelIDs.count == sec.channels.count))
-                ForEach(sec.channels) { ch in
-                    let on = visibleChannelIDs.contains(ch.id)
-                    let disp = effectiveDisplay(for: ch)
-                    Button {
-                        if on { visibleChannelIDs.remove(ch.id) } else { visibleChannelIDs.insert(ch.id) }
-                        rerenderLineZ(sec)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Circle().fill(disp.tint.color).frame(width: 7, height: 7).opacity(on ? 1 : 0.25)
-                            Text(verbatim: ch.label)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(sec.channels) { ch in
+                            let on = visibleChannelIDs.contains(ch.id)
+                            let disp = effectiveDisplay(for: ch)
+                            Button {
+                                if on { visibleChannelIDs.remove(ch.id) } else { visibleChannelIDs.insert(ch.id) }
+                                rerenderLineZ(sec)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Circle().fill(disp.tint.color).frame(width: 7, height: 7).opacity(on ? 1 : 0.25)
+                                    Text(verbatim: ch.label)
+                                }
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: on))
                         }
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: on))
                 }
-                Spacer(minLength: 0)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 if let h = lineHover {
                     let distStr = sec.physicalStepUm.map { String(format: "%.1f µm", Double(h.step) * $0) } ?? "\(h.step) px"
                     let zStr = sec.spacingZUm.map { String(format: "Z%d (%.2f µm)", h.z + 1, Double(h.z) * $0) } ?? "Z\(h.z + 1)"
@@ -1330,7 +1443,13 @@ struct ZOrthoViewerView: View {
         channelPresetMode.removeAll()
         let req = currentRequest
         let lw = activeLineWidth
-        let spots = model.filteredSpotiflowSpots(ignoringImageSync: true)
+        let spots: [SpotiflowSpot] = {
+            let layers = model.visibleSpotLayers
+            if layers.count > 1 {
+                return layers.flatMap { model.filteredSpots(in: $0.dataset, ignoringImageSync: true, applyColocFilter: false) }
+            }
+            return model.filteredSpotiflowSpots(ignoringImageSync: true)
+        }()
 
         Task {
             let result = await Task.detached(priority: .userInitiated) { () -> Result<(CellZOrthoVolume?, LineZCrossSection?), Error> in

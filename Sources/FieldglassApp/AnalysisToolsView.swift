@@ -6,7 +6,7 @@ import FieldglassCore
 // MARK: - Analysis Studio (Unified Scope + Live 16-bit Histogram GPU Thresholding + Auto-Live 2D Colocalization)
 
 enum AnalysisStudioTab: String, CaseIterable, Identifiable {
-    case threshold = "GPU Threshold & Particles"
+    case threshold = "Threshold & Particles"
     case colocalization = "2D Colocalization"
     var id: String { rawValue }
 }
@@ -24,14 +24,32 @@ struct AnalysisToolsView: View {
         VStack(spacing: 0) {
             topTabBar
             Divider().overlay(Darkroom.hairline)
-            unifiedScopeBar
-            Divider().overlay(Darkroom.hairline)
-            if model.analysisStudioTab == .threshold {
-                thresholdPane
+            if model.bundle == nil {
+                VStack(spacing: 10) {
+                    Image(systemName: "waveform.path.ecg.rectangle")
+                        .font(.system(size: 30, weight: .light))
+                        .foregroundStyle(Darkroom.tertiary)
+                    Text("No image loaded")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Darkroom.secondary)
+                    Text("Open a fluorescence stack or TIFF image to run GPU Thresholding, Particle Counting, or 2D Colocalization.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                colocalizationPane
+                unifiedScopeBar
+                Divider().overlay(Darkroom.hairline)
+                if model.analysisStudioTab == .threshold {
+                    thresholdPane
+                } else {
+                    colocalizationPane
+                }
             }
         }
+        .frame(minWidth: 860, maxWidth: .infinity, minHeight: 580, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .onAppear {
             initializeSmartColocChannelsIfNeeded()
@@ -113,6 +131,7 @@ struct AnalysisToolsView: View {
     private func invalidateThresholdCache() {
         model.lastParticleSummary = nil
         model.thresholdPrefixCache = nil
+        model.activeAutoThresholdMethod = nil
     }
 
     private func initializeSmartColocChannelsIfNeeded() {
@@ -134,6 +153,11 @@ struct AnalysisToolsView: View {
 
     private func recomputeColocalization() {
         guard let b = model.bundle, !b.channels.isEmpty else { return }
+        let hasPartner = !(model.compareBundle?.channels.isEmpty ?? true)
+        guard b.channels.count >= 2 || hasPartner else {
+            model.lastColocalization = nil
+            return
+        }
         let safeA = min(colocChannelA, b.channels.count - 1)
         let maxB = colocUsePartnerB ? max(0, (model.compareBundle?.channels.count ?? 1) - 1) : max(0, b.channels.count - 1)
         let safeB = min(colocChannelB, maxB)
@@ -172,7 +196,7 @@ struct AnalysisToolsView: View {
             Button {
                 model.openMaskManager()
             } label: {
-                Label("Masks Manager…", systemImage: "circle.hexagongrid")
+                Label("Masks…", systemImage: "circle.hexagongrid")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMaskManager))
             .help("Open Multi-Layer Masks & Bulk Object Stats Manager (⇧⌘M)")
@@ -483,17 +507,18 @@ struct AnalysisToolsView: View {
                 }
                 .padding(14)
             }
-            .frame(width: 455)
+            .frame(width: 420)
 
             Divider().overlay(Darkroom.hairline)
 
             // Right side: Live Coverage + Particle summary & clickable object list
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("LIVE COVERAGE & PARTICLE SUMMARY")
+                    Text("PARTICLE SUMMARY")
                         .font(.system(size: 10, weight: .bold, design: .rounded))
                         .tracking(0.6)
                         .foregroundStyle(Darkroom.secondary)
+                        .lineLimit(1)
                     Spacer()
                     if let s = model.lastParticleSummary, !s.particles.isEmpty {
                         HStack(spacing: 5) {
@@ -581,148 +606,179 @@ struct AnalysisToolsView: View {
         let channels = model.bundle?.channels ?? []
         let partnerChannels = model.compareBundle?.channels ?? []
 
-        return HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Text("CHANNELS & SCOPE")
-                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                        .tracking(0.6)
+        return Group {
+            if channels.count < 2 && partnerChannels.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "circle.lefthalf.filled.righthalf.striped.horizontal")
+                        .font(.system(size: 32, weight: .light))
                         .foregroundStyle(Darkroom.tertiary)
-                    Spacer()
-                    Button {
-                        recomputeColocalization()
-                    } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .disabled(channels.isEmpty)
-                    .help("Recompute 2D colocalization for current Z/T slice, raw toggle, and scope")
-                }
-
-                HStack(spacing: 8) {
-                    Text("X-Axis (A)").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Darkroom.secondary).frame(width: 68, alignment: .leading)
-                    Picker("", selection: $colocChannelA) {
-                        ForEach(channels) { ch in
-                            Text(verbatim: "Ch \(ch.index + 1) · \(ch.label)").tag(ch.index)
-                        }
-                    }
-                    .labelsHidden()
-                    .onChange(of: colocChannelA) { _, _ in recomputeColocalization() }
-                }
-
-                HStack(spacing: 8) {
-                    Text("Y-Axis (B)").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Darkroom.secondary).frame(width: 68, alignment: .leading)
-                    Picker("", selection: $colocChannelB) {
-                        if colocUsePartnerB && !partnerChannels.isEmpty {
-                            ForEach(partnerChannels) { ch in
-                                Text(verbatim: "Partner \(ch.index + 1) · \(ch.label)").tag(ch.index)
-                            }
-                        } else {
-                            ForEach(channels) { ch in
-                                Text(verbatim: "Ch \(ch.index + 1) · \(ch.label)").tag(ch.index)
-                            }
-                        }
-                    }
-                    .labelsHidden()
-                    .onChange(of: colocChannelB) { _, _ in recomputeColocalization() }
-                }
-
-                if !partnerChannels.isEmpty {
-                    Toggle("Use Partner / Confocal channel for Y-Axis (Cross-Modality)", isOn: $colocUsePartnerB)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
-                        .onChange(of: colocUsePartnerB) { _, _ in
-                            colocChannelB = 0
-                            recomputeColocalization()
-                        }
-                }
-
-                if let r = model.lastColocalization {
-                    let interp = colocalizationInterpretation(r)
-                    HStack(spacing: 6) {
-                        Circle().fill(interp.color).frame(width: 7, height: 7)
-                        Text(verbatim: interp.text)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(interp.color)
-                        Spacer()
-                        Button("Copy TSV") {
-                            let tsv = "Scope\tChA\tChB\tPixels\tPearson_r\tPearson_thr\tManders_M1\tManders_M2\tLi_ICQ\tCostes_tA\tCostes_tB\n" +
-                                String(format: "%@\t%@\t%@\t%d\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%u\t%u\n",
-                                       model.analysisScopeDisplayLabel, r.channelALabel, r.channelBLabel, r.pixelCount,
-                                       r.pearsonR, r.pearsonAboveThreshold, r.mandersM1, r.mandersM2, r.liICQ, r.thresholdA, r.thresholdB)
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(tsv, forType: .string)
-                            model.flashStatus("Copied colocalization metrics (TSV)")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-
-                        Button("Export CSV…") {
-                            exportColocalizationCSV(r)
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Save colocalization metrics to a CSV file")
-                    }
-                    .padding(.horizontal, 9).padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(interp.color.opacity(0.11)))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(interp.color.opacity(0.35)))
-
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                        metricCard("Pearson r", value: String(format: "%.3f", r.pearsonR), accent: WorkbenchPalette.emerald)
-                        metricCard("Pearson (>Costes)", value: String(format: "%.3f", r.pearsonAboveThreshold), accent: Color(red: 0.14, green: 0.92, blue: 1.0))
-                        metricCard("Manders M1 (A in B)", value: String(format: "%.3f", r.mandersM1), accent: Darkroom.amber)
-                        metricCard("Manders M2 (B in A)", value: String(format: "%.3f", r.mandersM2), accent: Color(red: 0.98, green: 0.42, blue: 0.78))
-                        metricCard("Li's ICQ", value: String(format: "%+.3f", r.liICQ), accent: Color(red: 0.64, green: 0.56, blue: 1.0))
-                        metricCard("Costes tA / tB", value: "\(r.thresholdA) / \(r.thresholdB)", accent: Darkroom.secondary)
-                    }
-
-                    Text(verbatim: "Sampled \(Fmt.grouped(r.pixelCount)) px · Scope: \(model.analysisScopeDisplayLabel)")
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(Darkroom.tertiary)
-                }
-                Spacer()
-            }
-            .padding(14)
-            .frame(width: 410)
-
-            Divider().overlay(Darkroom.hairline)
-
-            // Right side: Live 2D Cytofluorogram Canvas (with regression line + Costes crosshairs)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("2D CYTOFLUOROGRAM (LOG DENSITY)")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .tracking(0.6)
-                        .foregroundStyle(Darkroom.secondary)
-                    Spacer()
-                    HStack(spacing: 8) {
-                        Text("— Regression").foregroundStyle(Darkroom.amber)
-                        Text("┄ Costes Thr").foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
-                    }
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                }
-
-                if let r = model.lastColocalization {
-                    CytofluorogramCanvas(result: r)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.68)))
-                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Darkroom.hairline))
-                    HStack {
-                        Text(verbatim: "X: \(r.channelALabel) [\(r.axisAMin)–\(r.axisAMax)]")
-                        Spacer()
-                        Text(verbatim: "Y: \(r.channelBLabel) [\(r.axisBMin)–\(r.axisBMax)]")
-                    }
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(Darkroom.secondary)
-                } else {
-                    Text("Open a multi-channel image or partner modality to compute live 2D colocalization.")
+                    Text("2D Colocalization requires at least 2 channels")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                    Text("This image has only 1 channel (comparing a channel against itself always produces r = 1.000). Open a multi-channel stack, load sibling wavelength channels (⌘L), or load a Partner Image (⌘D) for cross-modality colocalization.")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(Darkroom.tertiary)
-                    Spacer()
+                        .foregroundStyle(Darkroom.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 460)
+                    HStack(spacing: 8) {
+                        Button {
+                            model.presentComparePartnerPanel()
+                        } label: {
+                            Label("Load Partner Image… (⌘D)", systemImage: "doc.badge.plus")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true))
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Text("CHANNELS & SCOPE")
+                                .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                .tracking(0.6)
+                                .foregroundStyle(Darkroom.tertiary)
+                            Spacer()
+                            Button {
+                                recomputeColocalization()
+                            } label: {
+                                Label("Refresh", systemImage: "arrow.clockwise")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .disabled(channels.isEmpty)
+                            .help("Recompute 2D colocalization for current Z/T slice, raw toggle, and scope")
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("X-Axis (A)").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Darkroom.secondary).frame(width: 68, alignment: .leading)
+                            Picker("", selection: $colocChannelA) {
+                                ForEach(channels) { ch in
+                                    Text(verbatim: "Ch \(ch.index + 1) · \(ch.label)").tag(ch.index)
+                                }
+                            }
+                            .labelsHidden()
+                            .onChange(of: colocChannelA) { _, _ in recomputeColocalization() }
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("Y-Axis (B)").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Darkroom.secondary).frame(width: 68, alignment: .leading)
+                            Picker("", selection: $colocChannelB) {
+                                if colocUsePartnerB && !partnerChannels.isEmpty {
+                                    ForEach(partnerChannels) { ch in
+                                        Text(verbatim: "Partner \(ch.index + 1) · \(ch.label)").tag(ch.index)
+                                    }
+                                } else {
+                                    ForEach(channels) { ch in
+                                        Text(verbatim: "Ch \(ch.index + 1) · \(ch.label)").tag(ch.index)
+                                    }
+                                }
+                            }
+                            .labelsHidden()
+                            .onChange(of: colocChannelB) { _, _ in recomputeColocalization() }
+                        }
+
+                        if !partnerChannels.isEmpty {
+                            Toggle("Use Partner / Confocal channel for Y-Axis (Cross-Modality)", isOn: $colocUsePartnerB)
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
+                                .onChange(of: colocUsePartnerB) { _, _ in
+                                    colocChannelB = 0
+                                    recomputeColocalization()
+                                }
+                        }
+
+                        if let r = model.lastColocalization {
+                            let interp = colocalizationInterpretation(r)
+                            HStack(spacing: 6) {
+                                Circle().fill(interp.color).frame(width: 7, height: 7)
+                                Text(verbatim: interp.text)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(interp.color)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                Spacer(minLength: 4)
+                                Button("Copy TSV") {
+                                    let tsv = "Scope\tChA\tChB\tPixels\tPearson_r\tPearson_thr\tManders_M1\tManders_M2\tLi_ICQ\tCostes_tA\tCostes_tB\n" +
+                                        String(format: "%@\t%@\t%@\t%d\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%u\t%u\n",
+                                               model.analysisScopeDisplayLabel, r.channelALabel, r.channelBLabel, r.pixelCount,
+                                               r.pearsonR, r.pearsonAboveThreshold, r.mandersM1, r.mandersM2, r.liICQ, r.thresholdA, r.thresholdB)
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(tsv, forType: .string)
+                                    model.flashStatus("Copied colocalization metrics (TSV)")
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+
+                                Button("CSV…") {
+                                    exportColocalizationCSV(r)
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                                .help("Save colocalization metrics to a CSV file")
+                            }
+                            .padding(.horizontal, 9).padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(interp.color.opacity(0.11)))
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(interp.color.opacity(0.35)))
+
+                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                                metricCard("Pearson r", value: String(format: "%.3f", r.pearsonR), accent: WorkbenchPalette.emerald)
+                                metricCard("Pearson (>Costes)", value: String(format: "%.3f", r.pearsonAboveThreshold), accent: Color(red: 0.14, green: 0.92, blue: 1.0))
+                                metricCard("Manders M1 (A in B)", value: String(format: "%.3f", r.mandersM1), accent: Darkroom.amber)
+                                metricCard("Manders M2 (B in A)", value: String(format: "%.3f", r.mandersM2), accent: Color(red: 0.98, green: 0.42, blue: 0.78))
+                                metricCard("Li's ICQ", value: String(format: "%+.3f", r.liICQ), accent: Color(red: 0.64, green: 0.56, blue: 1.0))
+                                metricCard("Costes tA / tB", value: "\(r.thresholdA) / \(r.thresholdB)", accent: Darkroom.secondary)
+                            }
+
+                            Text(verbatim: "Sampled \(Fmt.grouped(r.pixelCount)) px · Scope: \(model.analysisScopeDisplayLabel)")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(Darkroom.tertiary)
+                        }
+                        Spacer()
+                    }
+                    .padding(14)
+                    .frame(width: 410)
+
+                    Divider().overlay(Darkroom.hairline)
+
+                    // Right side: Live 2D Cytofluorogram Canvas (with regression line + Costes crosshairs)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("2D CYTOFLUOROGRAM")
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .tracking(0.6)
+                                .foregroundStyle(Darkroom.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                            HStack(spacing: 8) {
+                                Text("— Regression").foregroundStyle(Darkroom.amber)
+                                Text("┄ Costes Thr").foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
+                            }
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        }
+
+                        if let r = model.lastColocalization {
+                            CytofluorogramCanvas(result: r)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.68)))
+                                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Darkroom.hairline))
+                            HStack {
+                                Text(verbatim: "X: \(r.channelALabel) [\(r.axisAMin)–\(r.axisAMax)]")
+                                Spacer()
+                                Text(verbatim: "Y: \(r.channelBLabel) [\(r.axisBMin)–\(r.axisBMax)]")
+                            }
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(Darkroom.secondary)
+                        } else {
+                            Text("Open a multi-channel image or partner modality to compute live 2D colocalization.")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Darkroom.tertiary)
+                            Spacer()
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -802,10 +858,13 @@ struct AnalysisToolsView: View {
             Text(verbatim: title)
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(Darkroom.secondary)
+                .lineLimit(1)
             Text(verbatim: value)
                 .font(.system(size: 14, weight: .bold, design: .monospaced))
                 .foregroundStyle(accent)
                 .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(9)

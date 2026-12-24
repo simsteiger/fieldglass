@@ -218,19 +218,25 @@ struct DIPSInfoButton: View {
 
 struct HyperstackBar: View {
     let model: AppModel
+    @ViewState private var showZProjPopover = false
 
     var body: some View {
         if let d = model.bundle?.stackDimensions, d.hasZ || d.hasT {
-            HStack(spacing: 14) {
-                CineControls(model: model)
-                if d.hasZ { zControls(d) }
-                if d.hasZ && d.hasT { Divider().frame(height: 14).overlay(Darkroom.hairline) }
-                if d.hasT { tControls(d) }
-                if model.isSliceLoading && !model.isMIPComputing {
-                    ProgressView().controlSize(.mini)
+            GeometryReader { geo in
+                let isBoth = d.hasZ && d.hasT
+                let isTight = isBoth || geo.size.width < 760
+                HStack(spacing: 8) {
+                    CineControls(model: model)
+                    if d.hasZ { zControls(d, isTight: isTight, isBoth: isBoth) }
+                    if isBoth { Divider().frame(height: 14).overlay(Darkroom.hairline) }
+                    if d.hasT { tControls(d, isBoth: isBoth) }
+                    if model.isSliceLoading && !model.isMIPComputing {
+                        ProgressView().controlSize(.mini)
+                    }
                 }
+                .padding(.horizontal, 10)
+                .frame(width: geo.size.width, height: 32, alignment: .leading)
             }
-            .padding(.horizontal, 12)
             .frame(height: 32)
             .background(Darkroom.sidebar)
             .overlay(alignment: .top) { Rectangle().fill(Darkroom.hairline).frame(height: 1) }
@@ -238,8 +244,8 @@ struct HyperstackBar: View {
     }
 
     @ViewBuilder
-    private func zControls(_ d: StackDimensions) -> some View {
-        HStack(spacing: 6) {
+    private func zControls(_ d: StackDimensions, isTight: Bool, isBoth: Bool) -> some View {
+        HStack(spacing: isBoth ? 4 : 6) {
             Text("Z").font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(Darkroom.secondary)
             Button { model.stepZ(-1) } label: { Image(systemName: "chevron.left") }
                 .disabled(model.isMIPComputing || (!model.isMIP && model.displayZ <= 0))
@@ -250,12 +256,12 @@ struct HyperstackBar: View {
                 step: 1
             )
             .controlSize(.mini)
-            .frame(minWidth: 90, maxWidth: 260)
+            .frame(minWidth: isBoth ? 56 : 90, maxWidth: 240)
             .disabled(model.isMIPComputing)
             Button { model.stepZ(1) } label: { Image(systemName: "chevron.right") }
                 .disabled(model.isMIPComputing || (!model.isMIP && model.displayZ >= d.sizeZ - 1))
                 .help(model.isMIP ? "Exit projection to next Z slice (])" : "Next Z slice (])")
-            Text(verbatim: zReadout(d))
+            Text(verbatim: zReadout(d, omitMicrons: isTight))
                 .font(Darkroom.mono)
                 .monospacedDigit()
                 .foregroundStyle(Darkroom.text)
@@ -271,35 +277,54 @@ struct HyperstackBar: View {
                 .disabled(model.isMIPComputing)
                 .help("\(model.zProjectionMode.rawValue) Z-Projection across all \(d.sizeZ) Z slices (P)")
 
-                Menu {
-                    ForEach(ZProjectionKind.allCases) { kind in
-                        Button {
-                            model.setZProjectionMode(kind)
-                        } label: {
-                            if model.isMIP && model.zProjectionMode == kind {
-                                Label(kind.rawValue, systemImage: "checkmark")
-                            } else {
-                                Text(verbatim: kind.rawValue)
-                            }
-                        }
-                    }
+                Button {
+                    showZProjPopover.toggle()
                 } label: {
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 3)
+                        .font(.system(size: 8, weight: .semibold))
                 }
-                .menuStyle(.borderlessButton)
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: showZProjPopover))
                 .disabled(model.isMIPComputing)
                 .help("Choose Z-Projection mode: Max (MIP), Mean, Sum, StdDev, or Depth Color")
+                .popover(isPresented: $showZProjPopover, arrowEdge: .top) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Z-PROJECTION MODE")
+                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                            .tracking(0.6)
+                            .foregroundStyle(Darkroom.tertiary)
+                            .padding(.bottom, 2)
+                        ForEach(ZProjectionKind.allCases) { kind in
+                            let selected = model.isMIP && model.zProjectionMode == kind
+                            Button {
+                                model.setZProjectionMode(kind)
+                                showZProjPopover = false
+                            } label: {
+                                HStack {
+                                    Text(verbatim: kind.rawValue)
+                                        .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                                    Spacer(minLength: 8)
+                                    if selected {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: selected))
+                        }
+                    }
+                    .padding(8)
+                    .frame(width: 170)
+                    .background(Darkroom.sidebar)
+                }
             }
         }
         .buttonStyle(DarkroomButtonStyle(compact: true))
     }
 
     @ViewBuilder
-    private func tControls(_ d: StackDimensions) -> some View {
-        HStack(spacing: 6) {
+    private func tControls(_ d: StackDimensions, isBoth: Bool) -> some View {
+        HStack(spacing: isBoth ? 4 : 6) {
             Text("T").font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(Darkroom.secondary)
             Button { model.stepT(-1) } label: { Image(systemName: "chevron.left") }
                 .disabled(model.displayT <= 0)
@@ -310,7 +335,7 @@ struct HyperstackBar: View {
                 step: 1
             )
             .controlSize(.mini)
-            .frame(minWidth: 90, maxWidth: 220)
+            .frame(minWidth: isBoth ? 56 : 90, maxWidth: 200)
             Button { model.stepT(1) } label: { Image(systemName: "chevron.right") }
                 .disabled(model.displayT >= d.sizeT - 1)
                 .help("Next time frame (})")
@@ -323,21 +348,22 @@ struct HyperstackBar: View {
         .buttonStyle(DarkroomButtonStyle(compact: true))
     }
 
-    private func zReadout(_ d: StackDimensions) -> String {
+    private func zReadout(_ d: StackDimensions, omitMicrons: Bool) -> String {
         if model.isMIP { return "\(model.zProjectionMode.shortLabel) of \(d.sizeZ)" }
         var s = "\(model.displayZ + 1) / \(d.sizeZ)"
-        if let dz = d.spacingZUm, dz > 0 { s += String(format: "  (%.2f µm)", Double(model.displayZ) * dz) }
+        if !omitMicrons, let dz = d.spacingZUm, dz > 0 { s += String(format: "  (%.2f µm)", Double(model.displayZ) * dz) }
         return s
     }
 }
 
-// MARK: - Cine playback (▶ / ⏸ + fps menu)
+// MARK: - Cine playback (▶ / ⏸ + fps popover)
 
 struct CineControls: View {
     let model: AppModel
+    @ViewState private var showFPSPopover = false
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 3) {
             Button { model.toggleCine() } label: {
                 Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
                     .frame(width: 14)
@@ -345,27 +371,44 @@ struct CineControls: View {
             .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isPlaying))
             .disabled(!model.canPlayCine)
             .help(model.isPlaying ? "Pause playback (\\)" : "Play \(model.bundle?.stackDimensions?.hasT == true ? "T" : "Z") at \(model.cineFPS) fps (\\)")
-            Menu {
-                ForEach([4, 8, 15], id: \.self) { fps in
-                    Button {
-                        model.setCineFPS(fps)
-                    } label: {
-                        if fps == model.cineFPS {
-                            Label("\(fps) fps", systemImage: "checkmark")
-                        } else {
-                            Text(verbatim: "\(fps) fps")
-                        }
-                    }
-                }
+            Button {
+                showFPSPopover.toggle()
             } label: {
                 Text(verbatim: "\(model.cineFPS) fps")
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundStyle(Darkroom.secondary)
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
+            .buttonStyle(.plain)
             .fixedSize()
             .help("Playback speed")
+            .popover(isPresented: $showFPSPopover, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("PLAYBACK FPS")
+                        .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                        .tracking(0.6)
+                        .foregroundStyle(Darkroom.tertiary)
+                        .padding(.bottom, 2)
+                    ForEach([4, 8, 15], id: \.self) { fps in
+                        Button {
+                            model.setCineFPS(fps)
+                            showFPSPopover = false
+                        } label: {
+                            HStack {
+                                Text(verbatim: "\(fps) fps")
+                                Spacer(minLength: 8)
+                                if fps == model.cineFPS {
+                                    Image(systemName: "checkmark").font(.system(size: 9, weight: .bold))
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: fps == model.cineFPS))
+                    }
+                }
+                .padding(8)
+                .frame(width: 110)
+                .background(Darkroom.sidebar)
+            }
         }
     }
 }

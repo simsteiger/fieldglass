@@ -24,12 +24,16 @@ final class DIPSRunnerSession {
     // MARK: Standalone Cellpose (Any Image / Single ROI / Batch Multi-ROI) State
     var cellposeConfig = CellposeRunConfig()
     var cellposeOutputMaskPath = ""
+    var autoAttachCellposeMask = true
+    private(set) var lastCellposeDidAutoAttach = false
     private(set) var lastCellposeOutputMaskURL: URL?
     private(set) var lastCellposeOutputMode: CellposeOutputMode = .addNewLayer
     private(set) var lastCellposeLayerName: String = "CellposeSAM"
     private(set) var lastCellposeScopeLabel: String = "Full Image"
     private(set) var cellposePythonOverride = UserDefaults.standard.string(forKey: DIPSRunnerSession.cellposePythonKey) ?? ""
     @ObservationIgnored private var cellposePrimaryChannelInitialized = false
+    @ObservationIgnored private var userPickedCustomCellposePath = false
+    @ObservationIgnored var onCellposeSucceeded: (@MainActor (URL, CellposeOutputMode, String, String, String) -> Void)?
 
     private(set) var console = ""
     private(set) var isRunning = false
@@ -50,7 +54,10 @@ final class DIPSRunnerSession {
         spotiflowOutputPath = ""
         cellposeOutputMaskPath = ""
         lastCellposeOutputMaskURL = nil
+        lastCellposeDidAutoAttach = false
         cellposePrimaryChannelInitialized = false
+        userPickedCustomCellposePath = false
+        lastSuggestedCellposeOut = ""
         exitCode = nil
         wasCancelled = false
         launchError = nil
@@ -252,21 +259,43 @@ final class DIPSRunnerSession {
             } else if let b = bundle, !b.channels.indices.contains(cellposeConfig.primaryChannelIndex) {
                 cellposeConfig.primaryChannelIndex = nucIdx
             }
-            let suggestedMask = CellposeRunner.defaultOutputMaskURL(
-                for: bundle,
-                modelName: cellposeConfig.modelNameOrPath,
-                layerName: cellposeConfig.layerName
-            ).path
-            if cellposeOutputMaskPath.isEmpty || cellposeOutputMaskPath == lastSuggestedCellposeOut {
-                cellposeOutputMaskPath = suggestedMask
-            }
-            lastSuggestedCellposeOut = suggestedMask
+            refreshSuggestedCellposeOutputMaskPath(bundle: bundle)
         }
     }
 
     @ObservationIgnored private var lastSuggested = ""
     @ObservationIgnored private var lastSuggestedSpotsOut = ""
     @ObservationIgnored private var lastSuggestedCellposeOut = ""
+
+    /// Marks the output mask path as explicitly chosen by the user (disabling automatic path refreshes until cleared or dataset changes).
+    func setCustomCellposeOutputMaskPath(_ path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        cellposeOutputMaskPath = path
+        userPickedCustomCellposePath = !trimmed.isEmpty && trimmed != lastSuggestedCellposeOut
+    }
+
+    /// Recomputes a collision-free output `*_mask.tif` path whenever preset, model, layerName, or ROI scope changes
+    /// (unless the user explicitly selected a custom output path).
+    func refreshSuggestedCellposeOutputMaskPath(bundle: ChannelBundle?) {
+        guard !userPickedCustomCellposePath else { return }
+        let scopeSuffix: String = switch cellposeConfig.roiScope {
+        case .fullImage: ""
+        case .activeRegion: "_roi"
+        case .selectedROIs: "_sel_rois"
+        case .allManagedROIs: "_all_rois"
+        }
+        let trimmedLayer = cellposeConfig.layerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseLayer = trimmedLayer.isEmpty ? cellposeConfig.modelNameOrPath : trimmedLayer
+        let suggested = CellposeRunner.defaultOutputMaskURL(
+            for: bundle,
+            modelName: cellposeConfig.modelNameOrPath,
+            layerName: baseLayer + scopeSuffix
+        ).path
+        if cellposeOutputMaskPath.isEmpty || cellposeOutputMaskPath == lastSuggestedCellposeOut || !userPickedCustomCellposePath {
+            cellposeOutputMaskPath = suggested
+        }
+        lastSuggestedCellposeOut = suggested
+    }
 
     func applyCellposePreset(_ preset: String, bundle: ChannelBundle?) {
         let nucIdx = CellposeRunner.defaultNuclearChannelIndex(in: bundle)
@@ -313,6 +342,7 @@ final class DIPSRunnerSession {
         default:
             cellposeConfig.modelNameOrPath = preset
         }
+        refreshSuggestedCellposeOutputMaskPath(bundle: bundle)
     }
 
     static func defaultInput(for kind: DIPSCommandKind, bundle: ChannelBundle?) -> String? {
@@ -408,9 +438,14 @@ final class DIPSRunnerSession {
             launchError = "No Python environment with cellpose found. Point to a conda/venv python3 with cellpose installed."
             return
         }
+        // Auto-refresh non-colliding output path before consecutive runs unless the user explicitly chose a custom path.
+        if !userPickedCustomCellposePath && (cellposeOutputMaskPath.trimmingCharacters(in: .whitespaces).isEmpty || (cellposeConfig.outputMode == .addNewLayer && FileManager.default.fileExists(atPath: cellposeOutputMaskURL.path))) {
+            refreshSuggestedCellposeOutputMaskPath(bundle: b)
+        }
         let outMask = cellposeOutputMaskPath.trimmingCharacters(in: .whitespaces).isEmpty
             ? CellposeRunner.defaultOutputMaskURL(for: b, modelName: cellposeConfig.modelNameOrPath, layerName: cellposeConfig.layerName)
             : cellposeOutputMaskURL
+        lastCellposeDidAutoAttach = false
         lastCellposeOutputMaskURL = outMask
         lastCellposeOutputMode = cellposeConfig.outputMode
         let trimmedLayer = cellposeConfig.layerName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -497,6 +532,13 @@ final class DIPSRunnerSession {
         process = nil
         if code == 0, !wasCancelled {
             ChannelLoader.invalidateCaches()
+            if kind == .cellpose, autoAttachCellposeMask,
+               let maskURL = lastCellposeOutputMaskURL,
+               FileManager.default.fileExists(atPath: maskURL.path),
+               let cb = onCellposeSucceeded {
+                lastCellposeDidAutoAttach = true
+                cb(maskURL, lastCellposeOutputMode, lastCellposeLayerName, lastCellposeScopeLabel, cellposeConfig.modelNameOrPath)
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import FieldglassCore
 
 // MARK: - Native Floating Multi-ROI Manager & Live Multi-Channel Measure Workbench
@@ -42,6 +43,7 @@ struct ROIManagerView: View {
     let model: AppModel
     @ViewState private var editingROIID: UUID?
     @ViewState private var renameDraft: String = ""
+    @FocusState private var renameFieldFocused: Bool
     @ViewState private var colorPickerROIID: UUID?
     @ViewState private var batchColorPopover = false
     @ViewState private var searchQuery = ""
@@ -69,6 +71,8 @@ struct ROIManagerView: View {
         VStack(spacing: 0) {
             headerBar
             Divider().overlay(Darkroom.hairline)
+            drawToolBar
+            Divider().overlay(Darkroom.hairline)
             HStack(spacing: 0) {
                 roiListPane
                     .frame(width: 344)
@@ -94,14 +98,69 @@ struct ROIManagerView: View {
             Text("ROI Manager")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Darkroom.text)
+                .lineLimit(1)
 
-            Divider().frame(height: 16).overlay(Darkroom.hairline)
+            Spacer(minLength: 4)
 
-            // Drawing tool strip
+            Button { model.presentImportROIPanel() } label: {
+                Label("Import", systemImage: "square.and.arrow.down")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .help("Import Fiji / ImageJ .roi or RoiSet.zip")
+
+            Button { model.presentExportRoiSetPanel() } label: {
+                Label("RoiSet", systemImage: "archivebox")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .disabled(model.effectiveExportROIs().isEmpty)
+            .help("Export ROIs as lossless ImageJ RoiSet.zip")
+
+            Button { model.presentSaveROIsAndMasksPackagePanel() } label: {
+                Label("Save All…", systemImage: "externaldrive.badge.plus")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .help("Save RoiSet.zip + all Mask Layers + Stats CSVs together")
+
+            Button { ExportDataBridge.presentDataBundleFolderExport(model: model) } label: {
+                Label("Export Measurements…", systemImage: "folder.badge.plus")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .disabled(model.bundle == nil)
+            .help("Export measurements folder (ROI CSV, mask stats, spots, RoiSet.zip & manifest)")
+
+            Button { model.openActiveInFiji() } label: {
+                Label("Fiji", systemImage: "arrow.up.forward.app")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+            .help("Open image + all ROIs directly inside Fiji's ROI Manager")
+
+            Button {
+                model.toggleSubwindowFloating(.roiManager)
+            } label: {
+                Image(systemName: isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 10.5))
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: isPinned))
+            .help(isPinned ? "Pinned above canvas" : "Pin ROI Manager above canvas")
+
+            Button("Done") { model.closeSubwindow(.roiManager) }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .keyboardShortcut(.cancelAction)
+                .help("Close ROI Manager (Esc)")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Darkroom.sidebar)
+    }
+
+    private var drawToolBar: some View {
+        HStack(spacing: 6) {
             HStack(spacing: 3) {
                 ForEach(ROIDrawTool.allCases) { tool in
                     Button {
                         model.setROIDrawTool(tool)
+                        model.window?.makeKeyAndOrderFront(nil)
+                        model.window?.makeFirstResponder(model.canvas)
                     } label: {
                         HStack(spacing: 3.5) {
                             Image(systemName: tool.symbol).font(.system(size: 9.5))
@@ -114,6 +173,8 @@ struct ROIManagerView: View {
                           : "Draw \(tool.rawValue) ROI directly on the canvas (hold ⇧ for square/circle)")
                 }
             }
+
+            Divider().frame(height: 15).overlay(Darkroom.hairline)
 
             Button {
                 model.roiKeepDrawingAfterCreate.toggle()
@@ -147,54 +208,10 @@ struct ROIManagerView: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                 .help("Convert selected mask Cell #\(cid) into a tight Polygon ROI")
             }
-
-            Button { model.presentImportROIPanel() } label: {
-                Label("Import", systemImage: "square.and.arrow.down")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .help("Import Fiji / ImageJ .roi or RoiSet.zip")
-
-            Button { model.presentExportRoiSetPanel() } label: {
-                Label("RoiSet", systemImage: "archivebox")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .disabled(model.effectiveExportROIs().isEmpty)
-            .help("Export ROIs as lossless ImageJ RoiSet.zip")
-
-            Button { model.presentSaveROIsAndMasksPackagePanel() } label: {
-                Label("Save All…", systemImage: "externaldrive.badge.plus")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .help("Save RoiSet.zip + all Mask Layers + Stats CSVs together")
-
-            Button { ExportDataBridge.presentDataBundleFolderExport(model: model) } label: {
-                Label("Data Bundle…", systemImage: "folder.badge.plus")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .disabled(model.bundle == nil)
-            .help("Export unified Data & Stats bundle folder (ROI CSV + Mask Stats + Spots + RoiSet.zip + Manifest JSON)")
-
-            Button { model.openActiveInFiji() } label: {
-                Label("Fiji", systemImage: "arrow.up.forward.app")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-            .help("Open image + all ROIs directly inside Fiji's ROI Manager")
-
-            Button {
-                model.toggleSubwindowFloating(.roiManager)
-            } label: {
-                Image(systemName: isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 10.5))
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: isPinned))
-            .help(isPinned ? "Pinned above canvas" : "Pin ROI Manager above canvas")
-
-            Button("Done") { model.closeSubwindow(.roiManager) }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(Darkroom.sidebar)
+        .padding(.vertical, 6)
+        .background(Darkroom.sidebar.opacity(0.72))
     }
 
     // MARK: Left Pane — Filterable, Multi-Selectable ROI List & Clean 2-Column Action Footer
@@ -209,7 +226,7 @@ struct ROIManagerView: View {
             VStack(spacing: 6) {
                 HStack(spacing: 5) {
                     Text(verbatim: "ROIS (\(filtered.count)\(filtered.count == model.managedROIs.count ? "" : "/\(model.managedROIs.count)"))")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
                         .tracking(0.5)
                         .foregroundStyle(Darkroom.secondary)
                     Spacer()
@@ -334,7 +351,7 @@ struct ROIManagerView: View {
                     Text("No ROIs yet")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Darkroom.secondary)
-                    Text("Pick Rect, Oval, Polygon, Line, or Points above and draw on the canvas — or drag a Crop Box (X) and press T.\n\nUse Masks Manager (⇧⌘M) for bulk Cellpose/SAM objects.")
+                    Text("Pick a shape above to draw on the canvas, or promote a Crop Box (X) with T.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(Darkroom.tertiary)
                         .multilineTextAlignment(.center)
@@ -481,8 +498,8 @@ struct ROIManagerView: View {
             }
 
             Divider().overlay(Darkroom.hairline)
-            Text("⌘/⇧-click multi-select · Arrow nudges (⇧ 10px) · Drag corners/edges to resize · ⌘Z Undo")
-                .font(.system(size: 9.5))
+            Text("⌘/⇧-click multi-select · Arrows nudge · Drag handles to resize")
+                .font(.system(size: 10.5))
                 .foregroundStyle(Darkroom.tertiary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -569,23 +586,31 @@ struct ROIManagerView: View {
                     TextField("ROI name", text: $renameDraft)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11.5, weight: .semibold))
+                        .focused($renameFieldFocused)
+                        .onAppear { renameFieldFocused = true }
                         .onSubmit {
                             model.renameManagedROI(roi.id, to: renameDraft)
                             editingROIID = nil
+                            renameFieldFocused = false
+                        }
+                        .onExitCommand {
+                            editingROIID = nil
+                            renameFieldFocused = false
                         }
                 } else {
                     Text(verbatim: roi.name)
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Darkroom.text)
                         .lineLimit(1)
                         .onTapGesture(count: 2) {
                             renameDraft = roi.name
                             editingROIID = roi.id
+                            renameFieldFocused = true
                         }
                 }
                 let dimText = "\(roi.type.displayName) · \(Int(roi.bounds.width.rounded()))×\(Int(roi.bounds.height.rounded())) px"
                 Text(verbatim: umArea.map { "\(dimText) · \($0)" } ?? dimText)
-                    .font(.system(size: 9.5, design: .monospaced))
+                    .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Darkroom.tertiary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
@@ -653,7 +678,11 @@ struct ROIManagerView: View {
         }
         .contextMenu {
             Button("Zoom to ROI") { model.zoomToManagedROI(roi.id) }
-            Button("Rename…") { renameDraft = roi.name; editingROIID = roi.id }
+            Button("Rename…") {
+                renameDraft = roi.name
+                editingROIID = roi.id
+                renameFieldFocused = true
+            }
             Button("Duplicate") { model.duplicateManagedROI(roi.id) }
             Divider()
             Button("Copy Cropped PNG") { model.copyCroppedImageToClipboard(roi.bounds, title: roi.name) }
@@ -690,16 +719,64 @@ struct ROIManagerView: View {
 
     // MARK: Right Pane — Full-Width Multi-Channel Measurement Table (with Channel Color Dots, Cells & Spots!)
 
-    private var filteredMeasurements: [ROIMeasurementResult] {
-        let base: [ROIMeasurementResult]
-        if showSelectedROIOnly {
-            let ids = model.effectiveSelectedROIIDs
-            base = ids.isEmpty ? model.roiMeasurements : model.roiMeasurements.filter { ids.contains($0.roiID) }
-        } else {
-            let visibleIDs = Set(visibleROIs.map(\.id))
-            base = visibleIDs.isEmpty ? model.roiMeasurements : model.roiMeasurements.filter { visibleIDs.contains($0.roiID) }
+    private var isMeasurementFilterActive: Bool {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !q.isEmpty || shapeFilter != .all || showSelectedROIOnly || channelFilter != 0
+    }
+
+    /// Exact measurements currently displayed in the table — respects search query, shape filter,
+    /// sort order, selected-only toggle, and primary/partner channel filter.
+    private var displayedMeasurements: [ROIMeasurementResult] {
+        let measByID = Dictionary(uniqueKeysWithValues: model.roiMeasurements.map { ($0.roiID, $0) })
+        if !model.managedROIs.isEmpty {
+            let orderedROIs: [ImageJROI]
+            if showSelectedROIOnly {
+                let ids = model.effectiveSelectedROIIDs
+                orderedROIs = ids.isEmpty ? visibleROIs : visibleROIs.filter { ids.contains($0.id) }
+            } else {
+                orderedROIs = visibleROIs
+            }
+            return orderedROIs.compactMap { roi in
+                guard let res = measByID[roi.id] else { return nil }
+                let chs = filteredChannels(for: res)
+                guard !chs.isEmpty else { return nil }
+                return ROIMeasurementResult(
+                    id: res.id,
+                    roiID: res.roiID,
+                    roiName: res.roiName,
+                    roiType: res.roiType,
+                    pixelCount: res.pixelCount,
+                    areaUm2: res.areaUm2,
+                    perimeterPx: res.perimeterPx,
+                    perimeterUm: res.perimeterUm,
+                    centroidX: res.centroidX,
+                    centroidY: res.centroidY,
+                    cellCount: res.cellCount,
+                    spotCount: res.spotCount,
+                    channels: chs
+                )
+            }
         }
-        return base
+        guard !isMeasurementFilterActive else { return [] }
+        return model.roiMeasurements.compactMap { res in
+            let chs = filteredChannels(for: res)
+            guard !chs.isEmpty else { return nil }
+            return ROIMeasurementResult(
+                id: res.id,
+                roiID: res.roiID,
+                roiName: res.roiName,
+                roiType: res.roiType,
+                pixelCount: res.pixelCount,
+                areaUm2: res.areaUm2,
+                perimeterPx: res.perimeterPx,
+                perimeterUm: res.perimeterUm,
+                centroidX: res.centroidX,
+                centroidY: res.centroidY,
+                cellCount: res.cellCount,
+                spotCount: res.spotCount,
+                channels: chs
+            )
+        }
     }
 
     private func filteredChannels(for res: ROIMeasurementResult) -> [ChannelROIMeasurement] {
@@ -710,8 +787,43 @@ struct ROIManagerView: View {
         }
     }
 
+    private func copyDisplayedMeasurementsTSV(_ measurements: [ROIMeasurementResult], isFiltered: Bool) {
+        guard !measurements.isEmpty else {
+            model.flashStatus("No visible ROI measurements to copy")
+            return
+        }
+        let tsv = ROIMeasurementEngine.formatTable(measurements, delimiter: "\t")
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(tsv, forType: .string)
+        let prefix = isFiltered ? "Copied \(measurements.count) filtered" : "Copied \(measurements.count)"
+        model.flashStatus("\(prefix) ROI measurement\(measurements.count == 1 ? "" : "s") (TSV)")
+    }
+
+    private func exportMeasurementsCSV(_ measurements: [ROIMeasurementResult], isFiltered: Bool) {
+        guard !measurements.isEmpty else {
+            model.flashStatus("No ROI measurements to export")
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = isFiltered ? "Export Filtered ROI Measurements (CSV)" : "Export ROI Measurements (CSV)"
+        let stem = model.bundle?.title ?? "Fieldglass"
+        panel.nameFieldStringValue = isFiltered ? "\(stem)_filtered_measurements.csv" : "\(stem)_measurements.csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        let csv = ROIMeasurementEngine.formatTable(measurements, delimiter: ",")
+        do {
+            try csv.write(to: dest, atomically: true, encoding: .utf8)
+            model.flashStatus("Exported \(measurements.count) ROI measurement\(measurements.count == 1 ? "" : "s") to \(dest.lastPathComponent)")
+        } catch {
+            model.errorMessage = "CSV export failed: \(error.localizedDescription)"
+        }
+    }
+
     private var measurementTablePane: some View {
-        let rows = filteredMeasurements
+        let rows = displayedMeasurements
+        let totalCount = model.roiMeasurements.count
+        let isFiltered = rows.count < totalCount || channelFilter != 0
         let hasPartner = model.roiMeasurements.contains { $0.channels.contains(where: \.isPartner) }
         let hasCells = rows.contains { $0.cellCount != nil }
         let hasSpots = rows.contains { $0.spotCount != nil }
@@ -721,37 +833,27 @@ struct ROIManagerView: View {
         }()
 
         return VStack(spacing: 0) {
-            HStack(spacing: 7) {
-                Text("LIVE MEASUREMENTS (RAW 16-BIT)")
-                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                    .tracking(0.6)
+            HStack(spacing: 6) {
+                Text("MEASUREMENTS (16-BIT)")
+                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                    .tracking(0.5)
                     .foregroundStyle(Darkroom.secondary)
+                    .lineLimit(1)
 
-                if let tot = totalAreaUm2 {
-                    Text(verbatim: String(format: "%d ROI%@ · %.1f µm²", rows.count, rows.count == 1 ? "" : "s", tot))
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .foregroundStyle(WorkbenchPalette.emerald)
-                        .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
+                if totalCount > 0 {
+                    let countLabel = isFiltered
+                        ? "\(rows.count)/\(totalCount)"
+                        : "\(rows.count) ROI\(rows.count == 1 ? "" : "s")"
+                    let badgeText = totalAreaUm2.map { String(format: "%@ · %.1f µm²", countLabel, $0) } ?? countLabel
+                    Text(verbatim: badgeText)
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 6.5).padding(.vertical, 2)
+                        .foregroundStyle(isFiltered ? Darkroom.amber : WorkbenchPalette.emerald)
+                        .background(Capsule().fill((isFiltered ? Darkroom.amber : WorkbenchPalette.emerald).opacity(0.14)))
+                        .lineLimit(1)
                 }
 
-                Spacer()
-
-                if model.managedROIs.count > 1 {
-                    Button(showSelectedROIOnly ? "Selected Only" : "All Filtered") {
-                        showSelectedROIOnly.toggle()
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: showSelectedROIOnly))
-                }
-
-                if hasPartner {
-                    HStack(spacing: 2) {
-                        ForEach([(0, "All Ch"), (1, "Primary"), (2, "Partner")], id: \.0) { code, label in
-                            Button(label) { channelFilter = code }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: channelFilter == code))
-                        }
-                    }
-                }
+                Spacer(minLength: 4)
 
                 Button { model.measureManagedROIs() } label: {
                     Image(systemName: "arrow.clockwise")
@@ -759,27 +861,72 @@ struct ROIManagerView: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Recompute measurements now")
 
-                Button { model.copyROIMeasurementsTSV() } label: {
-                    Label("Copy TSV", systemImage: "doc.on.doc")
+                Button {
+                    copyDisplayedMeasurementsTSV(rows, isFiltered: isFiltered)
+                } label: {
+                    Label(isFiltered ? "Copy Filtered TSV" : "Copy TSV", systemImage: "doc.on.doc")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                .disabled(model.roiMeasurements.isEmpty)
+                .disabled(rows.isEmpty)
+                .help(isFiltered
+                      ? "Copy the \(rows.count) filtered ROI measurement row\(rows.count == 1 ? "" : "s") shown below as TSV"
+                      : "Copy all ROI measurements shown below as TSV")
 
-                Button { model.exportROIMeasurementsCSV() } label: {
-                    Label("CSV…", systemImage: "tablecells")
+                Button {
+                    exportMeasurementsCSV(rows, isFiltered: isFiltered)
+                } label: {
+                    Label(isFiltered ? "Filtered CSV…" : "CSV…", systemImage: "tablecells")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
-                .disabled(model.roiMeasurements.isEmpty)
+                .disabled(rows.isEmpty)
+                .help(isFiltered
+                      ? "Export the \(rows.count) filtered ROI measurement row\(rows.count == 1 ? "" : "s") as CSV"
+                      : "Export ROI measurements as CSV")
+
+                if isFiltered && totalCount > 0 {
+                    Button("All CSV…") {
+                        exportMeasurementsCSV(model.roiMeasurements, isFiltered: false)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Export all \(totalCount) unfiltered ROI measurements as CSV")
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(Darkroom.sidebar.opacity(0.6))
 
+            if model.managedROIs.count > 1 || hasPartner {
+                HStack(spacing: 6) {
+                    if model.managedROIs.count > 1 {
+                        Button(showSelectedROIOnly ? "Selected Only" : "All Filtered") {
+                            showSelectedROIOnly.toggle()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: showSelectedROIOnly))
+                    }
+
+                    if hasPartner {
+                        HStack(spacing: 2) {
+                            ForEach([(0, "All Ch"), (1, "Primary"), (2, "Partner")], id: \.0) { code, label in
+                                Button(label) { channelFilter = code }
+                                    .buttonStyle(DarkroomButtonStyle(compact: true, active: channelFilter == code))
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 7)
+                .background(Darkroom.sidebar.opacity(0.6))
+            }
+
             Divider().overlay(Darkroom.hairline)
 
             if rows.isEmpty {
                 VStack(spacing: 8) {
-                    Text("Measurements update automatically as you draw, move, resize, or import ROIs.")
+                    Text(isFiltered && totalCount > 0
+                         ? "No ROI measurements match the active filter."
+                         : "Measurements update as you draw, move, resize, or import ROIs.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Darkroom.secondary)
                         .multilineTextAlignment(.center)
@@ -792,7 +939,7 @@ struct ROIManagerView: View {
                         tableHeader(hasCells: hasCells, hasSpots: hasSpots)
                         Divider().overlay(Darkroom.hairline)
                         ForEach(rows) { res in
-                            ForEach(filteredChannels(for: res)) { ch in
+                            ForEach(res.channels) { ch in
                                 measurementRow(res, ch, hasCells: hasCells, hasSpots: hasSpots)
                                 Divider().overlay(Darkroom.hairline.opacity(0.42))
                             }
@@ -828,7 +975,7 @@ struct ROIManagerView: View {
             if hasSpots { Text("Spots").frame(width: 52, alignment: .trailing) }
             Spacer(minLength: 0)
         }
-        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
         .foregroundStyle(Darkroom.secondary)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -871,7 +1018,7 @@ struct ROIManagerView: View {
             }
             Spacer(minLength: 0)
         }
-        .font(.system(size: 10, design: .monospaced))
+        .font(.system(size: 11, design: .monospaced))
         .monospacedDigit()
         .foregroundStyle(Darkroom.secondary)
         .padding(.horizontal, 12)

@@ -18,6 +18,7 @@ require iconutil
 require codesign
 require otool
 require lipo
+APP_VERSION="${FIELDGLASS_VERSION:-1.3.1}"
 BUILD_VERSION="$(date +%Y%m%d%H%M%S)"
 resolve_hdf5_dir() {
   if [[ -n "${FIELDGLASS_HDF5_DIR:-}" && -d "${FIELDGLASS_HDF5_DIR}" ]]; then
@@ -25,9 +26,9 @@ resolve_hdf5_dir() {
     return 0
   fi
   local candidates=(
-    "${HOME}/Projekte lokal/dips/.venv/lib/python3.12/site-packages/h5py/.dylibs"
-    "${HOME}/Projekte lokal/dips/.venv/lib/python3.11/site-packages/h5py/.dylibs"
-    "${HOME}/Projekte lokal/dips/.venv/lib/python3.13/site-packages/h5py/.dylibs"
+    "${HOME}/.fieldglass/env/lib/python3.12/site-packages/h5py/.dylibs"
+    "${HOME}/.fieldglass/env/lib/python3.11/site-packages/h5py/.dylibs"
+    "${HOME}/.fieldglass/env/lib/python3.13/site-packages/h5py/.dylibs"
     "/Applications/Fieldglass.app/Contents/Frameworks"
   )
   local c
@@ -37,17 +38,28 @@ resolve_hdf5_dir() {
       return 0
     fi
   done
-  if command -v python3 >/dev/null 2>&1; then
-    local pydir
-    pydir="$(python3 -c 'import h5py, os; print(os.path.join(os.path.dirname(h5py.__file__), ".dylibs"))' 2>/dev/null || true)"
-    if [[ -n "${pydir}" && -f "${pydir}/libhdf5.310.dylib" && -f "${pydir}/libz.1.3.1.dylib" ]]; then
-      echo "${pydir}"
-      return 0
+  local pybin pydir
+  for pybin in "${HOME}/.fieldglass/env/bin/python" python3; do
+    if [[ -x "${pybin}" ]] || command -v "${pybin}" >/dev/null 2>&1; then
+      pydir="$("${pybin}" -c 'import h5py, os; print(os.path.join(os.path.dirname(h5py.__file__), ".dylibs"))' 2>/dev/null || true)"
+      if [[ -n "${pydir}" && -f "${pydir}/libhdf5.310.dylib" && -f "${pydir}/libz.1.3.1.dylib" ]]; then
+        echo "${pydir}"
+        return 0
+      fi
     fi
-  fi
+  done
   return 1
 }
 DYLIBS="$(resolve_hdf5_dir || true)"
+if [[ -z "${DYLIBS}" ]]; then
+  cat >&2 <<'HINT'
+error: could not locate bundled arm64 HDF5 dylibs (libhdf5.310.dylib and libz.1.3.1.dylib).
+Install h5py or set FIELDGLASS_HDF5_DIR before running build-app.sh, for example:
+  python3 -m venv /tmp/fg-h5 && /tmp/fg-h5/bin/pip install h5py
+  FIELDGLASS_HDF5_DIR="$(/tmp/fg-h5/bin/python -c 'import h5py, os; print(os.path.join(os.path.dirname(h5py.__file__), ".dylibs"))')" ./scripts/build-app.sh
+HINT
+  exit 1
+fi
 LIBRARIES=(libz.1.3.1.dylib libhdf5.310.dylib)
 
 echo "==> swift build -c release"
@@ -158,7 +170,7 @@ cat > "${APP}/Contents/Info.plist" <<EOF
 		<dict>
 			<key>UTTypeIdentifier</key><string>de.simonsteiger.fieldglass.project</string>
 			<key>UTTypeDescription</key><string>Fieldglass Multimodal Workspace</string>
-			<key>UTTypeConformsTo</key><array><string>public.json</string></array>
+			<key>UTTypeConformsTo</key><array><string>com.apple.package</string><string>public.directory</string></array>
 			<key>UTTypeTagSpecification</key>
 			<dict><key>public.filename-extension</key><array><string>fgproject</string></array></dict>
 		</dict>
@@ -292,7 +304,7 @@ cat > "${APP}/Contents/Info.plist" <<EOF
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
+	<string>${APP_VERSION}</string>
 	<key>CFBundleVersion</key>
 	<string>${BUILD_VERSION}</string>
 	<key>LSMinimumSystemVersion</key>
@@ -334,7 +346,7 @@ build_extension() {
   <key>CFBundleIdentifier</key><string>de.simonsteiger.fieldglass.${suffix}</string>
   <key>CFBundlePackageType</key><string>XPC!</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>${APP_VERSION}</string>
   <key>CFBundleVersion</key><string>${BUILD_VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSExtension</key><dict>

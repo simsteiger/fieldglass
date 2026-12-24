@@ -7,101 +7,85 @@ hide:
 
 # Fieldglass
 
-**Native Apple Silicon Metal GPU darkroom for multimodal fluorescence microscopy, spatial omics, Fiji interoperability, and `RippeLab/dips`.**
+A fluorescence microscopy viewer for Apple silicon Macs. Inspect a Z-stack, compare a processed image with its source, and measure the same region across channels.
 
-<span class="fg-stat-pill">12 + 12 Channels on Metal</span>
-<span class="fg-stat-pill">16K Stitch @ 1.38 ms (725 fps)</span>
-<span class="fg-stat-pill">0.000 ms Smart Brightness</span>
-<span class="fg-stat-pill">Pure Swift 6 · Zero Python/JVM Overhead</span>
+[Get Fieldglass](getting-started/installation.md){ .md-button .md-button--primary }
+[First measurement](getting-started/quickstart.md){ .md-button }
+[File formats](guides/formats-and-workspaces.md){ .md-button }
+[Keyboard shortcuts](reference/shortcuts.md){ .md-button }
 
 <br><br>
 
-![Fieldglass Metal GPU darkroom showing a synchronized 2x2 Split-Channel Grid of a 31-slice native Imaris .ims Max Intensity Projection](assets/hero-split-grid.png)
+![Fieldglass split-channel view of a 31-slice Imaris Z-stack](assets/hero-split-grid.png)
 
 </div>
 
 ---
 
-## What Makes Fieldglass Different
+## Overview
 
-Microscopists routinely spend minutes waiting for Java JVMs or Python/Qt viewers just to check focus on a multi-gigabyte 16-bit Z-stack, verify a stitched seam, compare denoising stages, or audit a spatial transcriptomics re-imaging overlay.
-
-**Fieldglass** is a purpose-built native macOS **Swift 6 + Metal (`r16Uint` / `r32Uint` / `r32Float`)** workbench engineered to sit cleanly in front of **Fiji / ImageJ** and **`RippeLab/dips`**:
+Fieldglass is a native macOS application for 16-bit fluorescence microscopy, designed to sit alongside Fiji/ImageJ and Python analysis pipelines. Open single stacks or browse folders while preserving contrast (`⌘K`), switch between Simple viewing and Advanced analysis (`⌥⌘E`), and export calibrated figures and measurement tables from the GUI or CLI.
 
 <div class="fg-grid" markdown>
 
 <div class="fg-card" markdown>
-### :material-speedometer: Large-Stitch Scale Engine
-Opens `16,384 × 16,384 × 4 ch` (2.05 GB) in **410 ms**, renders at **725 fps**, and handles `>16K` stitches automatically via calibrated block-mean overviews. Up to **12 primary + 12 partner channels** live on GPU.
-[Explore Scale & Darkroom →](guides/darkroom-and-scale.md)
+### :material-image-filter-frames: Viewing & large images
+Browse folders or dropped multichannel files with `⌥←`/`⌥→`, lock contrast across fields of view (`⌘K`), switch between Simple and Advanced modes (`⌥⌘E`), and compare images with Split Grid (`G`), Wipe (`W`), and Residual Difference (`D`).
+[Viewing & scale guide →](guides/darkroom-and-scale.md)
 </div>
 
 <div class="fg-card" markdown>
-### :material-connection: Bidirectional Fiji Companion
-Native `.roi` / `RoiSet.zip` codec, `/Applications/Fiji.app/luts/*.lut` GPU rendering, single-instance port-7 macro handoff, 16-bit lossless crop export, live BigWarp sync, and auto round-trip Wipe/Residual watcher.
-[Fiji Companion Guide →](guides/fiji-companion.md)
+### :material-connection: Fiji / ImageJ interoperability
+Send the current view or a calibrated 16-bit crop to Fiji (`⇧⌘F`) with LUTs and display ranges preserved, read and write `.roi` and `RoiSet.zip` files, load `.lut` palettes, and watch files for edits made in Fiji.
+[Fiji companion guide →](guides/fiji-companion.md)
 </div>
 
 <div class="fg-card" markdown>
-### :material-chart-scatter-plot: Native Explorative Analysis
-Multi-ROI Manager (`Rect`, `Oval`, `Polygon`, `Line`, `Points`) with raw 16-bit multi-channel `Measure`, 60 fps GPU Thresholding (Otsu/Triangle/Yen/Li/Moments + Particles), 2D Colocalization cytofluorograms, and 9×9 Pixel Matrix.
-[Analysis Tools Guide →](guides/analysis-tools.md)
+### :material-chart-scatter-plot: Measurements, masks & spots
+Draw and measure multi-channel ROIs (`⇧⌘R`, measure with `⌥⌘M`), manage segmentation layers (`⇧⌘M`) from Cellpose/SAM or thresholding, run spot detection and inspection (`⇧⌘O`, `⌥⌘O`), and inspect 2D colocalization (`⇧⌘T`).
+[Analysis tools guide →](guides/analysis-tools.md)
 </div>
 
 <div class="fg-card" markdown>
-### :material-layers-triple: Universal Formats & OME-Zarr
-Native Imaris `.ims` (bundled HDF5), OME-TIFF / BigTIFF, pure-Swift **OME-Zarr (NGFF v0.4)**, NumPy `.npy`, NRRD `.nrrd`, lossless 16-bit PNG, Bio-Formats import cache (`.czi/.nd2/.lif`), and `.fgproject` workspaces.
-[Formats & Workspaces →](guides/formats-and-workspaces.md)
+### :material-layers-triple: Formats & `.fgproject` packages
+Read 16-bit TIFF, OME-TIFF, BigTIFF, Imaris `.ims`, OME-Zarr, `.npy`, `.nrrd`, and `.fgspatial` files. Save self-contained `.fgproject` packages (`⌃⌘S` / `⌃⌘O`) with display settings, ROIs, masks, and spots.
+[Formats & workspaces →](guides/formats-and-workspaces.md)
 </div>
 
 <div class="fg-card" markdown>
-### :material-microscope: DIPS & Spotiflow Workbench
-Physical 2D quadratic FFC & 3×3 CA optics audit, Huber IRLS Stitch Graph & pre-stitch anaglyph slider, 110k+ Spotiflow PSF Investigator, 3D Orthogonal Z-View & Line-Z, and publication Export Studio.
-[DIPS Workbench Guide →](guides/dips-workbench.md)
+### :material-microscope: DIPS & Spotiflow workbench
+Optional `RippeLab/dips` inspectors for flat-field and chromatic aberration QC (`⌥⌘P`), stitch graph and seam review (`⌥⌘S`), raw `.ims` tile grids (`⌥⌘I`), Spotiflow PSF inspection (`⌥⌘O`), and 3D Z-ortho views (`⌥⌘Z`).
+[DIPS workbench guide →](guides/dips-workbench.md)
 </div>
 
 <div class="fg-card" markdown>
-### :material-crosshairs-gps: Spatial Omics Companion
-Inspect paired 10x Xenium / spatial omics + high-NA confocal re-imaging (`.fgspatial`) with GPU-instanced transcript point clouds, dual 32-bit masks, 60 fps registration nudge, BigWarp landmarks, and click-any-cell forensics.
-[Spatial Companion Guide →](guides/spatial-companion.md)
+### :material-crosshairs-gps: Spatial imaging companion
+Inspect paired spatial transcriptomics and confocal re-imaging bundles (`.fgspatial`) with transcript overlays, dual segmentation masks, registration nudging, BigWarp landmark sync, and per-cell inspection.
+[Spatial companion guide →](guides/spatial-companion.md)
 </div>
 
 </div>
 
 ---
 
-## Ecosystem Architecture
+## Reference & automation
 
-```mermaid
-flowchart LR
-    A["Microscope / Spatial Data<br/>.ims · OME-TIFF · OME-Zarr · .npy · .fgspatial"] --> B["FieldglassCore<br/>Pure Swift 6 Codecs & Math"]
-    B --> C["Fieldglass Metal Engine<br/>12+12ch r16Uint · 60–1200 fps"]
-    C <--> D["Fiji / ImageJ<br/>RoiSet.zip · .lut · BigWarp · Live Watch"]
-    C <--> E["RippeLab/dips & dips-spatial<br/>Sidecar v1 · Coords v2 · FGPTS001"]
-    C --> F["Publication Figures & Tables<br/>PNG · LZW TIFF · Raw 16-bit · TSV/CSV"]
+- [CLI, display recipes & URL scheme](reference/cli-and-recipes.md) — headless figure export and reproducible display recipes.
+- [MCP & AI agent integration](guides/mcp-and-ai-agents.md) — inspect images and measurements from external tools via `fieldglass --mcp`.
+- [Apple silicon benchmarks](reference/benchmarks.md) — measured load times and frame timings on multi-gigabyte stitches.
+- [Architecture](development/architecture.md) — Swift 6 core codecs, Metal rendering pipeline, and module layout.
+
+---
+
+## Build from source
+
+Fieldglass requires macOS 14 or newer on Apple silicon and Swift 6 Command Line Tools (`xcode-select --install`). Native Imaris `.ims` support uses HDF5 libraries discovered from `h5py` or `FIELDGLASS_HDF5_DIR`:
+
+```bash
+git clone https://github.com/simsteiger/fieldglass.git
+cd fieldglass
+swift test
+./scripts/build-app.sh --install
 ```
 
----
-
-## Quick Install
-
-=== "Homebrew Cask (Recommended)"
-    ```bash
-    brew install --cask packaging/homebrew/fieldglass.rb
-    ```
-
-=== "Prebuilt DMG (Apple Silicon)"
-    Download `Fieldglass-v1.3.0-arm64.dmg` from [GitHub Releases](https://github.com/simsteiger/fieldglass/releases), drag **Fieldglass.app** into `/Applications`, and run:
-    ```bash
-    xattr -dr com.apple.quarantine /Applications/Fieldglass.app
-    ```
-
-=== "Build from Source (Swift CLT — No Xcode)"
-    ```bash
-    git clone https://github.com/simsteiger/fieldglass.git
-    cd fieldglass
-    ./scripts/build-app.sh --install
-    ```
-
-[Read the Full Installation Guide →](getting-started/installation.md){ .md-button .md-button--primary }
-[5-Minute Quickstart →](getting-started/quickstart.md){ .md-button }
+See the [Installation guide](getting-started/installation.md) for `FIELDGLASS_HDF5_DIR` setup and optional Python environment configuration, or check [GitHub Releases](https://github.com/simsteiger/fieldglass/releases) for tagged builds when published.

@@ -548,6 +548,7 @@ enum CompositorShader {
     // Buffer 4: Partner ChannelUniform[12] (independent B/W, tint, LUT, visibility, opacity for multi-channel partner).
     // Buffer 5: ThresholdOverlayUniform (live GPU interactive threshold preview).
     // Texture 27: 256x24 RGBA8 custom Fiji .lut atlas (rows 0..11 primary, rows 12..23 partner).
+    // Texture 28: RGBA8 premultiplied live multi-layer / custom-tinted mask overlay (maskMode == 3).
     fragment float4 fg_fragment(VOut in [[stage_in]],
                                 constant float4 *u [[buffer(0)]],
                                 constant ChannelUniform *ch [[buffer(1)]],
@@ -560,7 +561,8 @@ enum CompositorShader {
                                 array<texture2d<uint, access::read>, 12> ptex [[texture(13)]],
                                 texture2d<uint, access::read> maskBTex [[texture(25)]],
                                 texture2d<float, access::read> errorTex [[texture(26)]],
-                                texture2d<float, access::read> lutAtlas [[texture(27)]]) {
+                                texture2d<float, access::read> lutAtlas [[texture(27)]],
+                                texture2d<float, access::read> multiMaskTex [[texture(28)]]) {
         float2 frag = in.position.xy - u[3].xy;
         float scale = u[1].x;
         float2 img = (frag - u[0].zw) / scale;
@@ -714,6 +716,16 @@ enum CompositorShader {
                 color = mix(color, cyanA, clamp(0.92 * k, 0.0, 1.0));
             } else if (bB) {
                 color = mix(color, goldB, clamp(0.92 * k, 0.0, 1.0));
+            }
+        } else if (maskMode == 3u) {
+            // Live multi-layer / custom-tinted mask composite (premultiplied RGBA8, matches Export Studio WYSIWYG).
+            uint mw = multiMaskTex.get_width();
+            uint mh = multiMaskTex.get_height();
+            if (mw > 0u && mh > 0u) {
+                uint2 mpx = uint2(min(floor(img * float2(float(mw), float(mh)) / float2(max(1.0, W), max(1.0, H))),
+                                      float2(float(mw - 1u), float(mh - 1u))));
+                float4 ov = multiMaskTex.read(mpx);
+                color = clamp(ov.rgb + color * (1.0 - ov.a), 0.0, 1.0);
             }
         } else {
             // Single-mask Cellpose / UInt32 overlay on fluorescence:
@@ -983,6 +995,7 @@ final class MetalCompositor {
     private let placeholder: MTLTexture
     private let placeholderU32: MTLTexture
     private let placeholderF32: MTLTexture
+    private let placeholderRGBA8: MTLTexture
 
     private var correctedTextures: [MTLTexture?] = []
     private var rawTextures: [MTLTexture?] = []
@@ -990,6 +1003,9 @@ final class MetalCompositor {
     private var maskTexture: MTLTexture?
     /// Optional Mask B texture (`.r32Uint`) for live Dual-Mask Bleed-Through & Disagreement overlay.
     private var maskBTexture: MTLTexture?
+    /// Optional premultiplied RGBA8 composite of multiple visible / custom-tinted mask layers.
+    private var multiMaskTexture: MTLTexture?
+    private var multiMaskKey: MultiMaskKey?
     private var maskIdentity: MaskIdentity?
     private var uploadedSpatialMaskGen = -1
     /// Optional spatially resolved Registration Error Heatmap (`.r32Float` µm).
@@ -1021,6 +1037,22 @@ final class MetalCompositor {
         let compare: Int
         let texture: Int
         let raw: Bool
+    }
+
+    private struct MultiMaskLayerKey: Equatable {
+        let id: UUID
+        let objectCount: Int
+        let colorARGB: UInt32
+        let urlPath: String?
+    }
+
+    private struct MultiMaskKey: Equatable {
+        let textureGeneration: Int
+        let width: Int
+        let height: Int
+        let style: Int
+        let opacityStep: Int
+        let layers: [MultiMaskLayerKey]
     }
 
     /// Main window and QuickView HUD share one runtime-compiled library per device.
@@ -1089,6 +1121,15 @@ final class MetalCompositor {
         phf32.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeroF, bytesPerRow: 4)
         placeholderF32 = phf32
 
+        let tdRGBA = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
+        tdRGBA.usage = .shaderRead
+        guard let phRGBA = device.makeTexture(descriptor: tdRGBA) else {
+            throw FieldglassError.exportFailed("Metal: could not allocate rgba8 placeholder texture")
+        }
+        var zeroRGBA: [UInt8] = [0, 0, 0, 0]
+        phRGBA.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeroRGBA, bytesPerRow: 4)
+        placeholderRGBA8 = phRGBA
+
         guard let fb = device.makeBuffer(length: 8192, options: .storageModeShared),
               let gb = device.makeBuffer(length: 8192, options: .storageModeShared) else {
             throw FieldglassError.exportFailed("Metal: could not allocate filter buffers")
@@ -1131,6 +1172,8 @@ final class MetalCompositor {
         rawTextures = []
         maskTexture = nil
         maskBTexture = nil
+        multiMaskTexture = nil
+        multiMaskKey = nil
         maskIdentity = nil
         errorMapTexture = nil
         pointBuffer = nil
@@ -1153,11 +1196,25 @@ final class MetalCompositor {
 
     // MARK: Uploads
 
+    /// Checks `device.recommendedMaxWorkingSetSize` and current GPU allocations so 12-channel huge stacks
+    /// gracefully skip mipmaps instead of triggering memory pressure / jetsam.
+    private func shouldAllocateMipmaps(width: Int, height: Int, channelCount: Int) -> Bool {
+        let workingSet = device.recommendedMaxWorkingSetSize > 0 ? device.recommendedMaxWorkingSetSize : 4_000_000_000
+        let singlePlaneBytes = UInt64(max(1, width)) * UInt64(max(1, height)) * 2
+        let estimatedWithMips = UInt64(max(1, channelCount)) * ((singlePlaneBytes * 4) / 3)
+        let currentAlloc = UInt64(max(0, device.currentAllocatedSize))
+        if estimatedWithMips > workingSet / 2 { return false }
+        if currentAlloc + estimatedWithMips > (workingSet * 7) / 10 { return false }
+        return true
+    }
+
     /// Uploads `plane` into `existing` when the size matches (no reallocation), else allocates a new texture.
+    /// Falls back cleanly to `mipmapped = false` if a huge mipmapped allocation fails.
     private func upload(_ plane: TIFFPlane, reusing existing: MTLTexture?, mipmapped: Bool) -> MTLTexture? {
         let w = plane.width
         let h = plane.height
-        guard w > 0, h > 0, plane.pixels.count >= w * h else { return nil }
+        guard w > 0, h > 0, w <= AppModel.maxTextureDimension, h <= AppModel.maxTextureDimension,
+              plane.pixels.count >= w * h else { return nil }
         let wantsLevels = mipmapped && max(w, h) > 1
         var tex = existing
         if let t = tex, t.width != w || t.height != h || (t.mipmapLevelCount > 1) != wantsLevels {
@@ -1168,6 +1225,12 @@ final class MetalCompositor {
             td.usage = wantsLevels ? [.shaderRead, .shaderWrite] : .shaderRead
             td.storageMode = device.hasUnifiedMemory ? .shared : .managed
             tex = device.makeTexture(descriptor: td)
+            if tex == nil && wantsLevels {
+                let fallback = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Uint, width: w, height: h, mipmapped: false)
+                fallback.usage = .shaderRead
+                fallback.storageMode = device.hasUnifiedMemory ? .shared : .managed
+                tex = device.makeTexture(descriptor: fallback)
+            }
         }
         guard let tex else { return nil }
         plane.pixels.withUnsafeBytes { buf in
@@ -1256,13 +1319,22 @@ final class MetalCompositor {
         // never get averaged away at zoomed-out Fit scale.
         let peak = model.peakPreservingMip || model.showClipOverlay
         let channels = Array(bundle.channels.prefix(AppModel.maxChannels))
+        let allowMipmaps = shouldAllocateMipmaps(width: bundle.width, height: bundle.height, channelCount: channels.count)
         var needMips: [MTLTexture] = []
 
         if uploadedGeneration != model.textureGeneration {
+            if !allowMipmaps {
+                // Free inactive auxiliary textures before allocating a large multi-channel stack.
+                if !model.showRaw { rawTextures = [] }
+                if model.gpuCompareCode == 0 && !(model.splitGrid && model.hasExternalPartnerChannels) {
+                    partnerTextures = []
+                    partnerKey = nil
+                }
+            }
             var next: [MTLTexture?] = []
             for (i, ch) in channels.enumerated() {
-                let tex = upload(ch.plane, reusing: i < correctedTextures.count ? correctedTextures[i] : nil, mipmapped: true)
-                if let tex { needMips.append(tex) }
+                let tex = upload(ch.plane, reusing: i < correctedTextures.count ? correctedTextures[i] : nil, mipmapped: allowMipmaps)
+                if let tex, tex.mipmapLevelCount > 1 { needMips.append(tex) }
                 next.append(tex)
             }
             correctedTextures = next
@@ -1296,9 +1368,9 @@ final class MetalCompositor {
             if !model.showRaw { rawTextures = [] } // raw planes upload lazily; never hold a stale bundle's raws
             mipModeIsMax = peak
         } else if mipModeIsMax != peak {
-            needMips.append(contentsOf: correctedTextures.compactMap { $0 })
-            needMips.append(contentsOf: rawTextures.compactMap { $0 })
-            needMips.append(contentsOf: partnerTextures.compactMap { $0 })
+            needMips.append(contentsOf: correctedTextures.compactMap { $0 }.filter { $0.mipmapLevelCount > 1 })
+            needMips.append(contentsOf: rawTextures.compactMap { $0 }.filter { $0.mipmapLevelCount > 1 })
+            needMips.append(contentsOf: partnerTextures.compactMap { $0 }.filter { $0.mipmapLevelCount > 1 })
             mipModeIsMax = peak
         }
 
@@ -1382,8 +1454,8 @@ final class MetalCompositor {
                         next.append(nil)
                         continue
                     }
-                    let tex = upload(plane, reusing: i < partnerTextures.count ? partnerTextures[i] : nil, mipmapped: true)
-                    if let tex { needMips.append(tex) }
+                    let tex = upload(plane, reusing: i < partnerTextures.count ? partnerTextures[i] : nil, mipmapped: allowMipmaps)
+                    if let tex, tex.mipmapLevelCount > 1 { needMips.append(tex) }
                     next.append(tex)
                 }
                 partnerTextures = next
@@ -1395,6 +1467,7 @@ final class MetalCompositor {
         }
 
         syncFilterBuffer(model)
+        syncMultiMaskTexture(model, bundle)
 
         if model.showRaw, bundle.hasAnyRawSibling, rawUploadedGeneration != model.textureGeneration {
             var next: [MTLTexture?] = []
@@ -1403,8 +1476,8 @@ final class MetalCompositor {
                     next.append(nil)
                     continue
                 }
-                let tex = upload(raw, reusing: i < rawTextures.count ? rawTextures[i] : nil, mipmapped: true)
-                if let tex { needMips.append(tex) }
+                let tex = upload(raw, reusing: i < rawTextures.count ? rawTextures[i] : nil, mipmapped: allowMipmaps)
+                if let tex, tex.mipmapLevelCount > 1 { needMips.append(tex) }
                 next.append(tex)
             }
             rawTextures = next
@@ -1415,6 +1488,131 @@ final class MetalCompositor {
         cmd.label = "Fieldglass mip pyramid"
         for tex in needMips { Self.encodeMips(tex, peak: peak, pipelines: pipelines, into: cmd) }
         cmd.commit()
+    }
+
+    /// Bakes a cached premultiplied RGBA8 texture compositing every visible mask layer in its chosen `colorARGB`
+    /// at `maskOpacity` and `maskRenderStyle` so live multi-layer canvas matches Export Studio WYSIWYG.
+    private func syncMultiMaskTexture(_ model: AppModel, _ bundle: ChannelBundle) {
+        guard model.usesMultiLayerMaskComposite else {
+            if multiMaskTexture != nil || multiMaskKey != nil {
+                multiMaskTexture = nil
+                multiMaskKey = nil
+            }
+            return
+        }
+        let layers = model.visibleMaskLayersForLiveComposite
+        let key = MultiMaskKey(
+            textureGeneration: model.textureGeneration,
+            width: bundle.width,
+            height: bundle.height,
+            style: model.maskRenderStyle,
+            opacityStep: Int((model.maskOpacity * 100.0).rounded()),
+            layers: layers.map {
+                MultiMaskLayerKey(id: $0.id, objectCount: $0.objectCount, colorARGB: $0.colorARGB, urlPath: $0.url?.path)
+            }
+        )
+        guard key != multiMaskKey else { return }
+
+        let srcW = bundle.width
+        let srcH = bundle.height
+        let maxEdge = 4096
+        let scaleDown = max(srcW, srcH) > maxEdge ? Double(maxEdge) / Double(max(srcW, srcH)) : 1.0
+        let dstW = max(1, Int((Double(srcW) * scaleDown).rounded()))
+        let dstH = max(1, Int((Double(srcH) * scaleDown).rounded()))
+        let is1to1 = (dstW == srcW && dstH == srcH)
+
+        var rgba = [UInt8](repeating: 0, count: dstW * dstH * 4)
+        let k = min(1.0, max(0.0, model.maskOpacity / 0.85))
+        let style = model.maskRenderStyle
+
+        var premulR = [Float](repeating: 0, count: dstW * dstH)
+        var premulG = [Float](repeating: 0, count: dstW * dstH)
+        var premulB = [Float](repeating: 0, count: dstW * dstH)
+        var alphaBuf = [Float](repeating: 0, count: dstW * dstH)
+
+        for layer in layers {
+            let pixels = layer.plane.pixels
+            guard pixels.count >= srcW * srcH else { continue }
+            let tr = Float((layer.colorARGB >> 16) & 0xFF) / 255.0
+            let tg = Float((layer.colorARGB >> 8) & 0xFF) / 255.0
+            let tb = Float(layer.colorARGB & 0xFF) / 255.0
+
+            for dy in 0..<dstH {
+                let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
+                let srcRow = sy * srcW
+                let dstRow = dy * dstW
+                for dx in 0..<dstW {
+                    let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
+                    let idx = srcRow + sx
+                    let id = pixels[idx]
+                    guard id > 0 else { continue }
+
+                    let isEdge: Bool = (sx == 0 || pixels[idx - 1] != id)
+                        || (sx + 1 >= srcW || pixels[idx + 1] != id)
+                        || (sy == 0 || pixels[idx - srcW] != id)
+                        || (sy + 1 >= srcH || pixels[idx + srcW] != id)
+
+                    let r: Float
+                    let g: Float
+                    let b: Float
+                    let a: Float
+                    switch style {
+                    case 1: // Outlines only
+                        guard isEdge else { continue }
+                        r = tr; g = tg; b = tb
+                        a = min(1.0, 0.92 * k)
+                    case 2: // Solid translucent fill + brightened edge
+                        if isEdge {
+                            r = tr * 0.75 + 0.25
+                            g = tg * 0.75 + 0.25
+                            b = tb * 0.75 + 0.25
+                            a = min(1.0, 0.95 * k)
+                        } else {
+                            r = tr; g = tg; b = tb
+                            a = min(1.0, 0.50 * k)
+                        }
+                    default: // Outline + subtle 0.14 interior fill
+                        r = tr; g = tg; b = tb
+                        a = min(1.0, (isEdge ? 0.90 : 0.14) * k)
+                    }
+
+                    let di = dstRow + dx
+                    let invA = 1.0 - a
+                    premulR[di] = r * a + premulR[di] * invA
+                    premulG[di] = g * a + premulG[di] * invA
+                    premulB[di] = b * a + premulB[di] * invA
+                    alphaBuf[di] = a + alphaBuf[di] * invA
+                }
+            }
+        }
+
+        for i in 0..<(dstW * dstH) {
+            let a = alphaBuf[i]
+            guard a > 0 else { continue }
+            let o = i * 4
+            rgba[o + 0] = UInt8(min(255, max(0, Int((premulR[i] * 255.0 + 0.5)))))
+            rgba[o + 1] = UInt8(min(255, max(0, Int((premulG[i] * 255.0 + 0.5)))))
+            rgba[o + 2] = UInt8(min(255, max(0, Int((premulB[i] * 255.0 + 0.5)))))
+            rgba[o + 3] = UInt8(min(255, max(0, Int((a * 255.0 + 0.5)))))
+        }
+
+        var tex = multiMaskTexture
+        if let existing = tex, existing.width != dstW || existing.height != dstH {
+            tex = nil
+        }
+        if tex == nil {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: dstW, height: dstH, mipmapped: false)
+            td.usage = .shaderRead
+            td.storageMode = device.hasUnifiedMemory ? .shared : .managed
+            tex = device.makeTexture(descriptor: td)
+        }
+        guard let tex else { return }
+        rgba.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            tex.replace(region: MTLRegionMake2D(0, 0, dstW, dstH), mipmapLevel: 0, withBytes: base, bytesPerRow: dstW * 4)
+        }
+        multiMaskTexture = tex
+        multiMaskKey = key
     }
 
     /// Rebuilds the 65536-bit "matches the active signal profile" bitmap only when the filter changes.
@@ -1584,6 +1782,7 @@ final class MetalCompositor {
             uploadedLUTSignature = nextLUTSig
         }
         enc.setFragmentTexture(lutAtlasTexture, index: 2 * AppModel.maxChannels + 3)
+        enc.setFragmentTexture(multiMaskTexture ?? placeholderRGBA8, index: 2 * AppModel.maxChannels + 4)
 
         let thROI: SIMD4<Float> = {
             guard let r = model.resolvedAnalysisROIRect else { return .zero }
@@ -1624,7 +1823,8 @@ final class MetalCompositor {
 
         let origin = model.viewOrigin
         let content = model.contentPixelSize
-        let maskMode: Float = maskTexture == nil ? 0 : Float(model.maskOverlayMode)
+        let rawMaskMode = model.maskOverlayMode
+        let maskMode: Float = (rawMaskMode == 3 && multiMaskTexture != nil) ? 3 : (maskTexture == nil ? 0 : Float(rawMaskMode == 3 ? 1 : rawMaskMode))
         let drawPoints = model.showSpatialPoints && pointCount > 0 && pointBuffer != nil && !model.splitGrid
 
         for tile in model.renderTiles {
@@ -1682,16 +1882,24 @@ final class MetalCompositor {
 // MARK: - MTKView subclass: on-demand drawing + native gestures
 
 final class CompositorMTKView: MTKView {
+    private enum ScrollGestureMode {
+        case pan
+        case zoom
+    }
+
     private weak var model: AppModel?
     private var renderer: MetalCompositor?
     private var trackingAreaRef: NSTrackingArea?
     private var lastDragPoint: NSPoint?
+    private var lastMouseDevicePoint: CGPoint?
     private var isPanning = false
     private var isMeasuring = false
+    private var isDraggingRulerEndpoint = false
     private var isDrawingSpotROI = false
     private var isDrawingManagedROI = false
     private var isMovingManagedROI = false
     private var isResizingManagedROI = false
+    private var lockedScrollMode: ScrollGestureMode?
     /// Device point of a mouse-down that may still turn into a click (cell/spot selection) if it never drags.
     private var pendingClickDevice: CGPoint?
 
@@ -1756,9 +1964,9 @@ final class CompositorMTKView: MTKView {
     /// Reports the exact drawable size (what the shader renders into), so cursor math matches to the pixel.
     private func reportViewport(force: Bool = false) {
         let s = backingScale
-        var size = drawableSize
         let expected = CGSize(width: (bounds.width * s).rounded(), height: (bounds.height * s).rounded())
-        if size.width <= 0 || size.height <= 0 || abs(size.width - expected.width) > 1 || abs(size.height - expected.height) > 1 {
+        var size = drawableSize
+        if size.width <= 0 || size.height <= 0 || size != expected {
             size = expected
         }
         model?.viewportDidChange(pixelSize: size, backingScale: Double(s), force: force)
@@ -1776,14 +1984,27 @@ final class CompositorMTKView: MTKView {
         if bounds.width > 0, bounds.height > 0 { reportViewport(force: true) }
     }
 
+    override func layout() {
+        super.layout()
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.reportViewport()
+        }
+    }
+
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        reportViewport()
+        guard newSize.width > 0, newSize.height > 0 else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.reportViewport()
+        }
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        reportViewport()
+        DispatchQueue.main.async { [weak self] in
+            self?.reportViewport()
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -1811,29 +2032,99 @@ final class CompositorMTKView: MTKView {
         trackingAreaRef = area
     }
 
+    private func resizeCursor(for handle: ROICornerHandle?) -> NSCursor {
+        switch handle {
+        case .left, .right: return .resizeLeftRight
+        case .top, .bottom: return .resizeUpDown
+        default: return .crosshair
+        }
+    }
+
+    func refreshCanvasCursor() {
+        updateCanvasCursor(device: lastMouseDevicePoint, modifiers: NSEvent.modifierFlags)
+    }
+
+    private func updateCanvasCursor(device: CGPoint?, modifiers: NSEvent.ModifierFlags) {
+        if isPanning || isMovingManagedROI || isDraggingRulerEndpoint {
+            NSCursor.closedHand.set()
+            return
+        }
+        if isResizingManagedROI {
+            resizeCursor(for: model?.resizingROICorner).set()
+            return
+        }
+        if modifiers.contains(.option) || model?.isSpacePanning == true {
+            NSCursor.openHand.set()
+            return
+        }
+        guard let model else {
+            NSCursor.arrow.set()
+            return
+        }
+        if let dp = device {
+            if !model.isPlacingLandmark && model.roiDrawTool == .none && !model.spotROIMode,
+               model.hitTestRulerEndpoint(atDevice: dp) != nil {
+                NSCursor.openHand.set()
+                return
+            }
+            if model.hasActiveDrawTool {
+                NSCursor.crosshair.set()
+                return
+            }
+            if model.showManagedROIs, let (_, corner) = model.hitTestROICornerHandle(atDevice: dp) {
+                resizeCursor(for: corner).set()
+                return
+            }
+            if model.showManagedROIs && !model.managedROIs.isEmpty && model.hitTestManagedROI(atDevice: dp) != nil {
+                NSCursor.openHand.set()
+                return
+            }
+            if model.hitTestSpot(atDevice: dp) != nil || model.hitTestSeamPill(atDevice: dp) != nil {
+                NSCursor.pointingHand.set()
+                return
+            }
+        } else if model.hasActiveDrawTool {
+            NSCursor.crosshair.set()
+            return
+        }
+        NSCursor.arrow.set()
+    }
+
     override func mouseMoved(with event: NSEvent) {
         let dp = devicePoint(event)
+        lastMouseDevicePoint = dp
         model?.updateCursor(device: dp)
-        model?.rulerHoverMove(device: dp)
+        model?.rulerHoverMove(device: dp, snapAngle: event.modifierFlags.contains(.shift))
+        updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
     }
 
     override func mouseEntered(with event: NSEvent) {
-        model?.updateCursor(device: devicePoint(event))
+        let dp = devicePoint(event)
+        lastMouseDevicePoint = dp
+        model?.updateCursor(device: dp)
+        updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
     }
 
     override func mouseExited(with event: NSEvent) {
+        lastMouseDevicePoint = nil
         model?.updateCursor(device: nil)
+        NSCursor.arrow.set()
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        updateCanvasCursor(device: lastMouseDevicePoint, modifiers: event.modifierFlags)
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        (isPanning ? NSCursor.closedHand : NSCursor.crosshair).set()
+        updateCanvasCursor(device: lastMouseDevicePoint, modifiers: event.modifierFlags)
     }
 
     // MARK: Pan / ruler
 
-    /// ⌥-drag or Space-drag always pans, even in ruler mode.
+    /// ⌥-drag or Space-drag always pans, even in ruler/ROI/crop/landmark mode (explicit state, no CGEventSource polling).
     private func wantsPan(_ event: NSEvent) -> Bool {
-        event.modifierFlags.contains(.option) || CGEventSource.keyState(.combinedSessionState, key: 49)
+        event.modifierFlags.contains(.option) || (model?.isSpacePanning == true)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -1843,84 +2134,103 @@ final class CompositorMTKView: MTKView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        let dp = devicePoint(event)
+        lastMouseDevicePoint = dp
         let panMod = wantsPan(event)
         if let model, model.roiDrawTool != .none, !panMod {
             isDrawingManagedROI = true
-            model.roiToolMouseDown(device: devicePoint(event), clickCount: event.clickCount)
+            model.roiToolMouseDown(device: dp, clickCount: event.clickCount)
             return
         }
         if let model, model.spotROIMode, !panMod {
             isDrawingSpotROI = true
-            model.spotROIBegin(device: devicePoint(event))
+            model.spotROIBegin(device: dp)
+            return
+        }
+        // Draggable ruler endpoints (works both inside and outside rulerMode while a ruler line is present!)
+        if let model, !panMod, !model.isPlacingLandmark,
+           let ep = model.hitTestRulerEndpoint(atDevice: dp) {
+            isDraggingRulerEndpoint = true
+            model.beginDraggingRulerEndpoint(ep)
+            NSCursor.closedHand.set()
             return
         }
         if let model, model.rulerMode, !panMod {
             isMeasuring = true
-            model.rulerPressDown(device: devicePoint(event))
+            model.rulerPressDown(device: dp, snapAngle: event.modifierFlags.contains(.shift))
             return
         }
         // Corner resize handles for the currently selected Rect/Oval ROI take priority over whole-ROI drag!
-        if let model, !panMod, model.showManagedROIs,
-           let (hitID, corner) = model.hitTestROICornerHandle(atDevice: devicePoint(event)) {
+        if let model, !panMod, !model.isPlacingLandmark, model.showManagedROIs,
+           let (hitID, corner) = model.hitTestROICornerHandle(atDevice: dp) {
             model.beginResizingManagedROI(hitID, corner: corner)
             isResizingManagedROI = true
-            NSCursor.crosshair.set()
+            resizeCursor(for: corner).set()
             return
         }
         // Direct on-canvas click-to-select & drag-to-move for managed ROIs (when not panning or in another draw mode).
-        if let model, !panMod, model.showManagedROIs, !model.managedROIs.isEmpty,
-           let hitID = model.hitTestManagedROI(atDevice: devicePoint(event)) {
+        if let model, !panMod, !model.isPlacingLandmark, model.showManagedROIs, !model.managedROIs.isEmpty,
+           let hitID = model.hitTestManagedROI(atDevice: dp) {
             if event.clickCount == 2 {
                 model.zoomToManagedROI(hitID)
                 return
             }
-            model.beginDraggingManagedROI(hitID, atDevice: devicePoint(event))
+            model.beginDraggingManagedROI(hitID, atDevice: dp)
             isMovingManagedROI = true
             NSCursor.openHand.set()
             return
         }
-        // Only double-click to Fit when NOT clicking rapidly on spots in Spotiflow overlay!
-        if event.clickCount == 2, !panMod, model?.hitTestSpot(atDevice: devicePoint(event)) == nil {
+        // Double-click to Fit ONLY on empty canvas — never during landmark placement or rapid clicks on spots/seams/cells!
+        if event.clickCount == 2, !panMod,
+           model?.isPlacingLandmark != true,
+           model?.hitTestSpot(atDevice: dp) == nil,
+           model?.hitTestSeamPill(atDevice: dp) == nil,
+           model?.hasCellAt(device: dp) != true {
             model?.fit()
             return
         }
         lastDragPoint = convert(event.locationInWindow, from: nil)
-        // Option-click pans only — never fire cell/spot selection on an Option-click inside Ruler/ROI mode!
-        pendingClickDevice = panMod ? nil : devicePoint(event)
+        // Option/Space-click pans only — never fire cell/spot selection on a pan-modified click!
+        pendingClickDevice = panMod ? nil : dp
     }
 
     override func mouseDragged(with event: NSEvent) {
+        let dp = devicePoint(event)
+        lastMouseDevicePoint = dp
+        if isDraggingRulerEndpoint {
+            model?.dragRulerEndpoint(toDevice: dp, snapAngle: event.modifierFlags.contains(.shift))
+            model?.updateCursor(device: dp)
+            NSCursor.closedHand.set()
+            return
+        }
         if isResizingManagedROI {
-            let dp = devicePoint(event)
             model?.resizeManagedROI(toDevice: dp, constrainSquare: event.modifierFlags.contains(.shift))
             model?.updateCursor(device: dp)
             return
         }
         if isMovingManagedROI {
-            let dp = devicePoint(event)
             model?.dragManagedROI(toDevice: dp)
             model?.updateCursor(device: dp)
-            NSCursor.closedHand.set()
+            if model?.draggingROIDidMutate == true {
+                NSCursor.closedHand.set()
+            }
             return
         }
         if isDrawingManagedROI {
             guard let model, model.roiDrawTool != .none else { isDrawingManagedROI = false; return }
-            let dp = devicePoint(event)
-            model.roiToolMouseDragged(device: dp)
+            model.roiToolMouseDragged(atDevice: dp, constrainSquare: event.modifierFlags.contains(.shift))
             model.updateCursor(device: dp)
             return
         }
         if isDrawingSpotROI {
             guard model?.spotROIMode == true else { isDrawingSpotROI = false; return }
-            let dp = devicePoint(event)
             model?.spotROIDrag(device: dp)
             model?.updateCursor(device: dp)
             return
         }
         if isMeasuring {
             guard model?.rulerMode == true else { isMeasuring = false; return }
-            let dp = devicePoint(event)
-            model?.rulerDrag(device: dp)
+            model?.rulerDrag(device: dp, snapAngle: event.modifierFlags.contains(.shift))
             model?.updateCursor(device: dp)
             return
         }
@@ -1935,54 +2245,79 @@ final class CompositorMTKView: MTKView {
         let s = backingScale
         model?.pan(deviceDelta: CGPoint(x: (p.x - last.x) * s, y: -(p.y - last.y) * s))
         lastDragPoint = p
-        model?.updateCursor(device: devicePoint(event))
+        model?.updateCursor(device: dp)
     }
 
     override func mouseUp(with event: NSEvent) {
+        let dp = devicePoint(event)
+        lastMouseDevicePoint = dp
+        if isDraggingRulerEndpoint {
+            isDraggingRulerEndpoint = false
+            model?.endDraggingRulerEndpoint()
+            updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
+            return
+        }
         if isResizingManagedROI {
             isResizingManagedROI = false
             model?.endResizingManagedROI()
-            NSCursor.crosshair.set()
+            updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
             return
         }
         if isMovingManagedROI {
             isMovingManagedROI = false
             model?.endDraggingManagedROI()
-            NSCursor.crosshair.set()
+            updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
             return
         }
         if isDrawingManagedROI {
             isDrawingManagedROI = false
             if let model, model.roiDrawTool != .none {
-                model.roiToolMouseUp(device: devicePoint(event))
+                model.roiToolMouseUp(atDevice: dp, constrainSquare: event.modifierFlags.contains(.shift))
             }
+            updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
             return
         }
         if isDrawingSpotROI {
             isDrawingSpotROI = false
             if model?.spotROIMode == true {
-                model?.spotROIEnd(device: devicePoint(event))
+                model?.spotROIEnd(device: dp)
             }
+            updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
             return
         }
         if isMeasuring {
             isMeasuring = false
             if model?.rulerMode == true {
-                model?.rulerReleaseUp(device: devicePoint(event))
+                model?.rulerReleaseUp(device: dp, snapAngle: event.modifierFlags.contains(.shift))
             }
+            updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
             return
         }
         lastDragPoint = nil
         let wasPanning = isPanning
         if isPanning {
             isPanning = false
-            NSCursor.crosshair.set()
+            updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
         }
-        if !wasPanning, let click = pendingClickDevice {
-            if model?.handleLandmarkClick(atDevice: click) != true,
-               model?.handleSeamPillClick(atDevice: click) != true,
-               model?.handleSpotClick(atDevice: click) != true {
-                model?.selectCell(atDevice: click)
+        if !wasPanning, let click = pendingClickDevice, let model {
+            if !model.handleLandmarkClick(atDevice: click),
+               !model.handleSeamPillClick(atDevice: click),
+               !model.handleSpotClick(atDevice: click) {
+                let hitCell = model.hasCellAt(device: click)
+                model.selectCell(atDevice: click)
+                if !hitCell {
+                    var changed = false
+                    if model.selectedROIID != nil || !model.selectedROIIDs.isEmpty {
+                        model.selectedROIID = nil
+                        model.selectedROIIDs.removeAll()
+                        changed = true
+                    }
+                    if model.selectedSpotID != nil {
+                        model.selectedSpotID = nil
+                        changed = true
+                    }
+                    if changed { model.requestRedraw() }
+                }
             }
         }
         pendingClickDevice = nil
@@ -1991,39 +2326,74 @@ final class CompositorMTKView: MTKView {
     // MARK: Zoom
 
     override func magnify(with event: NSEvent) {
-        model?.zoom(by: 1 + Double(event.magnification), anchor: devicePoint(event))
+        let dp = devicePoint(event)
+        lastMouseDevicePoint = dp
+        model?.zoom(by: exp(Double(event.magnification)), anchor: dp)
+        model?.updateCursor(device: dp)
     }
 
     override func smartMagnify(with event: NSEvent) {
         guard let model else { return }
-        if model.isFitMode { model.zoom(by: 1 / max(model.scale, 0.0001), anchor: devicePoint(event)) } else { model.fit() }
+        let dp = devicePoint(event)
+        lastMouseDevicePoint = dp
+        if model.isFitMode {
+            // On small images where Fit is already >= 100%, zoom IN to 2x Fit rather than zooming out to 100%!
+            let target = max(1.0, model.scale >= 1.0 ? model.scale * 2.0 : 1.0)
+            model.zoom(by: target / max(model.scale, 0.0001), anchor: dp)
+        } else {
+            model.fit()
+        }
+        model.updateCursor(device: dp)
     }
 
     override func scrollWheel(with event: NSEvent) {
         guard let model else { return }
+        let dp = devicePoint(event)
+        lastMouseDevicePoint = dp
         let zoomModifier = !event.modifierFlags.intersection([.command, .option]).isEmpty
         if !event.hasPreciseScrollingDeltas {
             // Classic mouse wheel: notch-based zoom anchored at the cursor.
             let dy = Double(event.scrollingDeltaY)
             guard dy != 0 else { return }
-            model.zoom(by: exp(dy * 0.12), anchor: devicePoint(event))
-        } else if zoomModifier {
-            // Trackpad with ⌘/⌥: smooth zoom.
+            model.zoom(by: exp(dy * 0.12), anchor: dp)
+            model.updateCursor(device: dp)
+            return
+        }
+
+        // Lock trackpad gesture mode at `.began` so momentum coasting never flips mid-scroll between pan and zoom!
+        if event.phase == .began || (event.phase != [] && lockedScrollMode == nil) {
+            lockedScrollMode = zoomModifier ? .zoom : .pan
+        }
+        let mode: ScrollGestureMode = lockedScrollMode ?? (zoomModifier ? .zoom : .pan)
+        if mode == .zoom {
             let dy = Double(event.scrollingDeltaY)
-            guard dy != 0 else { return }
-            model.zoom(by: exp(dy * 0.01), anchor: devicePoint(event))
+            if dy != 0 {
+                model.zoom(by: exp(dy * 0.01), anchor: dp)
+                model.updateCursor(device: dp)
+            }
         } else {
             // Trackpad two-finger scroll: pan, content follows fingers.
             let s = backingScale
             model.pan(deviceDelta: CGPoint(x: event.scrollingDeltaX * s, y: event.scrollingDeltaY * s))
-            model.updateCursor(device: devicePoint(event))
+            model.updateCursor(device: dp)
+        }
+        if event.phase == .cancelled || event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+            lockedScrollMode = nil
         }
     }
 
     // MARK: Keyboard fallbacks (menu key equivalents handle the rest)
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53, model?.escapeAction() == true { return } // Esc: clear ruler / leave ruler mode
+        let nonShiftMods = event.modifierFlags.intersection([.command, .option, .control])
+        guard nonShiftMods.isEmpty else {
+            super.keyDown(with: event)
+            return
+        }
+        if event.keyCode == 53 {
+            if model?.isLoading == true { model?.cancelLoad(); return }
+            if model?.escapeAction() == true { return }
+        }
         if event.keyCode == 36 || event.keyCode == 76 {
             if model?.activePolygonPoints.count ?? 0 >= 3 {
                 model?.commitActivePolygonROI()
@@ -2035,19 +2405,29 @@ final class CompositorMTKView: MTKView {
             }
         }
         if event.keyCode == 51 || event.keyCode == 117 {
-            if model?.selectedROIID != nil || !(model?.selectedROIIDs.isEmpty ?? true) {
-                model?.deleteSelectedManagedROI()
+            if model?.popLastActiveROIVertex() == true { return }
+            if let model, model.showManagedROIs, !model.effectiveSelectedROIIDs.isEmpty {
+                model.deleteSelectedManagedROI()
                 return
             }
         }
-        // Arrow-key ROI precision nudge (1 px; Shift+Arrow = 10 px) when an ROI is selected!
-        if let model, !model.effectiveSelectedROIIDs.isEmpty {
+        // Arrow-key ROI precision nudge (1 px; Shift+Arrow = 10 px) ONLY when ROIs are visible & selected!
+        if let model, model.showManagedROIs, !model.effectiveSelectedROIIDs.isEmpty {
             let step: Double = event.modifierFlags.contains(.shift) ? 10.0 : 1.0
             switch event.keyCode {
             case 123: model.nudgeSelectedROIs(dx: -step, dy: 0); return // Left
             case 124: model.nudgeSelectedROIs(dx: step, dy: 0); return  // Right
             case 125: model.nudgeSelectedROIs(dx: 0, dy: step); return  // Down
             case 126: model.nudgeSelectedROIs(dx: 0, dy: -step); return // Up
+            default: break
+            }
+        }
+        // Plain ← / → folder browsing in Simple Mode when no ROI is selected!
+        if let model, model.isSimpleMode, model.effectiveSelectedROIIDs.isEmpty,
+           model.folderTIFFs.count > 1, !event.modifierFlags.contains(.shift) {
+            switch event.keyCode {
+            case 123: model.stepFolder(by: -1); return
+            case 124: model.stepFolder(by: 1); return
             default: break
             }
         }

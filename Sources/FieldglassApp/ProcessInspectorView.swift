@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import FieldglassCore
 
 // MARK: - DIPS Process Correction Investigator (FFC & Chromatic Aberration · Per-Tile + Final Stitch)
@@ -62,6 +63,7 @@ struct ProcessInspectorView: View {
         .background(Darkroom.sidebar)
         .preferredColorScheme(.dark)
         .onAppear { bootstrap() }
+        .onChange(of: model.textureGeneration) { _, _ in bootstrap() }
         .onChange(of: viewMode) { renderCurrent() }
         .onChange(of: sliderValue) { renderCurrent() }
         .onChange(of: selectedWavelength) { renderCurrent() }
@@ -70,23 +72,90 @@ struct ProcessInspectorView: View {
 
     // MARK: - Header
 
+    private var exportableTileAnalyses: [ProcessTileAnalysis] {
+        if !tileCache.isEmpty {
+            return tileCache.values.sorted { $0.tile.id < $1.tile.id }
+        }
+        return analysis.map { [$0] } ?? []
+    }
+
+    private func buildProcessMetricsTable(separator sep: String) -> String {
+        let header = [
+            "tile", "wavelength_nm", "channel", "shift_x_px", "shift_y_px",
+            "shift_mag_px", "max_corner_shift_px", "scale_change_pct",
+            "center_gain", "corner_gain", "corner_to_center_ratio", "ffc_fit_r2", "dark_offset"
+        ].joined(separator: sep)
+        var lines = [header]
+        for tileAnalysis in exportableTileAnalyses {
+            for m in tileAnalysis.metrics {
+                lines.append([
+                    tileAnalysis.tile.label,
+                    "\(m.wavelengthNm)",
+                    m.label,
+                    String(format: "%.4f", m.shiftX),
+                    String(format: "%.4f", m.shiftY),
+                    String(format: "%.4f", m.shiftMagnitudePx),
+                    String(format: "%.4f", m.maxCornerShiftPx),
+                    String(format: "%.4f", m.scaleChangePercent),
+                    String(format: "%.4f", m.centerGain),
+                    String(format: "%.4f", m.cornerGain),
+                    String(format: "%.4f", m.cornerToCenterRatio),
+                    String(format: "%.4f", m.ffcFitR2),
+                    String(format: "%.2f", m.estimatedDarkOffset)
+                ].joined(separator: sep))
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func copyProcessMetricsTSV() {
+        let analyses = exportableTileAnalyses
+        guard !analyses.isEmpty else { return }
+        let tsv = buildProcessMetricsTable(separator: "\t")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(tsv, forType: .string)
+        model.flashStatus("Copied CA & FFC metrics for \(analyses.count) tile\(analyses.count == 1 ? "" : "s") (TSV)")
+    }
+
+    private func exportProcessMetricsCSV() {
+        let analyses = exportableTileAnalyses
+        guard !analyses.isEmpty else { return }
+        let panel = NSSavePanel()
+        panel.title = "Export DIPS Process CA & FFC Metrics CSV"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        let stem = (context?.experimentName ?? model.bundle?.title ?? "fieldglass").replacingOccurrences(of: " ", with: "_")
+        panel.nameFieldStringValue = "\(stem)_process_qc.csv"
+        panel.directoryURL = model.bundle?.sourceDirectory
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let csv = buildProcessMetricsTable(separator: ",")
+        do {
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+            model.flashStatus("Exported CA & FFC metrics to \(url.lastPathComponent)")
+        } catch {
+            model.errorMessage = "Failed to export CSV: \(error.localizedDescription)"
+        }
+    }
+
     private var headerBar: some View {
-        HStack(spacing: 10) {
+        let hasExportData = !exportableTileAnalyses.isEmpty
+        return HStack(spacing: 8) {
             Image(systemName: "wand.and.rays")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(WorkbenchPalette.emerald)
             VStack(alignment: .leading, spacing: 1) {
-                Text("DIPS Process Correction Investigator")
+                Text("Process QC Investigator")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
+                    .lineLimit(1)
                 if let ctx = context {
-                    Text(verbatim: "\(ctx.experimentName) · Flat-Field (FFC) & Chromatic Aberration (CA) · \(ctx.tiles.count) tile\(ctx.tiles.count == 1 ? "" : "s")\(ctx.stitchTile != nil ? " + Final Stitch" : "")")
+                    Text(verbatim: "\(ctx.experimentName) · FFC & CA · \(ctx.tiles.count) tile\(ctx.tiles.count == 1 ? "" : "s")\(ctx.stitchTile != nil ? " + Final Stitch" : "")")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(Darkroom.tertiary)
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
-            Spacer()
+            Spacer(minLength: 6)
             if let ctx = context, ctx.tiles.count > 1 {
                 Button { runBatchAllTiles(ctx: ctx) } label: {
                     if isBatchRunning {
@@ -95,18 +164,31 @@ struct ProcessInspectorView: View {
                             Text(verbatim: batchProgress.isEmpty ? "Analyzing…" : batchProgress)
                         }
                     } else {
-                        Label("Analyze All \(ctx.tiles.count) Tiles", systemImage: "square.grid.3x3.fill")
+                        Label("Analyze All \(ctx.tiles.count)", systemImage: "square.grid.3x3.fill")
                     }
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .disabled(isBatchRunning)
                 .help("Measure chromatic shift & FFC corner boost across every tile in the experiment")
             }
-            Button { model.showProcessInspector = false } label: {
-                Image(systemName: "xmark")
+            Button { copyProcessMetricsTSV() } label: {
+                Label("Copy TSV", systemImage: "doc.on.doc")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
-            .keyboardShortcut(.cancelAction)
+            .disabled(!hasExportData)
+            .help("Copy analyzed tile CA & FFC metrics as TSV (Excel / Prism / R)")
+
+            Button { exportProcessMetricsCSV() } label: {
+                Label("Export CSV…", systemImage: "tablecells")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .disabled(!hasExportData)
+            .help("Save analyzed tile CA & FFC metrics as CSV")
+
+            Button("Done") { model.closeSubwindow(.processInspector) }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .keyboardShortcut(.cancelAction)
+                .help("Close Process QC Investigator (Esc)")
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
     }

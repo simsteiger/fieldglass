@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import FieldglassCore
 
 // MARK: - DIPS Stitch Graph Optimization & Interactive Pre-Stitch Seam Alignment Inspector
@@ -78,19 +79,30 @@ struct StitchInspectorView: View {
                   let seam = ov.seams.first(where: { $0.id == newID }) else { return }
             selectSeam(seam, in: ov)
         }
+        .onChange(of: model.textureGeneration) { _, _ in
+            resolvedOverlay = nil
+            if let ov = model.bundle?.stitchOverlay {
+                let target = ov.seams.first(where: { $0.id == selectedSeamID })
+                    ?? ov.worstResidualSeam ?? ov.worstSeam ?? ov.seams.first
+                if let target {
+                    selectSeam(target, in: ov)
+                }
+            }
+        }
     }
 
     // MARK: - Header
 
     private var headerBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Image(systemName: "point.3.connected.trianglepath.dotted")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(WorkbenchPalette.emerald)
             VStack(alignment: .leading, spacing: 1) {
-                Text("DIPS Stitch Graph & Pre-Stitch Seam Inspector")
+                Text("DIPS Stitch Graph & Pre-Stitch Inspector")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
+                    .lineLimit(1)
                 if let ov = overlay {
                     Text(verbatim: String(
                         format: "%d×%d Grid (%d tiles · %d seams) · %@ · %.0f%% overlap · blend %d px · Huber IRLS (%d iter)",
@@ -99,9 +111,24 @@ struct StitchInspectorView: View {
                     ))
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Darkroom.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 }
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
+            if let ov = overlay, !ov.seams.isEmpty {
+                Button { copySeamsTSV(ov) } label: {
+                    Label("Copy TSV", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Copy all seam graph metrics as TSV (Excel / Prism / R)")
+
+                Button { exportSeamsCSV(ov) } label: {
+                    Label("Export CSV…", systemImage: "tablecells")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Export all seam graph metrics as CSV")
+            }
             if let seam = selectedSeam {
                 Button { model.jumpToSeam(seam) } label: {
                     Label("Jump on Mosaic", systemImage: "scope")
@@ -109,13 +136,54 @@ struct StitchInspectorView: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Close inspector and zoom to F\(seam.tileA) ↔ F\(seam.tileB) at 200%")
             }
-            Button("Done") { model.showStitchInspector = false }
+            Button("Done") { model.closeSubwindow(.stitchInspector) }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                 .keyboardShortcut(.cancelAction)
+                .help("Close Stitch Inspector (Esc)")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(Darkroom.sidebar)
+    }
+
+    private func buildSeamsTable(overlay ov: DIPSStitchOverlay, separator sep: String) -> String {
+        let header = ["seam_id", "tile_a", "tile_b", "orientation", "confidence", "quality", "measured_step_x", "measured_step_y", "solved_step_x", "solved_step_y", "residual_px"].joined(separator: sep)
+        var lines = [header]
+        lines.reserveCapacity(ov.seams.count + 1)
+        for s in ov.seams {
+            lines.append([
+                "\(s.id)", "F\(s.tileA)", "F\(s.tileB)", s.orientation,
+                String(format: "%.4f", s.confidence), s.qualityBucket,
+                String(format: "%.3f", s.measuredStepX), String(format: "%.3f", s.measuredStepY),
+                String(format: "%.3f", s.solvedStepX), String(format: "%.3f", s.solvedStepY),
+                String(format: "%.4f", s.residualPx)
+            ].joined(separator: sep))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func copySeamsTSV(_ ov: DIPSStitchOverlay) {
+        let tsv = buildSeamsTable(overlay: ov, separator: "\t")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(tsv, forType: .string)
+        model.flashStatus("Copied \(ov.seams.count) stitch seams (TSV) to clipboard")
+    }
+
+    private func exportSeamsCSV(_ ov: DIPSStitchOverlay) {
+        let panel = NSSavePanel()
+        panel.title = "Export Stitch Seam Metrics CSV"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        let stem = model.bundle?.title.replacingOccurrences(of: " ", with: "_") ?? "fieldglass"
+        panel.nameFieldStringValue = "\(stem)_stitch_seams.csv"
+        panel.directoryURL = model.bundle?.sourceDirectory
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let csv = buildSeamsTable(overlay: ov, separator: ",")
+        do {
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+            model.flashStatus("Exported \(ov.seams.count) stitch seams to \(url.lastPathComponent)")
+        } catch {
+            model.errorMessage = "Failed to export CSV: \(error.localizedDescription)"
+        }
     }
 
     // MARK: - Left Column: Overall Grid & Huber IRLS Graph Optimization
@@ -412,7 +480,7 @@ struct StitchInspectorView: View {
         let isSolved = abs(deltaX) < 0.25 && abs(deltaY) < 0.25
 
         return VStack(alignment: .leading, spacing: 8) {
-            // 1-click alignment preset buttons
+            // 1-click alignment preset buttons (compact labels — zero overflow at 940w!)
             HStack(spacing: 6) {
                 Text("Preset:")
                     .font(.system(size: 10, weight: .semibold))
@@ -423,7 +491,7 @@ struct StitchInspectorView: View {
                     deltaY = clampDelta(nomDy)
                     rerenderPreview()
                 } label: {
-                    Text("Nominal (Pre-Stitch)")
+                    Text("Nominal")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: isNominal && !isSolved))
                 .disabled(pair == nil)
@@ -434,7 +502,7 @@ struct StitchInspectorView: View {
                     deltaY = clampDelta(measDy)
                     rerenderPreview()
                 } label: {
-                    Text("Pairwise Measured")
+                    Text("Pairwise")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: isMeasured && !isSolved))
                 .disabled(pair == nil)
@@ -445,18 +513,20 @@ struct StitchInspectorView: View {
                     deltaY = 0
                     rerenderPreview()
                 } label: {
-                    Text("Graph-Optimized (DIPS)")
+                    Text("Graph (DIPS)")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: isSolved))
                 .disabled(pair == nil)
                 .help("Snap Tile B to the globally consistent Huber IRLS solution")
 
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
 
                 if let nm = nominalMetrics, let sm = solvedMetrics {
-                    Text(verbatim: String(format: "Nominal r %.2f → Solved r %.2f", nm.zncc, sm.zncc))
+                    Text(verbatim: String(format: "r %.2f → %.2f", nm.zncc, sm.zncc))
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(sm.zncc >= nm.zncc ? WorkbenchPalette.emerald : WorkbenchPalette.amber)
+                        .lineLimit(1)
+                        .help(String(format: "Nominal ZNCC r = %.3f → Graph-Solved ZNCC r = %.3f", nm.zncc, sm.zncc))
                 }
             }
 
@@ -501,11 +571,14 @@ struct StitchInspectorView: View {
             }
 
             // Compact step vector comparison footer
-            HStack(spacing: 14) {
-                Text(verbatim: String(format: "Measured step: (%+.1f, %+.1f) px", seam.measuredStepX, seam.measuredStepY))
-                Text(verbatim: String(format: "Solved step: (%+.1f, %+.1f) px", seam.solvedStepX, seam.solvedStepY))
-                Text(verbatim: String(format: "Graph residual: %.2f px", seam.residualPx))
+            HStack(spacing: 10) {
+                Text(verbatim: String(format: "Meas: (%+.1f, %+.1f) px", seam.measuredStepX, seam.measuredStepY))
+                    .lineLimit(1).minimumScaleFactor(0.85)
+                Text(verbatim: String(format: "Solved: (%+.1f, %+.1f) px", seam.solvedStepX, seam.solvedStepY))
+                    .lineLimit(1).minimumScaleFactor(0.85)
+                Text(verbatim: String(format: "Resid: %.2f px", seam.residualPx))
                     .foregroundStyle(seam.residualPx < 2 ? WorkbenchPalette.emerald : WorkbenchPalette.amber)
+                    .lineLimit(1).minimumScaleFactor(0.85)
                 Spacer(minLength: 0)
             }
             .font(.system(size: 9.5, design: .monospaced))

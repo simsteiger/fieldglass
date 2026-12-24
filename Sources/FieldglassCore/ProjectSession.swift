@@ -1,16 +1,47 @@
 import CoreGraphics
 import Foundation
+import OSLog
 
 // MARK: - Complete Multimodal Imaging Project Format (.fgproject Package OR Legacy JSON)
 //
 // Supports BOTH:
 //   1. Self-contained `.fgproject/` directory packages containing:
-//        - `project.json`          (schema v2 session state, recipes, viewport, Z/T, masks manifest)
+//        - `project.json`          (schema v3 session state, recipes, viewport, Z/T, masks & spots manifest)
 //        - `images/primary.tif`    (optional embedded lossless 16-bit calibrated ImageJ TIFF with all channels & IJMetadata!)
 //        - `images/partner.tif`    (optional embedded partner image)
 //        - `rois.zip`              (lossless ImageJ RoiSet.zip — opens in Fiji too!)
 //        - `masks/<slug>_mask.tif` (every segmentation mask layer: DIPS, CellposeSAM, Threshold, Imported!)
+//        - `spots/<slug>_spots.csv` (every saved custom Spotiflow / RS-FISH spot layer!)
 //   2. Backward-compatible single-file `.fgproject` JSON sessions linking original paths on disk.
+
+public struct SavedSpotLayerRecord: Codable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let modelName: String?
+    /// Relative path inside `.fgproject/spots/...` for custom/embedded spot layers.
+    public let relativePath: String?
+    public let isVisible: Bool
+    public let colorARGB: UInt32
+    public let spotCount: Int
+
+    public init(
+        id: String,
+        name: String,
+        modelName: String? = nil,
+        relativePath: String? = nil,
+        isVisible: Bool = true,
+        colorARGB: UInt32 = 0xFF34D399,
+        spotCount: Int = 0
+    ) {
+        self.id = id
+        self.name = name
+        self.modelName = modelName
+        self.relativePath = relativePath
+        self.isVisible = isVisible
+        self.colorARGB = colorARGB
+        self.spotCount = spotCount
+    }
+}
 
 public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
     public let name: String
@@ -48,6 +79,16 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
 }
 
 public struct FieldglassProjectSession: Codable, Sendable, Equatable {
+    public static let currentSchemaVersion = 3
+
+    private static let logger = Logger(subsystem: "de.simonsteiger.fieldglass", category: "ProjectSession")
+
+    /// Non-nil advisory warning when a loaded project was saved by a newer schema version.
+    public var schemaVersionWarning: String? {
+        guard schemaVersion > Self.currentSchemaVersion else { return nil }
+        return "Project uses schema v\(schemaVersion), newer than supported v\(Self.currentSchemaVersion); some newer fields may not be restored."
+    }
+
     public let schemaVersion: Int
     public let savedAt: String
     public let primaryPaths: [String]
@@ -64,6 +105,10 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
     public let managedROIs: [ImageJROI]
     public let maskLayerRecords: [SavedMaskLayerRecord]?
     public let activeMaskLayerName: String?
+    public let spotLayerRecords: [SavedSpotLayerRecord]?
+    public let activeSpotLayerName: String?
+    public let spotThreshold: Double?
+    public let showSpotOverlay: Bool?
     public let bigWarpLandmarks: [BigWarpLandmark]
     public let viewportCenterX: Double?
     public let viewportCenterY: Double?
@@ -73,7 +118,7 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
     public let isMIP: Bool?
 
     public init(
-        schemaVersion: Int = 2,
+        schemaVersion: Int = FieldglassProjectSession.currentSchemaVersion,
         savedAt: String = ISO8601DateFormatter().string(from: Date()),
         primaryPaths: [String],
         embeddedPrimaryRelativePath: String? = nil,
@@ -88,6 +133,10 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         managedROIs: [ImageJROI] = [],
         maskLayerRecords: [SavedMaskLayerRecord]? = nil,
         activeMaskLayerName: String? = nil,
+        spotLayerRecords: [SavedSpotLayerRecord]? = nil,
+        activeSpotLayerName: String? = nil,
+        spotThreshold: Double? = nil,
+        showSpotOverlay: Bool? = nil,
         bigWarpLandmarks: [BigWarpLandmark] = [],
         viewportCenterX: Double? = nil,
         viewportCenterY: Double? = nil,
@@ -111,6 +160,10 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         self.managedROIs = managedROIs
         self.maskLayerRecords = maskLayerRecords
         self.activeMaskLayerName = activeMaskLayerName
+        self.spotLayerRecords = spotLayerRecords
+        self.activeSpotLayerName = activeSpotLayerName
+        self.spotThreshold = spotThreshold
+        self.showSpotOverlay = showSpotOverlay
         self.bigWarpLandmarks = bigWarpLandmarks
         self.viewportCenterX = viewportCenterX
         self.viewportCenterY = viewportCenterY
@@ -129,107 +182,309 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         try data.write(to: url, options: .atomic)
     }
 
-    /// Saves a complete `.fgproject` package directory containing `project.json`, `rois.zip`,
-    /// all `masks/*.tif` layers, and optionally embedded lossless 16-bit calibrated image TIFFs (`images/primary.tif`)!
+    /// Result of loading a `.fgproject` package with full 32-bit label mask fidelity and non-fatal warnings.
+    public struct LoadedProjectPackage: Sendable {
+        public let session: FieldglassProjectSession
+        public let primaryURLs: [URL]
+        public let partnerURL: URL?
+        public let maskPlanes: [(record: SavedMaskLayerRecord, plane: MaskPlane)]
+        public let warnings: [String]
+
+        public init(
+            session: FieldglassProjectSession,
+            primaryURLs: [URL],
+            partnerURL: URL?,
+            maskPlanes: [(record: SavedMaskLayerRecord, plane: MaskPlane)],
+            warnings: [String]
+        ) {
+            self.session = session
+            self.primaryURLs = primaryURLs
+            self.partnerURL = partnerURL
+            self.maskPlanes = maskPlanes
+            self.warnings = warnings
+        }
+    }
+
+    /// Writes a lossless uncompressed 32-bit unsigned integer (`UInt32`) grayscale label TIFF
+    /// so whole-slide segmentation masks with >65,535 objects round-trip with zero merged IDs.
+    public static func writeUInt32LabelTIFF(
+        labels: [UInt32],
+        width: Int,
+        height: Int,
+        physicalSizeXUm: Double? = nil,
+        physicalSizeYUm: Double? = nil,
+        to outputURL: URL
+    ) throws {
+        guard width > 0, height > 0, labels.count == width * height else {
+            throw FieldglassError.exportFailed("Invalid 32-bit label mask dimensions (\(width)×\(height), \(labels.count) pixels).")
+        }
+        let pixelByteCount = UInt64(width) * UInt64(height) * 4
+        guard pixelByteCount < 3_900_000_000 else {
+            throw FieldglassError.exportFailed("32-bit label mask TIFF exceeds 4 GB classic TIFF limit.")
+        }
+
+        try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        func appendLE16(_ v: UInt16, to data: inout Data) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        func appendLE32(_ v: UInt32, to data: inout Data) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        let hasCal = (physicalSizeXUm ?? 0) > 0
+        let descBytes: [UInt8] = hasCal ? Array("ImageJ=1.54p\nimages=1\nunit=um\n\0".utf8) : []
+        let softwareBytes = Array("Fieldglass\0".utf8)
+
+        // Tag count: 256, 257, 258, 259, 262, [270], 273, 277, 278, 279, [282, 283, 296], 305, 339
+        let entryCount: UInt16 = hasCal ? 15 : 11
+        let ifdOffset: UInt32 = 8
+        let ifdSize: UInt32 = 2 + UInt32(entryCount) * 12 + 4
+        var cursor: UInt32 = ifdOffset + ifdSize
+
+        let descOffset = cursor
+        if hasCal { cursor += UInt32(descBytes.count) }
+        let xResOffset = cursor
+        if hasCal { cursor += 8 }
+        let yResOffset = cursor
+        if hasCal { cursor += 8 }
+        let softwareOffset = cursor
+        cursor += UInt32(softwareBytes.count)
+        let pixelOffset = cursor
+
+        var header = Data()
+        header.reserveCapacity(Int(pixelOffset))
+        header.append(contentsOf: [0x49, 0x49]) // Little-endian "II"
+        appendLE16(42, to: &header)
+        appendLE32(ifdOffset, to: &header)
+
+        func writeEntry(tag: UInt16, type: UInt16, count: UInt32, value: UInt32) {
+            appendLE16(tag, to: &header)
+            appendLE16(type, to: &header)
+            appendLE32(count, to: &header)
+            appendLE32(value, to: &header)
+        }
+
+        appendLE16(entryCount, to: &header)
+        writeEntry(tag: 256, type: 4, count: 1, value: UInt32(width))
+        writeEntry(tag: 257, type: 4, count: 1, value: UInt32(height))
+        writeEntry(tag: 258, type: 3, count: 1, value: 32) // BitsPerSample = 32
+        writeEntry(tag: 259, type: 3, count: 1, value: 1)  // Compression = None
+        writeEntry(tag: 262, type: 3, count: 1, value: 1)  // BlackIsZero
+        if hasCal {
+            writeEntry(tag: 270, type: 2, count: UInt32(descBytes.count), value: descOffset)
+        }
+        writeEntry(tag: 273, type: 4, count: 1, value: pixelOffset)
+        writeEntry(tag: 277, type: 3, count: 1, value: 1)  // SamplesPerPixel = 1
+        writeEntry(tag: 278, type: 4, count: 1, value: UInt32(height))
+        writeEntry(tag: 279, type: 4, count: 1, value: UInt32(pixelByteCount))
+        if hasCal {
+            writeEntry(tag: 282, type: 5, count: 1, value: xResOffset)
+            writeEntry(tag: 283, type: 5, count: 1, value: yResOffset)
+            writeEntry(tag: 296, type: 3, count: 1, value: 1) // ResolutionUnit = None (ImageJ um)
+        }
+        writeEntry(tag: 305, type: 2, count: UInt32(softwareBytes.count), value: softwareOffset)
+        writeEntry(tag: 339, type: 3, count: 1, value: 1) // SampleFormat = unsigned integer
+        appendLE32(0, to: &header) // Next IFD = 0
+
+        if hasCal, let umX = physicalSizeXUm, umX.isFinite, umX > 0 {
+            let umY = (physicalSizeYUm.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }) ?? umX
+            header.append(contentsOf: descBytes)
+            let denom: UInt32 = 1_000_000
+            let numX = UInt32(clamping: Int64(((1.0 / umX) * Double(denom)).rounded()))
+            let numY = UInt32(clamping: Int64(((1.0 / umY) * Double(denom)).rounded()))
+            appendLE32(max(1, numX), to: &header)
+            appendLE32(denom, to: &header)
+            appendLE32(max(1, numY), to: &header)
+            appendLE32(denom, to: &header)
+        }
+        header.append(contentsOf: softwareBytes)
+
+        var fileData = Data()
+        fileData.reserveCapacity(header.count + Int(pixelByteCount))
+        fileData.append(header)
+        if UInt32(littleEndian: 1) == 1 {
+            labels.withUnsafeBytes { fileData.append(contentsOf: $0) }
+        } else {
+            for label in labels { appendLE32(label, to: &fileData) }
+        }
+        try fileData.write(to: outputURL, options: .atomic)
+    }
+
+    /// Saves a complete `.fgproject` package directory atomically via a sibling staging directory
+    /// containing `project.json`, `rois.zip`, all `masks/*.tif` layers (16-bit or 32-bit UInt32 when >65,535 labels),
+    /// and optionally embedded lossless 16-bit calibrated image TIFFs (`images/primary.tif`).
     public static func savePackage(
         session baseSession: FieldglassProjectSession,
         primaryBundle: ChannelBundle?,
         partnerBundle: ChannelBundle?,
         maskLayers: [SegmentationMaskLayer],
+        maskPlanes32: [String: MaskPlane] = [:],
+        spotRuns: [(run: SpotiflowRun, displayName: String, isVisible: Bool, colorARGB: UInt32)] = [],
         embedImageData: Bool,
         to packageURL: URL
     ) throws {
         let fm = FileManager.default
-        if fm.fileExists(atPath: packageURL.path) {
-            try fm.removeItem(at: packageURL)
-        }
-        try fm.createDirectory(at: packageURL, withIntermediateDirectories: true)
-
-        var embeddedPrimaryRel: String? = nil
-        var embeddedPartnerRel: String? = nil
-
-        if embedImageData, let pb = primaryBundle {
-            let imgDir = packageURL.appendingPathComponent("images", isDirectory: true)
-            try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
-            let pURL = imgDir.appendingPathComponent("primary.tif")
-            try HeadlessExporter.writeRaw16BitTIFF(bundle: pb, to: pURL, showRaw: false, preserveAllChannels: true)
-            embeddedPrimaryRel = "images/primary.tif"
-            if let partner = partnerBundle {
-                let partURL = imgDir.appendingPathComponent("partner.tif")
-                try HeadlessExporter.writeRaw16BitTIFF(bundle: partner, to: partURL, showRaw: false, preserveAllChannels: true)
-                embeddedPartnerRel = "images/partner.tif"
-            }
-        }
-
-        if !baseSession.managedROIs.isEmpty {
-            let roisZip = packageURL.appendingPathComponent("rois.zip")
-            try? ImageJROICodec.save(baseSession.managedROIs, to: roisZip)
-        }
-
-        var maskRecords: [SavedMaskLayerRecord] = []
-        if !maskLayers.isEmpty {
-            let masksDir = packageURL.appendingPathComponent("masks", isDirectory: true)
-            try fm.createDirectory(at: masksDir, withIntermediateDirectories: true)
-            for (idx, layer) in maskLayers.enumerated() {
-                let safe = layer.name
-                    .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
-                let fname = String(format: "%02d_%@_mask.tif", idx + 1, safe.isEmpty ? "layer" : safe)
-                let rel = "masks/\(fname)"
-                let dest = packageURL.appendingPathComponent(rel)
-                let ch = LoadedChannel(
-                    index: 0, label: layer.name, wavelengthNm: nil, plane: layer.plane,
-                    stats: HistogramMath.computeStats(pixels: layer.plane.pixels),
-                    rawSiblingURL: nil, rawPlane: nil,
-                    display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, gamma: 1, tint: .gray, lut: .grayscale)
-                )
-                let maskBundle = ChannelBundle(
-                    title: fname, sourceDirectory: masksDir,
-                    width: layer.plane.width, height: layer.plane.height,
-                    channels: [ch], physicalSizeXUm: primaryBundle?.physicalSizeXUm,
-                    isLabelMask: true, maskCellCount: layer.objectCount
-                )
-                try HeadlessExporter.writeRaw16BitTIFF(bundle: maskBundle, to: dest, showRaw: false, preserveAllChannels: true)
-                maskRecords.append(SavedMaskLayerRecord(
-                    name: layer.name,
-                    source: layer.source,
-                    relativePath: rel,
-                    externalPath: layer.url?.path,
-                    objectCount: layer.objectCount,
-                    isVisible: layer.isVisible,
-                    colorARGB: layer.colorARGB,
-                    roiScopeLabel: layer.roiScopeLabel,
-                    modelLabel: layer.modelLabel
-                ))
-            }
-        }
-
-        let finalSession = FieldglassProjectSession(
-            schemaVersion: 2,
-            savedAt: baseSession.savedAt,
-            primaryPaths: baseSession.primaryPaths,
-            embeddedPrimaryRelativePath: embeddedPrimaryRel,
-            partnerPath: baseSession.partnerPath,
-            embeddedPartnerRelativePath: embeddedPartnerRel,
-            partnerLabel: baseSession.partnerLabel,
-            spatialBundlePath: baseSession.spatialBundlePath,
-            primaryRecipe: baseSession.primaryRecipe,
-            partnerNudge: baseSession.partnerNudge,
-            compareModeRaw: baseSession.compareModeRaw,
-            wipePosition: baseSession.wipePosition,
-            managedROIs: baseSession.managedROIs,
-            maskLayerRecords: maskRecords.isEmpty ? nil : maskRecords,
-            activeMaskLayerName: baseSession.activeMaskLayerName,
-            bigWarpLandmarks: baseSession.bigWarpLandmarks,
-            viewportCenterX: baseSession.viewportCenterX,
-            viewportCenterY: baseSession.viewportCenterY,
-            viewportScale: baseSession.viewportScale,
-            zIndex: baseSession.zIndex,
-            tIndex: baseSession.tIndex,
-            isMIP: baseSession.isMIP
+        let parentDir = packageURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        let tempDir = parentDir.appendingPathComponent(
+            ".\(packageURL.lastPathComponent).tmp-\(UUID().uuidString)",
+            isDirectory: true
         )
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
-        let manifestURL = packageURL.appendingPathComponent("project.json")
-        try finalSession.save(to: manifestURL)
+        do {
+            var embeddedPrimaryRel: String? = nil
+            var embeddedPartnerRel: String? = nil
+
+            if embedImageData, let pb = primaryBundle {
+                let imgDir = tempDir.appendingPathComponent("images", isDirectory: true)
+                try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
+                let pURL = imgDir.appendingPathComponent("primary.tif")
+                try HeadlessExporter.writeRaw16BitTIFF(bundle: pb, to: pURL, showRaw: false, preserveAllChannels: true)
+                embeddedPrimaryRel = "images/primary.tif"
+                if let partner = partnerBundle {
+                    let partURL = imgDir.appendingPathComponent("partner.tif")
+                    try HeadlessExporter.writeRaw16BitTIFF(bundle: partner, to: partURL, showRaw: false, preserveAllChannels: true)
+                    embeddedPartnerRel = "images/partner.tif"
+                }
+            }
+
+            if !baseSession.managedROIs.isEmpty {
+                let roisZip = tempDir.appendingPathComponent("rois.zip")
+                try? ImageJROICodec.save(baseSession.managedROIs, to: roisZip)
+            }
+
+            var maskRecords: [SavedMaskLayerRecord] = []
+            if !maskLayers.isEmpty {
+                let masksDir = tempDir.appendingPathComponent("masks", isDirectory: true)
+                try fm.createDirectory(at: masksDir, withIntermediateDirectories: true)
+                for (idx, layer) in maskLayers.enumerated() {
+                    let safe = layer.name
+                        .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+                    let fname = String(format: "%02d_%@_mask.tif", idx + 1, safe.isEmpty ? "layer" : safe)
+                    let rel = "masks/\(fname)"
+                    let dest = tempDir.appendingPathComponent(rel)
+
+                    // Preserve full 32-bit label fidelity whenever labels exceed 65,535.
+                    var highBitMask: MaskPlane? = maskPlanes32[layer.name]
+                    if highBitMask == nil,
+                       let srcURL = layer.url,
+                       (layer.objectCount > Int(UInt16.max) || layer.plane.pixels.contains(UInt16.max)),
+                       let loaded32 = try? MaskReader.read(url: srcURL, expectedWidth: layer.plane.width, expectedHeight: layer.plane.height),
+                       loaded32.maxLabelID > UInt32(UInt16.max) {
+                        highBitMask = loaded32
+                    }
+
+                    let recordedObjectCount: Int
+                    if let mask32 = highBitMask, mask32.maxLabelID > UInt32(UInt16.max) {
+                        try writeUInt32LabelTIFF(
+                            labels: mask32.labels,
+                            width: mask32.width,
+                            height: mask32.height,
+                            physicalSizeXUm: primaryBundle?.physicalSizeXUm,
+                            physicalSizeYUm: primaryBundle?.physicalSizeYUm,
+                            to: dest
+                        )
+                        recordedObjectCount = max(layer.objectCount, mask32.uniqueCellCount)
+                    } else {
+                        let ch = LoadedChannel(
+                            index: 0, label: layer.name, wavelengthNm: nil, plane: layer.plane,
+                            stats: HistogramMath.computeStats(pixels: layer.plane.pixels),
+                            rawSiblingURL: nil, rawPlane: nil,
+                            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, gamma: 1, tint: .gray, lut: .grayscale)
+                        )
+                        let maskBundle = ChannelBundle(
+                            title: fname, sourceDirectory: masksDir,
+                            width: layer.plane.width, height: layer.plane.height,
+                            channels: [ch], physicalSizeXUm: primaryBundle?.physicalSizeXUm,
+                            isLabelMask: true, maskCellCount: layer.objectCount
+                        )
+                        try HeadlessExporter.writeRaw16BitTIFF(bundle: maskBundle, to: dest, showRaw: false, preserveAllChannels: true)
+                        recordedObjectCount = layer.objectCount
+                    }
+
+                    maskRecords.append(SavedMaskLayerRecord(
+                        name: layer.name,
+                        source: layer.source,
+                        relativePath: rel,
+                        externalPath: layer.url?.path,
+                        objectCount: recordedObjectCount,
+                        isVisible: layer.isVisible,
+                        colorARGB: layer.colorARGB,
+                        roiScopeLabel: layer.roiScopeLabel,
+                        modelLabel: layer.modelLabel
+                    ))
+                }
+            }
+
+            var spotRecords: [SavedSpotLayerRecord] = []
+            if !spotRuns.isEmpty {
+                let spotsDir = tempDir.appendingPathComponent("spots", isDirectory: true)
+                try fm.createDirectory(at: spotsDir, withIntermediateDirectories: true)
+                for (idx, entry) in spotRuns.enumerated() {
+                    let safe = entry.displayName
+                        .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "._-"))
+                    let fname = String(format: "%02d_%@_spots.csv", idx + 1, safe.isEmpty ? "spots" : safe)
+                    let rel = "spots/\(fname)"
+                    let dest = tempDir.appendingPathComponent(rel)
+                    try SpotiflowReader.exportFilteredCSV(spots: entry.run.dataset.spots, to: dest)
+                    spotRecords.append(SavedSpotLayerRecord(
+                        id: entry.run.id,
+                        name: entry.displayName,
+                        modelName: entry.run.modelName,
+                        relativePath: rel,
+                        isVisible: entry.isVisible,
+                        colorARGB: entry.colorARGB,
+                        spotCount: entry.run.dataset.spots.count
+                    ))
+                }
+            }
+
+            let finalSession = FieldglassProjectSession(
+                schemaVersion: Self.currentSchemaVersion,
+                savedAt: baseSession.savedAt,
+                primaryPaths: baseSession.primaryPaths,
+                embeddedPrimaryRelativePath: embeddedPrimaryRel,
+                partnerPath: baseSession.partnerPath,
+                embeddedPartnerRelativePath: embeddedPartnerRel,
+                partnerLabel: baseSession.partnerLabel,
+                spatialBundlePath: baseSession.spatialBundlePath,
+                primaryRecipe: baseSession.primaryRecipe,
+                partnerNudge: baseSession.partnerNudge,
+                compareModeRaw: baseSession.compareModeRaw,
+                wipePosition: baseSession.wipePosition,
+                managedROIs: baseSession.managedROIs,
+                maskLayerRecords: maskRecords.isEmpty ? nil : maskRecords,
+                activeMaskLayerName: baseSession.activeMaskLayerName,
+                spotLayerRecords: spotRecords.isEmpty ? baseSession.spotLayerRecords : spotRecords,
+                activeSpotLayerName: baseSession.activeSpotLayerName,
+                spotThreshold: baseSession.spotThreshold,
+                showSpotOverlay: baseSession.showSpotOverlay,
+                bigWarpLandmarks: baseSession.bigWarpLandmarks,
+                viewportCenterX: baseSession.viewportCenterX,
+                viewportCenterY: baseSession.viewportCenterY,
+                viewportScale: baseSession.viewportScale,
+                zIndex: baseSession.zIndex,
+                tIndex: baseSession.tIndex,
+                isMIP: baseSession.isMIP
+            )
+
+            let manifestURL = tempDir.appendingPathComponent("project.json")
+            try finalSession.save(to: manifestURL)
+
+            if fm.fileExists(atPath: packageURL.path) {
+                _ = try fm.replaceItemAt(packageURL, withItemAt: tempDir)
+            } else {
+                try fm.moveItem(at: tempDir, to: packageURL)
+            }
+        } catch {
+            try? fm.removeItem(at: tempDir)
+            throw error
+        }
     }
 
     /// Loads either a `.fgproject` directory package OR a legacy single-file `.fgproject` JSON file!
@@ -238,7 +493,50 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
         let jsonURL = isDir.boolValue ? url.appendingPathComponent("project.json") : url
         let data = try Data(contentsOf: jsonURL)
-        return try JSONDecoder().decode(FieldglassProjectSession.self, from: data)
+        let loaded = try JSONDecoder().decode(FieldglassProjectSession.self, from: data)
+        if let warning = loaded.schemaVersionWarning {
+            logger.warning("\(warning, privacy: .public)")
+        }
+        return loaded
+    }
+
+    /// Loads a `.fgproject` package including lossless 32-bit `MaskPlane` layers (`TIFFReader.readMaskUInt32`)
+    /// and forward-compatibility schema warnings.
+    public static func loadPackage(from url: URL) throws -> LoadedProjectPackage {
+        let session = try load(from: url)
+        var warnings: [String] = []
+        if let warning = session.schemaVersionWarning {
+            warnings.append(warning)
+        }
+        let fm = FileManager.default
+        var maskPlanes: [(record: SavedMaskLayerRecord, plane: MaskPlane)] = []
+        if let records = session.maskLayerRecords {
+            for rec in records {
+                let candidateURL: URL? = {
+                    if let rel = rec.relativePath {
+                        let u = url.appendingPathComponent(rel)
+                        if fm.fileExists(atPath: u.path) { return u }
+                    }
+                    if let ext = rec.externalPath {
+                        let u = URL(fileURLWithPath: ext)
+                        if fm.fileExists(atPath: u.path) { return u }
+                    }
+                    return nil
+                }()
+                guard let mURL = candidateURL else { continue }
+                if let plane = (try? TIFFReader.readMaskUInt32(url: mURL))
+                    ?? (try? MaskReader.read(url: mURL)) {
+                    maskPlanes.append((record: rec, plane: plane))
+                }
+            }
+        }
+        return LoadedProjectPackage(
+            session: session,
+            primaryURLs: session.resolvedPrimaryURLs(projectURL: url),
+            partnerURL: session.resolvedPartnerURL(projectURL: url),
+            maskPlanes: maskPlanes,
+            warnings: warnings
+        )
     }
 
     /// Resolves embedded or linked primary image URLs for a loaded project.

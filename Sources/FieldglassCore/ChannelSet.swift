@@ -189,12 +189,66 @@ public enum ChannelLoader {
         rawCandidates(for: correctedURL).first
     }
 
+    /// All image formats supported for directory scrubbing (`←`/`→` and folder scrubber).
+    public static let browsableImageExtensions: Set<String> = [
+        "tif", "tiff", "btf", "tf8", "qptiff", "svs", "ims",
+        "png", "jpg", "jpeg", "webp", "heic",
+        "npy", "nrrd", "czi", "nd2", "lif"
+    ]
+
+    private static let tiffAndIMSExtensions: Set<String> = [
+        "tif", "tiff", "btf", "tf8", "qptiff", "svs", "ims"
+    ]
+
+    private static let stackableTIFFExtensions: Set<String> = [
+        "tif", "tiff", "btf", "tf8"
+    ]
+
+    /// Returns `true` ONLY when `urls` represent single-channel local TIFF siblings of the same FOV
+    /// (same width, height, sizeZ, sizeT, each `sizeC == 1`, and distinct wavelengths).
+    /// Returns `false` for multichannel TIFFs (`sizeC > 1`), `.ims`, `.png`, `.npy`, or unrelated FOVs/dimensions.
+    public static func shouldStackAsMultiChannelSiblings(_ urls: [URL]) -> Bool {
+        guard urls.count > 1 else { return false }
+        let fm = FileManager.default
+        for url in urls {
+            guard url.isFileURL else { return false }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+                return false
+            }
+            guard !url.lastPathComponent.hasPrefix("._"),
+                  stackableTIFFExtensions.contains(url.pathExtension.lowercased()),
+                  !DIPSInspector.isLabelMaskFilename(url.path) else {
+                return false
+            }
+        }
+        let wavelengths = Set(urls.compactMap(wavelengthForFile))
+        guard wavelengths.count == urls.count else { return false }
+        guard Set(urls.map(fieldOfView)).count == 1 else { return false }
+
+        guard let first = try? TIFFReader.inspectStack(url: urls[0]), first.sizeC == 1 else {
+            return false
+        }
+        for url in urls.dropFirst() {
+            guard let info = try? TIFFReader.inspectStack(url: url),
+                  info.sizeC == 1,
+                  info.width == first.width,
+                  info.height == first.height,
+                  info.sizeZ == first.sizeZ,
+                  info.sizeT == first.sizeT else {
+                return false
+            }
+        }
+        return true
+    }
+
     private static func tiffs(in folder: URL) throws -> [URL] {
         do {
             return try FileManager.default.contentsOfDirectory(
                 at: folder, includingPropertiesForKeys: [.isRegularFileKey], options: .skipsHiddenFiles
             ).filter {
-                ["tif", "tiff", "ims"].contains($0.pathExtension.lowercased())
+                !$0.lastPathComponent.hasPrefix("._")
+                    && tiffAndIMSExtensions.contains($0.pathExtension.lowercased())
                     && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
             }.map {
                 // Preserve the caller’s path when FileManager resolves an alias such as /var to /private/var.
@@ -205,8 +259,27 @@ public enum ChannelLoader {
         }
     }
 
+    private static func browsableImages(in folder: URL) throws -> [URL] {
+        do {
+            return try FileManager.default.contentsOfDirectory(
+                at: folder, includingPropertiesForKeys: [.isRegularFileKey], options: .skipsHiddenFiles
+            ).filter {
+                !$0.lastPathComponent.hasPrefix("._")
+                    && browsableImageExtensions.contains($0.pathExtension.lowercased())
+                    && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            }.map {
+                folder.appendingPathComponent($0.lastPathComponent, isDirectory: false)
+            }
+        } catch {
+            throw FieldglassError.fileUnreadable(folder, error.localizedDescription)
+        }
+    }
+
     public static func listTIFFsInDirectory(of fileURL: URL) -> [URL] {
-        let files = (try? tiffs(in: fileURL.deletingLastPathComponent())) ?? []
+        let includeMasks = DIPSInspector.isLabelMaskFilename(fileURL.path)
+        let files = ((try? browsableImages(in: fileURL.deletingLastPathComponent())) ?? []).filter {
+            includeMasks || !DIPSInspector.isLabelMaskFilename($0.path)
+        }
         return files.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
@@ -253,7 +326,8 @@ public enum ChannelLoader {
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue else {
             return [url]
         }
-        let listed = try tiffs(in: url)
+        let primary = try tiffs(in: url)
+        let listed = primary.isEmpty ? try browsableImages(in: url) : primary
         let images = listed.filter { !DIPSInspector.isLabelMaskFilename($0.path) }
         let files = images.isEmpty ? listed : images
         // The folder listing already tells us which same-directory raw files exist.
@@ -298,34 +372,47 @@ public enum ChannelLoader {
         IMSReader.invalidateCache()
     }
 
+    private static func loadUniversalFormatIfApplicable(
+        _ single: URL,
+        zIndex: Int?,
+        tIndex: Int,
+        mip: Bool,
+        progress: LoadProgressHandler?,
+        onTiming: (@Sendable (LoadTimingReport) -> Void)?
+    ) throws -> ChannelBundle? {
+        switch UniversalFormatKind.detect(single) {
+        case .standardImage:
+            progress?(LoadProgressUpdate(stage: "Decoding \(single.pathExtension.uppercased()) via ImageIO…", detail: single.lastPathComponent, fraction: 0.45))
+            return try StandardImageReader.load(url: single)
+        case .numpy:
+            progress?(LoadProgressUpdate(stage: "Decoding NumPy .npy array…", detail: single.lastPathComponent, fraction: 0.45))
+            return try NumPyReader.load(url: single)
+        case .nrrd:
+            progress?(LoadProgressUpdate(stage: "Decoding NRRD scientific volume…", detail: single.lastPathComponent, fraction: 0.45))
+            return try NRRDReader.load(url: single)
+        case .omeZarr:
+            progress?(LoadProgressUpdate(stage: "Reading OME-Zarr / NGFF multiscale store…", detail: single.lastPathComponent, fraction: 0.45))
+            return try OMEZarrReader.load(url: single, zIndex: zIndex, tIndex: tIndex)
+        case .bioFormats:
+            progress?(LoadProgressUpdate(stage: "Converting \(single.pathExtension.uppercased()) via Bio-Formats cache…", detail: single.lastPathComponent, fraction: 0.20))
+            let converted = try BioFormatsImportCache.resolveConvertedOMETIFF(for: single)
+            return try build(urls: [converted], zIndex: zIndex, tIndex: tIndex, mip: mip,
+                             previous: nil, includeDIPSContext: false, progress: progress, onTiming: onTiming)
+        case .tiffOrIMS:
+            return nil
+        }
+    }
+
     public static func load(urls: [URL], zIndex: Int? = nil, tIndex: Int = 0, mip: Bool = false,
                             includeDIPSContext: Bool = true,
                             progress: LoadProgressHandler? = nil,
                             onTiming: (@Sendable (LoadTimingReport) -> Void)? = nil) throws -> ChannelBundle {
         progress?(LoadProgressUpdate(stage: "Resolving inputs…", detail: urls.first?.lastPathComponent, fraction: 0.05))
-        if urls.count == 1 {
-            let single = urls[0]
-            switch UniversalFormatKind.detect(single) {
-            case .standardImage:
-                progress?(LoadProgressUpdate(stage: "Decoding \(single.pathExtension.uppercased()) via ImageIO…", detail: single.lastPathComponent, fraction: 0.45))
-                return try StandardImageReader.load(url: single)
-            case .numpy:
-                progress?(LoadProgressUpdate(stage: "Decoding NumPy .npy array…", detail: single.lastPathComponent, fraction: 0.45))
-                return try NumPyReader.load(url: single)
-            case .nrrd:
-                progress?(LoadProgressUpdate(stage: "Decoding NRRD scientific volume…", detail: single.lastPathComponent, fraction: 0.45))
-                return try NRRDReader.load(url: single)
-            case .omeZarr:
-                progress?(LoadProgressUpdate(stage: "Reading OME-Zarr / NGFF multiscale store…", detail: single.lastPathComponent, fraction: 0.45))
-                return try OMEZarrReader.load(url: single, zIndex: zIndex, tIndex: tIndex)
-            case .bioFormats:
-                progress?(LoadProgressUpdate(stage: "Converting \(single.pathExtension.uppercased()) via Bio-Formats cache…", detail: single.lastPathComponent, fraction: 0.20))
-                let converted = try BioFormatsImportCache.resolveConvertedOMETIFF(for: single)
-                return try build(urls: [converted], zIndex: zIndex, tIndex: tIndex, mip: mip,
-                                 previous: nil, includeDIPSContext: false, progress: progress, onTiming: onTiming)
-            case .tiffOrIMS:
-                break
-            }
+        if urls.count == 1,
+           let universal = try loadUniversalFormatIfApplicable(
+               urls[0], zIndex: zIndex, tIndex: tIndex, mip: mip, progress: progress, onTiming: onTiming
+           ) {
+            return universal
         }
         let expanded = try urls.flatMap { url -> [URL] in
             guard !url.lastPathComponent.hasPrefix("._") else { return [] }
@@ -333,9 +420,14 @@ public enum ChannelLoader {
                let selection = DIPSInspector.resolveDIPSFolder(url) { return selection }
             let files = try expand(url)
             guard urls.count == 1, files.count > 1 else { return files }
-            let wavelengths = Set(files.compactMap(wavelengthForFile))
-            if wavelengths.count == files.count && Set(files.map(fieldOfView)).count == 1 { return files }
+            if shouldStackAsMultiChannelSiblings(files) { return files }
             return Array(files.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }.prefix(1))
+        }
+        if expanded.count == 1,
+           let universal = try loadUniversalFormatIfApplicable(
+               expanded[0], zIndex: zIndex, tIndex: tIndex, mip: mip, progress: progress, onTiming: onTiming
+           ) {
+            return universal
         }
         return try build(urls: sortedChannels(expanded).map(\.url), zIndex: zIndex, tIndex: tIndex, mip: mip,
                          previous: nil, includeDIPSContext: includeDIPSContext, progress: progress, onTiming: onTiming)
@@ -416,6 +508,10 @@ public enum ChannelLoader {
             imsTiles = IMSTileGridLoader.discoverStitchableTiles(from: entries)
         }
 
+        let overviewScale = Double(max(1, bundle.overviewDownsampleFactor))
+        let scaledSidecarX = sidecar?.resolutionXUm.map { $0 * overviewScale }
+        let scaledSidecarY = (sidecar?.resolutionYUm ?? sidecar?.resolutionXUm).map { $0 * overviewScale }
+
         return DIPSFastContext(
             dipsInfo: sidecar,
             dipsOverview: overview,
@@ -423,8 +519,8 @@ public enum ChannelLoader {
             stitchableIMSTiles: imsTiles,
             channelLabelsByIndex: channelLabelsByIndex,
             channelWavelengthsByIndex: channelWavelengthsByIndex,
-            physicalSizeXUm: bundle.physicalSizeXUm ?? sidecar?.resolutionXUm,
-            physicalSizeYUm: bundle.physicalSizeYUm ?? sidecar?.resolutionYUm ?? sidecar?.resolutionXUm,
+            physicalSizeXUm: bundle.physicalSizeXUm ?? scaledSidecarX,
+            physicalSizeYUm: bundle.physicalSizeYUm ?? scaledSidecarY,
             isRemoteVolume: isRemote
         )
     }
@@ -579,6 +675,7 @@ public enum ChannelLoader {
         }
 
         func read(_ channels: Range<Int>, dims: StackDimensions, projectionKind: ZProjectionKind = .max) throws -> [TIFFPlane] {
+            if Task.isCancelled { throw CancellationError() }
             if dims.isMIP && projectionKind != .max && dims.sizeZ > 1 {
                 switch self {
                 case .ims(let index):
@@ -587,6 +684,7 @@ public enum ChannelLoader {
                         slices.reserveCapacity(dims.sizeZ)
                         var template: TIFFPlane?
                         for z in 0..<dims.sizeZ {
+                            if Task.isCancelled { throw CancellationError() }
                             let pl = try IMSReader.readPlane(index: index, channel: ch, zIndex: z, tIndex: dims.currentT, mip: false)
                             if template == nil { template = pl }
                             slices.append(pl.pixels)
@@ -601,6 +699,7 @@ public enum ChannelLoader {
                         slices.reserveCapacity(dims.sizeZ)
                         var template: TIFFPlane?
                         for z in 0..<dims.sizeZ {
+                            if Task.isCancelled { throw CancellationError() }
                             let sliceDims = StackDimensions(
                                 sizeC: dims.sizeC, sizeZ: dims.sizeZ, sizeT: dims.sizeT,
                                 currentZ: z, currentT: dims.currentT, spacingZUm: dims.spacingZUm, isMIP: false
@@ -618,11 +717,17 @@ public enum ChannelLoader {
             switch self {
             case .ims(let index):
                 return try channels.map {
-                    try IMSReader.readPlane(index: index, channel: $0, zIndex: dims.currentZ,
-                                            tIndex: dims.currentT, mip: dims.isMIP)
+                    if Task.isCancelled { throw CancellationError() }
+                    return try IMSReader.readPlane(index: index, channel: $0, zIndex: dims.currentZ,
+                                                   tIndex: dims.currentT, mip: dims.isMIP)
                 }
             case .tiff(let index):
-                return try TIFFReader.withReader(index: index, dims: dims) { read in try channels.map(read) }
+                return try TIFFReader.withReader(index: index, dims: dims) { read in
+                    try channels.map { ch in
+                        if Task.isCancelled { throw CancellationError() }
+                        return try read(ch)
+                    }
+                }
             }
         }
     }
@@ -655,6 +760,7 @@ public enum ChannelLoader {
                               progress: LoadProgressHandler? = nil,
                               onTiming: (@Sendable (LoadTimingReport) -> Void)? = nil) throws -> ChannelBundle {
         guard let first = urls.first else { throw FieldglassError.emptyInput }
+        if Task.isCancelled { throw CancellationError() }
         let tStart = CFAbsoluteTimeGetCurrent()
         let isRemote = VolumeProbe.isRemoteVolume(first)
         let volName = VolumeProbe.volumeName(first)
@@ -675,7 +781,10 @@ public enum ChannelLoader {
                 stage: first.pathExtension.lowercased() == "ims" ? "Reading Imaris HDF5 headers…" : "Indexing TIFF / OME-TIFF headers…",
                 detail: first.lastPathComponent, fraction: 0.14
             ))
-            let indices = try urls.map(Source.init)
+            let indices = try urls.map { url -> Source in
+                if Task.isCancelled { throw CancellationError() }
+                return try Source(url)
+            }
             let index = indices[0].shape
             if case .ims(let ims) = indices[0] { sidecar = ims.summary }
             else if previous == nil && includeDIPSContext { sidecar = DIPSInspector.readMetadataSummary(for: urls) }
@@ -728,7 +837,17 @@ public enum ChannelLoader {
                     planes = selection
                 }
             }
-        } catch FieldglassError.unsupportedTIFFFormat where urls.count == 1 {
+        } catch let error as FieldglassError where urls.count == 1 {
+            guard case .unsupportedTIFFFormat = error else { throw error }
+            // Only fall back to ImageIO sRGB for RGB (2), Palette (3), or interleaved unsigned multi-sample color TIFFs;
+            // never silently mangle single-sample grayscale data (e.g. uint32 / float64) into 3-channel sRGB.
+            let allowColorFallback: Bool = {
+                guard let info = TIFFReader.readFirstPageColorInfo(url: first) else { return false }
+                if info.photometric == 2 || info.photometric == 3 { return true }
+                return info.samplesPerPixel >= 3 && info.planarConfiguration == 1
+                    && info.sampleFormat == 1 && (info.bitsPerSample == 8 || info.bitsPerSample == 16)
+            }()
+            guard allowColorFallback else { throw error }
             progress?(LoadProgressUpdate(stage: "Decoding RGB TIFF via ImageIO…", detail: first.lastPathComponent, fraction: 0.45))
             planes = try TIFFReader.readStandardRGB(url: first)
             tAfterIndex = CFAbsoluteTimeGetCurrent()
@@ -758,6 +877,7 @@ public enum ChannelLoader {
             }
         }
         let finalPlanes = planes
+        if Task.isCancelled { throw CancellationError() }
         let reference = finalPlanes[0]
         let stack = files.count == 1 && finalPlanes.count > 1
         progress?(LoadProgressUpdate(stage: "Computing exact 16-bit histograms…",
@@ -868,11 +988,14 @@ public enum ChannelLoader {
                 volumeName: volName
             ))
         }
+        let overviewScale = Double(max(1, overviewFactor))
+        let scaledSidecarX = sidecar?.resolutionXUm.map { $0 * overviewScale }
+        let scaledSidecarY = (sidecar?.resolutionYUm ?? sidecar?.resolutionXUm).map { $0 * overviewScale }
         return ChannelBundle(
             title: urls.count == 1 ? first.lastPathComponent : directory.lastPathComponent,
             sourceDirectory: directory, width: reference.width, height: reference.height, channels: channels,
-            isStandardRGB: standardRGB, physicalSizeXUm: reference.metadata.physicalSizeXUm ?? sidecar?.resolutionXUm,
-            physicalSizeYUm: reference.metadata.physicalSizeYUm ?? sidecar?.resolutionYUm ?? sidecar?.resolutionXUm,
+            isStandardRGB: standardRGB, physicalSizeXUm: reference.metadata.physicalSizeXUm ?? scaledSidecarX,
+            physicalSizeYUm: reference.metadata.physicalSizeYUm ?? scaledSidecarY,
             fileFormat: reference.metadata.fileFormat,
             isLabelMask: labelMask, maskURL: maskURL, maskPlane: mask, maskCellCount: cells,
             stackDimensions: dimensions, sourceURLs: urls, dipsStages: stages, dipsInfo: sidecar,

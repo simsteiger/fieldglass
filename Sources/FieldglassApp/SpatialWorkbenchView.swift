@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import FieldglassCore
 
-// MARK: - Spatial Companion Workbench (Native Resizable Subwindow · 3 Tabs)
+// MARK: - Spatial Imaging (Native Resizable Subwindow · 3 Tabs)
 
 struct SpatialWorkbenchView: View {
     let model: AppModel
@@ -28,43 +28,62 @@ struct SpatialWorkbenchView: View {
         }
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
+        .onChange(of: model.selectedPriorityROIID) { _, _ in
+            verdictNote = ""
+        }
     }
 
     // MARK: - Top Header & Tab Switcher
 
+    private func shortTabTitle(_ tab: SpatialWorkbenchTab) -> String {
+        switch tab {
+        case .registration: return "Registration"
+        case .segmentation: return "Masks & Tx"
+        case .adjudication: return "Adjudicate"
+        }
+    }
+
     private var headerBar: some View {
-        HStack(spacing: 10) {
+        let isPinned = model.isSubwindowFloating(.spatialCompanion)
+        return HStack(spacing: 8) {
             Image(systemName: "point.3.filled.connected.trianglepath.dotted")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.00))
             VStack(alignment: .leading, spacing: 1) {
-                Text(verbatim: model.spatialBundle?.manifest.studyName ?? model.bundle?.title ?? "Spatial Companion")
-                    .font(.system(size: 12.5, weight: .semibold))
+                Text(verbatim: model.spatialBundle?.manifest.studyName ?? model.bundle?.title ?? "Spatial Imaging")
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
                     .lineLimit(1)
+                    .truncationMode(.middle)
                 if let sb = model.spatialBundle {
                     let pts = sb.points?.pointCount ?? sb.manifest.pointCount
-                    Text(verbatim: "\(sb.manifest.widthPx)×\(sb.manifest.heightPx) px · \(String(format: "%.4f", sb.manifest.pixelSizeUm)) µm/px · \(Fmt.grouped(pts)) transcripts · \(sb.maskDescriptors.count) masks")
-                        .font(.system(size: 9.5, design: .monospaced))
+                    Text(verbatim: "\(sb.manifest.widthPx)×\(sb.manifest.heightPx) px · \(String(format: "%.4f", sb.manifest.pixelSizeUm)) µm/px · \(Fmt.grouped(pts)) tx · \(sb.maskDescriptors.count) masks")
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(Darkroom.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 } else if let partner = model.arbitraryPartnerLabel {
-                    Text(verbatim: "Partner Compare active: \(partner)")
-                        .font(.system(size: 9.5, design: .monospaced))
+                    Text(verbatim: "Partner: \(partner)")
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(Darkroom.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
+            .frame(minWidth: 120, alignment: .leading)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             HStack(spacing: 4) {
                 ForEach(SpatialWorkbenchTab.allCases) { tab in
                     Button {
                         model.activeSpatialTab = tab
                     } label: {
-                        Label(tab.rawValue, systemImage: tab.systemImage)
-                            .font(.system(size: 10.5, weight: .semibold))
+                        Label(shortTabTitle(tab), systemImage: tab.systemImage)
+                            .font(.system(size: 11.5, weight: .semibold))
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: model.activeSpatialTab == tab))
+                    .help(tab.rawValue)
                 }
             }
 
@@ -73,16 +92,26 @@ struct SpatialWorkbenchView: View {
             Button {
                 model.presentOpenSpatialBundlePanel()
             } label: {
-                Label("Open .fgspatial…", systemImage: "folder")
+                Label("Open…", systemImage: "folder")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
-            .help("Open a fieldglass-spatial/v1 companion bundle")
+            .help("Open a .fgspatial bundle (⇧⌘B)")
+
+            Button {
+                model.toggleSubwindowFloating(.spatialCompanion)
+            } label: {
+                Image(systemName: isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: isPinned))
+            .help(isPinned ? "Pinned above canvas" : "Pin Spatial Imaging above canvas")
 
             Button("Done") {
                 model.closeSubwindow(.spatialCompanion)
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
             .keyboardShortcut(.cancelAction)
+            .help("Close Spatial Imaging (Esc)")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -95,7 +124,7 @@ struct SpatialWorkbenchView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 // Cross-modality partner compare card
-                sectionCard(title: "CROSS-MODALITY PARTNER COMPARE", icon: "rectangle.split.2x1") {
+                sectionCard(title: "Partner Compare", icon: "rectangle.split.2x1") {
                     HStack(spacing: 6) {
                         compareModeButton("Off", mode: .off)
                         compareModeButton("Wipe", mode: .wipe)
@@ -106,7 +135,7 @@ struct SpatialWorkbenchView: View {
                         Button {
                             model.presentComparePartnerPanel()
                         } label: {
-                            Label("Load Partner… ⌘D", systemImage: "doc.badge.plus")
+                            Label("Compare with… ⌘D", systemImage: "doc.badge.plus")
                         }
                         .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                         if model.compareSource == .externalPartner {
@@ -160,7 +189,7 @@ struct SpatialWorkbenchView: View {
 
                 // Multi-Channel Partner Controls (e.g. 405 DAPI / 488 γH2AX / 561 PML / 637 ALT-FISH over Xenium)
                 if !model.partnerChannelStates.isEmpty {
-                    sectionCard(title: "MULTI-CHANNEL PARTNER COMPOSITE (\(model.partnerChannelStates.count) CH)", icon: "square.3.layers.3d") {
+                    sectionCard(title: "Partner Channels (\(model.partnerChannelStates.count))", icon: "square.3.layers.3d") {
                         VStack(spacing: 6) {
                             ForEach(model.partnerChannelStates) { ch in
                                 HStack(spacing: 8) {
@@ -169,7 +198,7 @@ struct SpatialWorkbenchView: View {
                                     } label: {
                                         Image(systemName: ch.isVisible ? "eye.fill" : "eye.slash")
                                             .font(.system(size: 10.5))
-                                            .foregroundStyle(ch.isVisible ? ch.tint.color : Darkroom.tertiary)
+                                            .foregroundStyle(ch.isVisible ? Color.black.opacity(0.85) : Darkroom.tertiary)
                                     }
                                     .buttonStyle(DarkroomButtonStyle(compact: true, active: ch.isVisible))
 
@@ -179,11 +208,11 @@ struct SpatialWorkbenchView: View {
 
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(verbatim: ch.label)
-                                            .font(.system(size: 11, weight: .semibold))
+                                            .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(ch.isVisible ? Darkroom.text : Darkroom.tertiary)
                                             .lineLimit(1)
                                         Text(verbatim: "B \(ch.blackPoint) · W \(ch.whitePoint)\(ch.wavelengthNm.map { " · \($0) nm" } ?? "")")
-                                            .font(.system(size: 9, design: .monospaced))
+                                            .font(.system(size: 10.5, design: .monospaced))
                                             .foregroundStyle(Darkroom.tertiary)
                                     }
                                     .frame(width: 165, alignment: .leading)
@@ -204,7 +233,7 @@ struct SpatialWorkbenchView: View {
                                     )
 
                                     Text("α")
-                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(Darkroom.secondary)
                                     Slider(value: Binding(
                                         get: { Double(ch.opacity) },
@@ -212,9 +241,9 @@ struct SpatialWorkbenchView: View {
                                     ), in: 0.0...1.0)
                                     .frame(width: 96)
                                     Text(verbatim: "\(Int((ch.opacity * 100).rounded()))%")
-                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(Darkroom.secondary)
-                                        .frame(width: 34, alignment: .trailing)
+                                        .frame(width: 38, alignment: .trailing)
 
                                     Button("Auto") {
                                         model.autoContrastPartnerChannel(ch.id)
@@ -230,9 +259,9 @@ struct SpatialWorkbenchView: View {
                     }
                 }
 
-                // Live 60 fps GPU Registration Nudge panel
+                // Live Registration Alignment panel
                 if model.compareSource == .externalPartner {
-                    sectionCard(title: "LIVE GPU REGISTRATION NUDGE (60 FPS METAL)", icon: "slider.horizontal.3") {
+                    sectionCard(title: "Live Alignment Adjustment", icon: "slider.horizontal.3") {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 12) {
                                 nudgeSlider(
@@ -297,7 +326,7 @@ struct SpatialWorkbenchView: View {
 
                                 Spacer(minLength: 8)
 
-                                Button("Reset") {
+                                Button("Reset Alignment") {
                                     model.resetPartnerNudge()
                                 }
                                 .buttonStyle(DarkroomButtonStyle(compact: true))
@@ -315,82 +344,88 @@ struct SpatialWorkbenchView: View {
                     }
                 }
 
-                // BigWarp Interactive Landmark Editor
-                sectionCard(title: "BIGWARP LANDMARK EDITOR (FIJI CSV)", icon: "mappin.and.ellipse") {
-                    HStack(spacing: 6) {
-                        Button {
-                            model.toggleBigWarpLandmarks()
-                        } label: {
-                            Label(
-                                model.showBigWarpLandmarks ? "Hide on Canvas" : "Show on Canvas",
-                                systemImage: model.showBigWarpLandmarks ? "eye" : "eye.slash"
-                            )
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showBigWarpLandmarks))
-                        .disabled(model.bigWarpLandmarks.isEmpty)
-
-                        Button {
-                            model.toggleLandmarkPlacement()
-                        } label: {
-                            Label(
-                                model.isPlacingLandmark ? "Placing Landmarks (Esc)" : "Place Landmark",
-                                systemImage: "plus.viewfinder"
-                            )
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: model.isPlacingLandmark, active: model.isPlacingLandmark))
-                        .disabled(model.bundle == nil)
-
-                        Button {
-                            model.presentImportBigWarpCSVPanel()
-                        } label: {
-                            Label("Import BigWarp CSV…", systemImage: "square.and.arrow.down")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-
-                        Button {
-                            let lines = model.bigWarpLandmarks.map { lm in
-                                String(format: "\"%@\",\"%@\",%.4f,%.4f,%.4f,%.4f",
-                                       lm.name, lm.active ? "true" : "false",
-                                       lm.movingX, lm.movingY, lm.fixedX, lm.fixedY)
+                // BigWarp Interactive Landmark Editor (2 clean grouped rows — zero overflow at 900w!)
+                sectionCard(title: "BigWarp Landmarks (Fiji CSV)", icon: "mappin.and.ellipse") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Button {
+                                model.toggleBigWarpLandmarks()
+                            } label: {
+                                Label(
+                                    model.showBigWarpLandmarks ? "Hide on Canvas" : "Show on Canvas",
+                                    systemImage: model.showBigWarpLandmarks ? "eye" : "eye.slash"
+                                )
                             }
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(lines.joined(separator: "\n") + "\n", forType: .string)
-                            model.flashStatus("Copied \(model.bigWarpLandmarks.count) BigWarp landmarks (CSV) to clipboard")
-                        } label: {
-                            Label("Copy CSV", systemImage: "doc.on.doc")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .disabled(model.bigWarpLandmarks.isEmpty)
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showBigWarpLandmarks))
+                            .disabled(model.bigWarpLandmarks.isEmpty)
 
-                        Button {
-                            model.presentExportBigWarpCSVPanel()
-                        } label: {
-                            Label("Export BigWarp CSV…", systemImage: "square.and.arrow.up")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .disabled(model.bigWarpLandmarks.isEmpty)
+                            Button {
+                                model.toggleLandmarkPlacement()
+                            } label: {
+                                Label(
+                                    model.isPlacingLandmark ? "Placing (Esc)" : "Place Landmark",
+                                    systemImage: "plus.viewfinder"
+                                )
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: model.isPlacingLandmark, active: model.isPlacingLandmark))
+                            .disabled(model.bundle == nil)
 
-                        Button {
-                            model.launchFijiBigWarp()
-                        } label: {
-                            Label("Launch Fiji BigWarp…", systemImage: "arrow.up.forward.app")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .disabled(model.bundle == nil)
-                        .help("Open Primary & Partner in Fiji BigWarp for interactive TPS/affine landmark refinement")
+                            Button {
+                                model.launchFijiBigWarp()
+                            } label: {
+                                Label("Fiji BigWarp…", systemImage: "arrow.up.forward.app")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .disabled(model.bundle == nil)
+                            .help("Open Primary & Partner in Fiji BigWarp for interactive TPS/affine landmark refinement")
 
-                        Spacer(minLength: 4)
+                            Spacer(minLength: 4)
 
-                        Button {
-                            model.refitRegistrationViaDipsSpatial()
-                        } label: {
-                            Label(
-                                model.isRefittingRegistration ? "Re-fitting…" : "Re-fit via dips-spatial",
-                                systemImage: "wand.and.stars"
-                            )
+                            Button {
+                                model.refitRegistrationViaDipsSpatial()
+                            } label: {
+                                Label(
+                                    model.isRefittingRegistration ? "Re-fitting…" : "Re-fit via dips-spatial",
+                                    systemImage: "wand.and.stars"
+                                )
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                            .disabled(model.isRefittingRegistration || model.spatialBundle == nil)
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                        .disabled(model.isRefittingRegistration || model.spatialBundle == nil)
+
+                        HStack(spacing: 6) {
+                            Button {
+                                model.presentImportBigWarpCSVPanel()
+                            } label: {
+                                Label("Import CSV…", systemImage: "square.and.arrow.down")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+
+                            Button {
+                                let lines = model.bigWarpLandmarks.map { lm in
+                                    String(format: "\"%@\",\"%@\",%.4f,%.4f,%.4f,%.4f",
+                                           lm.name, lm.active ? "true" : "false",
+                                           lm.movingX, lm.movingY, lm.fixedX, lm.fixedY)
+                                }
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(lines.joined(separator: "\n") + "\n", forType: .string)
+                                model.flashStatus("Copied \(model.bigWarpLandmarks.count) BigWarp landmarks (CSV) to clipboard")
+                            } label: {
+                                Label("Copy CSV", systemImage: "doc.on.doc")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .disabled(model.bigWarpLandmarks.isEmpty)
+
+                            Button {
+                                model.presentExportBigWarpCSVPanel()
+                            } label: {
+                                Label("Export CSV…", systemImage: "square.and.arrow.up")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .disabled(model.bigWarpLandmarks.isEmpty)
+
+                            Spacer(minLength: 0)
+                        }
                     }
 
                     if model.isPlacingLandmark {
@@ -477,7 +512,7 @@ struct SpatialWorkbenchView: View {
                 // 3D Z-Alignment & Automatic Global Pose card (when present in registration.json)
                 if let reg = model.spatialBundle?.registration,
                    (reg.zAlignment != nil || reg.detectedRotationDeg != nil || reg.wholeSlideBboxPx != nil || reg.detectedFlipX == true || reg.detectedFlipY == true) {
-                    sectionCard(title: "GLOBAL POSE & 3D AXIAL Z-ALIGNMENT", icon: "cube.transparent") {
+                    sectionCard(title: "Global Pose & 3D Axial Z-Alignment", icon: "cube.transparent") {
                         HStack(spacing: 8) {
                             if let m = reg.effectiveMethod {
                                 metricChip("Method", m, accent: Color(red: 0.14, green: 0.92, blue: 1.00))
@@ -514,7 +549,7 @@ struct SpatialWorkbenchView: View {
                 }
 
                 // Registration Error Heatmap card
-                sectionCard(title: "REGISTRATION ERROR HEATMAP (registration_error_um.f32bin)", icon: "flame") {
+                sectionCard(title: "Registration Error Heatmap", icon: "flame") {
                     if let em = model.spatialBundle?.errorMap {
                         HStack(spacing: 10) {
                             Button {
@@ -621,8 +656,8 @@ struct SpatialWorkbenchView: View {
                     }
                 }
 
-                // dips-coords/v2 Pixel Provenance Readout card
-                sectionCard(title: "DIPS-COORDS/V2 PIXEL PROVENANCE & STITCH AUDIT", icon: "map") {
+                // Pixel Provenance & Stitch Audit card
+                sectionCard(title: "Pixel Provenance & Stitch Audit", icon: "map") {
                     if let overlay = model.bundle?.stitchOverlay {
                         HStack(spacing: 8) {
                             metricChip("Schema", "v\(overlay.schemaVersion)", accent: overlay.isAuthoritativeV2 ? WorkbenchPalette.emerald : Darkroom.amber)
@@ -667,12 +702,19 @@ struct SpatialWorkbenchView: View {
     // MARK: - Tab 2: Multi-Tool Segmentation & Assignment
 
     private var segmentationTab: some View {
-        HStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    // Dual-Mask Picker & Disagreement Overlay
-                    sectionCard(title: "DUAL-MASK COMPARISON (UINT32 · >65,535 CELLS)", icon: "square.on.square.dashed") {
-                        if let sb = model.spatialBundle, !sb.maskDescriptors.isEmpty {
+        Group {
+            if model.spatialBundle == nil {
+                spatialBundleEmptyState(
+                    title: "No .fgspatial Bundle Loaded",
+                    subtitle: "Open a fieldglass-spatial/v1 companion bundle to inspect dual-mask disagreement, GPU-instanced transcript clouds, and per-gene visibility filters."
+                )
+            } else {
+                HStack(spacing: 0) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            // Dual-Mask Picker & Disagreement Overlay
+                            sectionCard(title: "Dual-Mask Comparison", icon: "square.on.square.dashed") {
+                                if let sb = model.spatialBundle, !sb.maskDescriptors.isEmpty {
                             HStack(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text("Mask A (Cyan Outline)")
@@ -742,8 +784,8 @@ struct SpatialWorkbenchView: View {
                         }
                     }
 
-                    // GPU-Instanced Transcript Cloud Controls
-                    sectionCard(title: "GPU-INSTANCED TRANSCRIPT POINT CLOUD (FGPTS001)", icon: "sparkles") {
+                    // Transcript Point Cloud Controls
+                    sectionCard(title: "Transcript Point Cloud", icon: "sparkles") {
                         HStack(spacing: 8) {
                             Button {
                                 model.toggleSpatialPoints()
@@ -798,41 +840,47 @@ struct SpatialWorkbenchView: View {
                             }
                         }
 
-                        HStack(spacing: 12) {
-                            Toggle("Only Reassigned (Mask A ≠ Mask B)", isOn: Binding(
-                                get: { model.spatialOnlyReassigned },
-                                set: { model.spatialOnlyReassigned = $0; model.requestRedraw() }
-                            ))
-                            .toggleStyle(.checkbox)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 14) {
+                                Toggle("Only Reassigned (Mask A ≠ Mask B)", isOn: Binding(
+                                    get: { model.spatialOnlyReassigned },
+                                    set: { model.spatialOnlyReassigned = $0; model.requestRedraw() }
+                                ))
+                                .toggleStyle(.checkbox)
 
-                            Toggle("Only Z-Conflict", isOn: Binding(
-                                get: { model.spatialOnlyZConflict },
-                                set: { model.spatialOnlyZConflict = $0; model.requestRedraw() }
-                            ))
-                            .toggleStyle(.checkbox)
+                                Toggle("Only Z-Conflict", isOn: Binding(
+                                    get: { model.spatialOnlyZConflict },
+                                    set: { model.spatialOnlyZConflict = $0; model.requestRedraw() }
+                                ))
+                                .toggleStyle(.checkbox)
 
-                            Spacer()
+                                Spacer(minLength: 0)
+                            }
 
-                            Text("Size").font(.system(size: 10)).foregroundStyle(Darkroom.secondary)
-                            Slider(value: Binding(
-                                get: { Double(model.spatialPointRadiusPx) },
-                                set: { model.spatialPointRadiusPx = Float($0); model.requestRedraw() }
-                            ), in: 1.5...8.0)
-                            .frame(width: 80)
+                            HStack(spacing: 10) {
+                                Text("Size").font(.system(size: 10)).foregroundStyle(Darkroom.secondary)
+                                Slider(value: Binding(
+                                    get: { Double(model.spatialPointRadiusPx) },
+                                    set: { model.spatialPointRadiusPx = Float($0); model.requestRedraw() }
+                                ), in: 1.5...8.0)
+                                .frame(width: 96)
 
-                            Text("Alpha").font(.system(size: 10)).foregroundStyle(Darkroom.secondary)
-                            Slider(value: Binding(
-                                get: { Double(model.spatialPointOpacity) },
-                                set: { model.spatialPointOpacity = Float($0); model.requestRedraw() }
-                            ), in: 0.15...1.0)
-                            .frame(width: 80)
+                                Text("Alpha").font(.system(size: 10)).foregroundStyle(Darkroom.secondary)
+                                Slider(value: Binding(
+                                    get: { Double(model.spatialPointOpacity) },
+                                    set: { model.spatialPointOpacity = Float($0); model.requestRedraw() }
+                                ), in: 0.15...1.0)
+                                .frame(width: 96)
+
+                                Spacer(minLength: 0)
+                            }
                         }
                         .font(.system(size: 11))
                     }
 
                     // Top Fragile / Mixed-State Cells
                     if let fragile = model.spatialBundle?.maskDiff?.topFragileCells, !fragile.isEmpty {
-                        sectionCard(title: "HIGH-FRAGILITY & MIXED-STATE CELLS", icon: "exclamationmark.triangle") {
+                        sectionCard(title: "High-Fragility & Mixed-State Cells", icon: "exclamationmark.triangle") {
                             ForEach(fragile.prefix(15)) { cell in
                                 HStack(spacing: 8) {
                                     Text(verbatim: "Cell #\(cell.cellId)")
@@ -866,10 +914,9 @@ struct SpatialWorkbenchView: View {
             // Right rail: GPU Gene Palette & Visibility Bitmask Filter
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
-                    Text("GENES")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .tracking(0.8)
-                        .foregroundStyle(Darkroom.secondary)
+                    Text("Genes")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
                     Spacer()
                     Button("All") { model.setAllSpatialGenesVisible(true) }
                         .buttonStyle(DarkroomButtonStyle(compact: true))
@@ -919,6 +966,32 @@ struct SpatialWorkbenchView: View {
             .frame(width: 280)
             .background(Darkroom.sidebar)
         }
+            }
+        }
+    }
+
+    private func spatialBundleEmptyState(title: String, subtitle: String) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "point.3.filled.connected.trianglepath.dotted")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(Darkroom.tertiary)
+            Text(verbatim: title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Darkroom.text)
+            Text(verbatim: subtitle)
+                .font(.system(size: 11.5))
+                .foregroundStyle(Darkroom.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 460)
+            Button {
+                model.presentOpenSpatialBundlePanel()
+            } label: {
+                Label("Open .fgspatial Bundle… ⇧⌘B", systemImage: "folder")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true))
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Tab 3: Acquisition Priority & Adjudication Queue
@@ -928,15 +1001,22 @@ struct SpatialWorkbenchView: View {
         let selectedROI = rois.first { $0.id == model.selectedPriorityROIID } ?? rois.first
         let adjudications = model.spatialBundle?.adjudications ?? []
 
-        return HStack(spacing: 0) {
+        return Group {
+            if model.spatialBundle == nil {
+                spatialBundleEmptyState(
+                    title: "No .fgspatial Bundle Loaded",
+                    subtitle: "Open a fieldglass-spatial/v1 companion bundle to review ranked priority acquisition ROIs and record append-only adjudication verdicts."
+                )
+            } else {
+        HStack(spacing: 0) {
             // Left: Ranked Priority ROIs queue
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text(verbatim: "PRIORITY ACQUISITION QUEUE (\(rois.count) ROIs)")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .tracking(0.8)
-                        .foregroundStyle(Darkroom.secondary)
-                    Spacer()
+                HStack(spacing: 6) {
+                    Text(verbatim: "Priority Queue (\(rois.count))")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
                     Button {
                         var lines = ["rank\troi_id\tx_px\ty_px\tw_px\th_px\tu_score\tambiguity\treason"]
                         for r in rois {
@@ -949,15 +1029,16 @@ struct SpatialWorkbenchView: View {
                         NSPasteboard.general.setString(lines.joined(separator: "\n") + "\n", forType: .string)
                         model.flashStatus("Copied \(rois.count) priority ROIs (TSV) to clipboard")
                     } label: {
-                        Label("Copy TSV", systemImage: "doc.on.doc")
+                        Label("Copy", systemImage: "doc.on.doc")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .disabled(rois.isEmpty)
+                    .help("Copy priority ROIs as TSV")
 
                     Button {
                         model.presentExportStageListPanel(format: .csv)
                     } label: {
-                        Label("Export CSV…", systemImage: "tablecells")
+                        Label("CSV…", systemImage: "tablecells")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .disabled(rois.isEmpty)
@@ -965,7 +1046,7 @@ struct SpatialWorkbenchView: View {
                     Button {
                         model.presentExportStageListPanel(format: .json)
                     } label: {
-                        Label("Export JSON…", systemImage: "curlybraces")
+                        Label("JSON…", systemImage: "curlybraces")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .disabled(rois.isEmpty)
@@ -1034,7 +1115,7 @@ struct SpatialWorkbenchView: View {
 
             // Right: 1-Click Adjudication Verdicts & Append-Only Log
             VStack(alignment: .leading, spacing: 12) {
-                sectionCard(title: "1-CLICK ADJUDICATION (adjudications.jsonl)", icon: "checkmark.seal") {
+                sectionCard(title: "Adjudication", icon: "checkmark.seal") {
                     if let roi = selectedROI {
                         let r = roi.rectPx
                         VStack(alignment: .leading, spacing: 4) {
@@ -1080,7 +1161,7 @@ struct SpatialWorkbenchView: View {
                     }
                 }
 
-                sectionCard(title: "ADJUDICATION LOG (\(adjudications.count))", icon: "clock.arrow.circlepath") {
+                sectionCard(title: "Adjudication Log (\(adjudications.count))", icon: "clock.arrow.circlepath") {
                     if adjudications.isEmpty {
                         Text("No verdicts recorded yet. Decisions append atomically to adjudications.jsonl without modifying raw data.")
                             .font(.system(size: 10.5))
@@ -1121,8 +1202,10 @@ struct SpatialWorkbenchView: View {
                 Spacer(minLength: 0)
             }
             .padding(14)
-            .frame(width: 420)
+            .frame(width: 376)
             .background(Darkroom.sidebar)
+        }
+            }
         }
     }
 
@@ -1166,10 +1249,10 @@ struct SpatialWorkbenchView: View {
     private func metricChip(_ label: String, _ value: String, accent: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(verbatim: label)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(Darkroom.tertiary)
             Text(verbatim: value)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                 .foregroundStyle(accent)
         }
         .padding(.horizontal, 8).padding(.vertical, 5)
@@ -1181,12 +1264,11 @@ struct SpatialWorkbenchView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.00))
-                Text(verbatim: title)
-                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                    .tracking(0.8)
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Darkroom.secondary)
+                Text(verbatim: title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
             }
             content()
         }

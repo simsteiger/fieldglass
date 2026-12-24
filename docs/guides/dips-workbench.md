@@ -1,17 +1,18 @@
 # DIPS & Spotiflow Workbench Guide
 
-Fieldglass provides first-class visual inspection and QC for **`RippeLab/dips`** pipelines, **Cellpose** segmentation masks, and **Spotiflow** subpixel RNA/puncta detection — with zero Python dependencies at runtime.
+Fieldglass works as a general-purpose microscopy viewer on any standard dataset. When you open files produced by the optional [`RippeLab/dips`](https://github.com/RippeLab/dips) pipeline, or load Cellpose masks and Spotiflow/RS-FISH spot tables, Fieldglass activates dedicated inspection and QC panels.
 
 ---
 
-## 1. Two-Phase Instant Loading & 6-Step DIPS Stepper
+## 1. Two-Phase Loading & 6-Step DIPS Stepper
 
-When you open any image inside a DIPS experiment folder, Fieldglass loads and uploads the 16-bit fluorescence image to Metal **first**, then enriches DIPS metadata asynchronously in the background (so slow SMB/NAS network shares never block viewing):
+When an image belongs to a DIPS experiment directory, Fieldglass decodes and uploads the 16-bit image to Metal first, then loads DIPS sidecar metadata asynchronously so network shares (SMB/NAS) do not block viewing:
 
-- **6-Step Pipeline Stepper** (`IMS → Process → Denoise → Stitch → Segment → Stats`): click any completed stage to switch stages instantly while preserving exact B/W contrast, gamma, LUTs, and viewport zoom/pan.
+- **6-Step Pipeline Stepper** (`IMS → Process → Denoise → Stitch → Segment → Stats`): Switch between completed pipeline stages while keeping contrast windows, gamma, LUTs, and viewport coordinates locked.
 - **Stage Compare (++w++ / ++d++)**:
-  - **Split-Curtain Wipe (++w++)**: drag the live glass divider comparing e.g. `Corrected ◀┃▶ Denoised` at 60 fps.
-  - **Signed Residual (++d++)**: diverging `Blue = removed` vs `Amber/Red = amplified` difference map with `1×–10×` gain.
+  - **Split-Curtain Wipe (++w++)**: Drag a divider comparing stages (e.g., `Corrected ◀┃▶ Denoised`) at 60 fps.
+  - **Signed Residual (++d++)**: Diverging difference map (`Blue = removed`, `Amber/Red = amplified`) with `1×–10×` gain.
+- **Provenance Info (++i++)**: Inspect stage parameters and acquisition metadata.
 
 ![GPU Split-Curtain Stage Wipe and Signed Residual Difference view](../assets/demo-stage-wipe-residual.gif)
 
@@ -19,34 +20,35 @@ When you open any image inside a DIPS experiment folder, Fieldglass loads and up
 
 ## 2. Physical FFC & CA Process QC (++opt+cmd+p++)
 
-Audit `dips process` per tile (`F0..F8`) or across the **Final Stitch**:
+Inspect `dips process` results per tile (`F0..F8`) or across the stitched mosaic:
 
 - Fits a dark-offset-subtracted 2D quadratic flat-field dome ($I_{\text{corr}} = g(x,y) \cdot (I_{\text{raw}} - B_0)$, $R^2 \approx 0.99$).
 - Measures 3×3 gradient-ZNCC **Chromatic Aberration (CA)** shift vectors decoupled from tile stitching vectors.
-- Interactive Curtain, Morph, Move, and FFC Gain inspection modes.
+- Provides Curtain, Morph, Move, and FFC Gain views.
 
 ![DIPS Process Correction Investigator](../assets/process-inspector-ffc-ca.png)
 
 ---
 
-## 3. Raw `.ims` Pre-Stitch Stage Grid (++opt+cmd+i++) & Stitch Graph (++opt+cmd+s++)
+## 3. Raw `.ims` Tile Grid (++opt+cmd+i++) & Stitch Graph (++opt+cmd+s++)
 
-- **Raw `.ims` Pre-Stitch Stage Grid (++opt+cmd+i++)**: Reads HDF5 `ResolutionLevel 2` pyramids and physical microscope stage extents (`ExtMin/ExtMax`) — rendering 9 tiles (2.23 GB) in `< 1 s`. Click any tile to open its full 3D stack.
-- **Stitch Seam Corridors (++s++)**: Overlays true column-snake tile footprints, translucent overlap corridors, and clickable confidence + Huber IRLS residual pills directly on the stitched mosaic.
-- **Pre-Stitch Overlap Slider (++opt+cmd+s++)**: Slide Tile A (Cyan) against Tile B (Magenta) in anaglyph with live sub-millisecond ZNCC correlation and 1-click **Nominal → Pairwise → Graph-Optimized** presets.
+- **Raw `.ims` Pre-Stitch Stage Grid (++opt+cmd+i++)**: Reads HDF5 `ResolutionLevel 2` pyramids and physical stage coordinates (`ExtMin/ExtMax`), rendering 9 tiles (2.23 GB) in `< 1 s`. Click any tile to open its full 3D stack.
+- **Stitch Seam Corridors (++s++)**: Overlays tile footprints, overlap corridors, and clickable confidence + Huber IRLS residual pills directly on the stitched mosaic.
+- **Pre-Stitch Overlap Slider (++opt+cmd+s++)**: Slide Tile A (Cyan) against Tile B (Magenta) in anaglyph with sub-millisecond ZNCC readout and **Nominal → Pairwise → Graph-Optimized** presets.
 
 ![Interactive Pre-Stitch Tile Alignment](../assets/demo-prestitch-align.gif)
 
 ---
 
-## 4. Spotiflow Subpixel Investigator (++o++ / ++opt+cmd+o++)
+## 4. Masks, CellposeSAM & Spotiflow / RS-FISH
 
-Auto-discovers `_spots/*_spots.csv` and `*_spots_heatmap.tif` (or loads any external `spotiflow-predict` CSV):
-
-- Spatial-hashed overlay handling **110,000+ spots** smoothly on 3×3 stitched mosaics.
-- **Live Global & Per-Channel Probability Sliders (`p`)** with 32-bin distribution histogram.
-- **Scoped ROI / Cell Crop Map + Dual 8× PSF Loupe** with heatmap blend.
-- **Cross-Channel Colocalization (`Overlap`)** and **Multi-Run A↔B Comparison**.
+- **Masks & Cellpose/SAM Manager (++shift+cmd+m++ / ++opt+cmd+c++)**: Inspect pipeline `_masks/` layers alongside interactive CellposeSAM (`cpsam`) or Cellpose v3 runs. Fieldglass writes user-created masks to `_fieldglass_masks/` so original DIPS `_masks/` files remain intact.
+- **Spots & RS-FISH Manager (++shift+cmd+o++)**: Run native ~50 ms 2D DoG + Radial Symmetry spot detection, or load external Spotiflow, RS-FISH, TrackMate, Big-FISH, and AirLocalize CSVs.
+- **Spotiflow & PSF Investigator (++o++ / ++opt+cmd+o++)**: Auto-discovers `_spots/*_spots.csv` and `*_spots_heatmap.tif`:
+  - Spatial-hashed overlay handling `110,000+` spots on stitched mosaics.
+  - Global and per-channel probability sliders (`p`) with a 32-bin histogram.
+  - Scoped ROI / cell crop map and dual 8× PSF loupe with heatmap blend.
+  - Cross-channel colocalization (`Overlap`) and multi-run A↔B comparison.
 
 ![Spotiflow Subpixel Spot Investigator](../assets/spotiflow-investigator.png)
 
@@ -54,14 +56,16 @@ Auto-discovers `_spots/*_spots.csv` and `*_spots_heatmap.tif` (or loads any exte
 
 ## 5. 3D Orthogonal Z-View & Oblique Line-Z (++opt+cmd+z++)
 
-Select any cell, crop a region (**++x++**), or draw a line (**++r++**) and press **++opt+cmd+z++** to inspect pixel-aligned **XY / XZ / YZ** or **Oblique Line-Z** cross-sections directly from the underlying `.ims` / Z-stack (including reverse-mapped 2D stitches):
+Select a cell, draw a crop box (++x++), or draw a line (++r++) and press ++opt+cmd+z++ to inspect pixel-aligned **XY / XZ / YZ** or **Oblique Line-Z** cross-sections from the underlying `.ims` or multi-Z TIFF stack (including reverse-mapped 2D stitches):
 
-- **Cutout-Local Smart Brightness** (2-click toggle back to global image settings) for inspecting dim or sparse regions.
+- **Cutout-Local Smart Brightness** (2-click toggle back to global settings) for dim or sparse regions.
 - Merge modes (**Additive**, **Screen**, **Max**, **Split Channels**) and per-channel B/W/γ/tint/LUT controls.
-- Full native resizable subwindow (`NSWindow`) that works side-by-side with the main canvas and Spotiflow Investigator.
+- Resizable native `NSWindow` usable alongside the main canvas and Spotiflow Investigator.
 
 ---
 
-## Companion: DIPS Studio GUI
+## 6. Unified `~/.fieldglass/env` & DIPS Studio Companion
 
-For running `dips` pipelines end-to-end from a raw `.ims`-only folder to a final analyzed merged stitch with dynamic Click CLI schema introspection, pair Fieldglass with **DIPS Studio** (`/Applications/DIPSStudio.app`), which includes 1-click **Open in Fieldglass** and **Open with Seams** handoff after every stage.
+Optional local ML inference (CellposeSAM, Spotiflow) and `dips` CLI runs share a single managed Python environment at `~/.fieldglass/env` (configured in **Settings (++cmd+comma++) → Python & GPU**).
+
+For running end-to-end `dips` pipelines (locally or on remote Slurm/SSH GPU hosts) with automatic stage handoff into Fieldglass, pair Fieldglass with **DIPS Studio** (`/Applications/DIPSStudio.app`), or launch quick runs from **DIPS › Open DIPS Pipeline Runner… (++shift+cmd+d++)**.

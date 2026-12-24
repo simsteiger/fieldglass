@@ -11,8 +11,8 @@ enum Darkroom {
     static let card = Color(hex: 0x181D29)
     static let hairline = Color.white.opacity(0.08)
     static let text = Color.white.opacity(0.92)
-    static let secondary = Color.white.opacity(0.55)
-    static let tertiary = Color.white.opacity(0.32)
+    static let secondary = Color.white.opacity(0.66)
+    static let tertiary = Color.white.opacity(0.48)
     static let amber = Color(red: 1.0, green: 0.71, blue: 0.20)
     static let clipRed = Color(red: 1.0, green: 0.24, blue: 0.12)
     static let mono = Font.system(size: 11, weight: .regular, design: .monospaced)
@@ -42,13 +42,7 @@ struct ContentView: View {
                         // The MTKView only takes leftover space; it can never push the bars off-screen.
                         MetalCompositorView(model: model)
                             .frame(minWidth: 320, maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
-                            .overlay { CanvasOverlays(model: model) }
-                            .overlay(alignment: .top) {
-                                if let stage = model.stageHUD {
-                                    StageHUDPill(text: stage).padding(.top, 40)
-                                }
-                            }
-                            .animation(.easeOut(duration: 0.15), value: model.stageHUD)
+                            .overlay { CanvasOverlays(model: model, showBanners: true) }
                         if !model.cleanView {
                             HyperstackBar(model: model)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -87,27 +81,39 @@ struct ContentView: View {
                 WelcomeView(model: model, isDropTargeted: isDropTargeted)
             }
 
-            VStack(spacing: 8) {
-                if let message = model.errorMessage {
-                    ErrorBanner(message: message) { model.dismissError() }
-                }
-                if let notice = model.fijiRoundTripNotice {
-                    FijiRoundTripBanner(notice: notice) { action in
-                        model.performFijiRoundTripAction(action)
+            if model.bundle == nil {
+                VStack(spacing: 8) {
+                    if let message = model.errorMessage {
+                        ErrorBanner(
+                            message: message,
+                            actionTitle: model.errorActionTitle,
+                            onAction: model.errorAction
+                        ) { model.dismissError() }
+                    }
+                    if let notice = model.fijiRoundTripNotice {
+                        FijiRoundTripBanner(notice: notice) { action in
+                            model.performFijiRoundTripAction(action)
+                        }
+                    }
+                    if let status = model.statusMessage {
+                        StatusToast(text: status)
                     }
                 }
-                if let status = model.statusMessage {
-                    StatusToast(text: status)
-                }
+                .padding(.top, 34)
+                .padding(.horizontal, 24)
+                .animation(.easeOut(duration: 0.18), value: model.errorMessage)
+                .animation(.easeOut(duration: 0.18), value: model.fijiRoundTripNotice)
+                .animation(.easeOut(duration: 0.18), value: model.statusMessage)
             }
-            .padding(.top, 34)
-            .padding(.horizontal, 24)
-            .animation(.easeOut(duration: 0.18), value: model.errorMessage)
-            .animation(.easeOut(duration: 0.18), value: model.fijiRoundTripNotice)
-            .animation(.easeOut(duration: 0.18), value: model.statusMessage)
 
             if model.isLoading {
-                LoadingOverlay(state: model.loadingState, onCancel: { model.cancelLoad() })
+                if model.isFolderStepLoading && model.bundle != nil {
+                    FolderStepLoadingPill(state: model.loadingState, onCancel: { model.cancelLoad() })
+                        .padding(.top, 36)
+                        .transition(.opacity)
+                } else {
+                    LoadingOverlay(state: model.loadingState, onCancel: { model.cancelLoad() })
+                }
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
@@ -142,16 +148,16 @@ struct FijiRoundTripBanner: View {
             if notice.kind == .imageEdited {
                 Button("Wipe") { onAction(.wipe) }
                     .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                    .help("Compare Fiji result against original with GPU Split Wipe")
+                    .help("Compare Fiji result against original with Wipe")
                 Button("Residual") { onAction(.residual) }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Inspect signed pixel residual (Original − Fiji result) on GPU")
+                    .help("Inspect signed pixel residual (Original − Fiji result)")
                 Button("Reload") { onAction(.reload) }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .help("Replace active canvas with Fiji-saved file")
             }
             Button { onAction(.dismiss) } label: {
-                Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+                Image(systemName: "xmark").font(.system(size: 10.5, weight: .bold))
             }
             .buttonStyle(.plain)
             .foregroundStyle(Darkroom.secondary)
@@ -168,7 +174,7 @@ struct FijiRoundTripBanner: View {
 // MARK: - Welcome / empty state (with instant Recent Files & Recent Folders)
 
 enum WelcomeRecentTab: String, CaseIterable, Identifiable {
-    case projects = "Projects (.fgproject)"
+    case projects = "Projects"
     case files = "Recent Files"
     case folders = "Recent Folders"
     var id: String { rawValue }
@@ -188,8 +194,8 @@ struct WelcomeView: View {
                     Text("Fieldglass")
                         .font(.system(size: hasRecents ? 26 : 30, weight: .semibold, design: .default))
                         .foregroundStyle(Darkroom.text)
-                    Text("GPU darkroom for multimodal microscopy · TIFF · OME-TIFF · .ims · OME-Zarr · .npy · .nrrd · PNG · .fgspatial · .fgproject")
-                        .font(.system(size: 12))
+                    Text("16-bit microscopy darkroom")
+                        .font(.system(size: 13))
                         .foregroundStyle(Darkroom.secondary)
                 }
 
@@ -197,11 +203,11 @@ struct WelcomeView: View {
                     Image(systemName: "square.stack.3d.down.right")
                         .font(.system(size: hasRecents ? 28 : 34, weight: .light))
                         .foregroundStyle(isDropTargeted ? Darkroom.text : Darkroom.secondary)
-                    Text("Drop any microscopy image, .fgproject, .fgspatial, OME-Zarr, .roi, .lut, or folder")
+                    Text("Drop images, folders, or projects")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(Darkroom.text)
-                    Text("Up to 12 channels on Metal · Multi-layer CellposeSAM & Mask Stats · Fiji interop · 5D XYCZT · µm calibration")
-                        .font(.system(size: 11))
+                    Text("TIFF · OME-TIFF · .ims · OME-Zarr · .fgproject")
+                        .font(.system(size: 11.5))
                         .foregroundStyle(Darkroom.tertiary)
                 }
                 .frame(width: 600, height: hasRecents ? 150 : 210)
@@ -222,18 +228,17 @@ struct WelcomeView: View {
                     Button {
                         model.presentOpenPanel()
                     } label: {
-                        Text("Open Files or Folder…  ⌘O")
+                        Text("Open…  ⌘O")
                             .font(.system(size: 13, weight: .medium))
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                     }
                     .buttonStyle(DarkroomButtonStyle(prominent: true))
-                    .keyboardShortcut("o", modifiers: .command)
 
                     Button {
                         model.presentOpenProjectPanel()
                     } label: {
-                        Label("Open Project (.fgproject)…", systemImage: "folder.badge.gearshape")
+                        Label("Open Project…  ⌃⌘O", systemImage: "folder.badge.gearshape")
                             .font(.system(size: 12.5, weight: .medium))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
@@ -279,7 +284,7 @@ struct WelcomeView: View {
                             recentTab = tab
                         } label: {
                             Text(verbatim: "\(tab.rawValue) (\(count))")
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 11.5, weight: .semibold))
                         }
                         .buttonStyle(DarkroomButtonStyle(compact: true, active: recentTab == tab))
                     }
@@ -298,8 +303,8 @@ struct WelcomeView: View {
 
             if recentTab == .projects {
                 if model.recentProjects.isEmpty {
-                    Text("No saved .fgproject imaging workspaces yet. Use File › Save Multimodal Workspace (.fgproject)… (⌃⌘S) to save all image data, masks & ROIs.")
-                        .font(.system(size: 11))
+                    Text("No saved projects yet. Save a project with File › Save Project… (⌃⌘S).")
+                        .font(.system(size: 11.5))
                         .foregroundStyle(Darkroom.tertiary)
                         .padding(.vertical, 12)
                 } else {
@@ -312,7 +317,7 @@ struct WelcomeView: View {
             } else if recentTab == .files {
                 if model.recentFiles.isEmpty {
                     Text("No recent files yet.")
-                        .font(.system(size: 11))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(Darkroom.tertiary)
                         .padding(.vertical, 12)
                 } else {
@@ -325,7 +330,7 @@ struct WelcomeView: View {
             } else {
                 if model.recentFolders.isEmpty {
                     Text("No recent folders yet.")
-                        .font(.system(size: 11))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(Darkroom.tertiary)
                         .padding(.vertical, 12)
                 } else {
@@ -358,18 +363,18 @@ struct WelcomeView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(verbatim: item.title)
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(Darkroom.text)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                            Text("PROJECT")
-                                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            Text("Project")
+                                .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(WorkbenchPalette.emerald)
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.12)))
                         }
                         Text(verbatim: item.parentPath)
-                            .font(.system(size: 9.5, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(Darkroom.tertiary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -377,11 +382,11 @@ struct WelcomeView: View {
                     Spacer(minLength: 6)
                     VStack(alignment: .trailing, spacing: 2) {
                         Text(verbatim: item.detailBadge)
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
                             .foregroundStyle(Darkroom.secondary)
                             .lineLimit(1)
                         Text(verbatim: item.relativeTimeString)
-                            .font(.system(size: 9, design: .monospaced))
+                            .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(Darkroom.tertiary)
                     }
                 }
@@ -393,7 +398,7 @@ struct WelcomeView: View {
                 if let p = item.paths.first { model.revealPathInFinder(p) }
             } label: {
                 Image(systemName: "folder")
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(Darkroom.tertiary)
             }
             .buttonStyle(.plain)
@@ -401,7 +406,7 @@ struct WelcomeView: View {
 
             Button { model.removeRecentProject(item) } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Darkroom.tertiary)
             }
             .buttonStyle(.plain)
@@ -437,20 +442,20 @@ struct WelcomeView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(verbatim: item.title)
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(Darkroom.text)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             if item.isRemoteVolume {
                                 Text("Network")
-                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    .font(.system(size: 10.5, weight: .medium))
                                     .foregroundStyle(Darkroom.amber)
-                                    .padding(.horizontal, 5).padding(.vertical, 1)
-                                    .background(Capsule().fill(Darkroom.amber.opacity(0.14)))
+                                    .padding(.horizontal, 6).padding(.vertical, 1)
+                                    .background(Capsule().fill(Darkroom.amber.opacity(0.12)))
                             }
                         }
                         Text(verbatim: item.parentPath)
-                            .font(.system(size: 9.5, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(Darkroom.tertiary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -458,11 +463,11 @@ struct WelcomeView: View {
                     Spacer(minLength: 6)
                     VStack(alignment: .trailing, spacing: 2) {
                         Text(verbatim: "\(item.formatBadge) · \(item.detailBadge)")
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
                             .foregroundStyle(Darkroom.secondary)
                             .lineLimit(1)
                         Text(verbatim: item.relativeTimeString)
-                            .font(.system(size: 9, design: .monospaced))
+                            .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(Darkroom.tertiary)
                     }
                 }
@@ -474,7 +479,7 @@ struct WelcomeView: View {
                 if let p = item.paths.first { model.revealPathInFinder(p) }
             } label: {
                 Image(systemName: "folder")
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(Darkroom.tertiary)
             }
             .buttonStyle(.plain)
@@ -482,7 +487,7 @@ struct WelcomeView: View {
 
             Button { model.removeRecentFile(item) } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Darkroom.tertiary)
             }
             .buttonStyle(.plain)
@@ -504,27 +509,27 @@ struct WelcomeView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(verbatim: folder.name)
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(Darkroom.text)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             if folder.isRemoteVolume {
                                 Text("Network")
-                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    .font(.system(size: 10.5, weight: .medium))
                                     .foregroundStyle(Darkroom.amber)
-                                    .padding(.horizontal, 5).padding(.vertical, 1)
-                                    .background(Capsule().fill(Darkroom.amber.opacity(0.14)))
+                                    .padding(.horizontal, 6).padding(.vertical, 1)
+                                    .background(Capsule().fill(Darkroom.amber.opacity(0.12)))
                             }
                         }
                         Text(verbatim: "\(folder.parentPath) · \(folder.subtitle)")
-                            .font(.system(size: 9.5, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(Darkroom.tertiary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
                     Spacer(minLength: 6)
                     Text(verbatim: folder.relativeTimeString)
-                        .font(.system(size: 9, design: .monospaced))
+                        .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(Darkroom.tertiary)
                 }
                 .contentShape(Rectangle())
@@ -534,14 +539,14 @@ struct WelcomeView: View {
 
             Button { model.openRecentFolder(folder, browseInPanel: true) } label: {
                 Text("Browse…")
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .help("Open file picker directly inside \(folder.name)")
 
             Button { model.revealPathInFinder(folder.path) } label: {
                 Image(systemName: "folder")
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(Darkroom.tertiary)
             }
             .buttonStyle(.plain)
@@ -549,7 +554,7 @@ struct WelcomeView: View {
 
             Button { model.removeRecentFolder(folder) } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Darkroom.tertiary)
             }
             .buttonStyle(.plain)
@@ -567,45 +572,67 @@ struct InspectorBar: View {
     let model: AppModel
 
     var body: some View {
-        HStack(spacing: 8) {
-            CursorReadoutView(model: model)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .clipped()
-                .layoutPriority(-1)
-            OverlayToggleButtons(model: model)
+        GeometryReader { geo in
+            let barW = geo.size.width
+            let isSimple = model.isSimpleMode
+            let isCompact = !isSimple && barW < 860
+            let isTightActions = barW < (isSimple ? 620 : 720)
+
+            HStack(spacing: isCompact || isTightActions ? 6 : 8) {
+                CursorReadoutView(model: model)
+                    .frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
+                    .clipped()
+                    .layoutPriority(-1)
+                OverlayToggleButtons(
+                    model: model,
+                    allowWorkbenchTools: !isSimple,
+                    collapseManagersToPopover: isCompact
+                )
                 .fixedSize()
-            Divider().frame(height: 16).overlay(Darkroom.hairline)
-            ZoomControls(model: model)
+                Divider().frame(height: 16).overlay(Darkroom.hairline)
+                ZoomControls(model: model, compact: isCompact || isTightActions)
+                    .fixedSize()
+                Divider().frame(height: 16).overlay(Darkroom.hairline)
+                Button {
+                    model.copyCompositeToPasteboard()
+                } label: {
+                    Label("Copy Composite", systemImage: "doc.on.doc")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Copy composite PNG to clipboard (⇧⌘C)")
+                Button {
+                    model.openActiveInFiji()
+                } label: {
+                    if isTightActions {
+                        Label("Fiji", systemImage: "arrow.up.forward.app")
+                            .labelStyle(.iconOnly)
+                    } else {
+                        Label("Fiji", systemImage: "arrow.up.forward.app")
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
                 .fixedSize()
-            Divider().frame(height: 16).overlay(Darkroom.hairline)
-            Button {
-                model.copyCompositeToPasteboard()
-            } label: {
-                Label("Copy Composite", systemImage: "doc.on.doc")
-                    .labelStyle(.iconOnly)
+                .help("Open the loaded stack (or the soloed channel) in Fiji (⇧⌘F)")
+                Button {
+                    model.presentExportPanel()
+                } label: {
+                    if isTightActions {
+                        Label("Export", systemImage: "square.and.arrow.up")
+                            .labelStyle(.iconOnly)
+                    } else {
+                        Label("Export", systemImage: "square.and.arrow.up")
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .fixedSize()
+                .help("Open Export (⌘E)")
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .help("Copy composite PNG to clipboard (⇧⌘C)")
-            Button {
-                model.openActiveInFiji()
-            } label: {
-                Label("Fiji", systemImage: "arrow.up.forward.app")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .fixedSize()
-            .help("Open the loaded stack (or the soloed channel) in Fiji (⇧⌘F)")
-            Button {
-                model.presentExportPanel()
-            } label: {
-                Label("Export", systemImage: "square.and.arrow.up")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-            .fixedSize()
-            .help("Open Export & Crop Studio — PNG, TIFF, JPEG, Raw 16-bit, Split Grid, Inset (⌘E)")
+            .font(.system(size: 11.5))
+            .padding(.horizontal, isTightActions ? 8 : 10)
+            .frame(width: barW, height: 38)
         }
-        .font(.system(size: 11))
-        .padding(.horizontal, 10)
-        .frame(height: 36)
+        .frame(height: 38)
         .background(Darkroom.sidebar)
         .overlay(alignment: .top) { Rectangle().fill(Darkroom.hairline).frame(height: 1) }
     }
@@ -615,6 +642,7 @@ struct InspectorBar: View {
 private struct SidebarResizeDivider: View {
     let model: AppModel
     @ViewState private var dragStartWidth: CGFloat? = nil
+    @ViewState private var isHovering = false
 
     var body: some View {
         ZStack {
@@ -623,7 +651,14 @@ private struct SidebarResizeDivider: View {
         .frame(width: 5)
         .contentShape(Rectangle())
         .onHover { inside in
-            if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+            isHovering = inside
+            (inside ? NSCursor.resizeLeftRight : NSCursor.arrow).set()
+        }
+        .onDisappear {
+            if isHovering {
+                isHovering = false
+                NSCursor.arrow.set()
+            }
         }
         .onTapGesture(count: 2) {
             model.setSidebarWidth(316)
@@ -633,10 +668,14 @@ private struct SidebarResizeDivider: View {
                 .onChanged { g in
                     if dragStartWidth == nil { dragStartWidth = model.sidebarWidth }
                     if let start = dragStartWidth {
-                        model.setSidebarWidth(start - g.translation.width)
+                        model.sidebarWidth = min(max(start - g.translation.width, 280), 420)
                     }
                 }
-                .onEnded { _ in dragStartWidth = nil }
+                .onEnded { _ in
+                    dragStartWidth = nil
+                    model.setSidebarWidth(model.sidebarWidth)
+                    if !isHovering { NSCursor.arrow.set() }
+                }
         )
     }
 }
@@ -659,9 +698,9 @@ struct CursorReadoutView: View {
                    model.bundle?.isStandardRGB != true,
                    samples.contains(where: { $0.isVisible && $0.value == 65535 }) {
                     Text("SAT")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 5).padding(.vertical, 1.5)
-                        .background(Capsule().fill(Darkroom.clipRed.opacity(0.24)))
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5.5).padding(.vertical, 1.5)
+                        .background(Capsule().fill(Darkroom.clipRed.opacity(0.22)))
                         .foregroundStyle(Darkroom.clipRed)
                         .fixedSize()
                 }
@@ -672,11 +711,10 @@ struct CursorReadoutView: View {
                             ? "A #\(pair.a.map(String.init) ?? "—") · B #\(pair.b.map(String.init) ?? "—")"
                             : "Cell #\(pair.a ?? pair.b ?? 0)"
                         Text(verbatim: text)
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .padding(.horizontal, 6).padding(.vertical, 1.5)
                             .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.00))
-                            .background(Capsule().fill(Color(red: 0.14, green: 0.92, blue: 1.00).opacity(0.16)))
-                            .overlay(Capsule().strokeBorder(Color(red: 0.14, green: 0.92, blue: 1.00).opacity(0.45)))
+                            .background(Capsule().fill(Color(red: 0.14, green: 0.92, blue: 1.00).opacity(0.14)))
                             .fixedSize()
                     }
                 } else if let label = model.labelID(at: p) {
@@ -685,19 +723,17 @@ struct CursorReadoutView: View {
                 }
                 if model.spatialBundle?.errorMap != nil, let errUm = model.registrationErrorUm(at: p) {
                     Text(verbatim: String(format: "Δreg %.2f µm", errUm))
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 5.5).padding(.vertical, 1.5)
-                        .background(Capsule().fill((errUm > 1.5 ? WorkbenchPalette.red : Darkroom.amber).opacity(0.16)))
-                        .overlay(Capsule().strokeBorder((errUm > 1.5 ? WorkbenchPalette.red : Darkroom.amber).opacity(0.45)))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                        .background(Capsule().fill((errUm > 1.5 ? WorkbenchPalette.red : Darkroom.amber).opacity(0.14)))
                         .foregroundStyle(errUm > 1.5 ? WorkbenchPalette.red : Darkroom.amber)
                         .fixedSize()
                 }
                 if let sp = model.hoveredSpot {
                     Text(verbatim: String(format: "Spot #%d · %@ p%.2f", sp.id, sp.channelLabel, sp.probability))
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 5.5).padding(.vertical, 1.5)
-                        .background(Capsule().fill(WorkbenchPalette.gold.opacity(0.18)))
-                        .overlay(Capsule().strokeBorder(WorkbenchPalette.gold.opacity(0.55)))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                        .background(Capsule().fill(WorkbenchPalette.gold.opacity(0.16)))
                         .foregroundStyle(WorkbenchPalette.gold)
                         .fixedSize()
                 }
@@ -730,6 +766,7 @@ struct CursorReadoutView: View {
 
 struct ZoomControls: View {
     let model: AppModel
+    var compact: Bool = false
     @ViewState private var showZoomPopover = false
 
     var body: some View {
@@ -743,10 +780,10 @@ struct ZoomControls: View {
                 let pct = model.scale * 100
                 let pctLabel = pct >= 10 ? "\(Int(pct.rounded()))%" : String(format: "%.1f%%", pct)
                 HStack(spacing: 3) {
-                    Text(model.isFitMode ? "Fit (\(pctLabel))" : model.zoomBadge)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    Text((model.isFitMode && !compact) ? "Fit (\(pctLabel))" : model.zoomBadge)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
-                    Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)).foregroundStyle(Darkroom.tertiary)
+                    Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .bold)).foregroundStyle(Darkroom.tertiary)
                 }
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
@@ -787,10 +824,12 @@ struct ZoomControls: View {
 
 struct ErrorBanner: View {
     let message: String
+    var actionTitle: String? = nil
+    var onAction: (() -> Void)? = nil
     let onDismiss: () -> Void
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .center, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(Darkroom.amber)
             Text(message)
@@ -798,6 +837,12 @@ struct ErrorBanner: View {
                 .foregroundStyle(Darkroom.text)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if let actionTitle, !actionTitle.isEmpty, let onAction {
+                Button(actionTitle) {
+                    onAction()
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+            }
             Button(action: onDismiss) {
                 Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
             }
@@ -831,6 +876,32 @@ struct StatusToast: View {
     }
 }
 
+struct FolderStepLoadingPill: View {
+    var state: AppModel.LoadingState? = nil
+    var onCancel: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.mini)
+            Text(verbatim: state?.title ?? "Loading next image…")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Darkroom.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 260, alignment: .leading)
+            if let onCancel {
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background(Capsule().fill(Darkroom.card.opacity(0.94)))
+        .overlay(Capsule().strokeBorder(Darkroom.hairline))
+        .shadow(color: .black.opacity(0.45), radius: 10, y: 3)
+    }
+}
+
 struct LoadingOverlay: View {
     var state: AppModel.LoadingState? = nil
     var onCancel: (() -> Void)? = nil
@@ -854,8 +925,8 @@ struct LoadingOverlay: View {
                                 ? "Network · \(st.volumeName ?? "Share")"
                                 : (st.volumeName ?? "Local SSD")
                             Text(verbatim: badgeText)
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 6.5).padding(.vertical, 2)
                                 .foregroundStyle(st.isRemoteVolume ? Darkroom.amber : WorkbenchPalette.emerald)
                                 .background(Capsule().fill((st.isRemoteVolume ? Darkroom.amber : WorkbenchPalette.emerald).opacity(0.14)))
                         }
@@ -866,18 +937,27 @@ struct LoadingOverlay: View {
                         .tint(state?.isRemoteVolume == true ? Darkroom.amber : WorkbenchPalette.emerald)
 
                     HStack(spacing: 8) {
-                        Text(verbatim: state?.stage ?? "Decoding TIFF / OME-TIFF / .ims…")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Darkroom.secondary)
-                            .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: state?.stage ?? "Decoding image…")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Darkroom.secondary)
+                                .lineLimit(1)
+                            if let detail = state?.detail, !detail.isEmpty {
+                                Text(verbatim: detail)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(Darkroom.tertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
                         Spacer(minLength: 6)
                         if let sz = state?.formattedSize {
                             Text(verbatim: sz)
-                                .font(.system(size: 10.5, design: .monospaced))
+                                .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(Darkroom.tertiary)
                         }
                         Text(verbatim: String(format: "%.1fs", elapsed))
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(Darkroom.text)
                         if let onCancel {
                             Button("Cancel", action: onCancel)
@@ -942,7 +1022,7 @@ private struct DarkroomButtonBody: View {
         let baseFill: Double = active ? 0.88
             : (configuration.isPressed ? 0.18 : (isHovered && isEnabled ? (prominent ? 0.17 : 0.11) : (prominent ? 0.11 : 0.05)))
         configuration.label
-            .font(.system(size: compact ? 11 : 12, weight: .medium))
+            .font(.system(size: compact ? 11.5 : 12.5, weight: .medium))
             .lineLimit(1)
             .fixedSize(horizontal: compact, vertical: false)
             .padding(.horizontal, compact ? 8 : 12)

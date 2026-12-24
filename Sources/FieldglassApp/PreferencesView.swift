@@ -29,9 +29,12 @@ enum PreferencesTab: String, CaseIterable, Identifiable {
 
 struct PreferencesView: View {
     let model: AppModel
-    @ViewState private var activeTab: PreferencesTab = .general
     @ViewState private var copiedMCPConfig = false
-    @ViewState private var suite = ManagedSuiteController()
+    private var suite: ManagedSuiteController { model.pythonSuite }
+
+    private var activeTab: PreferencesTab {
+        model.activePreferencesTab
+    }
 
     private enum ChannelDensityChoice: Hashable {
         case auto
@@ -65,7 +68,7 @@ struct PreferencesView: View {
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
             footerBar
         }
-        .frame(minWidth: 620, maxWidth: .infinity, minHeight: 460, maxHeight: .infinity)
+        .frame(minWidth: 680, maxWidth: .infinity, minHeight: 460, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
     }
@@ -77,7 +80,7 @@ struct PreferencesView: View {
             ForEach(PreferencesTab.allCases) { tab in
                 let selected = activeTab == tab
                 Button {
-                    activeTab = tab
+                    model.activePreferencesTab = tab
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: tab.symbol)
@@ -110,7 +113,7 @@ struct PreferencesView: View {
 
     private var footerBar: some View {
         HStack(spacing: 10) {
-            Text("All preferences apply live and persist automatically.")
+            Text("Changes apply immediately.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(Darkroom.tertiary)
             Spacer()
@@ -138,13 +141,36 @@ struct PreferencesView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 12) {
+            settingsCard(title: "Workspace Mode", symbol: "eye") {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Default Workspace Mode")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text("Auto uses Simple mode for plain images and Advanced mode when masks, spots, ROIs, or DIPS data are present (⌥⌘E).")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    HStack(spacing: 4) {
+                        ForEach(WorkspaceModePreference.allCases) { pref in
+                            Button(pref.rawValue) {
+                                model.setWorkspaceModePreference(pref)
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.workspaceModePreference == pref))
+                        }
+                    }
+                }
+            }
+
             settingsCard(title: "Channel Cards & Playback", symbol: "rectangle.stack") {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Channel Card Density")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("Shortcut ⌥⌘L toggles compact mode live for high-plex stacks.")
+                        Text("Toggle live with ⌥⌘L.")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
                     }
@@ -166,7 +192,7 @@ struct PreferencesView: View {
                         Text("Cine Playback Speed")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("Frame rate for Z / T hyperstack cine loop (\\).")
+                        Text(verbatim: "Frame rate for Z / T playback (\\).")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
                     }
@@ -190,7 +216,7 @@ struct PreferencesView: View {
                             Text("Calibrated Scale Bar Default (B)")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(Darkroom.text)
-                            Text("Shown automatically whenever physical µm/px calibration is present.")
+                            Text("Shown whenever µm/px calibration is present.")
                                 .font(.system(size: 10))
                                 .foregroundStyle(Darkroom.tertiary)
                         }
@@ -207,7 +233,7 @@ struct PreferencesView: View {
                         Text("Pixel Grid at ≥800% Zoom")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("Draws crisp 1-device-pixel boundaries at high magnification (never burned into PNG exports).")
+                        Text("Draws 1-pixel borders at ≥800% zoom (excluded from exports).")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
                     }
@@ -222,7 +248,7 @@ struct PreferencesView: View {
                         Text("Peak-Preserving Max Mip Downsampling")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("Preserves diffraction-limited puncta and FISH spots when zoomed out below 100%.")
+                        Text("Preserves bright puncta when zoomed out below 100%.")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
                     }
@@ -234,10 +260,11 @@ struct PreferencesView: View {
                 HStack(spacing: 12) {
                     floatingToggle("ROI Manager", kind: .roiManager)
                     floatingToggle("Masks Manager", kind: .maskManager)
+                    floatingToggle("Spots Manager", kind: .spotManager)
                     floatingToggle("Analysis Studio", kind: .analysisStudio)
                     Spacer()
                 }
-                Text("Pinned utility windows float cleanly above the darkroom canvas so clicking the image never buries them.")
+                Text("Pinned panels stay above the canvas while clicking the image.")
                     .font(.system(size: 10))
                     .foregroundStyle(Darkroom.tertiary)
 
@@ -248,7 +275,7 @@ struct PreferencesView: View {
                         Text("QuickView Global Hotkey")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("Configure anytime from the Fieldglass menu bar companion icon.")
+                        Text("Change anytime from the menu bar icon.")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
                     }
@@ -279,7 +306,7 @@ struct PreferencesView: View {
                         Text("Sidebar Width")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("Drag the divider edge between the canvas and sidebar, or adjust precisely here (280–420 pt).")
+                        Text("Drag the sidebar divider or adjust here (280–420 pt).")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
                     }
@@ -307,7 +334,7 @@ struct PreferencesView: View {
             }
 
             settingsCard(title: "Default Collapsed Sidebar Modules", symbol: "rectangle.compress.vertical") {
-                Text("Choose which optional workbench modules start collapsed to keep channel histograms front and center:")
+                Text("Choose which modules start collapsed in Advanced mode:")
                     .font(.system(size: 10.5))
                     .foregroundStyle(Darkroom.secondary)
 
@@ -335,6 +362,19 @@ struct PreferencesView: View {
                 }
             }
 
+            settingsCard(title: "Floating Utility Panels", symbol: "pin") {
+                HStack(spacing: 12) {
+                    floatingToggle("ROI Manager", kind: .roiManager)
+                    floatingToggle("Masks Manager", kind: .maskManager)
+                    floatingToggle("Spots Manager", kind: .spotManager)
+                    floatingToggle("Analysis Studio", kind: .analysisStudio)
+                    Spacer()
+                }
+                Text("Keep selected managers floating above the canvas while annotating or inspecting.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+
             settingsCard(title: "Auto-Save ROIs & Masks Sidecar", symbol: "externaldrive.badge.checkmark") {
                 HStack(alignment: .top, spacing: 10) {
                     Toggle(isOn: Binding(
@@ -342,10 +382,10 @@ struct PreferencesView: View {
                         set: { model.setAutoSaveROIsAndMasks($0) }
                     )) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Auto-Save ROIs & Masks Sidecar beside image")
+                            Text("Auto-Save ROIs & Masks Sidecar")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(Darkroom.text)
-                            Text("Automatically writes <stem>.fieldglass_rois.zip and any unsaved *_mask.tif layers right beside the source image. Restored automatically ONLY when reopening that exact image — never leaking across other images.")
+                            Text("Saves <stem>.fieldglass_rois.zip and unsaved *_mask.tif files beside the image and restores them when reopening that image.")
                                 .font(.system(size: 10))
                                 .foregroundStyle(Darkroom.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -609,7 +649,7 @@ struct PreferencesView: View {
                                 .foregroundStyle(Darkroom.text)
                             statusPill("MPS Active", color: WorkbenchPalette.emerald)
                         }
-                        Text("Fieldglass runs Metal 16-bit compositing natively on GPU and automatically exports PYTORCH_ENABLE_MPS_FALLBACK=1 for all Cellpose v3/v4 (CellposeSAM) and Spotiflow runs so unsupported PyTorch ops fall back seamlessly without crashing.")
+                        Text("Runs Metal 16-bit compositing on GPU and sets PYTORCH_ENABLE_MPS_FALLBACK=1 for Cellpose and Spotiflow.")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -672,7 +712,7 @@ struct PreferencesView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .textSelection(.enabled)
-                    Text("Shared isolated venv for Fieldglass & DIPSStudio (PyTorch MPS, CellposeSAM, Spotiflow, Scientific I/O, DIPS).")
+                    Text("Shared venv for Fieldglass and DIPSStudio (PyTorch MPS, CellposeSAM, Spotiflow, DIPS).")
                         .font(.system(size: 10))
                         .foregroundStyle(Darkroom.tertiary)
                 }
@@ -1090,7 +1130,7 @@ struct PreferencesView: View {
                     statusPill("12 Tools", color: Color(red: 0.14, green: 0.90, blue: 0.96))
                 }
 
-                Text("Exposes inspect_image, render_preview, measure_rois, threshold_and_particles, colocalization, inspect_stitch_seams, inspect_spotiflow, inspect_spatial_bundle, record_spatial_adjudication, create_imagej_rois, list_fiji_luts, and open_in_fieldglass for Claude Desktop, Claude Code, Cursor, Antigravity & Orca.")
+                Text("Exposes 12 tools for image inspection, previews, ROIs, thresholding, colocalization, seams, spots, and spatial bundles over stdio.")
                     .font(.system(size: 10))
                     .foregroundStyle(Darkroom.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1173,7 +1213,7 @@ struct PreferencesView: View {
 
 @MainActor
 @Observable
-private final class ManagedSuiteController {
+final class ManagedSuiteController {
     static let dipsLocalSourceKey = "FGDipsLocalSourcePath"
 
     var status: ManagedEnvironmentStatus?

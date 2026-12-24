@@ -248,16 +248,19 @@ extension AppModel {
             let partner: ChannelBundle?
         }
 
-        Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) { () -> Result<LoadedSpatialPayload, any Error> in
-                Result {
+        loadTask = Task { [weak self] in
+            let workTask = Task.detached(priority: .userInitiated) { () -> Result<LoadedSpatialPayload, any Error> in
+                if Task.isCancelled { return .failure(CancellationError()) }
+                return Result {
                     let spatial = try SpatialCompanionLoader.loadBundle(at: bundleURL)
+                    if Task.isCancelled { throw CancellationError() }
                     let primary: ChannelBundle
                     if let pURL = spatial.primaryImageURL, FileManager.default.fileExists(atPath: pURL.path) {
                         primary = try SpatialCompanionLoader.loadPrimaryChannels(at: pURL, manifest: spatial.manifest)
                     } else {
                         primary = Self.makeSyntheticCanvasBundle(for: spatial)
                     }
+                    if Task.isCancelled { throw CancellationError() }
                     var partner: ChannelBundle?
                     if let qURL = spatial.partnerImageURL, FileManager.default.fileExists(atPath: qURL.path),
                        let loadedPartner = try? SpatialCompanionLoader.loadPartnerChannels(at: qURL, manifest: spatial.manifest),
@@ -266,11 +269,17 @@ extension AppModel {
                     }
                     return LoadedSpatialPayload(spatial: spatial, primary: primary, partner: partner)
                 }
-            }.value
+            }
+            let result = await withTaskCancellationHandler {
+                await workTask.value
+            } onCancel: {
+                workTask.cancel()
+            }
 
-            guard let self, token == self.spatialLoadToken else { return }
+            guard !Task.isCancelled, let self, token == self.spatialLoadToken else { return }
             switch result {
             case .failure(let error):
+                if error is CancellationError { return }
                 self.failSpatialBundleLoading("Could not open spatial bundle: \(error.localizedDescription)")
             case .success(let payload):
                 let savedProjectRestore = self.pendingProjectRestore
@@ -317,6 +326,7 @@ extension AppModel {
                 self.spatialGeneration += 1
                 self.spatialMaskGeneration += 1
                 self.spatialGeneFilterGeneration += 1
+                self.resolveWorkspaceModeIfAuto()
                 if let pr = savedProjectRestore {
                     self.applyProjectRestore(pr, isSpatialBundle: true)
                 } else {
@@ -723,58 +733,75 @@ extension AppModel {
 
     func setPartnerChannelVisible(_ index: Int, _ visible: Bool) {
         guard partnerChannelStates.indices.contains(index) else { return }
+        recordUndo("Toggle Partner Ch \(index + 1)")
         partnerChannelStates[index].isVisible = visible
+        bumpDisplayRevision()
         requestRedraw()
     }
 
     func setPartnerChannelTint(_ index: Int, _ tint: ChannelTint) {
         guard partnerChannelStates.indices.contains(index) else { return }
+        recordUndo("Partner Ch \(index + 1) Tint")
         partnerChannelStates[index].tint = tint
         partnerChannelStates[index].lut = .tint
         partnerChannelStates[index].customLUTName = nil
         partnerChannelStates[index].customLUTPath = nil
+        bumpDisplayRevision()
         requestRedraw()
     }
 
     func setPartnerChannelLUT(_ index: Int, _ lut: ChannelLUT) {
         guard partnerChannelStates.indices.contains(index) else { return }
+        recordUndo("Partner Ch \(index + 1) LUT")
         partnerChannelStates[index].lut = lut
         partnerChannelStates[index].customLUTName = nil
         partnerChannelStates[index].customLUTPath = nil
+        bumpDisplayRevision()
         requestRedraw()
     }
 
     func setPartnerCustomLUT(_ index: Int, lut: FijiLUT?) {
         guard partnerChannelStates.indices.contains(index) else { return }
+        recordUndo("Partner Ch \(index + 1) Fiji LUT")
         partnerChannelStates[index].customLUTName = lut?.name
         partnerChannelStates[index].customLUTPath = lut?.sourceURL?.path
+        bumpDisplayRevision()
         requestRedraw()
+        if let lut {
+            flashStatus("Partner Ch \(index + 1) LUT: \(lut.name) (Fiji .lut)")
+        }
     }
 
     func setPartnerChannelOpacity(_ index: Int, _ opacity: Float) {
         guard partnerChannelStates.indices.contains(index) else { return }
+        recordCoalescedUndo("Partner Ch \(index + 1) Opacity")
         partnerChannelStates[index].opacity = min(max(opacity, 0.0), 1.0)
+        bumpDisplayRevision()
         requestRedraw()
     }
 
     func setPartnerChannelWindow(_ index: Int, black: UInt16, white: UInt16) {
         guard partnerChannelStates.indices.contains(index) else { return }
+        recordCoalescedUndo("Partner Ch \(index + 1) Window")
         let lo = min(black, white)
         let hi = max(white, lo &+ 1)
         partnerChannelStates[index].blackPoint = lo
         partnerChannelStates[index].whitePoint = hi
+        bumpDisplayRevision()
         requestRedraw()
     }
 
     func autoContrastPartnerChannel(_ index: Int) {
         guard partnerChannelStates.indices.contains(index),
               let cb = compareBundle, cb.channels.indices.contains(index) else { return }
+        recordUndo("Auto Partner Ch \(index + 1)")
         let s = cb.channels[index].stats
         let lo = s.p01
         let hi = max(s.p999, lo &+ 1)
         partnerChannelStates[index].blackPoint = lo
         partnerChannelStates[index].whitePoint = hi
         partnerChannelStates[index].gamma = 1.0
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -782,6 +809,7 @@ extension AppModel {
     func smartContrastPartnerChannel(_ index: Int) {
         guard partnerChannelStates.indices.contains(index),
               let cb = compareBundle, cb.channels.indices.contains(index) else { return }
+        recordUndo("Smart Partner Ch \(index + 1)")
         let s = cb.channels[index].stats
         let span = max(1.0, Double(s.p999) - Double(s.median))
         let lo = UInt16(clamping: Int((Double(s.median) + span * 0.06).rounded()))
@@ -789,6 +817,7 @@ extension AppModel {
         partnerChannelStates[index].blackPoint = lo
         partnerChannelStates[index].whitePoint = hi
         partnerChannelStates[index].gamma = 0.85
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -800,6 +829,7 @@ extension AppModel {
     /// Solos a single Partner / Confocal channel; clicking again restores prior visibility.
     func soloPartnerChannel(_ index: Int) {
         guard partnerChannelStates.count > 1, partnerChannelStates.indices.contains(index) else { return }
+        recordUndo("Solo Partner Ch \(index + 1)")
         if isPartnerChannelSoloed(index), let prior = preSoloPartnerVisibility, prior.count == partnerChannelStates.count {
             for i in partnerChannelStates.indices { partnerChannelStates[i].isVisible = prior[i] }
             preSoloPartnerVisibility = nil
@@ -807,6 +837,7 @@ extension AppModel {
             preSoloPartnerVisibility = partnerChannelStates.map(\.isVisible)
             for i in partnerChannelStates.indices { partnerChannelStates[i].isVisible = (i == index) }
         }
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -884,14 +915,15 @@ extension AppModel {
     }
 
     func toggleLandmarkPlacement() {
-        isPlacingLandmark.toggle()
-        if !isPlacingLandmark {
+        if isPlacingLandmark {
+            isPlacingLandmark = false
             pendingFixedPoint = nil
             flashStatus("Exited landmark placement mode")
         } else {
+            if splitGrid { toggleSplitGrid() }
+            exitAllInteractiveModes(keeping: "landmark")
+            isPlacingLandmark = true
             showBigWarpLandmarks = true
-            if rulerMode { rulerMode = false }
-            if spotROIMode { spotROIMode = false }
             pendingFixedPoint = nil
             flashStatus("Landmark mode: click Fixed nucleus on Primary, then Moving nucleus on Partner")
         }
@@ -904,7 +936,7 @@ extension AppModel {
             flashStatus("Cancelled pending Fixed landmark point")
         } else {
             isPlacingLandmark = false
-        showBigWarpLandmarks = false
+            showBigWarpLandmarks = !bigWarpLandmarks.isEmpty
             flashStatus("Exited landmark placement mode")
         }
         requestRedraw()

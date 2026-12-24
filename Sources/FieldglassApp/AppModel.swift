@@ -129,6 +129,33 @@ enum ActiveWorkbenchSheet: Identifiable, Equatable {
     }
 }
 
+enum WorkspaceComplexityMode: String, CaseIterable, Identifiable, Sendable {
+    case simple = "Simple"
+    case advanced = "Advanced"
+    var id: String { rawValue }
+}
+
+enum WorkspaceModePreference: String, CaseIterable, Identifiable, Sendable {
+    case auto = "Auto (Smart)"
+    case simple = "Always Simple"
+    case advanced = "Always Advanced"
+    var id: String { rawValue }
+}
+
+enum SidebarInspectorTab: String, CaseIterable, Identifiable, Sendable {
+    case channels = "Channels"
+    case layers = "Layers"
+    case tools = "Tools"
+    var id: String { rawValue }
+}
+
+struct PendingProjectRestore {
+    let session: FieldglassProjectSession
+    let projectURL: URL
+    let restoredMasks: [SegmentationMaskLayer]
+    let restoredSpots: [(run: SpotiflowRun, record: SavedSpotLayerRecord, csvURL: URL)]
+}
+
 @MainActor
 @Observable
 final class AppModel {
@@ -142,6 +169,104 @@ final class AppModel {
         static let pixelGrid = "FGShowPixelGrid"
         static let peakMip = "FGPeakPreservingMip"
         static let cineFPS = "FGCineFPS"
+        static let workspaceModePreference = "FGWorkspaceModePreference"
+    }
+
+    // MARK: Workspace Complexity Mode (Simple | Advanced)
+
+    var workspaceModePreference: WorkspaceModePreference = {
+        if let raw = UserDefaults.standard.string(forKey: "FGWorkspaceModePreference"),
+           let pref = WorkspaceModePreference(rawValue: raw) {
+            return pref
+        }
+        return .auto
+    }()
+
+    private(set) var workspaceMode: WorkspaceComplexityMode = .advanced
+    @ObservationIgnored private var userPinnedWorkspaceMode = false
+
+    var isSimpleMode: Bool { workspaceMode == .simple }
+
+    var hasAdvancedContext: Bool {
+        bundle?.dipsOverview != nil
+            || bundle?.hasMaskOverlay == true
+            || !maskLayers.isEmpty
+            || effectiveSpotiflow != nil
+            || hasSpatialCompanionContext
+            || !managedROIs.isEmpty
+            || bundle?.stackDimensions?.hasT == true
+            || timeSeriesProfile != nil
+    }
+
+    func setWorkspaceModePreference(_ pref: WorkspaceModePreference) {
+        workspaceModePreference = pref
+        UserDefaults.standard.set(pref.rawValue, forKey: Keys.workspaceModePreference)
+        userPinnedWorkspaceMode = false
+        if bundle != nil {
+            resolveWorkspaceModeIfAuto(allowDowngrade: true)
+        } else {
+            switch pref {
+            case .simple: workspaceMode = .simple
+            case .advanced, .auto: workspaceMode = .advanced
+            }
+        }
+    }
+
+    func setWorkspaceMode(_ mode: WorkspaceComplexityMode, userInitiated: Bool = true) {
+        if userInitiated { userPinnedWorkspaceMode = true }
+        guard workspaceMode != mode else { return }
+        workspaceMode = mode
+        if userInitiated {
+            flashStatus(mode == .simple ? "Simple Mode (⌥⌘E)" : "Advanced Mode (⌥⌘E)")
+        }
+        requestRedraw()
+    }
+
+    func toggleWorkspaceMode() {
+        setWorkspaceMode(isSimpleMode ? .advanced : .simple, userInitiated: true)
+    }
+
+    func resolveWorkspaceModeIfAuto(allowDowngrade: Bool = false) {
+        switch workspaceModePreference {
+        case .simple:
+            if !userPinnedWorkspaceMode { workspaceMode = .simple }
+        case .advanced:
+            if !userPinnedWorkspaceMode { workspaceMode = .advanced }
+        case .auto:
+            guard !userPinnedWorkspaceMode else { return }
+            if hasAdvancedContext {
+                workspaceMode = .advanced
+            } else if allowDowngrade {
+                workspaceMode = .simple
+            }
+        }
+    }
+
+    // MARK: Shared Workbench & Lifecycle Tokens
+
+    var activePreferencesTab: PreferencesTab = .general
+    let pythonSuite = ManagedSuiteController()
+    private(set) var displayRevision: Int = 0
+    private(set) var exportRequestToken: Int = 0
+    var pendingExportInitialScope: ExportCropScope? = nil
+    var pendingExportInitialMode: ExportStudioMode? = nil
+    private(set) var zOrthoRequestToken: Int = 0
+    var pendingZOrthoRequest: ZOrthoRequest? = nil
+    var isQuickView: Bool = false
+    @ObservationIgnored var onPromoteFromQuickView: (() -> Void)? = nil
+    var isSpacePanning: Bool = false
+    var remoteSyncedCursor: PixelCoord? = nil
+
+    var hasActiveDrawTool: Bool {
+        rulerMode || spotROIMode || roiDrawTool != .none || isPlacingLandmark
+    }
+
+    func bumpDisplayRevision() {
+        displayRevision &+= 1
+    }
+
+    func bumpZOrthoRequestToken() {
+        zOrthoRequestToken &+= 1
     }
 
     // MARK: Data & view state
@@ -153,6 +278,10 @@ final class AppModel {
     var timeSeriesProfile: TimeSeriesProfile?
     var isComputingTimeSeries = false
     private(set) var isLoading = false
+    /// True during a lightweight folder/queue step while the previous frame stays mounted on GPU.
+    private(set) var isFolderStepLoading = false
+    /// When set by `--seams` or `fieldglass://open?...&seams=1`, enables stitch seams once overlay loads.
+    var pendingOpenWithSeams = false
     /// Live load progress & bottleneck diagnosis shown in `LoadingOverlay` while opening files or computing MIPs.
     struct LoadingState: Equatable {
         var title: String
@@ -206,7 +335,15 @@ final class AppModel {
     @ObservationIgnored private var enrichToken = 0
     @ObservationIgnored private var enrichmentTask: Task<Void, Never>?
     @ObservationIgnored private var neighboursTask: Task<Void, Never>?
-    var errorMessage: String?
+    @ObservationIgnored var loadTask: Task<Void, Never>?
+    var errorMessage: String? {
+        willSet {
+            errorActionTitle = nil
+            errorAction = nil
+        }
+    }
+    var errorActionTitle: String? = nil
+    var errorAction: (() -> Void)? = nil
     private(set) var statusMessage: String?
 
     private(set) var showRaw = false
@@ -216,9 +353,14 @@ final class AppModel {
 
     /// Same-shape wavelength siblings next to the first loaded channel (Load Siblings / Stack all N ch).
     private(set) var siblingChannelURLs: [URL] = []
-    /// All TIFFs in the first channel's folder, for QuickView ◀ ▶ scrubbing.
+    /// All browsable images in the active folder or custom dropped multi-file queue, for ◀ ▶ scrubbing.
     private(set) var folderTIFFs: [URL] = []
     private(set) var folderIndex: Int?
+    /// Non-nil when the user dropped multiple non-sibling images so the scrubber steps through that exact queue.
+    @ObservationIgnored private var customBrowseURLs: [URL]? = nil
+    /// Standardized parent directory of the cached `folderTIFFs` list so stepping inside one folder never rescans or flashes.
+    @ObservationIgnored private var cachedFolderDirectoryPath: String? = nil
+    var isCustomBrowseQueue: Bool { customBrowseURLs != nil }
     /// One-line hint (QuickView: Finder selection empty / Automation not granted, …).
     var hint: String?
     /// Channels whose histogram uses the fixed 0–65535 axis instead of the data-adaptive one.
@@ -277,14 +419,20 @@ final class AppModel {
     // MARK: DIPS: masks, hyperstack slices, pipeline stages
 
     /// Cellpose mask overlay visibility (only meaningful when `bundle.hasMaskOverlay`).
-    var showMasks = true
-    var maskOpacity: Float = 0.85
+    var showMasks = true {
+        didSet { if showMasks != oldValue { bumpDisplayRevision() } }
+    }
+    var maskOpacity: Float = 0.85 {
+        didSet { if maskOpacity != oldValue { bumpDisplayRevision() } }
+    }
     /// Mask overlay rendering style: `0 = Outline+Fill`, `1 = Outlines`, `2 = Solid`.
-    var maskRenderStyle: Int = 0
+    var maskRenderStyle: Int = 0 {
+        didSet { if maskRenderStyle != oldValue { bumpDisplayRevision() } }
+    }
 
     // MARK: DIPS workbench state (stage compare, cell inspector, seams, runner)
 
-    /// W / D stage comparison (GPU split-curtain wipe or signed residual).
+    /// W / D stage comparison (Wipe or signed residual).
     var compareMode: StageCompareMode = .off
     /// Normalized canvas X of the wipe curtain, clamped to [0.05, 0.95].
     var wipePosition: Double = 0.5
@@ -307,7 +455,7 @@ final class AppModel {
     /// Per-cell forensic gene & stability breakdown computed on canvas click in `.fgspatial` bundles.
     var selectedSpatialCellForensics: SpatialCellForensics?
 
-    // MARK: Spatial Companion state (hidden in single-image darkroom until a partner image or .fgspatial bundle is loaded)
+    // MARK: Spatial Imaging state (hidden in single-image darkroom until a partner image or .fgspatial bundle is loaded)
 
     var spatialBundle: SpatialBundle?
     var spatialGeneration = 0
@@ -412,7 +560,7 @@ final class AppModel {
         set { if newValue { presentSheet(.imsTileGrid) } else { closeSubwindow(.imsTileGrid) } }
     }
     var imsTileGridURLs: [URL] = []
-    /// Spotiflow subpixel spot overlay & spatial-first investigator (supports multiple runs, ROI box, per-channel toggles & A↔B compare).
+    /// Spot overlay & Spot Inspector (supports multiple runs, ROI box, per-channel toggles & A↔B compare).
     var showSpotiflowOverlay = false
     var showSpotiflowInvestigator: Bool {
         get { openWorkbenchWindows.contains(.spotiflowInvestigator) }
@@ -440,7 +588,7 @@ final class AppModel {
     var hiddenSpotChannels: Set<String> = []
     /// When true, Spotiflow spot channel visibility automatically mirrors the image's visible/soloed channels.
     var spotSyncWithImageChannels = true
-    /// Interactive drag-to-draw Canvas Crop / ROI box mode (`X` key — works for 3D Z-View, Export & Crop, and Spotiflow!).
+    /// Interactive drag-to-draw Canvas Crop / ROI box mode (`X` key — works for 3D Z-View, Export, and Spot Inspector).
     var spotROIMode = false
     var spotROIOpensInvestigatorOnRelease = false
 
@@ -469,6 +617,8 @@ final class AppModel {
     /// Multi-Layer Segmentation Mask Stack & Direct Object Quantification (NO ROI conversion needed!).
     var maskLayers: [SegmentationMaskLayer] = []
     var activeMaskLayerID: UUID?
+    /// Layers whose tint color was explicitly customized in Masks Manager (triggers tinted live compositing).
+    var customColoredMaskLayerIDs: Set<UUID> = []
     var lastMaskStats: MaskStatsSummary?
     var isExtractingMaskStats = false
     var maskStatsScope: ROIRunScope = .fullImage
@@ -482,7 +632,9 @@ final class AppModel {
     var redoStack: [FieldglassUndoSnapshot] = []
     @ObservationIgnored var isApplyingUndoRedo = false
 
-    /// Modular Sidebar & Channel Density Preferences (persisted in UserDefaults).
+    /// Modular Sidebar, Inspector Tab & Channel Density Preferences (persisted in UserDefaults).
+    var activeInspectorTab: SidebarInspectorTab = .channels
+    var selectedChannelID: UUID? = nil
     var compactChannelCardsOverride: Bool? = UserDefaults.standard.object(forKey: "FGCompactChannelCards") as? Bool
     var expandedChannelIDs: Set<UUID> = []
     var sidebarWidth: CGFloat = {
@@ -490,6 +642,17 @@ final class AppModel {
         return saved >= 270 && saved <= 440 ? CGFloat(saved) : 316
     }()
     var collapsedSidebarModules: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "FGCollapsedSidebarModules") ?? ["pipeline", "spotiflow"])
+
+    /// True when any overlay/companion layer (masks, spots, ROIs, or partner image) is present on the dataset.
+    var hasOverlayLayers: Bool {
+        bundle?.hasMaskOverlay == true
+            || bundle?.maskURL != nil
+            || !maskLayers.isEmpty
+            || effectiveSpotiflow != nil
+            || !allSpotiflowRuns.isEmpty
+            || !managedROIs.isEmpty
+            || hasSpatialCompanionContext
+    }
 
     var effectiveCompactChannelCards: Bool {
         if let override = compactChannelCardsOverride { return override }
@@ -509,10 +672,12 @@ final class AppModel {
         setCompactChannelCards(!effectiveCompactChannelCards)
     }
 
-    func setSidebarWidth(_ width: CGFloat) {
+    func setSidebarWidth(_ width: CGFloat, persist: Bool = true) {
         let clamped = min(max(width, 280), 420)
         sidebarWidth = clamped
-        UserDefaults.standard.set(Double(clamped), forKey: "FGSidebarWidth")
+        if persist {
+            UserDefaults.standard.set(Double(clamped), forKey: "FGSidebarWidth")
+        }
     }
 
     func isSidebarModuleCollapsed(_ id: String) -> Bool {
@@ -549,7 +714,10 @@ final class AppModel {
     }
 
     func openShortcuts() { presentSheet(.shortcuts) }
-    func openPreferences() { presentSheet(.preferences) }
+    func openPreferences(tab: PreferencesTab? = nil) {
+        if let tab { activePreferencesTab = tab }
+        presentSheet(.preferences)
+    }
 
     func openThresholdForActiveRegion() {
         if let ctx = activeRegionContext {
@@ -619,10 +787,23 @@ final class AppModel {
     @ObservationIgnored var thresholdPrefixCache: (key: String, total: Int, prefix: [Int])?
     @ObservationIgnored var draggingROIID: UUID?
     @ObservationIgnored var draggingROILastImagePt: CGPoint?
+    @ObservationIgnored var draggingROIStartImagePt: CGPoint?
+    @ObservationIgnored var draggingROIStartDevicePt: CGPoint?
+    @ObservationIgnored var draggingROIInitialBounds: CGRect?
+    @ObservationIgnored var draggingROIInitialPoints: [CGPoint]?
+    @ObservationIgnored var draggingROIInitialLineStart: CGPoint?
+    @ObservationIgnored var draggingROIInitialLineEnd: CGPoint?
+    @ObservationIgnored var draggingROIDidMutate = false
     @ObservationIgnored var resizingROICorner: ROICornerHandle?
+    @ObservationIgnored var resizingROIAnchorBounds: CGRect?
+    @ObservationIgnored var draggingRulerEndpoint: Int? = nil
+    @ObservationIgnored var draggingRulerDidMutate = false
+    @ObservationIgnored var lastCoalescedUndo: (actionName: String, timestamp: Date)?
+    @ObservationIgnored var roiMeasureDebounceTask: Task<Void, Never>?
     @ObservationIgnored var pendingRestoredROIs: [ImageJROI]?
     @ObservationIgnored var pendingRestoredMaskLayers: [SegmentationMaskLayer]?
-    @ObservationIgnored var pendingProjectRestore: (session: FieldglassProjectSession, projectURL: URL, restoredMasks: [SegmentationMaskLayer])?
+    @ObservationIgnored var pendingDroppedLUTs: [URL] = []
+    @ObservationIgnored var pendingProjectRestore: PendingProjectRestore?
     @ObservationIgnored private var preDepthColorDisplay: [(black: UInt16, white: UInt16, gamma: Float, lut: ChannelLUT, customName: String?, customPath: String?)]?
     var spotROIRect: CGRect?
     @ObservationIgnored var spotROIDragStart: CGPoint?
@@ -711,14 +892,22 @@ final class AppModel {
     /// Installs a same-FOV bundle (slice / stage) without touching contrast or viewport.
     func installPreservingView(_ loaded: ChannelBundle) {
         let old = bundle
+        let previousSelectedIndex = old?.channels.firstIndex(where: { $0.id == selectedChannelID })
         var next = loaded
         if let old { next = Self.preservingDisplay(loaded, from: old) }
         if next.channels.count > Self.maxChannels { next.channels = Array(next.channels.prefix(Self.maxChannels)) }
         let sameShape = old.map { $0.width == next.width && $0.height == next.height } ?? false
         bundle = next
+        if let idx = previousSelectedIndex, next.channels.indices.contains(idx) {
+            selectedChannelID = next.channels[idx].id
+        } else if !next.channels.contains(where: { $0.id == selectedChannelID }) {
+            selectedChannelID = next.channels.first?.id
+        }
+        lastMaskStats = nil
         smartAutoChannels.removeAll()
         preSmartDisplay.removeAll()
         textureGeneration += 1
+        bumpDisplayRevision()
         if !sameShape {
             ruler = nil
             rulerMode = false
@@ -739,6 +928,7 @@ final class AppModel {
         }
         if !canSplitGrid { splitGrid = false }
         window?.title = "Fieldglass — \(next.title)"
+        windowManager?.refreshDataBoundTitles(model: self)
         refreshCompareAfterInstall()
         requestRedraw()
     }
@@ -747,6 +937,8 @@ final class AppModel {
     func beginSpatialBundleLoading(title: String) {
         stopCine()
         bundle = nil
+        activeInspectorTab = .channels
+        selectedChannelID = nil
         stageCache = nil
         ruler = nil
         rulerMode = false
@@ -774,12 +966,17 @@ final class AppModel {
         isEnrichingDIPS = false
         dipsEnrichmentStage = nil
         isMaskLoading = false
+        cleanView = false
+        activeInspectorTab = .channels
+        selectedChannelID = nil
+        loadTask?.cancel()
+        loadTask = nil
         isLoading = true
-        errorMessage = nil
+        dismissError()
         loadToken += 1
         loadingState = LoadingState(
             title: title,
-            stage: "Loading spatial companion bundle…",
+            stage: "Loading spatial bundle…",
             detail: nil,
             fraction: 0.25,
             fileBytes: 0,
@@ -800,17 +997,47 @@ final class AppModel {
             next.channels = Array(next.channels.prefix(Self.maxChannels))
         }
         bundle = next
+        activeInspectorTab = .channels
+        selectedChannelID = next.channels.first?.id
         showRaw = false
         if !canSplitGrid { splitGrid = false }
         textureGeneration += 1
+        bumpDisplayRevision()
         fit()
         window?.title = "Fieldglass — \(windowTitle)"
+        windowManager?.refreshDataBoundTitles(model: self)
         if let pr = pendingProjectRestore {
             pendingProjectRestore = nil
             applyProjectRestore(pr, isSpatialBundle: true)
         } else {
             requestRedraw()
         }
+    }
+
+    /// Prepares the darkroom canvas loading overlay for an asynchronous `.fgproject` read without exposing `private(set)` setters.
+    func beginProjectSessionLoading(title: String, detail: String?, isRemoteVolume: Bool) -> Int {
+        cleanView = false
+        loadTask?.cancel()
+        loadTask = nil
+        loadToken += 1
+        isLoading = true
+        dismissError()
+        loadingState = LoadingState(
+            title: title,
+            stage: "Reading .fgproject workspace…",
+            detail: detail,
+            fraction: 0.12,
+            fileBytes: 0,
+            isRemoteVolume: isRemoteVolume,
+            volumeName: nil,
+            startedAt: Date()
+        )
+        return loadToken
+    }
+
+    func endProjectSessionLoading() {
+        isLoading = false
+        loadingState = nil
     }
 
     /// Cancels spatial loading overlay and displays an error message if loading failed.
@@ -944,14 +1171,21 @@ final class AppModel {
     func clear(purgeCaches: Bool = false) {
         stopCine()
         loadToken += 1
+        spatialLoadToken += 1
+        loadTask?.cancel()
+        loadTask = nil
         sliceToken += 1
         stageToken += 1
         statusToken += 1
         stageHUDToken += 1
         bundle = nil
+        activeInspectorTab = .channels
+        selectedChannelID = nil
         stageCache = nil
         lastRequestedPaths = []
         isLoading = false
+        isFolderStepLoading = false
+        pendingOpenWithSeams = false
         loadingState = nil
         lastLoadTiming = nil
         isEnrichingDIPS = false
@@ -961,13 +1195,21 @@ final class AppModel {
         enrichmentTask = nil
         neighboursTask?.cancel()
         neighboursTask = nil
+        roiMeasureDebounceTask?.cancel()
+        roiMeasureDebounceTask = nil
         isMaskLoading = false
+        isSpacePanning = false
+        remoteSyncedCursor = nil
+        userPinnedWorkspaceMode = false
         smartAutoChannels.removeAll()
         preSmartDisplay.removeAll()
         preSoloVisibility = nil
         preDepthColorDisplay = nil
         pendingExportCropRect = nil
         pendingProjectRestore = nil
+        pendingRestoredROIs = nil
+        pendingRestoredMaskLayers = nil
+        pendingDroppedLUTs = []
         fullAxisChannels.removeAll()
         showClipOverlay = false
         showMasks = true
@@ -980,13 +1222,16 @@ final class AppModel {
         pendingT = nil
         cursor = nil
         cursorDeviceAnchor = nil
-        errorMessage = nil
+        dismissError()
         statusMessage = nil
         hint = nil
         stageHUD = nil
         siblingChannelURLs = []
         folderTIFFs = []
         folderIndex = nil
+        customBrowseURLs = nil
+        cachedFolderDirectoryPath = nil
+        customColoredMaskLayerIDs = []
         showRaw = false
         ruler = nil
         rulerMode = false
@@ -1002,10 +1247,19 @@ final class AppModel {
         if purgeCaches { ChannelLoader.invalidateCaches() }
     }
 
-    /// Cancels an in-flight image load (e.g. slow SMB volume) and returns cleanly to the welcome view.
+    /// Cancels an in-flight image, spatial bundle, or `.fgproject` load and returns cleanly to the welcome view.
     func cancelLoad() {
         loadToken += 1
+        spatialLoadToken += 1
+        loadTask?.cancel()
+        loadTask = nil
+        pendingProjectRestore = nil
+        pendingRestoredROIs = nil
+        pendingRestoredMaskLayers = nil
+        pendingDroppedLUTs = []
         isLoading = false
+        isFolderStepLoading = false
+        pendingOpenWithSeams = false
         loadingState = nil
         lastRequestedPaths = []
         flashStatus("Load cancelled")
@@ -1013,40 +1267,31 @@ final class AppModel {
 
     // MARK: Loading
 
-    func open(urls rawURLs: [URL]) {
+    func open(urls rawURLs: [URL], isFolderStep: Bool = false) {
         let urls = rawURLs.map(\.standardizedFileURL)
         guard !urls.isEmpty else { return }
         if urls.count == 1, SpatialCompanionLoader.isSpatialBundle(urls[0]) {
+            if !isFolderStep {
+                customBrowseURLs = nil
+                cachedFolderDirectoryPath = nil
+            }
             openSpatialBundle(at: urls[0], autoOpenWorkbench: false)
             return
         }
         let key = urls.map(\.path).sorted()
         // AppKit may deliver the same CLI paths both via argv and application(_:open:).
-        if key == lastRequestedPaths, isLoading || bundle != nil { return }
+        if !isFolderStep, key == lastRequestedPaths, isLoading || bundle != nil { return }
         lastRequestedPaths = key
-        // A fresh image never shows (or flashes) the previous one: drop it before decoding starts.
+
+        let keepMountedForStep = isFolderStep && bundle != nil
+        let previousSize: (Int, Int)? = keepMountedForStep ? bundle.map { ($0.width, $0.height) } : nil
+        let previousViewport: (scale: Double, center: CGPoint, isFitMode: Bool)? = keepMountedForStep
+            ? (scale: scale, center: center, isFitMode: isFitMode)
+            : nil
+
         stopCine()
-        bundle = nil
-        stageCache = nil
-        ruler = nil
-        rulerMode = false
-        rulerAwaitingSecondClick = false
-        cursor = nil
-        showRaw = false
         cancelSliceLoad()
         cancelStageLoad()
-        stageHUDToken += 1
-        stageHUD = nil
-        profileCache = nil
-        profileHoverIndex = nil
-        // NOTE: Do NOT clear `lockedRecipe` here! Contrast Lock (⌘K) must persist across FOV opens!
-        fullAxisChannels.removeAll()
-        preSoloVisibility = nil
-        resetWorkbenchState()
-        canvas?.purgeGPUBuffers()
-        textureGeneration += 1
-        smartAutoChannels.removeAll()
-        preSmartDisplay.removeAll()
         enrichToken += 1
         enrichmentTask?.cancel()
         enrichmentTask = nil
@@ -1055,16 +1300,53 @@ final class AppModel {
         isEnrichingDIPS = false
         dipsEnrichmentStage = nil
         isMaskLoading = false
+        loadTask?.cancel()
+        loadTask = nil
+
+        if !isFolderStep {
+            customBrowseURLs = nil
+            cachedFolderDirectoryPath = nil
+        }
+
+        if keepMountedForStep {
+            // Keep the previous image mounted behind a lightweight HUD so MetalCompositorView and the sidebar
+            // never unmount, flicker, or lose scroll position while stepping through a folder or drop queue.
+            isFolderStepLoading = true
+        } else {
+            // A fresh image never shows (or flashes) the previous one: drop it before decoding starts.
+            bundle = nil
+            stageCache = nil
+            ruler = nil
+            rulerMode = false
+            rulerAwaitingSecondClick = false
+            cursor = nil
+            showRaw = false
+            stageHUDToken += 1
+            stageHUD = nil
+            profileCache = nil
+            profileHoverIndex = nil
+            // NOTE: Do NOT clear `lockedRecipe` here! Contrast Lock (⌘K) must persist across FOV opens!
+            fullAxisChannels.removeAll()
+            preSoloVisibility = nil
+            resetWorkbenchState()
+            canvas?.purgeGPUBuffers()
+            textureGeneration += 1
+            smartAutoChannels.removeAll()
+            preSmartDisplay.removeAll()
+            cleanView = false
+            isFolderStepLoading = false
+        }
+
         isLoading = true
-        errorMessage = nil
+        dismissError()
         loadToken += 1
         let token = loadToken
         let firstURL = urls[0]
         // ZERO filesystem syscalls on @MainActor! Show the loading card on frame 0 and probe
-        // volume locality / file size inside the background worker so slow SMB shares never stall UI.
+        // volume locality / file size / sibling stacking inside the background worker.
         loadingState = LoadingState(
             title: urls.count == 1 ? firstURL.lastPathComponent : "\(urls.count) files · \(firstURL.deletingLastPathComponent().lastPathComponent)",
-            stage: "Opening file…",
+            stage: keepMountedForStep ? "Loading \(firstURL.lastPathComponent)…" : "Opening file…",
             detail: nil,
             fraction: 0.04,
             fileBytes: 0,
@@ -1082,11 +1364,36 @@ final class AppModel {
             }
         }
 
-        Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) { () -> Result<ChannelBundle, any Error> in
-                let isRemote = VolumeProbe.isRemoteVolume(firstURL)
-                let volName = VolumeProbe.volumeName(firstURL)
-                let bytes: Int64 = urls.reduce(0) { $0 + (VolumeProbe.fileSize($1) ?? 0) }
+        loadTask = Task { [weak self] in
+            let workTask = Task.detached(priority: .userInitiated) { () -> Result<ChannelBundle, any Error> in
+                if Task.isCancelled { return .failure(CancellationError()) }
+
+                var loadTargets = urls
+                if !isFolderStep && urls.count > 1 {
+                    let stackAsSiblings = ChannelLoader.shouldStackAsMultiChannelSiblings(urls)
+                    if !stackAsSiblings {
+                        let sorted = urls.sorted {
+                            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+                        }
+                        loadTargets = [sorted[0]]
+                        await MainActor.run { [weak self] in
+                            guard let self, self.loadToken == token else { return }
+                            self.customBrowseURLs = sorted
+                            self.cachedFolderDirectoryPath = nil
+                            self.folderTIFFs = sorted
+                            self.folderIndex = 0
+                            self.lastRequestedPaths = [sorted[0].path]
+                            self.loadingState?.title = sorted[0].lastPathComponent
+                            self.loadingState?.detail = "Queue 1 / \(sorted.count) dropped files"
+                        }
+                    }
+                }
+
+                if Task.isCancelled { return .failure(CancellationError()) }
+                let primaryURL = loadTargets[0]
+                let isRemote = VolumeProbe.isRemoteVolume(primaryURL)
+                let volName = VolumeProbe.volumeName(primaryURL)
+                let bytes: Int64 = loadTargets.reduce(0) { $0 + (VolumeProbe.fileSize($1) ?? 0) }
                 Task { @MainActor [weak self] in
                     guard let self, self.loadToken == token else { return }
                     self.loadingState?.isRemoteVolume = isRemote
@@ -1098,7 +1405,7 @@ final class AppModel {
                 }
                 return Result {
                     try ChannelLoader.load(
-                        urls: urls,
+                        urls: loadTargets,
                         includeDIPSContext: false,
                         progress: onProgress,
                         onTiming: { report in
@@ -1106,8 +1413,21 @@ final class AppModel {
                         }
                     )
                 }
-            }.value
-            self?.finishLoad(result, token: token, timing: timingBox.get())
+            }
+            let result = await withTaskCancellationHandler {
+                await workTask.value
+            } onCancel: {
+                workTask.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            self?.finishLoad(
+                result,
+                token: token,
+                timing: timingBox.get(),
+                isFolderStep: isFolderStep,
+                previousSize: previousSize,
+                previousViewport: previousViewport
+            )
         }
     }
 
@@ -1118,9 +1438,18 @@ final class AppModel {
         func get() -> LoadTimingReport? { lock.withLock { report } }
     }
 
-    private func finishLoad(_ result: Result<ChannelBundle, any Error>, token: Int, timing: LoadTimingReport? = nil, preserveExistingDisplay: Bool = false) {
+    private func finishLoad(
+        _ result: Result<ChannelBundle, any Error>,
+        token: Int,
+        timing: LoadTimingReport? = nil,
+        preserveExistingDisplay: Bool = false,
+        isFolderStep: Bool = false,
+        previousSize: (Int, Int)? = nil,
+        previousViewport: (scale: Double, center: CGPoint, isFitMode: Bool)? = nil
+    ) {
         guard token == loadToken else { return }
         isLoading = false
+        isFolderStepLoading = false
         loadingState = nil
         lastLoadTiming = timing
         isSliceLoading = false
@@ -1132,6 +1461,10 @@ final class AppModel {
         case .failure(let error):
             lastRequestedPaths = []
             pendingProjectRestore = nil
+            pendingDroppedLUTs = []
+            if error is CancellationError { return }
+            pendingOpenWithSeams = false
+            // On a folder/queue step failure, preserve folderTIFFs and folderIndex so the next ⌥→ skips past it!
             errorMessage = error.localizedDescription
         case .success(var loaded):
             let projectRestore = pendingProjectRestore
@@ -1169,6 +1502,7 @@ final class AppModel {
             stageCache = nil
             preDepthColorDisplay = nil
             pendingExportCropRect = nil
+            customColoredMaskLayerIDs = []
             resetWorkbenchState()
             if let restored = pendingRestoredROIs {
                 pendingRestoredROIs = nil
@@ -1189,8 +1523,19 @@ final class AppModel {
                     showSpotiflowOverlay = true
                 }
             }
+            let prevSelectedIndex: Int? = isFolderStep
+                ? bundle?.channels.firstIndex(where: { $0.id == selectedChannelID })
+                : nil
             stopCine()
             bundle = loaded
+            if !isFolderStep && !preserveExistingDisplay {
+                activeInspectorTab = .channels
+            }
+            if let idx = prevSelectedIndex, loaded.channels.indices.contains(idx) {
+                selectedChannelID = loaded.channels[idx].id
+            } else if !preserveExistingDisplay || selectedChannelID == nil || !loaded.channels.contains(where: { $0.id == selectedChannelID }) {
+                selectedChannelID = loaded.channels.first?.id
+            }
             showRaw = false
             sliceToken += 1
             stageToken += 1
@@ -1200,18 +1545,44 @@ final class AppModel {
             profileCache = nil
             profileHoverIndex = nil
             if !canSplitGrid { splitGrid = false }
-            cleanView = false // a freshly opened/promoted bundle always shows its controls
+            if !isFolderStep {
+                cleanView = false // a freshly opened/promoted bundle always shows its controls
+            }
             cursor = nil
             textureGeneration += 1
-            isFitMode = true
-            fit()
+            bumpDisplayRevision()
+
+            if isFolderStep,
+               let prev = previousSize, prev.0 == loaded.width, prev.1 == loaded.height,
+               let vp = previousViewport, !vp.isFitMode, vp.scale.isFinite, vp.scale > 0 {
+                // Keep exact zoom & pan across same-dimension images while scrubbing a folder!
+                isFitMode = false
+                scale = min(max(vp.scale, minScale), maxScale)
+                center = vp.center
+                clampCenter()
+            } else {
+                isFitMode = true
+                fit()
+            }
+
             window?.title = "Fieldglass — \(loaded.title)"
+            windowManager?.refreshDataBoundTitles(model: self)
             hint = nil
+            if !preserveExistingDisplay && !isFolderStep {
+                userPinnedWorkspaceMode = false
+            }
+            if !pendingDroppedLUTs.isEmpty {
+                let luts = pendingDroppedLUTs
+                pendingDroppedLUTs = []
+                for (offset, lutURL) in luts.enumerated() where offset < loaded.channels.count {
+                    installAndApplyFijiLUT(from: lutURL, channelIndex: offset)
+                }
+            }
             if let timing, timing.totalMs >= 500 || timing.isRemoteVolume {
                 flashStatus("Loaded · \(timing.compactSummary) · bottleneck: \(timing.dominantBottleneck)")
             }
             recordRecentOpen(urls: lastRequestedPaths.map { URL(fileURLWithPath: $0) }, bundle: loaded)
-            refreshNeighbours()
+            refreshNeighbours(isFolderStep: isFolderStep)
             if let restoredMasks, !restoredMasks.isEmpty {
                 let matching = restoredMasks.filter { $0.plane.width == loaded.width && $0.plane.height == loaded.height }
                 if !matching.isEmpty {
@@ -1231,6 +1602,11 @@ final class AppModel {
                 restoreSavedSidecarROIsIfPresent()
             }
             if !managedROIs.isEmpty { measureManagedROIs() }
+            if pendingOpenWithSeams && loaded.stitchOverlay != nil {
+                showStitchSeams = true
+                pendingOpenWithSeams = false
+            }
+            resolveWorkspaceModeIfAuto(allowDowngrade: !isFolderStep && !preserveExistingDisplay)
             let loadedSnapshot = loaded
             Task { [weak self] in
                 let sidecar = await Task.detached(priority: .utility) {
@@ -1248,6 +1624,8 @@ final class AppModel {
             // WITHOUT blocking the live GPU image!
             if !loaded.isLabelMask && !loaded.isStandardRGB && loaded.dipsOverview == nil && loaded.dipsStages.isEmpty && loaded.stitchOverlay == nil {
                 startAsyncDIPSEnrichment(for: loaded, loadToken: token)
+            } else {
+                pendingOpenWithSeams = false
             }
         }
     }
@@ -1309,6 +1687,7 @@ final class AppModel {
                 self.isEnrichingDIPS = false
                 self.dipsEnrichmentStage = nil
                 self.enrichmentTask = nil
+                self.pendingOpenWithSeams = false
             }
         }
     }
@@ -1350,6 +1729,11 @@ final class AppModel {
             stitchOverlay: fast.stitchOverlay ?? cur.stitchOverlay,
             cellTable: cur.cellTable, spotiflow: cur.spotiflow, spotiflowRuns: cur.spotiflowRuns
         )
+        if pendingOpenWithSeams && (fast.stitchOverlay != nil || cur.stitchOverlay != nil) {
+            showStitchSeams = true
+            pendingOpenWithSeams = false
+        }
+        resolveWorkspaceModeIfAuto(allowDowngrade: false)
         requestRedraw()
     }
 
@@ -1376,6 +1760,7 @@ final class AppModel {
             textureGeneration += 1
             syncMaskLayersFromBundle()
         }
+        resolveWorkspaceModeIfAuto(allowDowngrade: false)
         requestRedraw()
     }
 
@@ -1415,6 +1800,7 @@ final class AppModel {
                 showSpotiflowOverlay = true
             }
         }
+        resolveWorkspaceModeIfAuto(allowDowngrade: false)
         requestRedraw()
     }
 
@@ -1475,19 +1861,61 @@ final class AppModel {
         open(urls: canonical)
     }
 
-    private func refreshNeighbours() {
+    private func refreshNeighbours(isFolderStep: Bool = false) {
         neighboursTask?.cancel()
         neighboursTask = nil
         guard let first = bundle?.channels.first?.plane.url else {
-            siblingChannelURLs = []
-            folderTIFFs = []
-            folderIndex = nil
+            if !isFolderStep && customBrowseURLs == nil {
+                siblingChannelURLs = []
+                folderTIFFs = []
+                folderIndex = nil
+                cachedFolderDirectoryPath = nil
+            }
             return
         }
-        siblingChannelURLs = []
-        folderTIFFs = []
-        folderIndex = nil
         let token = loadToken
+        let firstResolvedPath = first.standardizedFileURL.resolvingSymlinksInPath().path
+
+        // Preserve active multi-file dropped queue without wiping folderTIFFs or rescanning the directory.
+        if let queue = customBrowseURLs, !queue.isEmpty {
+            folderTIFFs = queue
+            if let match = queue.firstIndex(where: { $0.standardizedFileURL.resolvingSymlinksInPath().path == firstResolvedPath }) {
+                folderIndex = match
+            }
+            siblingChannelURLs = []
+            neighboursTask = Task { [weak self] in
+                let sibs = await Task.detached(priority: .utility) {
+                    ChannelLoader.findSiblingChannelURLs(for: first)
+                }.value
+                guard !Task.isCancelled, let self, token == self.loadToken else { return }
+                self.siblingChannelURLs = sibs
+            }
+            return
+        }
+
+        let dirPath = first.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
+        if cachedFolderDirectoryPath == dirPath && !folderTIFFs.isEmpty {
+            // Same directory: keep cached folderTIFFs intact so the scrubber strip never flashes or jumps!
+            if let match = folderTIFFs.firstIndex(where: { $0.standardizedFileURL.resolvingSymlinksInPath().path == firstResolvedPath }) {
+                folderIndex = match
+            }
+            let cachedCount = folderTIFFs.count
+            neighboursTask = Task { [weak self] in
+                let sibs = await Task.detached(priority: .utility) {
+                    let isRemote = VolumeProbe.isRemoteVolume(first)
+                    return (isRemote && cachedCount > 24) ? [first] : ChannelLoader.findSiblingChannelURLs(for: first)
+                }.value
+                guard !Task.isCancelled, let self, token == self.loadToken else { return }
+                self.siblingChannelURLs = sibs
+            }
+            return
+        }
+
+        siblingChannelURLs = []
+        if !isFolderStep {
+            folderTIFFs = []
+            folderIndex = nil
+        }
         // Keep ALL filesystem probes (including VolumeProbe) off @MainActor so slow SMB mounts never stall UI.
         neighboursTask = Task { [weak self] in
             let (siblings, list) = await Task.detached(priority: .utility) {
@@ -1497,10 +1925,10 @@ final class AppModel {
                 return (sibs, dirList)
             }.value
             guard !Task.isCancelled, let self, token == self.loadToken else { return }
+            self.cachedFolderDirectoryPath = dirPath
             self.siblingChannelURLs = siblings
             self.folderTIFFs = list
-            let path = first.standardizedFileURL.resolvingSymlinksInPath().path
-            self.folderIndex = list.firstIndex { $0.standardizedFileURL.resolvingSymlinksInPath().path == path }
+            self.folderIndex = list.firstIndex { $0.standardizedFileURL.resolvingSymlinksInPath().path == firstResolvedPath }
         }
     }
 
@@ -1523,40 +1951,106 @@ final class AppModel {
 
     // MARK: Recent Files & Folders
 
+    nonisolated static func probePathAvailability(_ path: String) -> (exists: Bool, unmountedVolume: String?) {
+        if FileManager.default.fileExists(atPath: path) {
+            return (true, nil)
+        }
+        if path.hasPrefix("/Volumes/") {
+            let rest = path.dropFirst("/Volumes/".count)
+            if let vol = rest.split(separator: "/").first.map(String.init), !vol.isEmpty {
+                let volPath = "/Volumes/\(vol)"
+                if !FileManager.default.fileExists(atPath: volPath) {
+                    return (false, vol)
+                }
+            }
+        }
+        return (false, nil)
+    }
+
     func recordRecentOpen(urls: [URL], bundle: ChannelBundle) {
         let valid = urls.isEmpty ? bundle.sourceURLs : urls
         RecentItemsStore.recordOpen(requestedURLs: valid, bundle: bundle, files: &recentFiles, folders: &recentFolders)
     }
 
     func openRecent(_ item: RecentOpenItem) {
-        lastRequestedPaths = []
-        reload(urls: item.urls)
+        let paths = item.paths
+        guard !paths.isEmpty else { return }
+        Task { [weak self] in
+            let probe = await Task.detached(priority: .userInitiated) { () -> (missingPath: String?, unmountedVol: String?) in
+                for p in paths {
+                    let res = AppModel.probePathAvailability(p)
+                    if !res.exists { return (p, res.unmountedVolume) }
+                }
+                return (nil, nil)
+            }.value
+            await MainActor.run {
+                guard let self else { return }
+                if let missing = probe.missingPath {
+                    let msg: String
+                    if let vol = probe.unmountedVol {
+                        msg = "“\(item.title)” is on volume “\(vol)”, which is currently unmounted or disconnected."
+                    } else {
+                        msg = "“\(item.title)” could not be found at \(RecentItemsStore.shortenHome(missing)) (moved or deleted)."
+                    }
+                    self.setError(msg, actionTitle: "Remove from Recents") { [weak self] in
+                        self?.removeRecentFile(item)
+                        self?.dismissError()
+                    }
+                    return
+                }
+                self.lastRequestedPaths = []
+                self.reload(urls: item.urls)
+            }
+        }
     }
 
     func openRecentFolder(_ folder: RecentFolderItem, browseInPanel: Bool = false) {
-        if browseInPanel {
-            presentOpenPanel(startingIn: folder.url)
-            return
-        }
         let targetURL = folder.url
+        let targetPath = targetURL.path
         Task { [weak self] in
-            // Probe contents off the main thread so slow SMB folders never block UI!
-            let plan = await Task.detached(priority: .userInitiated) { () -> (imsTiles: [URL], tiffs: [URL]) in
+            // Probe existence & contents off the main thread so slow/unmounted SMB folders never block UI!
+            let plan = await Task.detached(priority: .userInitiated) { () -> (exists: Bool, unmountedVol: String?, imsTiles: [URL], images: [URL]) in
+                let avail = AppModel.probePathAvailability(targetPath)
+                guard avail.exists else {
+                    return (false, avail.unmountedVolume, [], [])
+                }
                 let entries = (try? FileManager.default.contentsOfDirectory(
                     at: targetURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
                 )) ?? []
                 let ims = IMSTileGridLoader.discoverStitchableTiles(from: entries)
-                let tiffs = entries.filter {
-                    let ext = $0.pathExtension.lowercased()
-                    return (ext == "tif" || ext == "tiff") && !$0.lastPathComponent.hasPrefix("._")
+                let images = entries.filter {
+                    !$0.lastPathComponent.hasPrefix("._")
+                        && ChannelLoader.browsableImageExtensions.contains($0.pathExtension.lowercased())
+                        && !DIPSInspector.isLabelMaskFilename($0.path)
                 }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-                return (ims, tiffs)
+                return (true, nil, ims, images)
             }.value
             await MainActor.run {
                 guard let self else { return }
-                if !plan.tiffs.isEmpty {
+                if !plan.exists {
+                    let msg: String
+                    if let vol = plan.unmountedVol {
+                        msg = "Folder “\(folder.name)” on volume “\(vol)” is unavailable (drive disconnected or unmounted)."
+                    } else {
+                        msg = "Folder “\(folder.name)” could not be found at \(RecentItemsStore.shortenHome(targetPath)) (moved or deleted)."
+                    }
+                    self.setError(msg, actionTitle: "Remove from Recents") { [weak self] in
+                        self?.removeRecentFolder(folder)
+                        self?.dismissError()
+                    }
+                    return
+                }
+                if browseInPanel {
+                    self.presentOpenPanel(startingIn: targetURL)
+                    return
+                }
+                if !plan.images.isEmpty {
+                    let hasTiff = plan.images.contains {
+                        let ext = $0.pathExtension.lowercased()
+                        return ext == "tif" || ext == "tiff" || ext == "btf" || ext == "tf8"
+                    }
                     self.lastRequestedPaths = []
-                    self.reload(urls: [targetURL])
+                    self.reload(urls: hasTiff ? [targetURL] : [plan.images[0]])
                 } else if !plan.imsTiles.isEmpty {
                     self.lastRequestedPaths = []
                     self.reload(urls: [plan.imsTiles[0]])
@@ -1573,7 +2067,28 @@ final class AppModel {
 
     func openRecentProject(_ item: RecentOpenItem) {
         guard let path = item.paths.first else { return }
-        openProjectSession(from: URL(fileURLWithPath: path))
+        Task { [weak self] in
+            let avail = await Task.detached(priority: .userInitiated) {
+                AppModel.probePathAvailability(path)
+            }.value
+            await MainActor.run {
+                guard let self else { return }
+                if !avail.exists {
+                    let msg: String
+                    if let vol = avail.unmountedVolume {
+                        msg = "Project “\(item.title)” is on volume “\(vol)”, which is currently unmounted or disconnected."
+                    } else {
+                        msg = "Project “\(item.title)” could not be found at \(RecentItemsStore.shortenHome(path)) (moved or deleted)."
+                    }
+                    self.setError(msg, actionTitle: "Remove from Recents") { [weak self] in
+                        self?.removeRecentProject(item)
+                        self?.dismissError()
+                    }
+                    return
+                }
+                self.openProjectSession(from: URL(fileURLWithPath: path))
+            }
+        }
     }
 
     func removeRecentProject(_ item: RecentOpenItem) {
@@ -1623,7 +2138,17 @@ final class AppModel {
 
     // MARK: Status
 
-    func dismissError() { errorMessage = nil }
+    func dismissError() {
+        errorMessage = nil
+        errorActionTitle = nil
+        errorAction = nil
+    }
+
+    func setError(_ message: String, actionTitle: String? = nil, action: (() -> Void)? = nil) {
+        errorMessage = message
+        errorActionTitle = actionTitle
+        errorAction = action
+    }
 
     func flashStatus(_ text: String) {
         statusToken += 1
@@ -1780,6 +2305,7 @@ final class AppModel {
         scale = fitScale
         center = CGPoint(x: Double(b.width) / 2, y: Double(b.height) / 2)
         requestRedraw()
+        WindowSyncManager.shared.broadcastViewport(from: self, center: center, scale: scale, isFitMode: true)
     }
 
     func actualSize() {
@@ -1813,7 +2339,8 @@ final class AppModel {
     private func setScale(_ newScale: Double, anchor: CGPoint) {
         guard bundle != nil, viewportPixelSize.width > 0 else { return }
         let s = min(max(newScale, minScale), maxScale)
-        let local = localize(anchor).local
+        let loc = localize(anchor)
+        let local = loc.tile != nil ? loc.local : viewportCenter
         let anchorImage = imagePoint(fromLocal: local)
         let c = contentPixelSize
         scale = s
@@ -1852,6 +2379,7 @@ final class AppModel {
         isFitMode = false
         clampCenter()
         requestRedraw()
+        WindowSyncManager.shared.broadcastViewport(from: self, center: center, scale: scale, isFitMode: false)
     }
 
     private func imagePoint(fromLocal local: CGPoint) -> CGPoint {
@@ -1883,9 +2411,14 @@ final class AppModel {
             let y = Int(ip.y.rounded(.down))
             if x >= 0, y >= 0, x < b.width, y < b.height { next = PixelCoord(x: x, y: y) }
         }
-        if next != cursor { cursor = next }
+        if next != cursor {
+            cursor = next
+            WindowSyncManager.shared.broadcastCursor(from: self, imageCoord: next)
+        }
         let nextHover = p.flatMap { hitTestSpot(atDevice: $0)?.id }
         if nextHover != hoveredSpotID { hoveredSpotID = nextHover }
+        let nextROIHover: UUID? = (showManagedROIs && !managedROIs.isEmpty) ? p.flatMap { hitTestManagedROI(atDevice: $0) } : nil
+        if nextROIHover != hoveredROIID { hoveredROIID = nextROIHover }
     }
 
     // MARK: Cursor readout
@@ -1914,14 +2447,18 @@ final class AppModel {
     func toggleClipOverlay() {
         guard let b = bundle, !b.isLabelMask else { return }
         showClipOverlay.toggle()
+        bumpDisplayRevision()
         requestRedraw()
     }
 
     func toggleRawBlink() {
         guard bundle?.hasAnyRawSibling == true else { return }
         showRaw.toggle()
+        lastMaskStats = nil
         smartAutoChannels.removeAll()
         preSmartDisplay.removeAll()
+        if !managedROIs.isEmpty { measureManagedROIs() }
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -1993,15 +2530,9 @@ final class AppModel {
         guard canSplitGrid else { return }
         splitGrid.toggle()
         if splitGrid {
-            rulerMode = false
-            ruler = nil
-            rulerAwaitingSecondClick = false
-            profileHoverIndex = nil
-            roiDrawTool = .none
-            cancelActiveROIDraw()
-            isPlacingLandmark = false
-            pendingFixedPoint = nil
-            clearSpotROI()
+            // Cancel only in-progress drawing (rulerAwaitingSecondClick, spotROIDragStart, roiDrawTool)
+            // while preserving placed `ruler` and `spotROIRect` so leaving Split Grid restores them intact.
+            exitAllInteractiveModes()
             setCompare(.off)
             selectCell(id: nil)
         }
@@ -2061,7 +2592,76 @@ final class AppModel {
         requestRedraw()
     }
 
-    // MARK: Ruler & line profile (supports BOTH click-drag AND click-two-points + line width + 2D strip)
+    // MARK: Centralized Interactive Mode Transitions & Cancellation
+
+    /// Centralized mode cleanup so draw, ruler, crop, landmark, and blink modes NEVER collide or leave ghost pins.
+    func exitAllInteractiveModes(keeping: String? = nil) {
+        if keeping != "roi" {
+            roiDrawTool = .none
+            cancelActiveROIDraw()
+        }
+        if keeping != "ruler" {
+            rulerMode = false
+            draggingRulerEndpoint = nil
+            if rulerAwaitingSecondClick {
+                rulerAwaitingSecondClick = false
+                if let r = ruler, hypot(r.end.x - r.start.x, r.end.y - r.start.y) < 1.0 {
+                    clearRuler()
+                }
+            }
+        }
+        if keeping != "crop" {
+            spotROIMode = false
+            spotROIOpensInvestigatorOnRelease = false
+            spotROIDragStart = nil
+        }
+        if keeping != "landmark" {
+            isPlacingLandmark = false
+            pendingFixedPoint = nil
+        }
+        if keeping != "blink" {
+            showPartnerBlink = false
+        }
+    }
+
+    /// Cancels ONLY active draw/placement modes without wiping Threshold, Cell selection, ROI selection,
+    /// Compare mode, or Pixel Matrix (used when pressing Esc inside floating utility windows).
+    @discardableResult
+    func cancelActiveDrawToolOnly() -> Bool {
+        if isPlacingLandmark || pendingFixedPoint != nil {
+            if pendingFixedPoint != nil {
+                pendingFixedPoint = nil
+            } else {
+                isPlacingLandmark = false
+            }
+            requestRedraw()
+            return true
+        }
+        if !activePolygonPoints.isEmpty || !activeMultiPoints.isEmpty || roiDrawTool != .none {
+            cancelActiveROIDraw()
+            roiDrawTool = .none
+            requestRedraw()
+            return true
+        }
+        if rulerAwaitingSecondClick {
+            rulerAwaitingSecondClick = false
+            if let r = ruler, hypot(r.end.x - r.start.x, r.end.y - r.start.y) < 1.0 {
+                clearRuler()
+            }
+            requestRedraw()
+            return true
+        }
+        if spotROIMode {
+            spotROIMode = false
+            spotROIOpensInvestigatorOnRelease = false
+            spotROIDragStart = nil
+            requestRedraw()
+            return true
+        }
+        return false
+    }
+
+    // MARK: Ruler & line profile (supports click-drag, click-two-points, draggable endpoints, Shift 45° snap, line width & 2D strip)
 
     func toggleRulerMode() {
         guard bundle != nil else { return }
@@ -2071,26 +2671,34 @@ final class AppModel {
         }
         if rulerMode || ruler != nil {
             rulerMode = false
-            clearRuler()
+            clearRuler(recordUndoHistory: ruler != nil)
             flashStatus("Ruler off")
             return
         }
+        exitAllInteractiveModes(keeping: "ruler")
         rulerMode = true
-        roiDrawTool = .none
-        cancelActiveROIDraw()
-        isPlacingLandmark = false
-        pendingFixedPoint = nil
         clearSpotROI()
-        if showPartnerBlink {
-            showPartnerBlink = false
-        }
         if compareMode != .off { setCompare(.off) }
-        flashStatus("Ruler: drag or click 2 points · ⌥/Space-drag pans · Esc clears")
+        flashStatus("Ruler: drag or click 2 points · Shift snaps 45° · ⌥/Space-drag pans · Esc clears")
     }
 
-    func clearRuler() {
+    func setRuler(_ newRuler: RulerLine?) {
+        guard newRuler != ruler else { return }
+        recordUndo(newRuler == nil ? "Clear Ruler" : "Set Ruler")
+        ruler = newRuler
+        rulerAwaitingSecondClick = false
+        profileHoverIndex = nil
+        profileCache = nil
+        requestRedraw()
+    }
+
+    func clearRuler(recordUndoHistory: Bool = false) {
+        if recordUndoHistory, ruler != nil {
+            recordUndo("Clear Ruler")
+        }
         ruler = nil
         rulerAwaitingSecondClick = false
+        draggingRulerEndpoint = nil
         profileHoverIndex = nil
         profileCache = nil
     }
@@ -2104,25 +2712,85 @@ final class AppModel {
         return CGPoint(x: x, y: y)
     }
 
+    /// Snaps `pt` relative to `anchor` to the nearest 45° angle (0°/45°/90°/…) when Shift is held.
+    private func snappedRulerPoint(_ pt: CGPoint, relativeTo anchor: CGPoint) -> CGPoint {
+        guard let b = bundle else { return pt }
+        let dx = Double(pt.x - anchor.x)
+        let dy = Double(pt.y - anchor.y)
+        let len = hypot(dx, dy)
+        guard len >= 1.0 else { return pt }
+        let step = Double.pi / 4.0
+        let angle = (atan2(dy, dx) / step).rounded() * step
+        let sx = min(max((Double(anchor.x) + cos(angle) * len).rounded(.down), 0), Double(b.width - 1)) + 0.5
+        let sy = min(max((Double(anchor.y) + sin(angle) * len).rounded(.down), 0), Double(b.height - 1)) + 0.5
+        return CGPoint(x: sx, y: sy)
+    }
+
+    /// Hit-tests the start (`0`) or end (`1`) endpoint of the active ruler within 10 pt.
+    func hitTestRulerEndpoint(atDevice device: CGPoint) -> Int? {
+        guard let r = ruler, !rulerAwaitingSecondClick, !splitGrid,
+              hypot(r.end.x - r.start.x, r.end.y - r.start.y) >= 1.0 else { return nil }
+        let s = max(backingScale, 0.5)
+        let clickPt = CGPoint(x: device.x / s, y: device.y / s)
+        let p0 = viewPoint(fromImage: r.start, tile: 0)
+        let p1 = viewPoint(fromImage: r.end, tile: 0)
+        let d0 = hypot(clickPt.x - p0.x, clickPt.y - p0.y)
+        let d1 = hypot(clickPt.x - p1.x, clickPt.y - p1.y)
+        if d0 <= 10.0 && d0 <= d1 { return 0 }
+        if d1 <= 10.0 { return 1 }
+        return nil
+    }
+
+    func beginDraggingRulerEndpoint(_ endpoint: Int) {
+        draggingRulerEndpoint = endpoint
+        draggingRulerDidMutate = false
+    }
+
+    func dragRulerEndpoint(toDevice p: CGPoint, snapAngle: Bool = false) {
+        guard let ep = draggingRulerEndpoint, var r = ruler, let rawPt = rulerPoint(p) else { return }
+        if !draggingRulerDidMutate {
+            recordUndo("Adjust Ruler")
+            draggingRulerDidMutate = true
+        }
+        let anchor = (ep == 0) ? r.end : r.start
+        let ip = snapAngle ? snappedRulerPoint(rawPt, relativeTo: anchor) : rawPt
+        if ep == 0 {
+            if r.start != ip { r.start = ip; ruler = r; profileCache = nil }
+        } else {
+            if r.end != ip { r.end = ip; ruler = r; profileCache = nil }
+        }
+        requestRedraw()
+    }
+
+    func endDraggingRulerEndpoint() {
+        draggingRulerEndpoint = nil
+        draggingRulerDidMutate = false
+    }
+
     /// Mouse down in ruler mode: either commits point 2 (click-two-points) or starts a new line.
-    func rulerPressDown(device p: CGPoint) {
-        guard rulerMode, let ip = rulerPoint(p) else { return }
+    func rulerPressDown(device p: CGPoint, snapAngle: Bool = false) {
+        guard rulerMode, let rawPt = rulerPoint(p) else { return }
         if rulerAwaitingSecondClick, let start = ruler?.start {
             rulerAwaitingSecondClick = false
             rulerDownDevice = nil
             rulerDidDrag = false
+            let ip = snapAngle ? snappedRulerPoint(rawPt, relativeTo: start) : rawPt
             let dist = hypot(ip.x - start.x, ip.y - start.y)
             if dist < 1.0 {
                 clearRuler()
             } else {
+                recordUndo("Set Ruler")
                 ruler = RulerLine(start: start, end: ip)
                 profileHoverIndex = nil
             }
             return
         }
+        if ruler != nil {
+            recordUndo("Set Ruler")
+        }
         rulerDownDevice = p
         rulerDidDrag = false
-        ruler = RulerLine(start: ip, end: ip)
+        ruler = RulerLine(start: rawPt, end: rawPt)
         profileHoverIndex = nil
     }
 
@@ -2130,28 +2798,35 @@ final class AppModel {
         rulerPressDown(device: p)
     }
 
-    func rulerDrag(device p: CGPoint) {
-        guard rulerMode, ruler != nil, let ip = rulerPoint(p) else { return }
+    func rulerDrag(device p: CGPoint, snapAngle: Bool = false) {
+        guard rulerMode, let r = ruler, let rawPt = rulerPoint(p) else { return }
         if let down = rulerDownDevice, hypot(p.x - down.x, p.y - down.y) >= 5.0 {
+            if !rulerDidDrag {
+                recordUndo("Set Ruler")
+            }
             rulerDidDrag = true
         }
+        let ip = snapAngle ? snappedRulerPoint(rawPt, relativeTo: r.start) : rawPt
         if ruler?.end != ip { ruler?.end = ip }
     }
 
     /// Mouse move while awaiting second click: live rubber-band preview of the ruler line.
-    func rulerHoverMove(device p: CGPoint) {
-        guard rulerMode, rulerAwaitingSecondClick, ruler != nil, let ip = rulerPoint(p) else { return }
+    func rulerHoverMove(device p: CGPoint, snapAngle: Bool = false) {
+        guard rulerMode, rulerAwaitingSecondClick, let r = ruler, let rawPt = rulerPoint(p) else { return }
+        let ip = snapAngle ? snappedRulerPoint(rawPt, relativeTo: r.start) : rawPt
         if ruler?.end != ip { ruler?.end = ip }
     }
 
     /// Mouse up in ruler mode: if dragged → finish line; if clicked → wait for point 2 (never leaves a 0-px dot!).
-    func rulerReleaseUp(device p: CGPoint) {
+    func rulerReleaseUp(device p: CGPoint, snapAngle: Bool = false) {
         guard rulerMode, let r = ruler else { return }
         defer { rulerDownDevice = nil }
         if rulerDidDrag {
             rulerDidDrag = false
             rulerAwaitingSecondClick = false
-            if let ip = rulerPoint(p) { ruler?.end = ip }
+            if let rawPt = rulerPoint(p) {
+                ruler?.end = snapAngle ? snappedRulerPoint(rawPt, relativeTo: r.start) : rawPt
+            }
             if let final = ruler, hypot(final.end.x - final.start.x, final.end.y - final.start.y) < 1.0 {
                 clearRuler()
             }
@@ -2167,7 +2842,7 @@ final class AppModel {
     /// Esc clears active tools/overlays cleanly in priority order. Returns true when it consumed the key.
     @discardableResult
     func escapeAction() -> Bool {
-        if isPlacingLandmark {
+        if isPlacingLandmark || pendingFixedPoint != nil {
             cancelLandmarkPlacement()
             return true
         }
@@ -2183,7 +2858,7 @@ final class AppModel {
             return true
         }
         if rulerAwaitingSecondClick || ruler != nil {
-            clearRuler()
+            clearRuler(recordUndoHistory: ruler != nil && !rulerAwaitingSecondClick)
             return true
         }
         if rulerMode {
@@ -2192,15 +2867,17 @@ final class AppModel {
         }
         if spotROIMode {
             spotROIMode = false
+            spotROIOpensInvestigatorOnRelease = false
             spotROIDragStart = nil
             return true
         }
         if spotROIRect != nil {
-            clearSpotROI()
+            clearSpotROI(recordUndoHistory: true)
             return true
         }
-        if selectedROIID != nil {
+        if selectedROIID != nil || !selectedROIIDs.isEmpty {
             selectedROIID = nil
+            selectedROIIDs.removeAll()
             requestRedraw()
             return true
         }
@@ -2349,8 +3026,8 @@ final class AppModel {
     // MARK: Per-channel display edits
 
     func syncLockedRecipeIfNeeded() {
-        guard lockedRecipe != nil else { return }
-        lockedRecipe = currentDisplayRecipe()
+        guard let existing = lockedRecipe, let captured = currentDisplayRecipe() else { return }
+        lockedRecipe = existing.merging(with: captured)
     }
 
     private func mutateChannel(_ i: Int, _ body: (inout ChannelDisplaySettings, LoadedChannel) -> Void) {
@@ -2358,6 +3035,7 @@ final class AppModel {
         body(&b.channels[i].display, b.channels[i])
         bundle = b
         syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -2426,6 +3104,7 @@ final class AppModel {
     func smartBrightness(channel i: Int) {
         guard var b = bundle, b.channels.indices.contains(i) else { return }
         let ch = b.channels[i]
+        recordUndo("Smart Brightness Ch \(i + 1)")
         if smartAutoChannels.contains(i) {
             smartAutoChannels.remove(i)
             if let prev = preSmartDisplay.removeValue(forKey: i) {
@@ -2439,6 +3118,8 @@ final class AppModel {
                 b.channels[i].display.gamma = 1.0
             }
             bundle = b
+            syncLockedRecipeIfNeeded()
+            bumpDisplayRevision()
             requestRedraw()
             flashStatus("\(ch.label) · Smart off")
             return
@@ -2452,6 +3133,8 @@ final class AppModel {
         b.channels[i].display.gamma = w.gamma
         smartAutoChannels.insert(i)
         bundle = b
+        syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
         requestRedraw()
         flashStatus("\(ch.label) · Smart (\(Fmt.grouped(w.black))–\(Fmt.grouped(w.white)) · γ \(String(format: "%.2f", w.gamma)))")
     }
@@ -2464,6 +3147,7 @@ final class AppModel {
             flashStatus("RGB photo kept linear — use a channel's Smart button to stretch it explicitly")
             return
         }
+        recordUndo("Smart Brightness All")
         if smartAutoLevelAll > 0 {
             for i in b.channels.indices {
                 smartAutoChannels.remove(i)
@@ -2479,6 +3163,8 @@ final class AppModel {
                 }
             }
             bundle = b
+            syncLockedRecipeIfNeeded()
+            bumpDisplayRevision()
             requestRedraw()
             flashStatus("Smart Brightness off")
             return
@@ -2497,6 +3183,8 @@ final class AppModel {
             smartAutoChannels.insert(i)
         }
         bundle = b
+        syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
         requestRedraw()
         flashStatus("Smart Brightness on · background suppressed, foreground peaks preserved")
     }
@@ -2520,6 +3208,7 @@ final class AppModel {
             resetLinearAll()
             return
         }
+        recordUndo("Full Range All")
         smartAutoChannels.removeAll()
         preSmartDisplay.removeAll()
         if isFullWindowAll {
@@ -2536,6 +3225,8 @@ final class AppModel {
                 }
             }
             bundle = b
+            syncLockedRecipeIfNeeded()
+            bumpDisplayRevision()
             requestRedraw()
             flashStatus("Full range off")
             return
@@ -2549,6 +3240,8 @@ final class AppModel {
             b.channels[i].display.gamma = 1.0
         }
         bundle = b
+        syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
         requestRedraw()
         flashStatus("Full range applied to all channels")
     }
@@ -2556,6 +3249,7 @@ final class AppModel {
     /// Clean 1-click display reset: restores all channels visible, 1–99% (or linear RGB), γ 1.0, Tint LUT, Clip/Raw off.
     func resetDisplayAll() {
         guard var b = bundle, !b.isLabelMask else { return }
+        recordUndo("Reset Display")
         smartAutoChannels.removeAll()
         preSmartDisplay.removeAll()
         preFullDisplay.removeAll()
@@ -2580,19 +3274,21 @@ final class AppModel {
         bundle = b
         syncLockedRecipeIfNeeded()
         invalidateSpotCaches()
+        bumpDisplayRevision()
         requestRedraw()
         flashStatus("Display reset to clean defaults")
     }
 
     func autoWindowAll() {
-        smartAutoChannels.removeAll()
-        preSmartDisplay.removeAll()
-        preFullDisplay.removeAll()
         guard var b = bundle, !b.isLabelMask else { return }
         if b.isStandardRGB {
             flashStatus("RGB photo kept linear — use a channel's 1–99% to stretch it explicitly")
             return
         }
+        recordUndo("Auto 1–99% All")
+        smartAutoChannels.removeAll()
+        preSmartDisplay.removeAll()
+        preFullDisplay.removeAll()
         for i in b.channels.indices {
             let w = HistogramMath.defaultWindow(for: b.channels[i].stats)
             b.channels[i].display.blackPoint = w.black
@@ -2601,12 +3297,14 @@ final class AppModel {
         }
         bundle = b
         syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
         flashStatus("Auto 1–99% applied to all channels")
         requestRedraw()
     }
 
     func toggleVisibility(_ i: Int) {
         guard bundle?.isLabelMask != true else { return }
+        recordUndo("Toggle Ch \(i + 1) Visibility")
         preSoloVisibility = nil
         mutateChannel(i) { d, _ in d.isVisible.toggle() }
         invalidateSpotCaches()
@@ -2627,6 +3325,7 @@ final class AppModel {
     /// Solo a channel; un-soloing restores the exact previous channel visibility mask.
     func solo(_ i: Int) {
         guard var b = bundle, !b.isLabelMask, b.channels.count > 1, b.channels.indices.contains(i) else { return }
+        recordUndo("Solo Ch \(i + 1)")
         if isSoloed(i) {
             if let prev = preSoloVisibility, prev.count == b.channels.count, prev.contains(true) {
                 for j in b.channels.indices { b.channels[j].display.isVisible = prev[j] }
@@ -2643,6 +3342,7 @@ final class AppModel {
         }
         bundle = b
         invalidateSpotCaches()
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -2810,18 +3510,21 @@ final class AppModel {
         ).clamped(toWidth: b.width, height: b.height)
     }
 
-    /// Opens the Publication Export & Crop Studio (`⌘E`), pre-loading any drawn ROI box or selected cell.
-    func presentExportPanel(scope explicitScope: ExportCropScope? = nil) {
+    /// Opens Export (`⌘E`), pre-loading any drawn ROI box or selected cell
+    /// without destroying existing Export settings if the window is already open.
+    func presentExportPanel(scope explicitScope: ExportCropScope? = nil, mode explicitMode: ExportStudioMode? = nil) {
         guard bundle != nil else { return }
-        if let explicitScope {
-            presentSheet(.exportStudio(explicitScope))
-            return
-        }
-        if let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx {
-            presentSheet(.exportStudio(.custom))
-        } else {
-            presentSheet(.exportStudio(.full))
-        }
+        let resolvedScope: ExportCropScope = {
+            if let explicitScope { return explicitScope }
+            if let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx {
+                return .custom
+            }
+            return .full
+        }()
+        pendingExportInitialScope = resolvedScope
+        pendingExportInitialMode = explicitMode
+        exportRequestToken &+= 1
+        presentSheet(.exportStudio(resolvedScope))
     }
 
     /// Direct 1-step Save Panel (`⇧⌘E`) for instant WYSIWYG PNG export without opening the Studio.
@@ -2903,6 +3606,18 @@ extension AppModel {
         guard var b = bundle, b.channels.indices.contains(i) else { return }
         body(&b.channels[i].display)
         bundle = b
+        bumpDisplayRevision()
+        requestRedraw()
+    }
+
+    func mutateAllChannelDisplays(_ body: (Int, inout ChannelDisplaySettings) -> Void) {
+        guard var b = bundle else { return }
+        for i in b.channels.indices {
+            body(i, &b.channels[i].display)
+        }
+        bundle = b
+        syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -2914,6 +3629,7 @@ extension AppModel {
         b.channels[i].display.customLUTPath = nil
         bundle = b
         syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -2927,40 +3643,36 @@ extension AppModel {
         }
         bundle = b
         syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
         requestRedraw()
     }
 
     func applyColorPalettePreset(_ presetID: String) {
         guard var b = bundle, !b.isLabelMask, !b.channels.isEmpty else { return }
-        let palette: [ChannelTint]
-        let label: String
+        let harmony: ColorHarmonyPalette
         switch presetID {
-        case "confocal":
-            palette = [.blue, .green, .orange, .magenta, .cyan, .yellow, .teal, .violet, .coral, .rose, .lime, .gray]
-            label = "Confocal"
-        case "okabeIto":
-            palette = [.cyan, .yellow, .magenta, .orange, .blue, .teal, .rose, .gray, .lime, .violet, .coral, .green]
-            label = "Okabe-Ito"
-        case "cymg":
-            palette = [.cyan, .yellow, .magenta, .gray, .lime, .orange, .violet, .coral, .blue, .teal, .rose, .green]
-            label = "CYMG"
-        case "highContrast":
-            palette = [.blue, .lime, .rose, .cyan, .yellow, .violet, .coral, .teal, .orange, .magenta, .green, .gray]
-            label = "High Contrast"
+        case "confocal": harmony = .classicConfocal
+        case "okabeIto": harmony = .okabeItoColorblind
+        case "cymg": harmony = .publicationCYMG
+        case "highContrast": harmony = .highContrastMultiplex
         default:
-            return
+            guard let direct = ColorHarmonyPalette(rawValue: presetID) else { return }
+            harmony = direct
         }
+        let wavelengths = b.channels.map(\.wavelengthNm)
+        let tints = harmony.tints(count: b.channels.count, wavelengths: wavelengths)
         recordUndo("Apply Color Palette")
-        for i in b.channels.indices {
-            b.channels[i].display.tint = palette[i % palette.count]
+        for i in b.channels.indices where i < tints.count {
+            b.channels[i].display.tint = tints[i]
             b.channels[i].display.lut = .tint
             b.channels[i].display.customLUTName = nil
             b.channels[i].display.customLUTPath = nil
         }
         bundle = b
         syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
         requestRedraw()
-        flashStatus("Applied \(label) color palette")
+        flashStatus("Applied \(harmony.shortLabel) color palette")
     }
 
     /// Tint → Gray → Fire → Viridis → Cyan Hot → Inv → Tint, applied to all channels.
@@ -2985,15 +3697,21 @@ extension AppModel {
 
     func applyPreset(_ preset: WindowPreset, channel i: Int) {
         guard var b = bundle, !b.isLabelMask, b.channels.indices.contains(i) else { return }
+        recordUndo("\(preset.rawValue) Ch \(i + 1)")
+        applyPresetNoUndo(preset, channel: i, in: &b)
+        bundle = b
+        syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
+        requestRedraw()
+    }
+
+    private func applyPresetNoUndo(_ preset: WindowPreset, channel i: Int, in b: inout ChannelBundle) {
         smartAutoChannels.remove(i)
         preSmartDisplay.removeValue(forKey: i)
         if preset == .log {
             // Per-channel Log ONLY toggles γ 0.45 ↔ 1.00 — never destroys custom B/W window!
             let isLog = abs(b.channels[i].display.gamma - WindowPreset.logGamma) < 0.005
             b.channels[i].display.gamma = isLog ? 1.0 : WindowPreset.logGamma
-            bundle = b
-            syncLockedRecipeIfNeeded()
-            requestRedraw()
             return
         }
         if preset == .full, isPresetActive(.full, channel: i) {
@@ -3007,9 +3725,6 @@ extension AppModel {
                 b.channels[i].display.whitePoint = max(w.white, w.black &+ 1)
                 b.channels[i].display.gamma = 1.0
             }
-            bundle = b
-            syncLockedRecipeIfNeeded()
-            requestRedraw()
             return
         }
         if preset == .full {
@@ -3022,13 +3737,10 @@ extension AppModel {
         b.channels[i].display.blackPoint = w.black
         b.channels[i].display.whitePoint = w.white
         b.channels[i].display.gamma = 1.0
-        bundle = b
-        syncLockedRecipeIfNeeded()
-        requestRedraw()
     }
 
     func applyPresetAll(_ preset: WindowPreset) {
-        guard let b = bundle, !b.isLabelMask else { return }
+        guard var b = bundle, !b.isLabelMask else { return }
         if b.isStandardRGB, preset != .full {
             flashStatus("RGB photo kept linear — stretch individual R/G/B channels in the full window")
             return
@@ -3037,9 +3749,14 @@ extension AppModel {
             resetLinearAll()
             return
         }
+        recordUndo("\(preset.rawValue) All")
         smartAutoChannels.removeAll()
         preSmartDisplay.removeAll()
-        for i in b.channels.indices { applyPreset(preset, channel: i) }
+        for i in b.channels.indices { applyPresetNoUndo(preset, channel: i, in: &b) }
+        bundle = b
+        syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
+        requestRedraw()
         flashStatus("\(preset.rawValue) applied to all channels")
     }
 
@@ -3050,11 +3767,14 @@ extension AppModel {
             flashStatus("RGB photo kept linear — use a channel's γ slider to adjust explicitly")
             return
         }
+        recordUndo("Toggle Log γ")
         smartAutoChannels.removeAll()
         preSmartDisplay.removeAll()
         let target: Float = isLogGammaAll ? 1.0 : WindowPreset.logGamma
         for i in b.channels.indices { b.channels[i].display.gamma = target }
         bundle = b
+        syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
         flashStatus(target == 1 ? "Linear γ 1.00" : "Log γ 0.45")
         requestRedraw()
     }
@@ -3062,20 +3782,30 @@ extension AppModel {
     /// True photo colours: 0–65535, γ 1 (undoes any stretch on a standard RGB TIFF).
     func resetLinear(_ i: Int) {
         guard var b = bundle, b.channels.indices.contains(i) else { return }
+        recordUndo("Linear Ch \(i + 1)")
         smartAutoChannels.remove(i)
         preSmartDisplay.removeValue(forKey: i)
         b.channels[i].display.blackPoint = 0
         b.channels[i].display.whitePoint = 65535
         b.channels[i].display.gamma = 1
         bundle = b
+        bumpDisplayRevision()
         requestRedraw()
     }
 
     func resetLinearAll() {
-        guard let b = bundle else { return }
+        guard var b = bundle else { return }
+        recordUndo("Linear 0–65535 All")
         smartAutoChannels.removeAll()
         preSmartDisplay.removeAll()
-        for i in b.channels.indices { resetLinear(i) }
+        for i in b.channels.indices {
+            b.channels[i].display.blackPoint = 0
+            b.channels[i].display.whitePoint = 65535
+            b.channels[i].display.gamma = 1
+        }
+        bundle = b
+        bumpDisplayRevision()
+        requestRedraw()
         flashStatus("Linear 0–65535 restored")
     }
 
@@ -3089,7 +3819,15 @@ extension AppModel {
                 parts.append(format)
             }
             parts.append("\(b.channels.count) ch")
-            parts.append("uint16")
+            let sourceType: String
+            if b.channels.contains(where: { $0.plane.metadata.isFloat32Source }) {
+                sourceType = "float32→u16"
+            } else if !b.channels.isEmpty && b.channels.allSatisfy({ $0.plane.metadata.bitsPerSample == 8 }) {
+                sourceType = "uint8"
+            } else {
+                sourceType = "uint16"
+            }
+            parts.append(sourceType)
         }
         if b.hasValidCalibration, let x = b.physicalSizeXUm {
             if let y = b.physicalSizeYUm, y.isFinite, y > 0, abs(y - x) > x * 0.001 {
@@ -3109,14 +3847,27 @@ extension AppModel {
         return "\(idx + 1) / \(folderTIFFs.count)"
     }
 
-    /// ← / →: open the previous / next TIFF in the same folder (wraps around).
+    /// ← / →: open the previous / next image in the same folder or dropped queue (wraps around).
     func stepFolder(by delta: Int) {
         guard !folderTIFFs.isEmpty else { return }
         let count = folderTIFFs.count
         let base = folderIndex ?? (delta > 0 ? -1 : 0)
         let next = ((base + delta) % count + count) % count
-        guard next != folderIndex else { return }
-        reload(urls: [folderTIFFs[next]])
+        openFolderImage(at: next)
+    }
+
+    /// Jumps directly to `folderTIFFs[index]` (bounds-checked) for folder scrubber UI.
+    func openFolderImage(at index: Int) {
+        guard folderTIFFs.indices.contains(index) else { return }
+        if index == folderIndex && !isFolderStepLoading && errorMessage == nil { return }
+        folderIndex = index
+        lastRequestedPaths = []
+        let target = folderTIFFs[index]
+        if SpatialCompanionLoader.isSpatialBundle(target) {
+            openSpatialBundle(at: target, autoOpenWorkbench: false)
+            return
+        }
+        open(urls: [target], isFolderStep: true)
     }
 
     func openActiveInFiji() {
@@ -3127,10 +3878,11 @@ extension AppModel {
 // MARK: - DIPS: masks, Z/T hyperstack, pipeline stages
 
 extension AppModel {
-    /// 0 off, 1 Cellpose / spatial UInt32 overlay on fluorescence, 2 standalone label mask.
+    /// 0 off, 1 single Cellpose / spatial UInt32 overlay, 2 standalone label mask, 3 live multi-layer / tinted RGBA8 mask composite.
     var maskOverlayMode: Int {
         guard let b = bundle else { return 0 }
         if b.isLabelMask { return 2 }
+        if usesMultiLayerMaskComposite { return 3 }
         return (b.hasMaskOverlay || spatialMaskA != nil) && showMasks ? 1 : 0
     }
 
@@ -3227,19 +3979,23 @@ extension AppModel {
         )
         showMasks = false
         selectedCellID = nil
+        lastMaskStats = nil
         textureGeneration += 1
+        if !managedROIs.isEmpty { measureManagedROIs() }
+        bumpDisplayRevision()
         requestRedraw()
     }
 
     /// Applies a `.fgproject` session restore atomically after primary image installation,
     /// without mutating `lockedRecipe` or racing on sleeps.
     func applyProjectRestore(
-        _ restore: (session: FieldglassProjectSession, projectURL: URL, restoredMasks: [SegmentationMaskLayer]),
+        _ restore: PendingProjectRestore,
         isSpatialBundle: Bool
     ) {
         let session = restore.session
         let projectURL = restore.projectURL
         let restoredMasks = restore.restoredMasks
+        let restoredSpots = restore.restoredSpots
 
         if var b = bundle, !b.isLabelMask, let recipe = session.primaryRecipe {
             b = recipe.applied(to: b)
@@ -3259,10 +4015,65 @@ extension AppModel {
             }
         }
 
+        if !restoredSpots.isEmpty {
+            let activeMask = activeMaskLayer?.plane ?? bundle?.maskPlane
+            let channels = bundle?.channels ?? []
+            let imgW = bundle?.width ?? 16384
+            let imgH = bundle?.height ?? 16384
+            let existingBundleRunIDs = Set((bundle?.spotiflowRuns ?? []).map(\.id))
+
+            for entry in restoredSpots {
+                let boundRun: SpotiflowRun
+                if !channels.isEmpty,
+                   let reboundDS = SpotiflowReader.load(
+                       csvURLs: [entry.csvURL],
+                       channels: channels,
+                       maskPlane: activeMask,
+                       width: imgW,
+                       height: imgH
+                   ) {
+                    boundRun = SpotiflowRun(
+                        id: entry.run.id,
+                        name: entry.run.name,
+                        modelName: entry.record.modelName ?? reboundDS.modelName,
+                        directory: entry.run.directory,
+                        dataset: reboundDS
+                    )
+                } else {
+                    boundRun = entry.run
+                }
+                if !existingBundleRunIDs.contains(boundRun.id) {
+                    customSpotiflowRuns.append(boundRun)
+                }
+                spotLayerCustomNames[boundRun.id] = entry.record.name
+                spotLayerColors[boundRun.id] = entry.record.colorARGB
+                if !entry.record.isVisible {
+                    hiddenSpotLayerIDs.insert(boundRun.id)
+                }
+            }
+            if let activeName = session.activeSpotLayerName,
+               let match = allSpotiflowRuns.first(where: { spotLayerDisplayName($0) == activeName }) {
+                activeSpotiflowRunID = match.id
+            } else {
+                activeSpotiflowRunID = restoredSpots.first?.run.id
+            }
+            if let thr = session.spotThreshold {
+                spotProbThreshold = min(max(thr, 0.0), 0.99)
+            }
+            showSpotiflowOverlay = session.showSpotOverlay ?? true
+            spotSpatialIndexCache = nil
+            invalidateSpotCaches()
+        } else if let thr = session.spotThreshold {
+            spotProbThreshold = min(max(thr, 0.0), 0.99)
+            if let show = session.showSpotOverlay { showSpotiflowOverlay = show }
+            invalidateSpotCaches()
+        }
+
         if !session.managedROIs.isEmpty {
             managedROIs = session.managedROIs
             showManagedROIs = true
             selectedROIID = session.managedROIs.first?.id
+            if let firstID = selectedROIID { selectedROIIDs = [firstID] }
             measureManagedROIs()
         }
 
@@ -3313,8 +4124,19 @@ extension AppModel {
             }
         }
 
-        let detail = "\(session.managedROIs.count) ROIs · \(restoredMasks.count) mask\(restoredMasks.count == 1 ? "" : "s")\(session.embeddedPrimaryRelativePath != nil ? " · Embedded" : "")"
-        flashStatus("Restored project \(projectURL.lastPathComponent) (\(detail))")
+        var parts = [
+            "\(session.managedROIs.count) ROIs",
+            "\(restoredMasks.count) mask\(restoredMasks.count == 1 ? "" : "s")"
+        ]
+        if !restoredSpots.isEmpty {
+            parts.append("\(restoredSpots.count) spot layer\(restoredSpots.count == 1 ? "" : "s")")
+        }
+        if session.embeddedPrimaryRelativePath != nil {
+            parts.append("Embedded")
+        }
+        flashStatus("Restored project \(projectURL.lastPathComponent) (\(parts.joined(separator: " · ")))")
+        resolveWorkspaceModeIfAuto()
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -3367,7 +4189,9 @@ extension AppModel {
     func toggleMIP() {
         guard let d = bundle?.stackDimensions, d.hasZ, !isMIPComputing else { return }
         stopCine()
-        requestSlice(z: displayZ, t: displayT, mip: !d.isMIP, projectionKind: zProjectionMode)
+        let targetMIP = !d.isMIP
+        requestSlice(z: displayZ, t: displayT, mip: targetMIP, projectionKind: zProjectionMode)
+        WindowSyncManager.shared.broadcastMIP(from: self, isMIP: targetMIP, projectionKind: zProjectionMode)
     }
 
     func setZProjectionMode(_ kind: ZProjectionKind) {
@@ -3375,7 +4199,16 @@ extension AppModel {
         zProjectionMode = kind
         stopCine()
         requestSlice(z: displayZ, t: displayT, mip: true, projectionKind: kind)
+        WindowSyncManager.shared.broadcastMIP(from: self, isMIP: true, projectionKind: kind)
         flashStatus("Z-Projection: \(kind.rawValue)")
+    }
+
+    func applySyncedMIP(isMIP targetMIP: Bool, projectionKind: ZProjectionKind) {
+        guard let d = bundle?.stackDimensions, d.hasZ, !isMIPComputing else { return }
+        guard d.isMIP != targetMIP || (targetMIP && zProjectionMode != projectionKind) else { return }
+        zProjectionMode = projectionKind
+        stopCine()
+        requestSlice(z: displayZ, t: displayT, mip: targetMIP, projectionKind: projectionKind)
     }
 
     /// Coalesced slice load: rapid scrubbing only ever installs the latest requested Z/T.
@@ -3503,11 +4336,15 @@ extension AppModel {
     private func advanceCineFrame() -> Bool {
         guard let d = bundle?.stackDimensions else { return false }
         if d.hasT {
-            requestSlice(z: displayZ, t: (displayT + 1) % d.sizeT, mip: isMIP)
+            let nextT = (displayT + 1) % d.sizeT
+            requestSlice(z: displayZ, t: nextT, mip: isMIP)
+            WindowSyncManager.shared.broadcastT(from: self, t: nextT)
             return true
         }
         if d.hasZ, !isMIP {
-            requestSlice(z: (displayZ + 1) % d.sizeZ, t: displayT, mip: false)
+            let nextZ = (displayZ + 1) % d.sizeZ
+            requestSlice(z: nextZ, t: displayT, mip: false)
+            WindowSyncManager.shared.broadcastZ(from: self, zIndex: nextZ)
             return true
         }
         return false

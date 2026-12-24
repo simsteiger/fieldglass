@@ -231,7 +231,7 @@ struct WorkbenchControlRow: View {
                             }
                             .buttonStyle(DarkroomButtonStyle(compact: true, active: model.activeCompare == .wipe))
                             .disabled(model.splitGrid)
-                            .help(model.splitGrid ? "Exit Split Grid (G) to compare stages" : "Split-curtain stage wipe (W)")
+                            .help(model.splitGrid ? "Exit Split Grid (G) to compare stages" : "Wipe (W)")
                             Button { model.toggleCompare(.difference) } label: {
                                 Label("Residual", systemImage: "plusminus")
                             }
@@ -332,11 +332,11 @@ struct SpotiflowSidebarCard: View {
 
             HStack(spacing: 5) {
                 Button { model.openSpotiflowInvestigator() } label: {
-                    Label(runCount >= 2 ? "Investigate (\(runCount) runs)" : "Spot Investigator", systemImage: "scope")
+                    Label(runCount >= 2 ? "Spot Inspector (\(runCount))" : "Spot Inspector", systemImage: "scope")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true, active: model.showSpotiflowInvestigator))
-                .help("Open Spotiflow Investigator window (⌥⌘O)")
+                .help("Open Spot Inspector (⌥⌘O)")
 
                 Button { model.openRunner(.spots) } label: {
                     Image(systemName: "plus")
@@ -634,10 +634,10 @@ struct CellInspectorCard: View {
                         Button {
                             model.openSpotiflowInvestigator(scope: .cell(id))
                         } label: {
-                            Label("Investigate Spots", systemImage: "scope")
+                            Label("Spot Inspector", systemImage: "scope")
                         }
                         .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Open Spotiflow Investigator scoped only to Cell #\(id) (instant)")
+                        .help("Open Spot Inspector scoped to Cell #\(id)")
                         if model.canOpenZOrtho {
                             Button {
                                 model.openZOrthoForSelectedCell(cellID: id)
@@ -755,12 +755,19 @@ struct CellInspectorCard: View {
 struct StageWipeOverlay: View {
     let model: AppModel
     @ViewState private var isHoveringHandle = false
+    @ViewState private var isDraggingHandle = false
+
+    private var drawToolActive: Bool {
+        model.roiDrawTool != .none || model.rulerMode || model.spotROIMode || model.isPlacingLandmark
+    }
 
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
+            let height = max(geo.size.height, 1)
             let x = model.wipePosition * width
             let labels = model.compareLabels
+            let passThrough = drawToolActive
             ZStack(alignment: .topLeading) {
                 HStack(spacing: 8) {
                     pill(labels.partner)
@@ -778,40 +785,58 @@ struct StageWipeOverlay: View {
                 .padding(.top, 34)
                 .allowsHitTesting(false)
 
-                // Draggable glass handle (the 1-px divider itself is drawn by the shader).
+                // Full-height 16-pt draggable corridor along the wipe divider (pass-through when a draw tool is active).
                 ZStack {
-                    Capsule()
-                        .fill(.ultraThinMaterial)
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.55), lineWidth: 1))
-                        .frame(width: 22, height: 44)
-                        .shadow(color: .black.opacity(0.5), radius: 6, y: 2)
-                    Text(verbatim: "◀▶")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.95))
+                    Color.clear
+                        .frame(width: 16, height: height)
+                    ZStack {
+                        Capsule()
+                            .fill(.ultraThinMaterial)
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(passThrough ? 0.25 : 0.55), lineWidth: 1))
+                            .frame(width: 22, height: 44)
+                            .shadow(color: .black.opacity(0.5), radius: 6, y: 2)
+                        Text(verbatim: "◀▶")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(Color.white.opacity(passThrough ? 0.45 : 0.95))
+                    }
+                    .opacity(passThrough ? 0.55 : 1.0)
                 }
-                .frame(width: 34, height: 80)
+                .frame(width: 24, height: height)
                 .contentShape(Rectangle())
-                .position(x: x, y: geo.size.height / 2)
+                .position(x: x, y: height / 2)
+                .allowsHitTesting(!passThrough)
                 .gesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .named("wipeSpace"))
-                        .onChanged { model.setWipe(fraction: $0.location.x / width) }
+                        .onChanged { val in
+                            if !isDraggingHandle {
+                                isDraggingHandle = true
+                                NSCursor.resizeLeftRight.set()
+                            }
+                            model.setWipe(fraction: val.location.x / width)
+                        }
+                        .onEnded { _ in
+                            isDraggingHandle = false
+                            if !isHoveringHandle {
+                                NSCursor.arrow.set()
+                            }
+                        }
                 )
                 .onHover { inside in
-                    if inside && !isHoveringHandle {
-                        isHoveringHandle = true
-                        NSCursor.resizeLeftRight.push()
-                    } else if !inside && isHoveringHandle {
-                        isHoveringHandle = false
-                        NSCursor.pop()
+                    isHoveringHandle = inside
+                    if inside && !passThrough {
+                        NSCursor.resizeLeftRight.set()
+                    } else if !isDraggingHandle {
+                        NSCursor.arrow.set()
                     }
                 }
                 .onDisappear {
-                    if isHoveringHandle {
+                    if isHoveringHandle || isDraggingHandle {
                         isHoveringHandle = false
-                        NSCursor.pop()
+                        isDraggingHandle = false
+                        NSCursor.arrow.set()
                     }
                 }
-                .help("Drag to wipe between \(labels.partner.capitalized) and \(labels.current.capitalized)")
+                .help("Drag anywhere along the divider to wipe between \(labels.partner.capitalized) and \(labels.current.capitalized)")
             }
             .coordinateSpace(name: "wipeSpace")
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
@@ -965,34 +990,18 @@ struct StitchSeamOverlay: View {
                     layerCtx.draw(resolved, at: CGPoint(x: pillRect.midX, y: pillRect.midY), anchor: .center)
                 }
 
-                // 5. Smart seam pills — auto-decluttered on large (>16 seam) stitches until zoomed in
+                // 5. Smart seam pills — shared visibility filter with `handleSeamPillClick` so rendering and hit-testing match 100%!
                 let pillBounds = bounds.insetBy(dx: 76, dy: 52)
-                let largeStitch = overlay.seams.count > 16
-                let worstID = overlay.worstSeam?.id
+                let visibleSeams = model.visibleSeamPills(in: overlay)
 
-                var visiblePills: [(seam: DIPSStitchSeam, mid: CGPoint, segLen: CGFloat, isFlagged: Bool)] = []
-                for seam in overlay.seams {
+                for seam in visibleSeams {
                     guard let (ia, ib) = model.seamImagePoints(seam) else { continue }
                     let a = model.viewPoint(fromImage: ia, tile: targetTileIndex)
                     let b = model.viewPoint(fromImage: ib, tile: targetTileIndex)
                     guard let (ca, cb) = Self.clipSegment(a, b, to: pillBounds) else { continue }
                     let segLen = hypot(cb.x - ca.x, cb.y - ca.y)
-                    guard segLen >= 68 else { continue }
                     let mid = CGPoint(x: (ca.x + cb.x) * 0.5, y: (ca.y + cb.y) * 0.5)
-                    let isFlagged = seam.confidence < 0.85 || (largeStitch && seam.id == worstID)
-                    if largeStitch && segLen < 150 && !isFlagged { continue }
-                    visiblePills.append((seam, mid, segLen, isFlagged))
-                }
-                if visiblePills.count > 24 {
-                    visiblePills.sort {
-                        if $0.isFlagged != $1.isFlagged { return $0.isFlagged }
-                        return $0.seam.confidence < $1.seam.confidence
-                    }
-                    visiblePills = Array(visiblePills.prefix(24))
-                }
-                for item in visiblePills {
-                    let seam = item.seam
-                    let compact = item.segLen < 135
+                    let compact = segLen < 135
                     let label = compact
                         ? String(format: "F%d↔F%d · %.2f", seam.tileA, seam.tileB, seam.confidence)
                         : String(format: "F%d↔F%d · %.2f · Δ%.1fpx", seam.tileA, seam.tileB, seam.confidence, seam.residualPx)
@@ -1007,19 +1016,19 @@ struct StitchSeamOverlay: View {
                     let dotPad: CGFloat = fillSolid ? 0 : 10
                     let pillW = ts.width + 14 + dotPad
                     let pillH = ts.height + 5
-                    let pillRect = CGRect(x: item.mid.x - pillW * 0.5, y: item.mid.y - pillH * 0.5,
+                    let pillRect = CGRect(x: mid.x - pillW * 0.5, y: mid.y - pillH * 0.5,
                                           width: pillW, height: pillH)
                     let rPath = Path(roundedRect: pillRect, cornerRadius: pillH * 0.5)
                     if fillSolid {
                         layerCtx.fill(rPath, with: .color(accent.opacity(0.92)))
                         layerCtx.stroke(rPath, with: .color(Color.black.opacity(0.5)), lineWidth: 0.7)
-                        layerCtx.draw(resolved, at: item.mid, anchor: .center)
+                        layerCtx.draw(resolved, at: mid, anchor: .center)
                     } else {
                         layerCtx.fill(rPath, with: .color(Color.black.opacity(0.70)))
                         layerCtx.stroke(rPath, with: .color(accent.opacity(0.62)), lineWidth: 0.8)
                         let dotRect = CGRect(x: pillRect.minX + 6, y: pillRect.midY - 3, width: 6, height: 6)
                         layerCtx.fill(Path(ellipseIn: dotRect), with: .color(accent))
-                        layerCtx.draw(resolved, at: CGPoint(x: item.mid.x + dotPad * 0.45, y: item.mid.y), anchor: .center)
+                        layerCtx.draw(resolved, at: CGPoint(x: mid.x + dotPad * 0.45, y: mid.y), anchor: .center)
                     }
                 }
             }
@@ -1095,6 +1104,7 @@ struct StitchSeamTopRibbon: View {
     let overlay: DIPSStitchOverlay
 
     var body: some View {
+        let maxRibbonWidth = max(260, model.viewportPixelSize.width / max(model.backingScale, 0.5) - 24)
         HStack(spacing: 8) {
             Image(systemName: "square.grid.3x3")
                 .font(.system(size: 10, weight: .semibold))
@@ -1106,6 +1116,8 @@ struct StitchSeamTopRibbon: View {
             ))
             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
             .foregroundStyle(Darkroom.text)
+            .lineLimit(1)
+            .truncationMode(.middle)
             Button { model.openStitchInspector() } label: {
                 Label("Graph & Pre-Stitch…", systemImage: "slider.horizontal.below.square.filled.and.square")
             }
@@ -1119,10 +1131,10 @@ struct StitchSeamTopRibbon: View {
             .help("Hide stitching seams overlay (S)")
         }
         .padding(.horizontal, 10).padding(.vertical, 5)
+        .frame(maxWidth: maxRibbonWidth)
         .background(Capsule().fill(Color.black.opacity(0.78)))
         .overlay(Capsule().strokeBorder(WorkbenchPalette.emerald.opacity(0.35)))
         .shadow(color: .black.opacity(0.5), radius: 8, y: 3)
-        .fixedSize()
     }
 }
 
@@ -1156,11 +1168,37 @@ struct DIPSRunnerSheet: View {
             footer
         }
         .padding(16)
-        .frame(minWidth: 680, maxWidth: .infinity, minHeight: 540, maxHeight: .infinity)
+        .frame(minWidth: 760, maxWidth: .infinity, minHeight: 600, maxHeight: .infinity)
         .background(Darkroom.sidebar)
         .preferredColorScheme(.dark)
         .onAppear {
             rsInstalled = FijiRSFishLauncher.isRSFishInstalled()
+            configureCellposeAutoAttachCallback()
+        }
+        .onChange(of: session.cellposeConfig.modelNameOrPath) { _, _ in
+            session.refreshSuggestedCellposeOutputMaskPath(bundle: model.bundle)
+        }
+        .onChange(of: session.cellposeConfig.layerName) { _, _ in
+            session.refreshSuggestedCellposeOutputMaskPath(bundle: model.bundle)
+        }
+        .onChange(of: session.cellposeConfig.roiScope) { _, _ in
+            session.refreshSuggestedCellposeOutputMaskPath(bundle: model.bundle)
+        }
+    }
+
+    private func configureCellposeAutoAttachCallback() {
+        let appModel = model
+        session.onCellposeSucceeded = { [weak appModel] maskURL, mode, layerName, scopeLabel, modelLabel in
+            guard let appModel else { return }
+            appModel.attachMaskOverlay(
+                from: maskURL,
+                mode: mode,
+                layerName: layerName,
+                source: .cellposeSAM,
+                roiScopeLabel: scopeLabel,
+                modelLabel: modelLabel
+            )
+            appModel.flashStatus("Cellpose attached “\(layerName)” (\(scopeLabel))")
         }
     }
 
@@ -1171,7 +1209,7 @@ struct DIPSRunnerSheet: View {
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Darkroom.text)
             Spacer()
-            Button { model.showRunnerSheet = false } label: { Image(systemName: "xmark") }
+            Button("Done") { model.showRunnerSheet = false }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .keyboardShortcut(.cancelAction)
                 .help("Close (a running job keeps going)")
@@ -1214,7 +1252,7 @@ struct DIPSRunnerSheet: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "brain.head.profile").foregroundStyle(WorkbenchPalette.emerald)
-                Text("Cellpose Segmentation (Full Image, Single ROI, or Multi-ROI)")
+                Text("Cellpose Segmentation")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
                 if let b = model.bundle {
@@ -1229,13 +1267,14 @@ struct DIPSRunnerSheet: View {
 
             HStack(spacing: 5) {
                 Text("Presets").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                Button("CellposeSAM (cpsam)") { session.applyCellposePreset("cpsam", bundle: model.bundle) }
+                Button("CellposeSAM") { session.applyCellposePreset("cpsam", bundle: model.bundle) }
                     .buttonStyle(DarkroomButtonStyle(compact: true, prominent: session.cellposeConfig.modelNameOrPath == "cpsam" && !isFociPreset))
                     .help("Cellpose v4 CellposeSAM foundation model (auto MPS/CUDA GPU)")
                 Button("Nuclei (DAPI)") { session.applyCellposePreset("nuclei", bundle: model.bundle) }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: session.cellposeConfig.modelNameOrPath == "nuclei"))
-                Button("Cyto3 (Membrane+Nuc)") { session.applyCellposePreset("cyto3", bundle: model.bundle) }
+                Button("Cyto3") { session.applyCellposePreset("cyto3", bundle: model.bundle) }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: session.cellposeConfig.modelNameOrPath == "cyto3"))
+                    .help("Cellpose v3 Cyto3 (Membrane + Nuclear channels)")
                 Button("Foci / Small") { session.applyCellposePreset("foci", bundle: model.bundle) }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: isFociPreset))
                     .help("CellposeSAM tuned for small intranuclear foci / chromocenters (diam 12 px, cellprob -1.0, min 5 px)")
@@ -1375,10 +1414,21 @@ struct DIPSRunnerSheet: View {
 
             HStack(spacing: 6) {
                 Text("Mask").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
-                TextField("Output *_mask.tif path", text: Binding(get: { session.cellposeOutputMaskPath }, set: { session.cellposeOutputMaskPath = $0 }))
+                TextField("Output *_mask.tif path", text: Binding(
+                    get: { session.cellposeOutputMaskPath },
+                    set: { session.setCustomCellposeOutputMaskPath($0) }
+                ))
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 10.5, design: .monospaced))
                 Button("Choose…") { chooseCellposeOutputMask() }.buttonStyle(DarkroomButtonStyle(compact: true))
+                Toggle("Auto-attach", isOn: Binding(
+                    get: { session.autoAttachCellposeMask },
+                    set: { session.autoAttachCellposeMask = $0 }
+                ))
+                .toggleStyle(.checkbox)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Darkroom.secondary)
+                .help("Automatically attach the produced mask layer to the active canvas when Cellpose finishes")
             }
         }
         .padding(10)
@@ -1407,7 +1457,7 @@ struct DIPSRunnerSheet: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "sparkles").foregroundStyle(WorkbenchPalette.emerald)
-                Text("Smart Multi-Run Spotiflow Batch")
+                Text("Spotiflow Batch")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
                 if let b = model.bundle {
@@ -1497,7 +1547,7 @@ struct DIPSRunnerSheet: View {
                     Image(systemName: "bolt.fill")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(WorkbenchPalette.amber)
-                    Text("Instant Native Spot Calling (DoG + Radial Symmetry) & Fiji RS-FISH")
+                    Text("Native Spot Calling (DoG + Radial Symmetry) & Fiji RS-FISH")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(Darkroom.text)
                     Spacer(minLength: 4)
@@ -1508,6 +1558,7 @@ struct DIPSRunnerSheet: View {
                             .lineLimit(1)
                     }
                 }
+                // Row 1: Native Instant RS-FISH parameters + Detect + Spot Layers
                 HStack(spacing: 8) {
                     HStack(spacing: 4) {
                         Text("σ").font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
@@ -1528,12 +1579,14 @@ struct DIPSRunnerSheet: View {
                     } label: {
                         HStack(spacing: 4) {
                             if model.isRunningInstantSpots { ProgressView().controlSize(.mini) }
-                            Label("Detect Spots Now (~50 ms)", systemImage: "bolt.circle.fill")
+                            Label("Find Spots", systemImage: "bolt.circle.fill")
                         }
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                     .disabled(model.isRunningInstantSpots || model.bundle == nil)
-                    .help("Run Fieldglass's pure-Swift 2D DoG + Radial Symmetry spot caller immediately on the active scope")
+                    .help("Find subpixel spots with native 2D DoG + Radial Symmetry on the active scope")
+
+                    Spacer(minLength: 4)
 
                     Button {
                         model.openSpotManager()
@@ -1543,9 +1596,10 @@ struct DIPSRunnerSheet: View {
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
                     .disabled(model.bundle == nil)
                     .help("Open multi-layer Spots & RS-FISH Manager (⇧⌘O)")
+                }
 
-                    Spacer(minLength: 4)
-
+                // Row 2: RS-FISH CSV Export + Fiji RS-FISH bridge
+                HStack(spacing: 8) {
                     Button {
                         exportActiveSpotsRSFishCSV()
                     } label: {
@@ -1563,6 +1617,8 @@ struct DIPSRunnerSheet: View {
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .disabled(model.bundle == nil)
                     .help(fijiRSFishTip)
+
+                    Spacer(minLength: 4)
                 }
 
                 if let rsError {
@@ -1592,8 +1648,8 @@ struct DIPSRunnerSheet: View {
                                         Label("Open Fiji…", systemImage: "arrow.up.forward.app")
                                     }
                                     .buttonStyle(DarkroomButtonStyle(compact: true))
-                                    Text("Enable Help › Update… › Manage Update Sites › “Radial Symmetry”, or click “Detect Spots Now (~50 ms)” above.")
-                                        .font(.system(size: 9.5))
+                                    Text("Enable Help › Update… › Manage Update Sites › “Radial Symmetry”, or click “Find Spots” above.")
+                                        .font(.system(size: 10.5))
                                         .foregroundStyle(Darkroom.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
@@ -1674,28 +1730,29 @@ struct DIPSRunnerSheet: View {
                 .frame(width: 122)
             }
 
-            HStack(spacing: 3) {
-                ForEach(availableSpotWavelengths, id: \.self) { nm in
-                    let on = run.channels.contains(nm)
-                    Button {
-                        guard session.spotiflowRuns.indices.contains(index) else { return }
-                        if on {
-                            session.spotiflowRuns[index].channels.removeAll { $0 == nm }
-                        } else {
-                            session.spotiflowRuns[index].channels.append(nm)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 3) {
+                    ForEach(availableSpotWavelengths, id: \.self) { nm in
+                        let on = run.channels.contains(nm)
+                        Button {
+                            guard session.spotiflowRuns.indices.contains(index) else { return }
+                            if on {
+                                session.spotiflowRuns[index].channels.removeAll { $0 == nm }
+                            } else {
+                                session.spotiflowRuns[index].channels.append(nm)
+                            }
+                        } label: {
+                            Text(verbatim: nm >= 300 ? "\(nm)" : "C\(nm)")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .foregroundStyle(on ? Color.black.opacity(0.88) : Darkroom.secondary)
+                                .background(RoundedRectangle(cornerRadius: 4).fill(on ? WorkbenchPalette.emerald : Color.white.opacity(0.08)))
                         }
-                    } label: {
-                        Text(verbatim: nm >= 300 ? "\(nm)" : "C\(nm)")
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .padding(.horizontal, 5).padding(.vertical, 2)
-                            .foregroundStyle(on ? Color.black.opacity(0.88) : Darkroom.secondary)
-                            .background(RoundedRectangle(cornerRadius: 4).fill(on ? WorkbenchPalette.emerald : Color.white.opacity(0.08)))
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
-
-            Spacer(minLength: 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             let probBinding = Binding<Double>(
                 get: { session.spotiflowRuns.indices.contains(index) ? session.spotiflowRuns[index].probThreshold : 0.3 },
@@ -1860,12 +1917,12 @@ struct DIPSRunnerSheet: View {
                     .help(session.executable?.path ?? "dips not found")
             }
             Button {
-                model.openPreferences()
+                model.openPreferences(tab: .pythonGPU)
             } label: {
                 Label("Suite…", systemImage: "shippingbox")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
-            .help("Manage & update the unified ~/.fieldglass/env Python suite (PyTorch MPS, CellposeSAM, Spotiflow, DIPS)")
+            .help("Open Settings › Python & GPU to manage the unified ~/.fieldglass/env suite (PyTorch MPS, CellposeSAM, Spotiflow, DIPS)")
         }
         .disabled(session.isRunning)
     }
@@ -1919,7 +1976,7 @@ struct DIPSRunnerSheet: View {
                 proxy.scrollTo("console-end", anchor: .bottom)
             }
         }
-        .frame(maxHeight: .infinity)
+        .frame(minHeight: 110, maxHeight: .infinity)
     }
 
     private var footer: some View {
@@ -1927,11 +1984,21 @@ struct DIPSRunnerSheet: View {
             statusView
             Spacer()
             if session.succeeded {
-                Button { loadOutput() } label: {
-                    Label(session.kind == .cellpose ? "Attach Mask Overlay Now" : "Load Output in Fieldglass",
-                          systemImage: session.kind == .cellpose ? "hexagon.fill" : "arrow.down.doc")
+                if session.kind == .cellpose && session.lastCellposeDidAutoAttach {
+                    Button {
+                        model.showRunnerSheet = false
+                        model.openMaskManager()
+                    } label: {
+                        Label("Open Masks Manager", systemImage: "circle.hexagongrid")
+                    }
+                    .buttonStyle(EmeraldPillStyle())
+                } else {
+                    Button { loadOutput() } label: {
+                        Label(session.kind == .cellpose ? "Attach Mask Overlay Now" : "Load Output in Fieldglass",
+                              systemImage: session.kind == .cellpose ? "hexagon.fill" : "arrow.down.doc")
+                    }
+                    .buttonStyle(EmeraldPillStyle())
                 }
-                .buttonStyle(EmeraldPillStyle())
             }
             if session.isRunning {
                 Button { session.cancel() } label: { Label("Stop", systemImage: "stop.fill") }
@@ -1955,6 +2022,7 @@ struct DIPSRunnerSheet: View {
                 }()
                 Button {
                     copied = false
+                    configureCellposeAutoAttachCallback()
                     session.start(
                         bundle: model.bundle,
                         currentZ: model.bundle?.stackDimensions?.currentZ,
@@ -2046,7 +2114,21 @@ struct DIPSRunnerSheet: View {
         panel.allowedContentTypes = [.commaSeparatedText]
         guard panel.runModal() == .OK, let dest = panel.url else { return }
         do {
-            try RadialSymmetrySpotCaller.exportRSFishCSV(spots: spots, to: dest, zIndex: model.displayZ)
+            var chMap: [String: Int] = [:]
+            if let chs = model.bundle?.channels {
+                for ch in chs {
+                    chMap[ch.label] = ch.index + 1
+                    if let nm = ch.wavelengthNm {
+                        chMap["\(nm) nm"] = ch.index + 1
+                    }
+                }
+            }
+            try RadialSymmetrySpotCaller.exportRSFishCSV(
+                spots: spots,
+                to: dest,
+                zIndex: model.displayZ,
+                channelIndexByLabel: chMap
+            )
             let msg = "Exported \(Fmt.grouped(spots.count)) spots -> \(dest.lastPathComponent)"
             rsStatus = msg
             model.flashStatus(msg)
@@ -2104,7 +2186,7 @@ struct DIPSRunnerSheet: View {
         panel.title = "Choose Output Cellpose Mask TIFF"
         panel.nameFieldStringValue = URL(fileURLWithPath: session.cellposeOutputMaskPath).lastPathComponent
         if panel.runModal() == .OK, let url = panel.url {
-            session.cellposeOutputMaskPath = url.path
+            session.setCustomCellposeOutputMaskPath(url.path)
         }
     }
 

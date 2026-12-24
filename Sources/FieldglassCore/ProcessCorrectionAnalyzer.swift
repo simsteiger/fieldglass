@@ -737,9 +737,13 @@ public enum ProcessCorrectionAnalyzer {
         let fullW = Double(width) * pixelScaleToFullRes
         let fullH = Double(height) * pixelScaleToFullRes
         let scalePct = 0.5 * ((2.0 * ax[1] / max(1, fullW)) + (2.0 * ay[2] / max(1, fullH))) * 100.0
-        let maxCornerShift = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].map { (cx, cy) in
-            hypot(ax[0] + ax[1] * cx + ax[2] * cy, ay[0] + ay[1] * cx + ay[2] * cy)
-        }.max() ?? hypot(globalDX * pixelScaleToFullRes, globalDY * pixelScaleToFullRes)
+        let affineCorners: [(Double, Double)] = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]
+        var maxCornerShift = hypot(globalDX * pixelScaleToFullRes, globalDY * pixelScaleToFullRes)
+        for (cx, cy) in affineCorners {
+            let dx = ax[0] + ax[1] * cx + ax[2] * cy
+            let dy = ay[0] + ay[1] * cx + ay[2] * cy
+            maxCornerShift = max(maxCornerShift, hypot(dx, dy))
+        }
 
         // 3. True physical Flat-Field Correction (FFC) fit:
         //    `I_corr(x, y) = g(x, y) * (I_raw_aligned(x, y) - B_dark)`

@@ -182,6 +182,9 @@ extension AppModel {
             flashStatus("Compare needs a partner image (⌘D), a second DIPS stage, or a raw sibling")
             return
         }
+        if mode == .wipe {
+            exitAllInteractiveModes()
+        }
         stopCine()
         compareMode = mode
         if compareSource == .externalPartner && compareBundle != nil {
@@ -358,6 +361,18 @@ extension AppModel {
         return id
     }
 
+    /// Returns true when the device point lies on a labelled cell (used to guard double-click Fit).
+    func hasCellAt(device p: CGPoint) -> Bool {
+        guard canSelectCells, let b = bundle, localize(p).tile != nil else { return false }
+        let ip = imagePoint(fromDevice: p)
+        let x = Int(ip.x.rounded(.down))
+        let y = Int(ip.y.rounded(.down))
+        guard x >= 0, y >= 0, x < b.width, y < b.height else { return false }
+        if let mA = spatialMaskA, (mA.label(x: x, y: y) ?? 0) > 0 { return true }
+        if let mB = spatialMaskB, (mB.label(x: x, y: y) ?? 0) > 0 { return true }
+        return cellLabel(atPixel: PixelCoord(x: x, y: y)) != nil
+    }
+
     /// Canvas click: labelled cell → select (supports 32-bit spatial cell IDs > 65,535); background → clear.
     func selectCell(atDevice p: CGPoint) {
         guard canSelectCells, let b = bundle, localize(p).tile != nil else { return }
@@ -458,40 +473,65 @@ extension AppModel {
         return CGRect(x: t.normX * w, y: t.normY * h, width: t.normW * w, height: t.normH * h)
     }
 
-    /// Hit-tests visible seam confidence pills from `CompositorMTKView.mouseUp` so clicking a seam
-    /// opens the Pre-Stitch Inspector while keeping the entire seam overlay `.allowsHitTesting(false)`
-    /// (zero stolen scroll/pinch zoom events and 120 FPS even on huge 10×10+ stitches!).
-    func handleSeamPillClick(atDevice devicePoint: CGPoint) -> Bool {
-        guard showStitchSeams, let overlay = bundle?.stitchOverlay, !overlay.seams.isEmpty else { return false }
+    private func computedVisibleSeamPillLayout(in overlay: DIPSStitchOverlay) -> (tileIndex: Int, tileRectPt: CGRect, pills: [(seam: DIPSStitchSeam, mid: CGPoint, segLen: CGFloat, isFlagged: Bool)]) {
         let s = max(backingScale, 0.5)
-        let click = CGPoint(x: devicePoint.x / s, y: devicePoint.y / s)
-        // In Split Grid, seams render on the Composite tile (last tile); outside grid, tile 0.
         let tiles = renderTiles
         let targetTileIndex = gridLayout != nil ? max(0, tiles.count - 1) : 0
         let tileRectPx = tiles.indices.contains(targetTileIndex) ? tiles[targetTileIndex].rect : CGRect(origin: .zero, size: viewportPixelSize)
         let tileRectPt = CGRect(x: tileRectPx.minX / s, y: tileRectPx.minY / s, width: tileRectPx.width / s, height: tileRectPx.height / s)
-        guard tileRectPt.contains(click) else { return false }
         let pillBounds = tileRectPt.insetBy(dx: 76, dy: 52)
-        let declutter = overlay.seams.count > 16
-        let minSegLen: CGFloat = declutter ? 150 : 68
-        var testedCount = 0
+        let largeStitch = overlay.seams.count > 16
+        let worstID = overlay.worstSeam?.id
+
+        var visiblePills: [(seam: DIPSStitchSeam, mid: CGPoint, segLen: CGFloat, isFlagged: Bool)] = []
         for seam in overlay.seams {
-            if declutter && testedCount >= 24 { break }
-            let flagged = seam.qualityBucket != "excellent" || seam.residualPx >= 2.0
             guard let (ia, ib) = seamImagePoints(seam) else { continue }
             let a = viewPoint(fromImage: ia, tile: targetTileIndex)
             let b = viewPoint(fromImage: ib, tile: targetTileIndex)
             guard let (ca, cb) = StitchSeamOverlay.clipSegment(a, b, to: pillBounds) else { continue }
             let segLen = hypot(cb.x - ca.x, cb.y - ca.y)
-            guard segLen >= (flagged ? 68 : minSegLen) else { continue }
-            testedCount += 1
+            guard segLen >= 68 else { continue }
             let mid = CGPoint(x: (ca.x + cb.x) * 0.5, y: (ca.y + cb.y) * 0.5)
-            if abs(click.x - mid.x) <= 64 && abs(click.y - mid.y) <= 13 {
-                openStitchInspector(seam: seam)
-                return true
+            let isFlagged = seam.confidence < 0.85 || (largeStitch && seam.id == worstID)
+            if largeStitch && segLen < 150 && !isFlagged { continue }
+            visiblePills.append((seam, mid, segLen, isFlagged))
+        }
+        if visiblePills.count > 24 {
+            visiblePills.sort {
+                if $0.isFlagged != $1.isFlagged { return $0.isFlagged }
+                return $0.seam.confidence < $1.seam.confidence
+            }
+            visiblePills = Array(visiblePills.prefix(24))
+        }
+        return (targetTileIndex, tileRectPt, visiblePills)
+    }
+
+    /// Single source of truth for which seam pills are visible & clickable (shared by `StitchSeamOverlay` and `handleSeamPillClick`).
+    func visibleSeamPills(in overlay: DIPSStitchOverlay) -> [DIPSStitchSeam] {
+        computedVisibleSeamPillLayout(in: overlay).pills.map(\.seam)
+    }
+
+    func hitTestSeamPill(atDevice devicePoint: CGPoint) -> DIPSStitchSeam? {
+        guard showStitchSeams, let overlay = bundle?.stitchOverlay, !overlay.seams.isEmpty else { return nil }
+        let s = max(backingScale, 0.5)
+        let click = CGPoint(x: devicePoint.x / s, y: devicePoint.y / s)
+        let layout = computedVisibleSeamPillLayout(in: overlay)
+        guard layout.tileRectPt.contains(click) else { return nil }
+        for item in layout.pills {
+            if abs(click.x - item.mid.x) <= 64 && abs(click.y - item.mid.y) <= 13 {
+                return item.seam
             }
         }
-        return false
+        return nil
+    }
+
+    /// Hit-tests visible seam confidence pills from `CompositorMTKView.mouseUp` so clicking a seam
+    /// opens the Pre-Stitch Inspector while keeping the entire seam overlay `.allowsHitTesting(false)`
+    /// (zero stolen scroll/pinch zoom events and 120 FPS even on huge 10×10+ stitches!).
+    func handleSeamPillClick(atDevice devicePoint: CGPoint) -> Bool {
+        guard let seam = hitTestSeamPill(atDevice: devicePoint) else { return false }
+        openStitchInspector(seam: seam)
+        return true
     }
 
     func openStitchInspector(seam: DIPSStitchSeam? = nil) {
@@ -838,27 +878,31 @@ extension AppModel {
             return
         }
         if !autoOpenInvestigator, spotROIRect != nil {
-            clearSpotROI()
+            clearSpotROI(recordUndoHistory: true)
             flashStatus("Cleared Crop / ROI box")
             return
         }
+        exitAllInteractiveModes(keeping: "crop")
         spotROIMode = true
         spotROIOpensInvestigatorOnRelease = autoOpenInvestigator
-        roiDrawTool = .none
-        cancelActiveROIDraw()
-        isPlacingLandmark = false
-        pendingFixedPoint = nil
-        if rulerMode || ruler != nil {
-            rulerMode = false
+        if ruler != nil {
             clearRuler()
         }
         if compareMode != .off { setCompare(.off) }
         if autoOpenInvestigator { showSpotiflowOverlay = true }
-        flashStatus("Drag a Crop / ROI box on the image — use it for 3D Z-View, Export & Crop, or Spotiflow (Esc cancels)")
+        flashStatus("Drag a Crop / ROI box on the image — use it for 3D Z-View, Export & Crop, or Spots (Esc cancels)")
+    }
+
+    func setSpotROIRect(_ rect: CGRect?) {
+        guard rect != spotROIRect else { return }
+        recordUndo(rect == nil ? "Clear Crop Box" : "Set Crop Box")
+        spotROIRect = rect
+        requestRedraw()
     }
 
     func spotROIBegin(device p: CGPoint) {
         guard spotROIMode, let b = bundle else { return }
+        recordUndo("Draw Crop Box")
         let ip = imagePoint(fromDevice: p)
         let clamped = CGPoint(x: min(max(ip.x, 0), Double(b.width)), y: min(max(ip.y, 0), Double(b.height)))
         spotROIDragStart = clamped
@@ -907,11 +951,18 @@ extension AppModel {
         }
     }
 
-    func clearSpotROI() {
+    func clearSpotROI(recordUndoHistory: Bool = false) {
+        if recordUndoHistory, spotROIRect != nil {
+            recordUndo("Clear Crop Box")
+        }
         spotROIRect = nil
         spotROIMode = false
         spotROIOpensInvestigatorOnRelease = false
         spotROIDragStart = nil
+    }
+
+    func clearSpotROIRect() {
+        clearSpotROI(recordUndoHistory: true)
     }
 
     /// Cached O(1) spatial hash index over the active Spotiflow run for instant click & hover hit-testing.
@@ -926,36 +977,98 @@ extension AppModel {
         return idx
     }
 
-    /// Shared O(1) spot hit-test (used by BOTH hover ring AND click selection, generous 18 pt radius!).
+    /// Shared O(1) spot hit-test (used by BOTH hover ring AND click selection, generous 18 pt radius!)
+    /// across all visible spot layers + A↔B `onlyInB` comparison spots, strictly on Primary / Merged tiles.
     func hitTestSpot(atDevice devicePoint: CGPoint) -> SpotiflowSpot? {
-        guard showSpotiflowOverlay, let ds = effectiveSpotiflow, let index = activeSpotSpatialIndex() else { return nil }
+        guard showSpotiflowOverlay else { return nil }
         let loc = localize(devicePoint)
         guard let tileIdx = loc.tile else { return nil }
+        let tiles = renderTiles
+        guard tiles.indices.contains(tileIdx) else { return nil }
+        let tile = tiles[tileIdx]
+        // Partner tiles NEVER render primary Spotiflow spots!
+        guard tile.source == .primary || tile.source == .mergedComposite else { return nil }
+
         let ip = imagePoint(fromDevice: devicePoint)
         let s = max(backingScale, 0.5)
-        // Generous 18 pt target radius makes clicking spots effortless even at Fit zoom, while still picking the exact closest spot!
         let maxRadiusImg = max(4.5, 18.0 * s / max(scale, 0.05))
-        let tiles = renderTiles
+        let maxR2 = maxRadiusImg * maxRadiusImg
         let tileChannel: LoadedChannel? = {
-            guard tiles.indices.contains(tileIdx), tiles[tileIdx].channelIndex >= 0,
-                  let chs = bundle?.channels, chs.indices.contains(tiles[tileIdx].channelIndex) else { return nil }
-            return chs[tiles[tileIdx].channelIndex]
+            guard tile.source == .primary, tile.channelIndex >= 0,
+                  let chs = bundle?.channels, chs.indices.contains(tile.channelIndex) else { return nil }
+            return chs[tile.channelIndex]
         }()
-        let hidden = effectiveHiddenSpotChannelLabels(for: ds, ignoringImageSync: tileChannel != nil)
-        let colocOnly = spotColocOnlyOverlay && !spotColocHighlightIDs.isEmpty
-        let colocIDs = spotColocHighlightIDs
 
-        return index.nearestSpot(toX: Double(ip.x), y: Double(ip.y), maxRadiusPx: maxRadiusImg) { spot in
-            guard spot.probability >= effectiveSpotThreshold(for: spot.channelLabel) else { return false }
-            if colocOnly && !colocIDs.contains(spot.id) { return false }
-            if hidden.contains(spot.channelLabel) { return false }
-            if let tileChannel, !SpotiflowReader.spotMatchesChannel(spot, channel: tileChannel) { return false }
-            switch spotCellFilter {
-            case .all: return true
-            case .inCell: return spot.isInsideCell
-            case .outsideCell: return !spot.isInsideCell
+        var bestSpot: SpotiflowSpot? = nil
+        var bestD2 = maxR2
+
+        // 1. Primary active run via cached O(1) spatial index (if its layer is visible)
+        let activeID = activeSpotiflowRun?.id
+        if let ds = effectiveSpotiflow,
+           (activeID == nil || isSpotLayerVisible(activeID!)),
+           let index = activeSpotSpatialIndex() {
+            let hidden = effectiveHiddenSpotChannelLabels(for: ds, ignoringImageSync: tileChannel != nil)
+            let colocOnly = spotColocOnlyOverlay && !spotColocHighlightIDs.isEmpty
+            let colocIDs = spotColocHighlightIDs
+            if let hit = index.nearestSpot(toX: Double(ip.x), y: Double(ip.y), maxRadiusPx: maxRadiusImg, matching: { spot in
+                guard spot.probability >= effectiveSpotThreshold(for: spot.channelLabel) else { return false }
+                if colocOnly && !colocIDs.contains(spot.id) { return false }
+                if hidden.contains(spot.channelLabel) { return false }
+                if let tileChannel, !SpotiflowReader.spotMatchesChannel(spot, channel: tileChannel) { return false }
+                switch spotCellFilter {
+                case .all: return true
+                case .inCell: return spot.isInsideCell
+                case .outsideCell: return !spot.isInsideCell
+                }
+            }) {
+                let dx = hit.xPx - Double(ip.x)
+                let dy = hit.yPx - Double(ip.y)
+                let d2 = dx * dx + dy * dy
+                if d2 <= bestD2 {
+                    bestD2 = d2
+                    bestSpot = hit
+                }
             }
         }
+
+        // 2. Additional visible Spot Layers (Layer 2..N)
+        let extraLayers = visibleSpotLayers.filter { $0.id != activeID }
+        for layer in extraLayers {
+            let hidden = effectiveHiddenSpotChannelLabels(for: layer.dataset, ignoringImageSync: tileChannel != nil)
+            for spot in layer.dataset.spots {
+                let dx = spot.xPx - Double(ip.x)
+                let dy = spot.yPx - Double(ip.y)
+                let d2 = dx * dx + dy * dy
+                guard d2 < bestD2 else { continue }
+                guard spot.probability >= effectiveSpotThreshold(for: spot.channelLabel) else { continue }
+                if hidden.contains(spot.channelLabel) { continue }
+                if let tileChannel, !SpotiflowReader.spotMatchesChannel(spot, channel: tileChannel) { continue }
+                switch spotCellFilter {
+                case .all: break
+                case .inCell: if !spot.isInsideCell { continue }
+                case .outsideCell: if spot.isInsideCell { continue }
+                }
+                bestD2 = d2
+                bestSpot = spot
+            }
+        }
+
+        // 3. A↔B comparison `onlyInB` spots when comparing two runs
+        if compareSpotiflowRun != nil,
+           (spotCompareFilter == .all || spotCompareFilter == .onlyB),
+           let cmp = activeSpotiflowComparison() {
+            for spot in cmp.onlyInB {
+                let dx = spot.xPx - Double(ip.x)
+                let dy = spot.yPx - Double(ip.y)
+                let d2 = dx * dx + dy * dy
+                guard d2 < bestD2 else { continue }
+                if let tileChannel, !SpotiflowReader.spotMatchesChannel(spot, channel: tileChannel) { continue }
+                bestD2 = d2
+                bestSpot = spot
+            }
+        }
+
+        return bestSpot
     }
 
     /// Single-click spot hit-test on canvas when Spotiflow overlay is visible.
@@ -969,8 +1082,12 @@ extension AppModel {
     }
 
     var hoveredSpot: SpotiflowSpot? {
-        guard let id = hoveredSpotID, let ds = effectiveSpotiflow else { return nil }
-        return ds.spots.first { $0.id == id }
+        guard let id = hoveredSpotID else { return nil }
+        if let hit = effectiveSpotiflow?.spots.first(where: { $0.id == id }) { return hit }
+        for run in allSpotiflowRuns {
+            if let hit = run.dataset.spots.first(where: { $0.id == id }) { return hit }
+        }
+        return nil
     }
 
     /// Filtered per-cell spot counts (matching active probability threshold & channel filters) for `CellInspectorCard`.
@@ -1008,10 +1125,16 @@ extension AppModel {
         return "3D Z-View"
     }
 
+    func openZOrtho(_ request: ZOrthoRequest) {
+        pendingZOrthoRequest = request
+        bumpZOrthoRequestToken()
+        presentSheet(.zOrtho(request))
+    }
+
     func openZOrthoForCropRect(_ crop: ExportCropRect, title: String? = nil) {
         let rect = CGRect(x: crop.x, y: crop.y, width: crop.width, height: crop.height)
         let label = title ?? "Cropped ROI (\(crop.width)×\(crop.height) px)"
-        presentSheet(.zOrtho(.cell(cellID: nil, rect: rect, title: label)))
+        openZOrtho(.cell(cellID: nil, rect: rect, title: label))
     }
 
     func openZOrthoForSelectedCell(cellID explicitID: UInt16? = nil) {
@@ -1020,14 +1143,14 @@ extension AppModel {
             if let mask = b.maskPlane, let rect = ZOrthoExtractor.cellBoundingRect(in: mask, cellID: cid, padPx: 40) {
                 // Smoothly center the main canvas on this cell so both the main view & 3D Z view stay locked on it!
                 focus(onImage: CGPoint(x: rect.midX, y: rect.midY), atScale: max(scale, 1.0))
-                presentSheet(.zOrtho(.cell(cellID: cid, rect: rect, title: "Cell #\(cid)")))
+                openZOrtho(.cell(cellID: cid, rect: rect, title: "Cell #\(cid)"))
                 return
             }
             if let stats = b.cellTable?.cellsByID[cid], let cx = stats.centroidX, let cy = stats.centroidY {
                 let half = 110.0
                 let rect = CGRect(x: max(0, cx - half), y: max(0, cy - half), width: half * 2, height: half * 2)
                 focus(onImage: CGPoint(x: cx, y: cy), atScale: max(scale, 1.0))
-                presentSheet(.zOrtho(.cell(cellID: cid, rect: rect, title: "Cell #\(cid)")))
+                openZOrtho(.cell(cellID: cid, rect: rect, title: "Cell #\(cid)"))
                 return
             }
         }
@@ -1037,7 +1160,7 @@ extension AppModel {
         }
         // Active Region (Crop Box OR Selected Managed ROI) takes priority cleanly (matches zOrthoTargetLabel!)
         if let ctx = activeRegionContext {
-            presentSheet(.zOrtho(.cell(cellID: nil, rect: ctx.rect, title: "\(ctx.title) (\(Int(ctx.rect.width))×\(Int(ctx.rect.height)) px)")))
+            openZOrtho(.cell(cellID: nil, rect: ctx.rect, title: "\(ctx.title) (\(Int(ctx.rect.width))×\(Int(ctx.rect.height)) px)"))
             return
         }
         if let cid = selectedCellID {
@@ -1045,7 +1168,7 @@ extension AppModel {
             return
         }
         if let r = ruler, hypot(r.end.x - r.start.x, r.end.y - r.start.y) >= 2 {
-            presentSheet(.zOrtho(.line(start: r.start, end: r.end, widthPx: rulerLineWidthPx)))
+            openZOrtho(.line(start: r.start, end: r.end, widthPx: rulerLineWidthPx))
             return
         }
         // Fallback: 220×220 px crop around the current canvas center
@@ -1054,7 +1177,7 @@ extension AppModel {
         let cy = min(max(Double(center.y), half), max(half, Double(b.height) - half))
         let rect = CGRect(x: max(0, cx - half), y: max(0, cy - half),
                           width: min(Double(b.width), half * 2), height: min(Double(b.height), half * 2))
-        presentSheet(.zOrtho(.cell(cellID: nil, rect: rect, title: "View Center (\(Int(cx)), \(Int(cy)))")))
+        openZOrtho(.cell(cellID: nil, rect: rect, title: "View Center (\(Int(cx)), \(Int(cy)))"))
     }
 
     func openZOrthoForRuler() {
@@ -1062,7 +1185,7 @@ extension AppModel {
             flashStatus("Draw a ruler line (R) first to extract a 3D Line-Z cross-section")
             return
         }
-        presentSheet(.zOrtho(.line(start: r.start, end: r.end, widthPx: rulerLineWidthPx)))
+        openZOrtho(.line(start: r.start, end: r.end, widthPx: rulerLineWidthPx))
     }
 
     func openZOrthoForScope(_ scope: SpotInvestigationScope) {
@@ -1076,17 +1199,17 @@ extension AppModel {
             let cx = (x0 + x1) * 0.5
             let cy = (y0 + y1) * 0.5
             let rect = CGRect(x: max(0, cx - w * 0.5), y: max(0, cy - h * 0.5), width: w, height: h)
-            presentSheet(.zOrtho(.cell(cellID: nil, rect: rect, title: scope.shortLabel)))
+            openZOrtho(.cell(cellID: nil, rect: rect, title: scope.shortLabel))
         case .spotNeighborhood(let sid, let cx, let cy, _):
             let rect = CGRect(x: max(0, cx - 72), y: max(0, cy - 72), width: 144, height: 144)
-            presentSheet(.zOrtho(.cell(cellID: nil, rect: rect, title: "Spot #\(sid)")))
+            openZOrtho(.cell(cellID: nil, rect: rect, title: "Spot #\(sid)"))
         case .fullImage:
             let half = 128.0
             let cx = Double(b.width) * 0.5
             let cy = Double(b.height) * 0.5
             let rect = CGRect(x: max(0, cx - half), y: max(0, cy - half),
                               width: min(Double(b.width), half * 2), height: min(Double(b.height), half * 2))
-            presentSheet(.zOrtho(.cell(cellID: nil, rect: rect, title: "Center Region")))
+            openZOrtho(.cell(cellID: nil, rect: rect, title: "Center Region"))
         }
     }
 

@@ -87,9 +87,11 @@ struct SpotiflowCanvasOverlay: View {
             }
 
             // Render strictly per RenderTile with hard layer clipping — ZERO border bleed when panning/zooming in Grid View!
-            // On individual channel tiles (channelIndex >= 0), show ONLY that channel's spots (unaffected by sidebar soloing!);
-            // on Composite (-1), show all active channels respecting Sync / All / Eye / Solo.
+            // Guard against Partner tiles in Cross-Modality Split Grid so Primary spots NEVER draw onto Partner modality tiles!
+            // On individual primary channel tiles (channelIndex >= 0), show ONLY that channel's spots (unaffected by sidebar soloing!);
+            // on Composite (-1) or Merged Composite, show all active channels respecting Sync / All / Eye / Solo.
             for tile in tiles {
+                guard tile.source == .primary || tile.source == .mergedComposite else { continue }
                 let tileRectPt = CGRect(
                     x: tile.rect.minX / s,
                     y: tile.rect.minY / s,
@@ -108,7 +110,7 @@ struct SpotiflowCanvasOverlay: View {
                 let minImgY = Double((tileRectPt.minY - oy) / max(pxScale, 0.001)) - padImg
                 let maxImgY = Double((tileRectPt.maxY - oy) / max(pxScale, 0.001)) + padImg
 
-                let tileChannel: LoadedChannel? = (tile.channelIndex >= 0 && tile.channelIndex < channels.count)
+                let tileChannel: LoadedChannel? = (tile.source == .primary && tile.channelIndex >= 0 && tile.channelIndex < channels.count)
                     ? channels[tile.channelIndex]
                     : nil
                 let tileSpots = tileChannel != nil ? filteredSingleTiles : filteredComposite
@@ -286,12 +288,33 @@ struct SpotiflowTopRibbon: View {
     @ViewState private var showLayersPopover = false
 
     var body: some View {
+        let maxRibbonWidth = max(280, model.viewportPixelSize.width / max(model.backingScale, 0.5) - 24)
+        ViewThatFits(in: .horizontal) {
+            ribbonContent
+                .padding(.horizontal, 11).padding(.vertical, 5.5)
+                .background(Capsule().fill(Color.black.opacity(0.84)))
+                .overlay(Capsule().strokeBorder(WorkbenchPalette.emerald.opacity(0.40)))
+                .shadow(color: .black.opacity(0.55), radius: 10, y: 4)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                ribbonContent
+                    .padding(.horizontal, 11).padding(.vertical, 5.5)
+            }
+            .frame(maxWidth: maxRibbonWidth)
+            .background(Capsule().fill(Color.black.opacity(0.84)))
+            .overlay(Capsule().strokeBorder(WorkbenchPalette.emerald.opacity(0.40)))
+            .clipShape(Capsule())
+            .shadow(color: .black.opacity(0.55), radius: 10, y: 4)
+        }
+    }
+
+    private var ribbonContent: some View {
         let filteredCount = model.filteredSpotiflowSpots().count
         let comparison = model.activeSpotiflowComparison()
         let runs = model.allSpotiflowRuns
         let hasOverrides = model.hasCustomPerChannelSpotThresholds
 
-        HStack(spacing: 7) {
+        return HStack(spacing: 7) {
             Image(systemName: "sparkles")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(WorkbenchPalette.emerald)
@@ -362,29 +385,31 @@ struct SpotiflowTopRibbon: View {
                             .font(.system(size: 9.5, weight: .semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
-                        Text(verbatim: "\(runs.count) layers")
+                        Text(verbatim: "\(runs.count)")
                             .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                             .padding(.horizontal, 4).padding(.vertical, 0.5)
-                            .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.20)))
-                            .foregroundStyle(WorkbenchPalette.emerald)
+                            .background(Capsule().fill(showLayersPopover ? Color.black.opacity(0.16) : WorkbenchPalette.emerald.opacity(0.20)))
+                            .foregroundStyle(showLayersPopover ? Color.black.opacity(0.85) : WorkbenchPalette.emerald)
                             .fixedSize()
                         Image(systemName: "chevron.down")
                             .font(.system(size: 7.5, weight: .bold))
-                            .foregroundStyle(Darkroom.tertiary)
+                            .foregroundStyle(showLayersPopover ? Color.black.opacity(0.75) : Darkroom.tertiary)
                     }
-                    .frame(maxWidth: 180, alignment: .leading)
+                    .frame(maxWidth: 160, alignment: .leading)
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: showLayersPopover))
-                .help("Switch active spot layer or toggle visibility across \(runs.count) layers")
+                .help("Switch active spot layer, toggle visibility, or open Spots Manager (⇧⌘O)")
                 .popover(isPresented: $showLayersPopover, arrowEdge: .bottom) {
                     spotLayersPickerPopover(runs: runs)
                 }
+            } else {
+                Button { model.openSpotManager() } label: {
+                    Label("Layers", systemImage: "square.stack.3d.up")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
+                .help("Open Spots & RS-FISH Manager (⇧⌘O)")
             }
-            Button { model.openSpotManager() } label: {
-                Label("Layers", systemImage: "square.stack.3d.up")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
-            .help("Open Spots & RS-FISH Manager (⇧⌘O)")
+
             if model.spotColocOnlyOverlay, let pair = model.spotColocPairLabels {
                 Button {
                     model.clearSpotColocHighlight()
@@ -392,7 +417,7 @@ struct SpotiflowTopRibbon: View {
                 } label: {
                     Text(verbatim: "Overlap \(pair.0)↔\(pair.1) ✕")
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(WorkbenchPalette.gold)
+                        .foregroundStyle(Color.black.opacity(0.85))
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: true))
                 .help("Showing only cross-channel overlapping spots — click to show all spots again")
@@ -413,10 +438,10 @@ struct SpotiflowTopRibbon: View {
                 .help("Inspect clicked Spot #\(sid) and its local neighborhood")
             }
             Button { model.openSpotiflowInvestigator() } label: {
-                Label("Investigate", systemImage: "scope")
+                Label("Spot Inspector", systemImage: "scope")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-            .help("Open Spotiflow Investigator window scoped to selected cell, ROI box, or current view (⌥⌘O)")
+            .help("Open Spot Inspector scoped to selected cell, ROI box, or current view (⌥⌘O)")
             Button { model.toggleSpots() } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 8.5, weight: .bold))
@@ -425,11 +450,6 @@ struct SpotiflowTopRibbon: View {
             .foregroundStyle(Darkroom.secondary)
             .help("Hide Spotiflow overlay (O)")
         }
-        .padding(.horizontal, 11).padding(.vertical, 5.5)
-        .background(Capsule().fill(Color.black.opacity(0.84)))
-        .overlay(Capsule().strokeBorder(WorkbenchPalette.emerald.opacity(0.40)))
-        .shadow(color: .black.opacity(0.55), radius: 10, y: 4)
-        .fixedSize()
     }
 
     private func spotLayersPickerPopover(runs: [SpotiflowRun]) -> some View {
@@ -592,6 +612,10 @@ struct SpotiflowInvestigatorView: View {
     @ViewState private var heatmapToken = 0
     @ViewState private var sortMode: SpotiflowReader.SpotSortMode = .probabilityDesc
     @ViewState private var scopedComparison: SpotiflowComparison?
+    @ViewState private var showExportPopover = false
+    @ViewState private var showColocChAPopover = false
+    @ViewState private var showColocChBPopover = false
+    @ViewState private var displayRefreshToken = 0
 
     private var dataset: SpotiflowDataset? { model.effectiveSpotiflow }
     private var activeScope: SpotInvestigationScope { model.spotInvestigationScope }
@@ -669,20 +693,43 @@ struct SpotiflowInvestigatorView: View {
         .onChange(of: model.spotCellFilter) { _, _ in
             recomputeAnalytics()
         }
+        .onChange(of: model.compareSpotiflowRunID) { _, _ in
+            recomputeAnalytics()
+        }
+        .onChange(of: model.spotCompareFilter) { _, _ in
+            recomputeAnalytics()
+        }
+        .onChange(of: model.displayRevision) { _, _ in
+            displayRefreshToken += 1
+            let tok = displayRefreshToken
+            Task {
+                try? await Task.sleep(for: .milliseconds(80))
+                await MainActor.run {
+                    guard displayRefreshToken == tok else { return }
+                    refreshScopeCropPreview()
+                    if case .colocalization = listTab {
+                        updateColocLoupe(for: selectedPair)
+                    } else {
+                        updateLoupe(for: selectedSpot)
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Header
 
     private var headerBar: some View {
         let sum = summary
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             Image(systemName: "sparkles")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(WorkbenchPalette.emerald)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Spotiflow Subpixel Spot Investigator")
+                Text("Spot Inspector")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
+                    .lineLimit(1)
                 if let ds = dataset {
                     let passing = sum?.passingCount ?? 0
                     let inScope = sum?.totalInScope ?? ds.totalCount
@@ -696,27 +743,19 @@ struct SpotiflowInvestigatorView: View {
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Darkroom.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 }
             }
-            Spacer(minLength: 4)
+            Spacer(minLength: 6)
+
             Button {
                 model.openSpotManager()
             } label: {
                 Label("Spot Layers…", systemImage: "square.stack.3d.up")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
-            .help("Open multi-layer Spots & RS-FISH Manager (⇧⌘O)")
-            Button {
-                model.runInstantRadialSymmetryLayer()
-            } label: {
-                HStack(spacing: 4) {
-                    if model.isRunningInstantSpots { ProgressView().controlSize(.mini) }
-                    Label("Instant RS-FISH", systemImage: "bolt.circle.fill")
-                }
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .disabled(model.isRunningInstantSpots || model.bundle == nil)
-            .help("Run native 2D DoG + Radial Symmetry spot detection immediately (~50 ms)")
+            .help("Manage, detect, or import spot layers in Spots Manager (⇧⌘O)")
+
             if model.canOpenZOrtho {
                 Button {
                     model.openZOrthoForScope(activeScope)
@@ -726,49 +765,69 @@ struct SpotiflowInvestigatorView: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Inspect this cell / region / spot in 3D orthogonal XY/XZ/YZ from the original .ims or Z-stack")
             }
-            Button {
-                model.openRunner(.spots)
-            } label: {
-                Label("Run Spotiflow…", systemImage: "play.rectangle")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .help("Run a single Spotiflow model or multi-model comparison batch")
-            Button { model.presentLoadSpotiflowCSVPanel() } label: {
-                Label("Import CSV…", systemImage: "doc.badge.plus")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            if let activeRun = model.activeSpotiflowRun {
-                Button {
-                    model.removeSpotLayer(activeRun.id)
-                } label: {
-                    Image(systemName: "trash")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .help("Remove active spot layer “\(model.spotLayerDisplayName(activeRun))” from session")
-            }
+
             if dataset != nil {
                 Button { copyFilteredSpotsTSV() } label: {
                     Label("Copy TSV", systemImage: "doc.on.doc")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Copy currently filtered spots in scope to clipboard as TSV (paste into Excel / Prism / R)")
+            }
 
-                Button { exportCSV() } label: {
-                    Label("Export CSV…", systemImage: "square.and.arrow.up")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-            }
             Button {
-                ExportDataBridge.presentDataBundleFolderExport(model: model)
+                showExportPopover.toggle()
             } label: {
-                Label("Data Bundle…", systemImage: "folder.badge.plus")
+                HStack(spacing: 4) {
+                    Image(systemName: "square.and.arrow.up")
+                    Text("Export")
+                    Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .bold))
+                }
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: showExportPopover))
             .disabled(model.bundle == nil)
-            .help("Export complete Data & Stats bundle folder (Spots + Masks + ROIs + Manifest JSON)")
+            .help("Export Spotiflow CSV, RS-FISH CSV, or measurements folder")
+            .popover(isPresented: $showExportPopover, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 5) {
+                    if dataset != nil {
+                        Button {
+                            showExportPopover = false
+                            exportCSV()
+                        } label: {
+                            Label(listTab == .colocalization ? "Overlap Pairs CSV…" : "Spotiflow CSV…", systemImage: "tablecells")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+
+                        if let run = model.activeSpotiflowRun {
+                            Button {
+                                showExportPopover = false
+                                model.exportSpotLayerRSFishCSV(run.id)
+                            } label: {
+                                Label("RS-FISH CSV…", systemImage: "doc.text")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                        }
+                    }
+                    Button {
+                        showExportPopover = false
+                        ExportDataBridge.presentDataBundleFolderExport(model: model)
+                    } label: {
+                        Label("Export Measurements…", systemImage: "folder.badge.plus")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(model.bundle == nil)
+                }
+                .padding(8)
+                .frame(width: 210)
+                .background(Darkroom.card)
+            }
+
             Button("Done") { model.closeSubwindow(.spotiflowInvestigator) }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                 .keyboardShortcut(.cancelAction)
+                .help("Close Spot Inspector (Esc)")
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .background(Darkroom.sidebar)
@@ -1686,37 +1745,63 @@ struct SpotiflowInvestigatorView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("Pair:").font(.system(size: 10, weight: .semibold)).foregroundStyle(Darkroom.tertiary)
-                Menu {
-                    ForEach(labels, id: \.self) { lbl in
-                        Button(lbl) {
-                            colocChannelA = lbl
-                            if colocChannelB == lbl, let other = labels.first(where: { $0 != lbl }) { colocChannelB = other }
-                            recomputeColocalization()
+                Button {
+                    showColocChAPopover.toggle()
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(verbatim: colocChannelA.isEmpty ? "Ch A" : colocChannelA)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .bold))
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: showColocChAPopover))
+                .popover(isPresented: $showColocChAPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(labels, id: \.self) { lbl in
+                            Button(lbl) {
+                                colocChannelA = lbl
+                                if colocChannelB == lbl, let other = labels.first(where: { $0 != lbl }) { colocChannelB = other }
+                                showColocChAPopover = false
+                                recomputeColocalization()
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: colocChannelA == lbl))
                         }
                     }
-                } label: {
-                    Text(verbatim: colocChannelA.isEmpty ? "Ch A" : colocChannelA)
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .padding(8)
+                    .background(Darkroom.card)
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
 
                 Text("↔").font(.system(size: 11, weight: .bold)).foregroundStyle(WorkbenchPalette.emerald)
 
-                Menu {
-                    ForEach(labels, id: \.self) { lbl in
-                        Button(lbl) {
-                            colocChannelB = lbl
-                            if colocChannelA == lbl, let other = labels.first(where: { $0 != lbl }) { colocChannelA = other }
-                            recomputeColocalization()
+                Button {
+                    showColocChBPopover.toggle()
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(verbatim: colocChannelB.isEmpty ? "Ch B" : colocChannelB)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .bold))
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: showColocChBPopover))
+                .popover(isPresented: $showColocChBPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(labels, id: \.self) { lbl in
+                            Button(lbl) {
+                                colocChannelB = lbl
+                                if colocChannelA == lbl, let other = labels.first(where: { $0 != lbl }) { colocChannelA = other }
+                                showColocChBPopover = false
+                                recomputeColocalization()
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: colocChannelB == lbl))
                         }
                     }
-                } label: {
-                    Text(verbatim: colocChannelB.isEmpty ? "Ch B" : colocChannelB)
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .padding(8)
+                    .background(Darkroom.card)
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
 
-                Text("Radius:").font(.system(size: 10, weight: .semibold)).foregroundStyle(Darkroom.tertiary)
+                Text("r:").font(.system(size: 10, weight: .semibold)).foregroundStyle(Darkroom.tertiary)
                 ForEach([1.5, 2.5, 4.0, 6.0], id: \.self) { r in
                     Button(String(format: "%.1fpx", r)) {
                         colocRadiusPx = r
@@ -1741,10 +1826,10 @@ struct SpotiflowInvestigatorView: View {
                         }
                         model.invalidateSpotCaches()
                     } label: {
-                        Label(model.spotColocOnlyOverlay ? "Showing Overlap Only" : "Show Only Overlap on Image",
-                              systemImage: "sparkles")
+                        Label("Overlap Only", systemImage: "sparkles")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotColocOnlyOverlay))
+                    .help(model.spotColocOnlyOverlay ? "Showing only overlapping spots on canvas — click to show all" : "Show only cross-channel overlapping spots on canvas")
                 }
             }
 
