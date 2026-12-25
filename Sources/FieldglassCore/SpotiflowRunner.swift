@@ -15,6 +15,29 @@ public enum SpotiflowRunner {
         public let isIMS: Bool
         public let zIndex: Int?
         public let useMIP: Bool
+        public let tIndex: Int?
+
+        public init(
+            wavelengthNm: Int?,
+            channelIndex: Int,
+            label: String,
+            filePath: String,
+            isMultichannelFile: Bool,
+            isIMS: Bool,
+            zIndex: Int?,
+            useMIP: Bool,
+            tIndex: Int? = nil
+        ) {
+            self.wavelengthNm = wavelengthNm
+            self.channelIndex = channelIndex
+            self.label = label
+            self.filePath = filePath
+            self.isMultichannelFile = isMultichannelFile
+            self.isIMS = isIMS
+            self.zIndex = zIndex
+            self.useMIP = useMIP
+            self.tIndex = tIndex
+        }
     }
 
     public struct BatchSpec: Sendable, Codable {
@@ -85,12 +108,18 @@ public enum SpotiflowRunner {
         return nil
     }
 
-    /// Smart default non-DAPI fluorescence wavelengths from a loaded bundle.
+    /// Smart default non-DAPI fluorescence channel tokens (wavelength in nm when known, else 1-based channel index).
     public static func nonDAPIWavelengths(in bundle: ChannelBundle?) -> [Int] {
-        guard let bundle else { return [488, 637] }
-        let nms = bundle.channels.compactMap(\.wavelengthNm)
-        let filtered = nms.filter { $0 != 405 && $0 != 358 && $0 != 385 }
-        return filtered.isEmpty ? nms : filtered
+        guard let bundle, !bundle.channels.isEmpty else { return [488, 637] }
+        let allTokens: [(token: Int, isDAPI: Bool)] = bundle.channels.enumerated().map { idx, ch in
+            let token = ch.wavelengthNm ?? (idx + 1)
+            let lbl = ch.label.lowercased()
+            let isDAPI = (ch.wavelengthNm == 405 || ch.wavelengthNm == 358 || ch.wavelengthNm == 385)
+                || lbl.contains("dapi") || lbl.contains("hoechst")
+            return (token, isDAPI)
+        }
+        let filtered = allTokens.filter { !$0.isDAPI }.map(\.token)
+        return filtered.isEmpty ? allTokens.map(\.token) : filtered
     }
 
     /// Preset 1: Clean single Spotiflow run (`general`, skips 405 DAPI, saves heatmaps).
@@ -123,8 +152,9 @@ public enum SpotiflowRunner {
         guard !chs.isEmpty else { return singleDefaultPreset(for: bundle) }
         return chs.map { nm in
             let suggestedModel = (nm >= 560) ? "hybiss" : "general"
+            let chTag = nm >= 100 ? "\(nm)nm" : "c\(nm)"
             return SpotiflowRunConfig(
-                label: "\(nm)nm_\(suggestedModel)",
+                label: "\(chTag)_\(suggestedModel)",
                 modelNameOrPath: suggestedModel,
                 channels: [nm],
                 probThreshold: 0.30,
@@ -162,7 +192,8 @@ public enum SpotiflowRunner {
         outputSpotsDir: URL? = nil,
         roiGeometries: [ROIScopeGeometry] = [],
         currentZ: Int? = nil,
-        useMIP: Bool = false
+        useMIP: Bool = false,
+        currentT: Int? = nil
     ) -> BatchSpec {
         let enabledRuns = runs.filter(\.enabled)
         let firstURL = bundle.sourceURLs.first ?? bundle.channels.first?.plane.url ?? bundle.sourceDirectory
@@ -179,7 +210,8 @@ public enum SpotiflowRunner {
                 isMultichannelFile: isMultichannelFile,
                 isIMS: url.pathExtension.lowercased() == "ims",
                 zIndex: currentZ,
-                useMIP: useMIP
+                useMIP: useMIP,
+                tIndex: currentT
             )
         }
         let stem = DIPSInspector.tiffStem(of: firstURL)
@@ -224,54 +256,173 @@ public enum SpotiflowRunner {
 import json, os, sys, time
 import numpy as np
 
+def _ims_sort_key(k):
+    parts = k.split()
+    try:
+        return (0, int(parts[-1]), k)
+    except Exception:
+        return (1, 0, k)
+
+def _read_ims_int(attrs, key):
+    if attrs is None or key not in attrs:
+        return None
+    val = attrs[key]
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (bytes, bytearray, np.bytes_)):
+        s = bytes(val).decode("utf-8", "ignore").strip("\x00 \t\r\n")
+    elif isinstance(val, str):
+        s = val.strip("\x00 \t\r\n")
+    elif isinstance(val, np.ndarray):
+        if val.dtype.kind == "S":
+            s = val.tobytes().decode("utf-8", "ignore").strip("\x00 \t\r\n")
+        elif val.dtype.kind == "U":
+            s = "".join(val.ravel().tolist()).strip("\x00 \t\r\n")
+        elif val.size == 1:
+            return int(val.ravel()[0])
+        else:
+            return None
+    else:
+        s = str(val).strip("\x00 \t\r\n")
+    try:
+        return int(float(s)) if s else None
+    except Exception:
+        return None
+
 def load_plane(ch):
     path = ch["filePath"]
-    if ch.get("isIMS"):
+    ext = os.path.splitext(path)[1].lower()
+    if ch.get("isIMS") or ext == ".ims":
         import h5py
         with h5py.File(path, "r") as f:
             rl = f["DataSet"]["ResolutionLevel 0"]
-            tp = sorted(rl.keys())[0]
-            ch_keys = sorted(rl[tp].keys(), key=lambda k: int(k.split()[-1]))
-            c_idx = min(ch["channelIndex"], len(ch_keys) - 1)
-            ds = rl[tp][ch_keys[c_idx]]["Data"]
-            img_info = f["DataSetInfo"]["Image"].attrs
-            raw_z = img_info.get("Z")
-            if raw_z is not None:
-                z_len = int(raw_z.tobytes().decode("utf-8", "ignore")) if hasattr(raw_z, "tobytes") else int(raw_z)
+            tp_keys = sorted(
+                [k for k in rl.keys() if k.startswith("TimePoint ")],
+                key=_ims_sort_key,
+            ) or sorted(rl.keys())
+            raw_t = ch.get("tIndex")
+            t_idx = max(0, min(len(tp_keys) - 1, int(raw_t))) if raw_t is not None else 0
+            tp = tp_keys[t_idx]
+            ch_keys = sorted(
+                [k for k in rl[tp].keys() if k.startswith("Channel ")],
+                key=_ims_sort_key,
+            ) or sorted(rl[tp].keys())
+            c_idx = max(0, min(len(ch_keys) - 1, int(ch["channelIndex"])))
+            ch_grp = rl[tp][ch_keys[c_idx]]
+            ds = ch_grp["Data"]
+            img_info = f["DataSetInfo"]["Image"].attrs if ("DataSetInfo" in f and "Image" in f["DataSetInfo"]) else None
+            z_raw = _read_ims_int(ch_grp.attrs, "ImageSizeZ") or _read_ims_int(img_info, "Z")
+            y_raw = _read_ims_int(ch_grp.attrs, "ImageSizeY") or _read_ims_int(img_info, "Y")
+            x_raw = _read_ims_int(ch_grp.attrs, "ImageSizeX") or _read_ims_int(img_info, "X")
+            if ds.ndim >= 3:
+                z_len = min(z_raw, ds.shape[0]) if (z_raw is not None and z_raw > 0) else ds.shape[0]
+                y_len = min(y_raw, ds.shape[1]) if (y_raw is not None and y_raw > 0) else ds.shape[1]
+                x_len = min(x_raw, ds.shape[2]) if (x_raw is not None and x_raw > 0) else ds.shape[2]
+                if ch.get("useMIP") or ch.get("zIndex") is None:
+                    arr = np.max(ds[:z_len, :y_len, :x_len], axis=0)
+                else:
+                    zi = max(0, min(z_len - 1, int(ch["zIndex"])))
+                    arr = ds[zi, :y_len, :x_len]
+                return np.asarray(arr)[:y_len, :x_len]
+            arr = np.squeeze(np.asarray(ds))
+            y_len = min(y_raw, arr.shape[0]) if (y_raw is not None and y_raw > 0) else arr.shape[0]
+            x_len = min(x_raw, arr.shape[1]) if (x_raw is not None and x_raw > 0) else arr.shape[1]
+            return arr[:y_len, :x_len]
+    if ext == ".npy":
+        arr = np.squeeze(np.load(path))
+        if arr.ndim == 2:
+            return np.asarray(arr)
+        c_idx = int(ch["channelIndex"])
+        if arr.ndim == 3:
+            if arr.shape[0] <= 12 and arr.shape[0] > c_idx:
+                return np.asarray(arr[c_idx])
+            if arr.shape[-1] <= 12 and arr.shape[-1] > c_idx:
+                return np.asarray(arr[..., c_idx])
+        return np.asarray(arr[max(0, min(arr.shape[0] - 1, c_idx))])
+    axes = None
+    try:
+        import tifffile
+        with tifffile.TiffFile(path) as tf:
+            if tf.series:
+                axes = str(tf.series[0].axes or "").upper() if hasattr(tf.series[0], "axes") else ""
+                arr = tf.series[0].asarray()
             else:
-                z_len = ds.shape[0]
-            z_len = min(z_len, ds.shape[0])
+                arr = tf.asarray()
+    except Exception:
+        from PIL import Image
+        arr = np.asarray(Image.open(path))
+    if axes and len(axes) == arr.ndim and "Y" in axes and "X" in axes:
+        axes_list = list(axes)
+        if "T" in axes_list:
+            t_ax = axes_list.index("T")
+            raw_t = ch.get("tIndex")
+            ti = max(0, min(arr.shape[t_ax] - 1, int(raw_t))) if raw_t is not None else 0
+            arr = np.take(arr, ti, axis=t_ax)
+            axes_list.pop(t_ax)
+        sliced_c = False
+        if "C" in axes_list:
+            c_ax = axes_list.index("C")
+            ci = max(0, min(arr.shape[c_ax] - 1, int(ch["channelIndex"])))
+            arr = np.take(arr, ci, axis=c_ax)
+            axes_list.pop(c_ax)
+            sliced_c = True
+        if "S" in axes_list:
+            s_ax = axes_list.index("S")
+            si = 0 if sliced_c else max(0, min(arr.shape[s_ax] - 1, int(ch["channelIndex"])))
+            arr = np.take(arr, si, axis=s_ax)
+            axes_list.pop(s_ax)
+            sliced_c = True
+        if "Z" in axes_list:
+            z_ax = axes_list.index("Z")
             if ch.get("useMIP") or ch.get("zIndex") is None:
-                arr = np.max(ds[:z_len], axis=0)
+                arr = np.max(arr, axis=z_ax)
             else:
-                zi = max(0, min(z_len - 1, int(ch["zIndex"])))
-                arr = ds[zi]
-            return np.squeeze(np.asarray(arr))
-    import tifffile
-    arr = tifffile.imread(path)
+                zi = max(0, min(arr.shape[z_ax] - 1, int(ch["zIndex"])))
+                arr = np.take(arr, zi, axis=z_ax)
+            axes_list.pop(z_ax)
+        while len(axes_list) > 2:
+            ax = next(i for i, a in enumerate(axes_list) if a not in ("Y", "X"))
+            ax_name = axes_list.pop(ax)
+            c_idx = int(ch["channelIndex"])
+            if ax_name in ("I", "Q"):
+                if ch.get("isMultichannelFile") and not sliced_c and arr.shape[ax] <= 12 and arr.shape[ax] > c_idx:
+                    arr = np.take(arr, c_idx, axis=ax)
+                    sliced_c = True
+                elif ch.get("useMIP") or ch.get("zIndex") is None:
+                    arr = np.max(arr, axis=ax)
+                else:
+                    zi = max(0, min(arr.shape[ax] - 1, int(ch["zIndex"])))
+                    arr = np.take(arr, zi, axis=ax)
+            else:
+                arr = np.take(arr, 0, axis=ax)
+        if axes_list == ["X", "Y"]:
+            arr = np.swapaxes(arr, 0, 1)
+        if arr.ndim == 2:
+            return np.asarray(arr)
     arr = np.squeeze(arr)
     if arr.ndim == 2:
-        return arr
+        return np.asarray(arr)
     if ch.get("isMultichannelFile"):
-        c_idx = ch["channelIndex"]
+        c_idx = int(ch["channelIndex"])
         if arr.ndim == 3:
-            if arr.shape[0] <= 8 and arr.shape[0] > c_idx:
+            if arr.shape[0] <= 12 and arr.shape[0] > c_idx:
                 return np.asarray(arr[c_idx])
-            if arr.shape[-1] <= 8 and arr.shape[-1] > c_idx:
+            if arr.shape[-1] <= 12 and arr.shape[-1] > c_idx:
                 return np.asarray(arr[..., c_idx])
         elif arr.ndim == 4:
-            # Handle (Z, C, Y, X) or (C, Z, Y, X)
-            if arr.shape[1] <= 8 and arr.shape[1] > c_idx:
+            if arr.shape[1] <= 12 and arr.shape[1] > c_idx:
                 vol = arr[:, c_idx, :, :]
             else:
-                vol = arr[min(c_idx, arr.shape[0] - 1)]
+                vol = arr[max(0, min(c_idx, arr.shape[0] - 1))]
             if ch.get("useMIP") or ch.get("zIndex") is None:
                 return np.max(vol, axis=0)
-            return vol[max(0, min(vol.shape[0] - 1, int(ch["zIndex"])))]
+            return np.asarray(vol[max(0, min(vol.shape[0] - 1, int(ch["zIndex"])))])
     if arr.ndim == 3:
+        if arr.shape[-1] in (3, 4) and int(ch["channelIndex"]) < arr.shape[-1]:
+            return np.asarray(arr[..., int(ch["channelIndex"])])
         if ch.get("useMIP") or ch.get("zIndex") is None:
             return np.max(arr, axis=0)
-        return arr[max(0, min(arr.shape[0] - 1, int(ch["zIndex"])))]
+        return np.asarray(arr[max(0, min(arr.shape[0] - 1, int(ch["zIndex"])))])
     raise ValueError(f"Unsupported array shape {arr.shape} for {path}")
 
 def resolve_spotiflow_device(device):
@@ -401,7 +552,7 @@ def main():
         for ch in selected:
             nm = ch.get("wavelengthNm")
             ch_tag = f"ch{nm}" if nm else f"ch{ch['channelIndex'] + 1}"
-            cache_key = (ch["filePath"], ch["channelIndex"], ch.get("zIndex"), ch.get("useMIP"))
+            cache_key = (ch["filePath"], ch["channelIndex"], ch.get("zIndex"), ch.get("tIndex"), ch.get("useMIP"))
             if cache_key not in plane_cache:
                 plane_cache[cache_key] = load_plane(ch)
             im = plane_cache[cache_key]
@@ -416,9 +567,14 @@ def main():
                 for roi in rois:
                     x0 = max(0, min(full_w - 1, int(roi["x"])))
                     y0 = max(0, min(full_h - 1, int(roi["y"])))
-                    cw = max(8, min(full_w - x0, int(roi["width"])))
-                    ch_h = max(8, min(full_h - y0, int(roi["height"])))
+                    cw = min(full_w - x0, max(1, int(roi["width"])))
+                    ch_h = min(full_h - y0, max(1, int(roi["height"])))
+                    if cw <= 0 or ch_h <= 0:
+                        continue
                     sub = im[y0:y0+ch_h, x0:x0+cw]
+                    sub_h, sub_w = sub.shape[:2]
+                    if sub_h <= 0 or sub_w <= 0:
+                        continue
                     pts, details = model.predict(sub, prob_thresh=prob_thresh, min_distance=min_dist, subpix=subpix)
                     probs = details.prob if (hasattr(details, "prob") and details.prob is not None) else np.ones(len(pts), dtype=np.float32)
                     for (sy, sx), p in zip(pts, probs):
@@ -428,8 +584,8 @@ def main():
                             all_rows.append((gx, gy, float(p)))
                     if full_hm is not None and hasattr(details, "heatmap") and details.heatmap is not None:
                         hm_sub = np.asarray(details.heatmap, dtype=np.float32)
-                        if hm_sub.shape == (ch_h, cw):
-                            full_hm[y0:y0+ch_h, x0:x0+cw] = np.maximum(full_hm[y0:y0+ch_h, x0:x0+cw], hm_sub)
+                        if hm_sub.shape == (sub_h, sub_w):
+                            full_hm[y0:y0+sub_h, x0:x0+sub_w] = np.maximum(full_hm[y0:y0+sub_h, x0:x0+sub_w], hm_sub)
                 if full_hm is not None:
                     import tifffile
                     hm_name = f"{stem}_{ch_tag}_spots_heatmap.tif"

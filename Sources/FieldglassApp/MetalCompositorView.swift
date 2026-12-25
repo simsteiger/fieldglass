@@ -361,6 +361,7 @@ enum CompositorShader {
     };
 
     // Live GPU Interactive Thresholding uniform (buffer 5): 60 fps zero-copy mask preview over fluorescence.
+    // roiShapeType: 0 = none/rect, 1 = exact oval ellipse, 2 = bounded r8Unorm ROI interior mask texture.
     // roiBounds = (minX, minY, maxX, maxY) in image px; when maxX > minX && maxY > minY, clips preview strictly to ROI.
     struct ThresholdOverlayUniform {
         uint enabled;       // 0 off, 1 active
@@ -369,8 +370,8 @@ enum CompositorShader {
         float opacity;      // 0..1
         float lower;        // inclusive uint16 lower threshold
         float upper;        // inclusive uint16 upper threshold
-        float pad0;
-        float pad1;
+        uint roiShapeType;  // 0 none/rect, 1 oval, 2 polygon/freehand mask texture
+        uint pad1;
         float4 roiBounds;   // (minX, minY, maxX, maxY); zero = full image
     };
 
@@ -549,6 +550,7 @@ enum CompositorShader {
     // Buffer 5: ThresholdOverlayUniform (live GPU interactive threshold preview).
     // Texture 27: 256x24 RGBA8 custom Fiji .lut atlas (rows 0..11 primary, rows 12..23 partner).
     // Texture 28: RGBA8 premultiplied live multi-layer / custom-tinted mask overlay (maskMode == 3).
+    // Texture 29: r8Unorm compact polygon/freehand ROI interior mask bounded to th.roiBounds (roiShapeType == 2).
     fragment float4 fg_fragment(VOut in [[stage_in]],
                                 constant float4 *u [[buffer(0)]],
                                 constant ChannelUniform *ch [[buffer(1)]],
@@ -562,7 +564,8 @@ enum CompositorShader {
                                 texture2d<uint, access::read> maskBTex [[texture(25)]],
                                 texture2d<float, access::read> errorTex [[texture(26)]],
                                 texture2d<float, access::read> lutAtlas [[texture(27)]],
-                                texture2d<float, access::read> multiMaskTex [[texture(28)]]) {
+                                texture2d<float, access::read> multiMaskTex [[texture(28)]],
+                                texture2d<float, access::read> roiMaskTex [[texture(29)]]) {
         float2 frag = in.position.xy - u[3].xy;
         float scale = u[1].x;
         float2 img = (frag - u[0].zw) / scale;
@@ -624,17 +627,18 @@ enum CompositorShader {
         float3 color;
 
         bool usePartnerOwn = sp.partnerUseOwnUniforms != 0u;
+        uint partnerLutRow = usePartnerOwn ? 12u : 0u;
         int partnerN = usePartnerOwn ? int(sp.partnerChannelCount) : n;
         constant ChannelUniform *parCh = usePartnerOwn ? pch : ch;
         float2 pImg = ((compareMode != 0u || tileSource != 0u) && usePartnerOwn) ? fg_nudgePartnerCoord(img, sp) : img;
 
         if (tileSource == 1u) {
             // Cross-Modality Split Grid: dedicated Partner / Confocal channel (or partner composite) tile!
-            color = fg_composite_partner(ptex, parCh, partnerN, only, pImg, lod, partnerMask, iW, iH, only < 0 ? usePartnerOwn : false, lutAtlas, 12u);
+            color = fg_composite_partner(ptex, parCh, partnerN, only, pImg, lod, partnerMask, iW, iH, only < 0 ? usePartnerOwn : false, lutAtlas, partnerLutRow);
         } else if (tileSource == 2u) {
             // Cross-Modality Split Grid: Merged Primary + Partner Composite tile!
             float3 curRGB = fg_composite(tex, ch, n, -1, img, px, lod, fullMask, clipOverlay, clipKind, lutAtlas, 0u);
-            float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, usePartnerOwn, lutAtlas, 12u);
+            float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, usePartnerOwn, lutAtlas, partnerLutRow);
             color = clamp(curRGB + parRGB * clamp(sp.partnerOverlayAlpha, 0.0, 1.0), 0.0, 1.0);
         } else if (compareMode == 2u) {
             if (usePartnerOwn) {
@@ -654,23 +658,23 @@ enum CompositorShader {
             float3 curRGB = fg_composite(tex, ch, n, only, img, px, lod, fullMask, false, ignoredClip, lutAtlas, 0u);
             float3 parRGB = usePartnerOwn
                 ? fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, true, lutAtlas, 12u)
-                : fg_composite(ptex, ch, n, only, img, px, lod, partnerMask, false, ignoredClip, lutAtlas, 12u);
+                : fg_composite(ptex, ch, n, only, img, px, lod, partnerMask, false, ignoredClip, lutAtlas, 0u);
             float lumCur = clamp(max(max(curRGB.r, curRGB.g), curRGB.b), 0.0, 1.0);
             float lumPar = clamp(max(max(parRGB.r, parRGB.g), parRGB.b), 0.0, 1.0);
             color = float3(lumPar, lumCur, max(lumCur, lumPar));
         } else if (compareMode == 5u) {
             // Spacebar full-frame Partner blink with independent partner contrast windowing & GPU nudge.
-            color = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, usePartnerOwn, lutAtlas, 12u);
+            color = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, usePartnerOwn, lutAtlas, partnerLutRow);
         } else if (compareMode == 4u) {
             // Multi-channel Partner Composite Overlay (e.g. Dragonfly 405/488/561/637 on top of Xenium).
             float3 curRGB = fg_composite(tex, ch, n, only, img, px, lod, fullMask, clipOverlay, clipKind, lutAtlas, 0u);
-            float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, usePartnerOwn, lutAtlas, 12u);
+            float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, usePartnerOwn, lutAtlas, partnerLutRow);
             color = clamp(curRGB + parRGB * clamp(sp.partnerOverlayAlpha, 0.0, 1.0), 0.0, 1.0);
         } else if (compareMode == 1u && in.position.x < wipeX) {
             if (usePartnerOwn) {
                 color = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, true, lutAtlas, 12u);
             } else {
-                color = fg_composite(ptex, ch, n, only, img, px, lod, partnerMask, clipOverlay, clipKind, lutAtlas, 12u);
+                color = fg_composite(ptex, ch, n, only, img, px, lod, partnerMask, clipOverlay, clipKind, lutAtlas, 0u);
             }
         } else {
             color = fg_composite(tex, ch, n, only, img, px, lod, fullMask, clipOverlay, clipKind, lutAtlas, 0u);
@@ -772,10 +776,31 @@ enum CompositorShader {
         if (selectedID > 0u && hasMask) { color = fg_cellHalo(color, maskTex, img, px, selectedID, scale, iW, iH); }
 
         // Live GPU Interactive Thresholding preview (Red fill / Over-Under / Cyan boundary outline).
-        // Honors active ROI/Crop scope when th.roiBounds has non-empty area!
+        // Honors active ROI/Crop scope (Rect, exact Oval ellipse, or Polygon/Freehand mask texture)!
         if (th.enabled != 0u && int(th.channelIndex) < n && (only < 0 || only == int(th.channelIndex))) {
-            bool hasROI = (th.roiBounds.z > th.roiBounds.x + 1.0 && th.roiBounds.w > th.roiBounds.y + 1.0);
-            bool inROI = !hasROI || (img.x >= th.roiBounds.x && img.x <= th.roiBounds.z && img.y >= th.roiBounds.y && img.y <= th.roiBounds.w);
+            bool hasROI = (th.roiBounds.z > th.roiBounds.x && th.roiBounds.w > th.roiBounds.y);
+            bool inROI = true;
+            if (hasROI) {
+                float2 pc = float2(px) + 0.5;
+                bool inBBox = (pc.x >= th.roiBounds.x && pc.x <= th.roiBounds.z && pc.y >= th.roiBounds.y && pc.y <= th.roiBounds.w);
+                if (!inBBox) {
+                    inROI = false;
+                } else if (th.roiShapeType == 1u) {
+                    float2 center = 0.5 * (th.roiBounds.xy + th.roiBounds.zw);
+                    float2 radii = max(float2(0.5), 0.5 * (th.roiBounds.zw - th.roiBounds.xy));
+                    float2 rel = (pc - center) / radii;
+                    inROI = dot(rel, rel) <= 1.0;
+                } else if (th.roiShapeType == 2u) {
+                    float2 span = max(float2(1.0), th.roiBounds.zw - th.roiBounds.xy);
+                    float2 uv = (pc - th.roiBounds.xy) / span;
+                    uint mw = roiMaskTex.get_width();
+                    uint mh = roiMaskTex.get_height();
+                    uint2 mpx = uint2(clamp(floor(uv * float2(float(mw), float(mh))),
+                                            float2(0.0),
+                                            float2(float(max(mw, 1u) - 1u), float(max(mh, 1u) - 1u))));
+                    inROI = roiMaskTex.read(mpx).r > 0.5;
+                }
+            }
             if (inROI) {
                 uint tc = min(th.channelIndex, 11u);
                 float rawV = float(tex[tc].read(px).r);
@@ -938,8 +963,8 @@ struct ThresholdOverlayUniform {
     var opacity: Float = 0.55
     var lower: Float = 0
     var upper: Float = 65535
-    var pad0: Float = 0
-    var pad1: Float = 0
+    var roiShapeType: UInt32 = 0
+    var pad1: UInt32 = 0
     var roiBounds: SIMD4<Float> = .zero
 }
 
@@ -996,6 +1021,7 @@ final class MetalCompositor {
     private let placeholderU32: MTLTexture
     private let placeholderF32: MTLTexture
     private let placeholderRGBA8: MTLTexture
+    private let placeholderR8White: MTLTexture
 
     private var correctedTextures: [MTLTexture?] = []
     private var rawTextures: [MTLTexture?] = []
@@ -1032,6 +1058,18 @@ final class MetalCompositor {
     /// rows `0..<12` = primary channels, rows `12..<24` = partner channels.
     private let lutAtlasTexture: MTLTexture
     private var uploadedLUTSignature: [String] = []
+    /// Compact `.r8Unorm` ROI interior mask for polygon/freehand threshold clipping (`texture(29)`).
+    private var thresholdROIMaskTexture: MTLTexture?
+    private var thresholdROIMaskKey: ThresholdROIMaskKey?
+    private var thresholdROIMaskBounds: SIMD4<Float> = .zero
+
+    private struct ThresholdROIMaskKey: Equatable {
+        let roiID: UUID
+        let roiType: ImageJROI.ShapeType
+        let points: [CGPoint]
+        let imageWidth: Int
+        let imageHeight: Int
+    }
 
     private struct PartnerKey: Equatable {
         let compare: Int
@@ -1131,6 +1169,15 @@ final class MetalCompositor {
         phRGBA.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeroRGBA, bytesPerRow: 4)
         placeholderRGBA8 = phRGBA
 
+        let tdR8 = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: 1, height: 1, mipmapped: false)
+        tdR8.usage = .shaderRead
+        guard let phR8 = device.makeTexture(descriptor: tdR8) else {
+            throw FieldglassError.exportFailed("Metal: could not allocate r8Unorm placeholder texture")
+        }
+        var whiteR8: UInt8 = 255
+        phR8.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &whiteR8, bytesPerRow: 1)
+        placeholderR8White = phR8
+
         guard let fb = device.makeBuffer(length: 8192, options: .storageModeShared),
               let gb = device.makeBuffer(length: 8192, options: .storageModeShared) else {
             throw FieldglassError.exportFailed("Metal: could not allocate filter buffers")
@@ -1175,6 +1222,9 @@ final class MetalCompositor {
         maskBTexture = nil
         multiMaskTexture = nil
         multiMaskKey = nil
+        thresholdROIMaskTexture = nil
+        thresholdROIMaskKey = nil
+        thresholdROIMaskBounds = .zero
         maskIdentity = nil
         errorMapTexture = nil
         pointBuffer = nil
@@ -1384,6 +1434,11 @@ final class MetalCompositor {
             } else if model.spatialMaskA == nil, let fallbackMask = bundle.maskPlane,
                       fallbackMask.width == bundle.width, fallbackMask.height == bundle.height {
                 maskTexture = uploadMaskFromUInt16(fallbackMask, reusing: maskTexture)
+                maskIdentity = MaskIdentity(url: bundle.maskURL, width: fallbackMask.width, height: fallbackMask.height,
+                                            cellCount: bundle.maskCellCount, isLabelMask: false, spatialGen: model.spatialMaskGeneration)
+            } else if !bundle.isLabelMask {
+                maskTexture = nil
+                maskIdentity = nil
             }
             if let mB = model.spatialMaskB, mB.width == bundle.width, mB.height == bundle.height {
                 maskBTexture = uploadMaskUInt32(mB, reusing: maskBTexture)
@@ -1622,6 +1677,134 @@ final class MetalCompositor {
         multiMaskKey = key
     }
 
+    /// Resolves the active analysis ROI shape for the live GPU threshold overlay:
+    /// - `0`: Full image or rectangular bounding box
+    /// - `1`: Exact analytic ellipse inside `roiBounds` (zero texture allocation)
+    /// - `2`: Compact cached `.r8Unorm` polygon/freehand/traced interior mask texture bounded to `roiBounds`
+    private func resolveThresholdROI(
+        model: AppModel,
+        bundle: ChannelBundle
+    ) -> (shapeType: UInt32, bounds: SIMD4<Float>, maskTexture: MTLTexture) {
+        guard model.thresholdEnabled, let roi = model.resolvedAnalysisROI else {
+            if !model.thresholdEnabled {
+                thresholdROIMaskTexture = nil
+                thresholdROIMaskKey = nil
+                thresholdROIMaskBounds = .zero
+            }
+            return (0, .zero, placeholderR8White)
+        }
+        switch roi.type {
+        case .oval:
+            let r = roi.bounds
+            guard r.width > 0.5, r.height > 0.5 else { return (0, .zero, placeholderR8White) }
+            return (1, SIMD4<Float>(Float(r.minX), Float(r.minY), Float(r.maxX), Float(r.maxY)), placeholderR8White)
+
+        case .polygon, .freehand, .traced:
+            if roi.points.count >= 3 {
+                let key = ThresholdROIMaskKey(
+                    roiID: roi.id,
+                    roiType: roi.type,
+                    points: roi.points,
+                    imageWidth: bundle.width,
+                    imageHeight: bundle.height
+                )
+                if thresholdROIMaskKey == key, let cached = thresholdROIMaskTexture {
+                    return (2, thresholdROIMaskBounds, cached)
+                }
+                if let built = buildPolygonROIMaskTexture(points: roi.points, imageWidth: bundle.width, imageHeight: bundle.height) {
+                    thresholdROIMaskTexture = built.texture
+                    thresholdROIMaskKey = key
+                    thresholdROIMaskBounds = built.bounds
+                    return (2, built.bounds, built.texture)
+                }
+            }
+            let r = roi.bounds
+            guard r.width > 0.5, r.height > 0.5 else { return (0, .zero, placeholderR8White) }
+            return (0, SIMD4<Float>(Float(r.minX), Float(r.minY), Float(r.maxX), Float(r.maxY)), placeholderR8White)
+
+        default:
+            let r = roi.bounds
+            guard r.width > 0.5, r.height > 0.5 else { return (0, .zero, placeholderR8White) }
+            return (0, SIMD4<Float>(Float(r.minX), Float(r.minY), Float(r.maxX), Float(r.maxY)), placeholderR8White)
+        }
+    }
+
+    /// Rasterizes a polygon/freehand/traced ROI into a compact `.r8Unorm` texture bounded to its clamped
+    /// integer bounding box (1:1 pixel-exact up to 4096 px per side), matching `ROIMeasurementEngine` scanlines.
+    private func buildPolygonROIMaskTexture(
+        points: [CGPoint],
+        imageWidth: Int,
+        imageHeight: Int
+    ) -> (texture: MTLTexture, bounds: SIMD4<Float>)? {
+        guard points.count >= 3, imageWidth > 0, imageHeight > 0 else { return nil }
+        let bb = ImageJROI.boundingBox(of: points)
+        let bx0 = max(0, min(imageWidth, Int(floor(bb.minX))))
+        let by0 = max(0, min(imageHeight, Int(floor(bb.minY))))
+        let bx1 = max(bx0, min(imageWidth, Int(ceil(bb.maxX))))
+        let by1 = max(by0, min(imageHeight, Int(ceil(bb.maxY))))
+        let bw = bx1 - bx0
+        let bh = by1 - by0
+        guard bw > 0, bh > 0 else { return nil }
+
+        let maxDim = 4096
+        let scaleDown = max(1.0, max(Double(bw), Double(bh)) / Double(maxDim))
+        let texW = max(1, min(maxDim, Int((Double(bw) / scaleDown).rounded(.up))))
+        let texH = max(1, min(maxDim, Int((Double(bh) / scaleDown).rounded(.up))))
+
+        var bytes = [UInt8](repeating: 0, count: texW * texH)
+        var intersections: [Double] = []
+        intersections.reserveCapacity(points.count)
+        let n = points.count
+        let stepY = Double(bh) / Double(texH)
+        let invScaleX = Double(texW) / Double(bw)
+
+        for my in 0..<texH {
+            let py = Double(by0) + (Double(my) + 0.5) * stepY
+            intersections.removeAll(keepingCapacity: true)
+            var j = n - 1
+            for i in 0..<n {
+                let yi = Double(points[i].y), yj = Double(points[j].y)
+                if (yi > py) != (yj > py) {
+                    let xi = Double(points[i].x), xj = Double(points[j].x)
+                    let xInt = xi + (py - yi) * (xj - xi) / (yj - yi)
+                    intersections.append(xInt)
+                }
+                j = i
+            }
+            if intersections.count < 2 { continue }
+            intersections.sort()
+            let rowOffset = my * texW
+            var k = 0
+            while k + 1 < intersections.count {
+                let mx0 = max(0, Int(ceil((intersections[k] - Double(bx0)) * invScaleX - 0.5)))
+                let mx1 = min(texW - 1, Int(floor((intersections[k + 1] - Double(bx0)) * invScaleX - 0.5)))
+                if mx0 <= mx1 {
+                    for mx in mx0...mx1 {
+                        bytes[rowOffset + mx] = 255
+                    }
+                }
+                k += 2
+            }
+        }
+
+        let tex: MTLTexture
+        if let existing = thresholdROIMaskTexture, existing.width == texW, existing.height == texH {
+            tex = existing
+        } else {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: texW, height: texH, mipmapped: false)
+            td.usage = .shaderRead
+            td.storageMode = device.hasUnifiedMemory ? .shared : .managed
+            guard let created = device.makeTexture(descriptor: td) else { return nil }
+            tex = created
+        }
+        bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            tex.replace(region: MTLRegionMake2D(0, 0, texW, texH), mipmapLevel: 0, withBytes: base, bytesPerRow: texW)
+        }
+        let bounds = SIMD4<Float>(Float(bx0), Float(by0), Float(bx1), Float(by1))
+        return (tex, bounds)
+    }
+
     /// Rebuilds the 65536-bit "matches the active signal profile" bitmap only when the filter changes.
     private func syncFilterBuffer(_ model: AppModel) {
         guard let filter = model.activeSignalProfileFilter, let table = model.bundle?.cellTable else {
@@ -1791,10 +1974,8 @@ final class MetalCompositor {
         enc.setFragmentTexture(lutAtlasTexture, index: 2 * AppModel.maxChannels + 3)
         enc.setFragmentTexture(multiMaskTexture ?? placeholderRGBA8, index: 2 * AppModel.maxChannels + 4)
 
-        let thROI: SIMD4<Float> = {
-            guard let r = model.resolvedAnalysisROIRect else { return .zero }
-            return SIMD4<Float>(Float(r.minX), Float(r.minY), Float(r.maxX), Float(r.maxY))
-        }()
+        let thROI = resolveThresholdROI(model: model, bundle: bundle)
+        enc.setFragmentTexture(thROI.maskTexture, index: 2 * AppModel.maxChannels + 5)
         var threshU = ThresholdOverlayUniform(
             enabled: model.thresholdEnabled ? 1 : 0,
             channelIndex: UInt32(max(0, min(channels.count - 1, model.thresholdChannelIndex))),
@@ -1802,7 +1983,8 @@ final class MetalCompositor {
             opacity: model.thresholdOpacity,
             lower: Float(min(model.thresholdLower, model.thresholdUpper)),
             upper: Float(max(model.thresholdLower, model.thresholdUpper)),
-            roiBounds: thROI
+            roiShapeType: thROI.shapeType,
+            roiBounds: thROI.bounds
         )
         withUnsafeBytes(of: &threshU) { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 5) }
 

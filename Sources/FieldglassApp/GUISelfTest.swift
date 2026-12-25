@@ -851,17 +851,18 @@ enum GUISelfTest {
             // Verify real native resizable subwindows (WorkbenchWindowManager):
             // Multiple subwindows open simultaneously, zero modal sheet locking, ⌘Q terminates cleanly!
             delegate.model.windowManager = delegate.workbenchWindows
-            delegate.model.presentSheet(.spotiflowInvestigator)
+            delegate.model.openSpotiflowInvestigator()
             delegate.model.presentSheet(.exportStudio(.custom))
             await pump(220)
-            let sfWin = delegate.workbenchWindows.window(for: .spotiflowInvestigator)
+            let sfWin = delegate.workbenchWindows.window(for: .spotManager)
             let expWin = delegate.workbenchWindows.window(for: .exportStudio)
             try check("T13-real-subwindows-simultaneous-nonmodal",
                       sfWin != nil && expWin != nil
                       && sfWin?.sheetParent == nil && expWin?.sheetParent == nil
                       && win.attachedSheet == nil
                       && sfWin?.styleMask.contains(.resizable) == true
-                      && delegate.model.openWorkbenchWindows.contains(.spotiflowInvestigator)
+                      && delegate.model.openWorkbenchWindows.contains(.spotManager)
+                      && delegate.model.activeSpotsTab == .inspector
                       && delegate.model.openWorkbenchWindows.contains(.exportStudio),
                       "open=\(delegate.model.openWorkbenchWindows.count), sfSheet=\(sfWin?.sheetParent != nil)")
             // Verify ⌘Q termination handler cleanly closes all subwindows and returns .terminateNow!
@@ -1647,18 +1648,21 @@ enum GUISelfTest {
                           && delegate.model.allSpotiflowRuns.count >= 5)
                 await renderSwiftUISheetSnapshot(
                     SpotManagerView(model: delegate.model),
-                    size: CGSize(width: 980, height: 620),
+                    size: CGSize(width: 1120, height: 680),
                     waitMs: 180,
                     to: outDir.appendingPathComponent("spot_manager.png")
                 )
                 try check("T19-spot-manager-snapshot",
                           fm.fileExists(atPath: outDir.appendingPathComponent("spot_manager.png").path))
+                delegate.model.activeSpotsTab = .inspector
+                await pump(100)
                 await renderSwiftUISheetSnapshot(
-                    SpotiflowInvestigatorView(model: delegate.model),
+                    SpotManagerView(model: delegate.model),
                     size: CGSize(width: 1120, height: 680),
                     waitMs: 180,
                     to: outDir.appendingPathComponent("spotiflow_investigator_5runs.png")
                 )
+                delegate.model.activeSpotsTab = .layers
                 try check("T19-investigator-5runs-snapshot",
                           fm.fileExists(atPath: outDir.appendingPathComponent("spotiflow_investigator_5runs.png").path))
                 let beforeRemove = delegate.model.allSpotiflowRuns.count
@@ -1799,6 +1803,204 @@ enum GUISelfTest {
                     model: delegate.model,
                     to: outDir.appendingPathComponent("33_sample_dataset_showcase.png")
                 )
+
+                // ------------------------------------------------------------------
+                // TEST 22: ROI Mask Layer Preservation, Spot Channel Selection & Window Resize Stress Audit
+                // ------------------------------------------------------------------
+                if let sampleB = delegate.model.bundle {
+                    // 22a: Adding a new ROI-cropped mask layer MUST preserve the primary mask layer (even if maskLayers was not pre-synced!).
+                    delegate.model.maskLayers = []
+                    delegate.model.activeMaskLayerID = nil
+                    var roiMaskPx = [UInt16](repeating: 0, count: sampleB.width * sampleB.height)
+                    for y in 120..<180 {
+                        for x in 120..<180 {
+                            roiMaskPx[y * sampleB.width + x] = 1
+                        }
+                    }
+                    let roiMaskMeta = TIFFMetadata(
+                        width: sampleB.width, height: sampleB.height, bitsPerSample: 16, samplesPerPixel: 1,
+                        compression: 1, photometricInterpretation: 1, isBigEndian: false,
+                        ifdOffset: 0, imageDescription: nil
+                    )
+                    let roiMaskPlane = TIFFPlane(url: outDir.appendingPathComponent("t22_roi_mask.tif"), metadata: roiMaskMeta, pixels: roiMaskPx)
+                    delegate.model.addMaskLayer(
+                        plane: roiMaskPlane,
+                        name: "CellposeSAM",
+                        source: .cellposeSAM,
+                        url: roiMaskPlane.url,
+                        objectCount: 1,
+                        roiScopeLabel: "ROI-1",
+                        modelLabel: "cpsam",
+                        mode: .addNewLayer
+                    )
+                    await pump(100)
+                    let preservedPrimary = delegate.model.maskLayers.count == 2
+                        && delegate.model.activeMaskLayer?.name.contains("ROI-1") == true
+                    try check("T22-roi-mask-layer-preserves-primary", preservedPrimary,
+                              "layers=\(delegate.model.maskLayers.count), active=\(delegate.model.activeMaskLayer?.name ?? "nil")")
+
+                    // 22b: Spot detection channel selection picks strictly selected channel (RNA A = ch index 2 / 561 nm).
+                    delegate.model.ensureSpotDetectionChannelsInitialized()
+                    delegate.model.spotDetectionChannelIndices = [2]
+                    delegate.model.spotDetectionChannelsInitialized = true
+                    delegate.model.runInstantRadialSymmetryLayer(scope: .fullImage, sigma: 1.5, snr: 4.0)
+                    let deadline = Date().addingTimeInterval(6.0)
+                    while delegate.model.isRunningInstantSpots && Date() < deadline {
+                        await pump(40)
+                    }
+                    await pump(100)
+                    let activeSpotRun = delegate.model.activeSpotiflowRun
+                    let spotChOK = activeSpotRun != nil
+                        && (activeSpotRun?.dataset.channels.count == 1)
+                        && (activeSpotRun?.dataset.totalCount ?? 0) > 0
+                        && (activeSpotRun?.name.contains("561") == true || activeSpotRun?.name.contains("RNA A") == true)
+                    try check("T22-spot-detection-channel-selection", spotChOK,
+                              "run=\(activeSpotRun?.name ?? "nil"), chs=\(activeSpotRun?.dataset.channels.count ?? 0), spots=\(activeSpotRun?.dataset.totalCount ?? 0)")
+
+                    // 22c: Live NSWindow resize stress audit (verifying sizingOptions=[] holds exact bounds at minSize & wide!).
+                    delegate.model.windowManager = delegate.workbenchWindows
+                    delegate.model.openSpotManager(tab: .layers)
+                    await pump(160)
+                    if let spotsWin = delegate.workbenchWindows.window(for: .spotManager) {
+                        let minSz = WorkbenchWindowKind.spotManager.minSize
+                        let minFrame = NSRect(origin: spotsWin.frame.origin, size: minSz)
+                        spotsWin.setFrame(minFrame, display: true)
+                        await pump(120)
+                        let heldMin = abs(spotsWin.frame.width - minSz.width) <= 2 && abs(spotsWin.frame.height - minSz.height) <= 2
+                        let wideSz = NSSize(width: 1440, height: 820)
+                        spotsWin.setFrame(NSRect(origin: spotsWin.frame.origin, size: wideSz), display: true)
+                        await pump(120)
+                        let heldWide = abs(spotsWin.frame.width - wideSz.width) <= 2 && abs(spotsWin.frame.height - wideSz.height) <= 2
+                        try check("T22-window-resize-spots-exact-bounds", heldMin && heldWide,
+                                  "heldMin=\(heldMin), heldWide=\(heldWide), cur=\(Int(spotsWin.frame.width))x\(Int(spotsWin.frame.height))")
+                    } else {
+                        try check("T22-window-resize-spots-exact-bounds", false, "spotsWin nil")
+                    }
+                    delegate.model.closeSubwindow(.spotManager)
+                    await pump(80)
+
+                    // Retina visual audit captures at minSize AND wideSize across Spots, Masks, Runner, Analysis Studio!
+                    delegate.model.activeSpotsTab = .layers
+                    await renderSwiftUISheetSnapshot(
+                        SpotManagerView(model: delegate.model),
+                        size: CGSize(width: 860, height: 560),
+                        waitMs: 180,
+                        to: outDir.appendingPathComponent("resize_spots_layers_min_860x560.png")
+                    )
+                    await renderSwiftUISheetSnapshot(
+                        SpotManagerView(model: delegate.model),
+                        size: CGSize(width: 1440, height: 820),
+                        waitMs: 180,
+                        to: outDir.appendingPathComponent("resize_spots_layers_wide_1440x820.png")
+                    )
+                    delegate.model.activeSpotsTab = .inspector
+                    await renderSwiftUISheetSnapshot(
+                        SpotManagerView(model: delegate.model),
+                        size: CGSize(width: 860, height: 560),
+                        waitMs: 220,
+                        to: outDir.appendingPathComponent("resize_spots_psf_min_860x560.png")
+                    )
+                    delegate.model.activeSpotsTab = .layers
+                    await renderSwiftUISheetSnapshot(
+                        MaskManagerView(model: delegate.model),
+                        size: CGSize(width: 860, height: 520),
+                        waitMs: 180,
+                        to: outDir.appendingPathComponent("resize_masks_min_860x520.png")
+                    )
+                    delegate.model.runner.prepare(kind: .spots, bundle: sampleB)
+                    delegate.model.runner.applyCompareModelsPreset(for: sampleB)
+                    await renderSwiftUISheetSnapshot(
+                        DIPSRunnerSheet(model: delegate.model),
+                        size: CGSize(width: 760, height: 580),
+                        waitMs: 180,
+                        to: outDir.appendingPathComponent("resize_runner_3models_min_760x580.png")
+                    )
+                    delegate.model.analysisStudioTab = .colocalization
+                    await renderSwiftUISheetSnapshot(
+                        AnalysisToolsView(model: delegate.model),
+                        size: CGSize(width: 860, height: 580),
+                        waitMs: 220,
+                        to: outDir.appendingPathComponent("resize_analysis_coloc_min_860x580.png")
+                    )
+                    try check("T22-resize-audit-snapshots-written",
+                              fm.fileExists(atPath: outDir.appendingPathComponent("resize_spots_layers_min_860x560.png").path)
+                              && fm.fileExists(atPath: outDir.appendingPathComponent("resize_runner_3models_min_760x580.png").path))
+
+                    // ------------------------------------------------------------------
+                    // TEST 23: Masks Manager Curation (Hide/Restore/Clean) + Cropout Window Integrity
+                    // ------------------------------------------------------------------
+                    // Select primary sample mask (index 0) which has >10 cells
+                    if let primaryMask = delegate.model.maskLayers.first {
+                        delegate.model.selectMaskLayer(primaryMask.id)
+                        delegate.model.extractActiveMaskStats()
+                        await pump(160)
+                        let origCount = delegate.model.activeMaskLayer?.activeObjectCount ?? 0
+                        let firstCellID: UInt32 = delegate.model.lastMaskStats?.objects.first?.id ?? 1
+
+                        // Hide 1 cell -> syncMaskLayersFromBundle MUST NOT zero raw pixels or double-subtract!
+                        delegate.model.toggleExcludeMaskCell(firstCellID)
+                        delegate.model.syncMaskLayersFromBundle()
+                        await pump(120)
+                        let countAfterHide = delegate.model.activeMaskLayer?.activeObjectCount ?? -1
+                        let layerCountAfterHide = delegate.model.maskLayers.count
+
+                        // Bake Clean Layer -> original layer MUST keep its excluded cell restorable!
+                        delegate.model.bakeCleanMaskLayer()
+                        await pump(120)
+                        let cleanLayerCount = delegate.model.activeMaskLayer?.activeObjectCount ?? -1
+                        delegate.model.selectMaskLayer(primaryMask.id)
+                        delegate.model.toggleExcludeMaskCell(firstCellID) // Restore!
+                        delegate.model.syncMaskLayersFromBundle()
+                        await pump(120)
+                        let countAfterRestore = delegate.model.activeMaskLayer?.activeObjectCount ?? -1
+
+                        try check("T23-mask-hide-restore-preserves-raw",
+                                  origCount > 1 && countAfterHide == origCount - 1 && countAfterRestore == origCount,
+                                  "orig=\(origCount), afterHide=\(countAfterHide), afterRestore=\(countAfterRestore)")
+                        try check("T23-mask-clean-layer-preserves-original",
+                                  cleanLayerCount == origCount - 1 && delegate.model.maskLayers.count == layerCountAfterHide + 1,
+                                  "clean=\(cleanLayerCount), layers=\(delegate.model.maskLayers.count)")
+
+                        // Capture Retina snapshot of streamlined Masks Manager at standard & min size
+                        await renderSwiftUISheetSnapshot(
+                            MaskManagerView(model: delegate.model),
+                            size: CGSize(width: 1120, height: 680),
+                            waitMs: 180,
+                            to: outDir.appendingPathComponent("34_masks_manager_redesigned.png")
+                        )
+                    }
+
+                    // Test 23c: Open an ROI in a new cropped workspace window -> verify fresh stats, no full-frame ROI hijack, no phantom mask duplicate!
+                    let cropROI = ImageJROI.rectangle(name: "Region-A", rect: CGRect(x: 100, y: 100, width: 220, height: 220))
+                    delegate.model.managedROIs = [cropROI]
+                    delegate.model.selectedROIID = cropROI.id
+                    var capturedCroppedModel: AppModel?
+                    let origOpenHandler = delegate.model.onOpenBundleInNewWindow
+                    delegate.model.onOpenBundleInNewWindow = { bCrop, mCrop, rCrop, sCrop, tCrop, dState in
+                        let subModel = AppModel()
+                        subModel.installCroppedWorkspace(
+                            bundle: bCrop, maskLayers: mCrop, rois: rCrop, spotRuns: sCrop,
+                            title: tCrop, displayState: dState
+                        )
+                        capturedCroppedModel = subModel
+                    }
+                    delegate.model.openCropInNewWindow(cropROI.bounds, title: cropROI.name)
+                    delegate.model.onOpenBundleInNewWindow = origOpenHandler
+                    await pump(180)
+                    if let cm = capturedCroppedModel, let cb = cm.bundle {
+                        cm.syncMaskLayersFromBundle()
+                        let cropMaskCount = cm.maskLayers.count
+                        let noFullFrameROI = !cm.managedROIs.contains(where: { $0.name == "Region-A" })
+                        let noAutoSelectedROI = (cm.selectedROIID == nil && cm.selectedROIIDs.isEmpty)
+                        let statsRecomputed = cb.channels[0].stats.totalPixels == 220 * 220
+                        try check("T23-cropout-integrity-and-fresh-stats",
+                                  cb.width == 220 && cb.height == 220 && cm.isUnsavedCropWorkspace
+                                  && noFullFrameROI && noAutoSelectedROI && statsRecomputed && cropMaskCount <= delegate.model.maskLayers.count,
+                                  "dim=\(cb.width)x\(cb.height), unsaved=\(cm.isUnsavedCropWorkspace), noFullROI=\(noFullFrameROI), noSel=\(noAutoSelectedROI), statsPx=\(cb.channels[0].stats.totalPixels), masks=\(cropMaskCount)")
+                    } else {
+                        try check("T23-cropout-integrity-and-fresh-stats", false, "cropped workspace model nil")
+                    }
+                }
             }
 
             // ------------------------------------------------------------------
@@ -1916,7 +2118,7 @@ enum GUISelfTest {
         )
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.backgroundColor = NSColor(red: 0.043, green: 0.055, blue: 0.075, alpha: 1)
-        let host = NSHostingView(rootView: view.preferredColorScheme(.dark))
+        let host = makeResizableHostingView(view.preferredColorScheme(.dark))
         host.frame = NSRect(origin: .zero, size: size)
         panel.contentView = host
         panel.orderBack(nil)

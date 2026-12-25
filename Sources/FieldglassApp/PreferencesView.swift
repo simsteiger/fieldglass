@@ -68,7 +68,7 @@ struct PreferencesView: View {
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
             footerBar
         }
-        .frame(minWidth: 680, maxWidth: .infinity, minHeight: 460, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
     }
@@ -76,7 +76,7 @@ struct PreferencesView: View {
     // MARK: - Top Tab Strip
 
     private var tabHeader: some View {
-        HStack(spacing: 6) {
+        let tabsRow = HStack(spacing: 6) {
             ForEach(PreferencesTab.allCases) { tab in
                 let selected = activeTab == tab
                 Button {
@@ -103,8 +103,16 @@ struct PreferencesView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
             }
             Spacer(minLength: 0)
+        }
+        return ViewThatFits(in: .horizontal) {
+            tabsRow
+            ScrollView(.horizontal, showsIndicators: false) {
+                tabsRow
+            }
+            .frame(minWidth: 0, maxWidth: .infinity)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -176,7 +184,7 @@ struct PreferencesView: View {
                     }
                     Spacer()
                     HStack(spacing: 4) {
-                        Button("Auto (≤4 Detailed)") { model.setCompactChannelCards(nil) }
+                        Button("Auto (Focus Active)") { model.setCompactChannelCards(nil) }
                             .buttonStyle(DarkroomButtonStyle(compact: true, active: densityChoice == .auto))
                         Button("Always Detailed") { model.setCompactChannelCards(false) }
                             .buttonStyle(DarkroomButtonStyle(compact: true, active: densityChoice == .detailed))
@@ -362,19 +370,6 @@ struct PreferencesView: View {
                 }
             }
 
-            settingsCard(title: "Floating Utility Panels", symbol: "pin") {
-                HStack(spacing: 12) {
-                    floatingToggle("ROI Manager", kind: .roiManager)
-                    floatingToggle("Masks Manager", kind: .maskManager)
-                    floatingToggle("Spots Manager", kind: .spotManager)
-                    floatingToggle("Analysis Studio", kind: .analysisStudio)
-                    Spacer()
-                }
-                Text("Keep selected managers floating above the canvas while annotating or inspecting.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Darkroom.tertiary)
-            }
-
             settingsCard(title: "Auto-Save ROIs & Masks Sidecar", symbol: "externaldrive.badge.checkmark") {
                 HStack(alignment: .top, spacing: 10) {
                     Toggle(isOn: Binding(
@@ -447,7 +442,7 @@ struct PreferencesView: View {
                         Text("Fiji.app Installation")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text(verbatim: fijiURL?.path ?? "Not detected in /Applications/Fiji.app — download at fiji.sc")
+                        Text(verbatim: fijiURL?.path ?? "Not detected in /Applications/Fiji.app, /Applications/Fiji/Fiji.app, or ~/Applications/Fiji.app — download at fiji.sc")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(fijiURL != nil ? Darkroom.secondary : Darkroom.amber)
                             .textSelection(.enabled)
@@ -702,6 +697,9 @@ struct PreferencesView: View {
             GridItem(.flexible(minimum: 180), spacing: 8)
         ]
 
+        let dipsValidation = ManagedPythonEnvironment.validateDipsSourcePath(suite.dipsLocalSourcePath)
+        let dipsInstalled = st?.packages.first(where: { $0.spec.id == "dips" })?.isInstalled ?? false
+
         return settingsCard(title: "Unified Python Suite (~/.fieldglass/env)", symbol: "shippingbox.fill") {
             HStack(spacing: 8) {
                 statusDot(ok: exists && allCore)
@@ -748,6 +746,7 @@ struct PreferencesView: View {
                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(Darkroom.text)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                         Spacer(minLength: 4)
                         if let installed = pkg.installedVersion {
                             if pkg.hasUpdate, let latest = pkg.latestVersion {
@@ -759,17 +758,23 @@ struct PreferencesView: View {
                                     .background(Capsule().fill(Darkroom.amber.opacity(0.16)))
                                     .overlay(Capsule().strokeBorder(Darkroom.amber.opacity(0.35)))
                                     .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .layoutPriority(2)
                             } else {
                                 Text(verbatim: installed)
                                     .font(.system(size: 9.5, design: .monospaced))
                                     .foregroundStyle(WorkbenchPalette.emerald.opacity(0.95))
                                     .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .layoutPriority(2)
                             }
                         } else {
                             Text(verbatim: pkg.spec.required ? "missing" : "optional")
                                 .font(.system(size: 9.5, design: .monospaced))
                                 .foregroundStyle(Darkroom.tertiary)
                                 .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(2)
                         }
                     }
                     .padding(.horizontal, 8)
@@ -782,13 +787,35 @@ struct PreferencesView: View {
 
             Divider().overlay(Darkroom.hairline)
 
-            // Optional local DIPS repository / wheel path
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Local `dips` Repo (optional)")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Darkroom.secondary)
+            // Optional DIPS package source (GitHub URL, local repo, or wheel)
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
-                    TextField("Path to local dips checkout (pyproject.toml) or .whl", text: Binding(
+                    Text("DIPS Package Source (optional)")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Darkroom.secondary)
+                    Spacer()
+                    if exists && allCore && !suite.isRunning {
+                        Button {
+                            let source = dipsValidation.isValidForInstall
+                                ? suite.dipsLocalSourcePath
+                                : ManagedPythonEnvironment.defaultGitHubDipsURL
+                            if !dipsValidation.isValidForInstall {
+                                suite.setDipsLocalSourcePath(source)
+                            }
+                            runUnifiedSuiteInstall(upgrade: dipsInstalled, installCore: false)
+                        } label: {
+                            Label(
+                                dipsInstalled ? "Update dips" : "Install RippeLab/dips",
+                                systemImage: "arrow.down.circle"
+                            )
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: !dipsInstalled))
+                        .disabled(dipsValidation.isInvalid)
+                        .help("Install or update the DIPS CLI from \(dipsValidation.isValidForInstall ? suite.dipsLocalSourcePath : ManagedPythonEnvironment.defaultGitHubDipsURL)")
+                    }
+                }
+                HStack(spacing: 6) {
+                    TextField("git+https://github.com/RippeLab/dips.git or local path", text: Binding(
                         get: { suite.dipsLocalSourcePath },
                         set: { suite.setDipsLocalSourcePath($0) }
                     ))
@@ -798,8 +825,23 @@ struct PreferencesView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.35)))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6).strokeBorder(
+                            dipsValidation.isInvalid
+                                ? Darkroom.clipRed.opacity(0.75)
+                                : (dipsValidation.isValidForInstall ? WorkbenchPalette.emerald.opacity(0.6) : Darkroom.hairline)
+                        )
+                    )
                     .disabled(suite.isRunning)
+
+                    if suite.dipsLocalSourcePath.trimmingCharacters(in: .whitespacesAndNewlines) != ManagedPythonEnvironment.defaultGitHubDipsURL {
+                        Button("GitHub Preset") {
+                            suite.setDipsLocalSourcePath(ManagedPythonEnvironment.defaultGitHubDipsURL)
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .disabled(suite.isRunning)
+                        .help(ManagedPythonEnvironment.defaultGitHubDipsURL)
+                    }
 
                     if !suite.dipsLocalSourcePath.trimmingCharacters(in: .whitespaces).isEmpty {
                         Button("Clear") { suite.setDipsLocalSourcePath("") }
@@ -814,6 +856,27 @@ struct PreferencesView: View {
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .disabled(suite.isRunning)
+                }
+
+                switch dipsValidation {
+                case .empty:
+                    EmptyView()
+                case .validGitURL:
+                    Text("Valid Git/HTTPS package URL.")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(WorkbenchPalette.emerald)
+                case .validRepo:
+                    Text("Valid local DIPS repository (editable install).")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(WorkbenchPalette.emerald)
+                case .validWheel:
+                    Text("Valid local Python wheel (.whl).")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(WorkbenchPalette.emerald)
+                case .invalid(let reason):
+                    Text(verbatim: reason)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Darkroom.clipRed)
                 }
             }
 
@@ -869,7 +932,9 @@ struct PreferencesView: View {
                                         : "All checked packages in ~/.fieldglass/env are up to date"
                                     model.flashStatus(msg)
                                 } else {
-                                    model.flashStatus("Local versions refreshed (PyPI offline)")
+                                    model.flashStatus(updated.exists
+                                        ? "Local versions refreshed (update solver offline)"
+                                        : "Unified environment not installed yet")
                                 }
                             }
                         }
@@ -965,12 +1030,18 @@ struct PreferencesView: View {
         }
     }
 
-    private func runUnifiedSuiteInstall(upgrade: Bool) {
+    private func runUnifiedSuiteInstall(upgrade: Bool, installCore: Bool = true) {
         let appModel = model
-        suite.startInstallOrUpdate(upgrade: upgrade) { code, cancelled in
+        suite.startInstallOrUpdate(upgrade: upgrade, installCore: installCore) { code, cancelled in
             if code == 0, !cancelled {
                 Self.applyUnifiedEnvOverrides(to: appModel, silent: true)
-                appModel.flashStatus(upgrade ? "Updated unified Python suite (~/.fieldglass/env)" : "Installed unified Python suite (~/.fieldglass/env)")
+                let label: String
+                if !installCore {
+                    label = upgrade ? "Updated dips in ~/.fieldglass/env" : "Installed dips in ~/.fieldglass/env"
+                } else {
+                    label = upgrade ? "Updated unified Python suite (~/.fieldglass/env)" : "Installed unified Python suite (~/.fieldglass/env)"
+                }
+                appModel.flashStatus(label)
             } else if cancelled {
                 appModel.flashStatus("Unified Python suite setup stopped")
             } else {
@@ -1201,6 +1272,8 @@ struct PreferencesView: View {
     private func statusPill(_ text: String, color: Color) -> some View {
         Text(verbatim: text)
             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 7)
             .padding(.vertical, 2.5)
             .foregroundStyle(color)
@@ -1260,15 +1333,21 @@ final class ManagedSuiteController {
 
     func startInstallOrUpdate(
         upgrade: Bool,
+        installCore: Bool = true,
         onComplete: (@MainActor @Sendable (Int32, Bool) -> Void)? = nil
     ) {
         guard !isRunning else { return }
         errorMessage = nil
         exitCode = nil
         wasCancelled = false
-        console = upgrade
-            ? "$ Updating unified Python suite at \(ManagedPythonEnvironment.defaultRootURL.path)…\n"
-            : "$ Installing unified Python suite at \(ManagedPythonEnvironment.defaultRootURL.path)…\n"
+        console = {
+            if !installCore {
+                return "$ Installing dips into unified Python suite at \(ManagedPythonEnvironment.defaultRootURL.path)…\n"
+            }
+            return upgrade
+                ? "$ Updating unified Python suite at \(ManagedPythonEnvironment.defaultRootURL.path)…\n"
+                : "$ Installing unified Python suite at \(ManagedPythonEnvironment.defaultRootURL.path)…\n"
+        }()
         showConsole = true
         isRunning = true
         runToken += 1
@@ -1277,6 +1356,7 @@ final class ManagedSuiteController {
         do {
             let proc = try ManagedPythonEnvironment.startInstallOrUpdate(
                 upgrade: upgrade,
+                installCore: installCore,
                 dipsSourcePath: dipsLocalSourcePath
             ) { [weak self] chunk in
                 Task { @MainActor [weak self] in

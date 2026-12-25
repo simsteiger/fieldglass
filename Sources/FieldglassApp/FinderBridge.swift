@@ -281,7 +281,7 @@ enum FijiBridge {
                 isLabelMask: request.isLabelMask,
                 roiSetURL: request.roiSetURL
             )
-            appendDisplaySetup(&lines, request: mergedRequest, preserveMergedLUTs: true, fijiAppURL: fijiAppURL)
+            appendDisplaySetup(&lines, request: mergedRequest, preserveMergedLUTs: false, fijiAppURL: fijiAppURL)
         } else {
             for url in request.urls {
                 if needsBioFormats(url) {
@@ -295,14 +295,64 @@ enum FijiBridge {
         return lines.joined(separator: "\n") + "\n"
     }
 
+    private static func appendScaledMinAndMax(_ lines: inout [String], indent: String, black: UInt16, white: UInt16) {
+        let rawB8 = min(255.0, max(0.0, Double(black) / 257.0))
+        let rawW8 = min(255.0, max(0.0, Double(white) / 257.0))
+        let b8: Double
+        let w8: Double
+        if rawW8 > rawB8 + 0.005 {
+            b8 = rawB8
+            w8 = rawW8
+        } else if rawB8 >= 254.0 {
+            b8 = 254.0
+            w8 = 255.0
+        } else {
+            b8 = rawB8
+            w8 = min(255.0, rawB8 + 1.0)
+        }
+        let b8Str = String(format: "%.2f", b8)
+        let w8Str = String(format: "%.2f", w8)
+
+        let rawBF = Double(black) / 65535.0
+        let rawWF = Double(white) / 65535.0
+        let bF: Double
+        let wF: Double
+        if rawWF > rawBF + 1e-6 {
+            bF = rawBF
+            wF = rawWF
+        } else if rawBF >= 1.0 - 1e-4 {
+            bF = 1.0 - 1e-4
+            wF = 1.0
+        } else {
+            bF = rawBF
+            wF = min(1.0, rawBF + 1e-4)
+        }
+        let bFStr = String(format: "%.6f", bF)
+        let wFStr = String(format: "%.6f", wF)
+
+        lines.append("\(indent)if (fg_bd == 8 || fg_bd == 24) {")
+        lines.append("\(indent)    setMinAndMax(\(b8Str), \(w8Str));")
+        lines.append("\(indent)} else if (fg_bd == 32) {")
+        lines.append("\(indent)    getRawStatistics(fg_n, fg_m, fg_rmin, fg_rmax);")
+        lines.append("\(indent)    if (fg_rmax > fg_rmin) {")
+        lines.append("\(indent)        setMinAndMax(fg_rmin + \(bFStr) * (fg_rmax - fg_rmin), fg_rmin + \(wFStr) * (fg_rmax - fg_rmin));")
+        lines.append("\(indent)    } else {")
+        lines.append("\(indent)        resetMinAndMax();")
+        lines.append("\(indent)    }")
+        lines.append("\(indent)} else {")
+        lines.append("\(indent)    setMinAndMax(\(black), \(white));")
+        lines.append("\(indent)}")
+    }
+
     private static func appendDisplaySetup(
         _ lines: inout [String],
         request: FijiOpenRequest,
         preserveMergedLUTs: Bool = false,
         fijiAppURL: URL? = nil
     ) {
+        lines.append("fg_bd = bitDepth();")
         if request.isLabelMask {
-            lines.append("run(\"glasbey_on_dark\");")
+            lines.append("if (fg_bd != 24) { run(\"glasbey_on_dark\"); }")
             lines.append("resetMinAndMax();")
             appendROISetup(&lines, roiSetURL: request.roiSetURL)
             return
@@ -317,7 +367,7 @@ enum FijiBridge {
         if !request.channels.isEmpty {
             lines.append("getDimensions(fg_w, fg_h, fg_ch, fg_sl, fg_fr);")
             if request.channels.count > 1 {
-                lines.append("if (fg_ch == 1 && fg_sl == \(request.channels.count) && fg_fr == 1) {")
+                lines.append("if (fg_bd != 24 && fg_ch == 1 && fg_sl == \(request.channels.count) && fg_fr == 1) {")
                 lines.append("    run(\"Stack to Hyperstack...\", \"order=xyczt(default) channels=\(request.channels.count) slices=1 frames=1 display=Composite\");")
                 lines.append("    getDimensions(fg_w, fg_h, fg_ch, fg_sl, fg_fr);")
                 lines.append("}")
@@ -330,13 +380,17 @@ enum FijiBridge {
                 let safeLUT = safeFijiLUTCommand(ch.lutName, fijiAppURL: fijiAppURL)
                 lines.append("    if (\(c1) <= fg_ch) {")
                 lines.append("        Stack.setChannel(\(c1));")
-                if !preserveMergedLUTs {
-                    lines.append("        run(\"\(safeLUT)\");")
+                if !preserveMergedLUTs || ch.invertLUT {
+                    lines.append("        if (fg_bd != 24) {")
+                    if !preserveMergedLUTs {
+                        lines.append("            run(\"\(safeLUT)\");")
+                    }
+                    if ch.invertLUT {
+                        lines.append("            run(\"Invert LUT\");")
+                    }
+                    lines.append("        }")
                 }
-                if ch.invertLUT {
-                    lines.append("        run(\"Invert LUT\");")
-                }
-                lines.append("        setMinAndMax(\(ch.black), \(ch.white));")
+                appendScaledMinAndMax(&lines, indent: "        ", black: ch.black, white: ch.white)
                 lines.append("    }")
             }
             if let soloIdx = singleVisibleIndex {
@@ -356,13 +410,17 @@ enum FijiBridge {
             }
             lines.append("} else {")
             let first = request.channels[0]
-            if !preserveMergedLUTs {
-                lines.append("    run(\"\(safeFijiLUTCommand(first.lutName, fijiAppURL: fijiAppURL))\");")
+            if !preserveMergedLUTs || first.invertLUT {
+                lines.append("    if (fg_bd != 24) {")
+                if !preserveMergedLUTs {
+                    lines.append("        run(\"\(safeFijiLUTCommand(first.lutName, fijiAppURL: fijiAppURL))\");")
+                }
+                if first.invertLUT {
+                    lines.append("        run(\"Invert LUT\");")
+                }
+                lines.append("    }")
             }
-            if first.invertLUT {
-                lines.append("    run(\"Invert LUT\");")
-            }
-            lines.append("    setMinAndMax(\(first.black), \(first.white));")
+            appendScaledMinAndMax(&lines, indent: "    ", black: first.black, white: first.white)
             lines.append("}")
             if let z1 = request.currentZOneBased, z1 >= 1 {
                 lines.append("if (fg_sl >= \(z1)) { Stack.setSlice(\(z1)); }")

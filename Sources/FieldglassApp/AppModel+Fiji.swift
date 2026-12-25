@@ -82,7 +82,9 @@ extension AppModel {
             recordUndo("Import ImageJ ROIs")
             managedROIs.append(contentsOf: imported)
             selectedROIID = imported.first?.id
+            selectedROIIDs = imported.first.map { [$0.id] } ?? []
             showManagedROIs = true
+            bumpROIGeometryRevision()
             measureManagedROIs()
             scheduleAutoSaveSidecarIfEnabled()
             flashStatus("Imported \(imported.count) ImageJ ROI\(imported.count == 1 ? "" : "s") from \(url.lastPathComponent)")
@@ -278,8 +280,9 @@ extension AppModel {
         if notice.kind == .bigWarpLandmarksUpdated {
             if let loaded = try? BigWarpCSV.load(from: notice.fileURL), !loaded.isEmpty {
                 bigWarpLandmarks = loaded
+                spatialBundle?.bigWarpLandmarks = loaded
                 showBigWarpLandmarks = true
-                lastAffineFit = BigWarpCSV.fitAffine2D(landmarks: loaded, pixelSizeUm: bundle?.physicalSizeXUm ?? 1.0)
+                recomputeLandmarkAffineFit()
                 flashStatus("Synced \(loaded.count) landmarks live from Fiji BigWarp")
                 requestRedraw()
             }

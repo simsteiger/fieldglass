@@ -50,6 +50,7 @@ public struct ZChannelDisplayOverride: Sendable, Equatable {
     public var gamma: Float
     public var tint: ChannelTint
     public var lut: ChannelLUT
+    public var customLUTName: String?
     public var customLUTPath: String?
 
     public init(
@@ -58,6 +59,7 @@ public struct ZChannelDisplayOverride: Sendable, Equatable {
         gamma: Float,
         tint: ChannelTint,
         lut: ChannelLUT,
+        customLUTName: String? = nil,
         customLUTPath: String? = nil
     ) {
         self.blackPoint = blackPoint
@@ -65,6 +67,7 @@ public struct ZChannelDisplayOverride: Sendable, Equatable {
         self.gamma = max(0.1, min(gamma, 4.0))
         self.tint = tint
         self.lut = lut
+        self.customLUTName = customLUTName
         self.customLUTPath = customLUTPath
     }
 }
@@ -77,6 +80,7 @@ public struct CellZOrthoVolume: Sendable {
         public let wavelengthNm: Int?
         public let tint: ChannelTint
         public let lut: ChannelLUT
+        public let customLUTName: String?
         public let customLUTPath: String?
         public let blackPoint: UInt16
         public let whitePoint: UInt16
@@ -91,6 +95,7 @@ public struct CellZOrthoVolume: Sendable {
             wavelengthNm: Int?,
             tint: ChannelTint,
             lut: ChannelLUT,
+            customLUTName: String? = nil,
             customLUTPath: String? = nil,
             blackPoint: UInt16,
             whitePoint: UInt16,
@@ -103,6 +108,7 @@ public struct CellZOrthoVolume: Sendable {
             self.wavelengthNm = wavelengthNm
             self.tint = tint
             self.lut = lut
+            self.customLUTName = customLUTName
             self.customLUTPath = customLUTPath
             self.blackPoint = blackPoint
             self.whitePoint = whitePoint
@@ -119,6 +125,7 @@ public struct CellZOrthoVolume: Sendable {
                 gamma: gamma,
                 tint: tint,
                 lut: lut,
+                customLUTName: customLUTName,
                 customLUTPath: customLUTPath
             )
         }
@@ -152,6 +159,7 @@ public struct LineZCrossSection: Sendable {
         public let wavelengthNm: Int?
         public let tint: ChannelTint
         public let lut: ChannelLUT
+        public let customLUTName: String?
         public let customLUTPath: String?
         public let blackPoint: UInt16
         public let whitePoint: UInt16
@@ -168,6 +176,7 @@ public struct LineZCrossSection: Sendable {
                 gamma: gamma,
                 tint: tint,
                 lut: lut,
+                customLUTName: customLUTName,
                 customLUTPath: customLUTPath
             )
         }
@@ -512,7 +521,7 @@ public enum ZOrthoExtractor {
             }
             return LineZCrossSection.ChannelSlice(
                 id: ch.id, label: ch.label, wavelengthNm: ch.wavelengthNm,
-                tint: ch.tint, lut: ch.lut, customLUTPath: ch.customLUTPath,
+                tint: ch.tint, lut: ch.lut, customLUTName: ch.customLUTName, customLUTPath: ch.customLUTPath,
                 blackPoint: ch.blackPoint, whitePoint: ch.whitePoint,
                 gamma: ch.gamma, isVisible: ch.isVisible,
                 pixels: out
@@ -594,8 +603,10 @@ public enum ZOrthoExtractor {
         let zClamped = min(max(0, zIndex), max(0, volume.sizeZ - 1))
         var accum = [SIMD3<Float>](repeating: .zero, count: planeSize)
         let gMult = max(0.2, min(globalGamma, 4.0))
+        let visibleChannels = volume.channels.filter { visibleChannelIDs.contains($0.id) }
+        var invCount = 0
 
-        for ch in volume.channels where visibleChannelIDs.contains(ch.id) {
+        for ch in visibleChannels {
             let ov = displayOverrides[ch.id]
             let black = ov?.blackPoint ?? ch.blackPoint
             let white = max(ov?.whitePoint ?? ch.whitePoint, black &+ 1)
@@ -604,8 +615,11 @@ public enum ZOrthoExtractor {
             let g = max(0.05, (ov?.gamma ?? ch.gamma) * gMult)
             let tint = ov?.tint ?? ch.tint
             let lut = ov?.lut ?? ch.lut
+            let customName = ov != nil ? ov?.customLUTName : ch.customLUTName
             let customPath = ov != nil ? ov?.customLUTPath : ch.customLUTPath
-            let customLUT = resolveCustomLUT(path: customPath)
+            let customLUT = resolveCustomLUT(name: customName, path: customPath)
+            if customLUT == nil && lut == .invertedGray { invCount += 1 }
+            let evalLUT: ChannelLUT = (customLUT == nil && lut == .invertedGray) ? .grayscale : lut
             for idx in 0..<planeSize {
                 let raw: UInt16
                 if mip {
@@ -619,8 +633,15 @@ public enum ZOrthoExtractor {
                     raw = ch.voxels[zClamped * planeSize + idx]
                 }
                 let t = pow(min(max((Float(raw) - lo) * invSpan, 0), 1), g)
-                let rgb = evaluateColor(t: t, lut: lut, tint: tint, customLUT: customLUT)
+                let rgb = evaluateColor(t: t, lut: evalLUT, tint: tint, customLUT: customLUT)
                 blendChannel(rgb, into: &accum[idx], mode: mergeMode)
+            }
+        }
+        if !visibleChannels.isEmpty && invCount == visibleChannels.count {
+            for idx in 0..<planeSize {
+                accum[idx] = SIMD3(1 - min(max(accum[idx].x, 0), 1),
+                                   1 - min(max(accum[idx].y, 0), 1),
+                                   1 - min(max(accum[idx].z, 0), 1))
             }
         }
         return makeCGImage(accum: accum, width: w, height: h)
@@ -640,8 +661,10 @@ public enum ZOrthoExtractor {
         let yClamped = min(max(0, yIndex), max(0, h - 1))
         var accum = [SIMD3<Float>](repeating: .zero, count: w * d)
         let gMult = max(0.2, min(globalGamma, 4.0))
+        let visibleChannels = volume.channels.filter { visibleChannelIDs.contains($0.id) }
+        var invCount = 0
 
-        for ch in volume.channels where visibleChannelIDs.contains(ch.id) {
+        for ch in visibleChannels {
             let ov = displayOverrides[ch.id]
             let black = ov?.blackPoint ?? ch.blackPoint
             let white = max(ov?.whitePoint ?? ch.whitePoint, black &+ 1)
@@ -650,8 +673,11 @@ public enum ZOrthoExtractor {
             let g = max(0.05, (ov?.gamma ?? ch.gamma) * gMult)
             let tint = ov?.tint ?? ch.tint
             let lut = ov?.lut ?? ch.lut
+            let customName = ov != nil ? ov?.customLUTName : ch.customLUTName
             let customPath = ov != nil ? ov?.customLUTPath : ch.customLUTPath
-            let customLUT = resolveCustomLUT(path: customPath)
+            let customLUT = resolveCustomLUT(name: customName, path: customPath)
+            if customLUT == nil && lut == .invertedGray { invCount += 1 }
+            let evalLUT: ChannelLUT = (customLUT == nil && lut == .invertedGray) ? .grayscale : lut
             for z in 0..<d {
                 let zBase = z * planeSize
                 for x in 0..<w {
@@ -667,9 +693,16 @@ public enum ZOrthoExtractor {
                         raw = ch.voxels[zBase + yClamped * w + x]
                     }
                     let t = pow(min(max((Float(raw) - lo) * invSpan, 0), 1), g)
-                    let rgb = evaluateColor(t: t, lut: lut, tint: tint, customLUT: customLUT)
+                    let rgb = evaluateColor(t: t, lut: evalLUT, tint: tint, customLUT: customLUT)
                     blendChannel(rgb, into: &accum[z * w + x], mode: mergeMode)
                 }
+            }
+        }
+        if !visibleChannels.isEmpty && invCount == visibleChannels.count {
+            for idx in 0..<(w * d) {
+                accum[idx] = SIMD3(1 - min(max(accum[idx].x, 0), 1),
+                                   1 - min(max(accum[idx].y, 0), 1),
+                                   1 - min(max(accum[idx].z, 0), 1))
             }
         }
         return makeCGImage(accum: accum, width: w, height: d)
@@ -689,8 +722,10 @@ public enum ZOrthoExtractor {
         let xClamped = min(max(0, xIndex), max(0, w - 1))
         var accum = [SIMD3<Float>](repeating: .zero, count: d * h)
         let gMult = max(0.2, min(globalGamma, 4.0))
+        let visibleChannels = volume.channels.filter { visibleChannelIDs.contains($0.id) }
+        var invCount = 0
 
-        for ch in volume.channels where visibleChannelIDs.contains(ch.id) {
+        for ch in visibleChannels {
             let ov = displayOverrides[ch.id]
             let black = ov?.blackPoint ?? ch.blackPoint
             let white = max(ov?.whitePoint ?? ch.whitePoint, black &+ 1)
@@ -699,8 +734,11 @@ public enum ZOrthoExtractor {
             let g = max(0.05, (ov?.gamma ?? ch.gamma) * gMult)
             let tint = ov?.tint ?? ch.tint
             let lut = ov?.lut ?? ch.lut
+            let customName = ov != nil ? ov?.customLUTName : ch.customLUTName
             let customPath = ov != nil ? ov?.customLUTPath : ch.customLUTPath
-            let customLUT = resolveCustomLUT(path: customPath)
+            let customLUT = resolveCustomLUT(name: customName, path: customPath)
+            if customLUT == nil && lut == .invertedGray { invCount += 1 }
+            let evalLUT: ChannelLUT = (customLUT == nil && lut == .invertedGray) ? .grayscale : lut
             for y in 0..<h {
                 for z in 0..<d {
                     let zBase = z * planeSize
@@ -716,9 +754,16 @@ public enum ZOrthoExtractor {
                         raw = ch.voxels[zBase + y * w + xClamped]
                     }
                     let t = pow(min(max((Float(raw) - lo) * invSpan, 0), 1), g)
-                    let rgb = evaluateColor(t: t, lut: lut, tint: tint, customLUT: customLUT)
+                    let rgb = evaluateColor(t: t, lut: evalLUT, tint: tint, customLUT: customLUT)
                     blendChannel(rgb, into: &accum[y * d + z], mode: mergeMode)
                 }
+            }
+        }
+        if !visibleChannels.isEmpty && invCount == visibleChannels.count {
+            for idx in 0..<(d * h) {
+                accum[idx] = SIMD3(1 - min(max(accum[idx].x, 0), 1),
+                                   1 - min(max(accum[idx].y, 0), 1),
+                                   1 - min(max(accum[idx].z, 0), 1))
             }
         }
         return makeCGImage(accum: accum, width: d, height: h)
@@ -736,8 +781,10 @@ public enum ZOrthoExtractor {
         guard w > 0, h > 0 else { return nil }
         var accum = [SIMD3<Float>](repeating: .zero, count: w * h)
         let gMult = max(0.2, min(globalGamma, 4.0))
+        let visibleChannels = section.channels.filter { visibleChannelIDs.contains($0.id) }
+        var invCount = 0
 
-        for ch in section.channels where visibleChannelIDs.contains(ch.id) {
+        for ch in visibleChannels {
             let ov = displayOverrides[ch.id]
             let black = ov?.blackPoint ?? ch.blackPoint
             let white = max(ov?.whitePoint ?? ch.whitePoint, black &+ 1)
@@ -746,12 +793,22 @@ public enum ZOrthoExtractor {
             let g = max(0.05, (ov?.gamma ?? ch.gamma) * gMult)
             let tint = ov?.tint ?? ch.tint
             let lut = ov?.lut ?? ch.lut
+            let customName = ov != nil ? ov?.customLUTName : ch.customLUTName
             let customPath = ov != nil ? ov?.customLUTPath : ch.customLUTPath
-            let customLUT = resolveCustomLUT(path: customPath)
+            let customLUT = resolveCustomLUT(name: customName, path: customPath)
+            if customLUT == nil && lut == .invertedGray { invCount += 1 }
+            let evalLUT: ChannelLUT = (customLUT == nil && lut == .invertedGray) ? .grayscale : lut
             for idx in 0..<(w * h) {
                 let t = pow(min(max((Float(ch.pixels[idx]) - lo) * invSpan, 0), 1), g)
-                let rgb = evaluateColor(t: t, lut: lut, tint: tint, customLUT: customLUT)
+                let rgb = evaluateColor(t: t, lut: evalLUT, tint: tint, customLUT: customLUT)
                 blendChannel(rgb, into: &accum[idx], mode: mergeMode)
+            }
+        }
+        if !visibleChannels.isEmpty && invCount == visibleChannels.count {
+            for idx in 0..<(w * h) {
+                accum[idx] = SIMD3(1 - min(max(accum[idx].x, 0), 1),
+                                   1 - min(max(accum[idx].y, 0), 1),
+                                   1 - min(max(accum[idx].z, 0), 1))
             }
         }
         return makeCGImage(accum: accum, width: w, height: h)
@@ -885,8 +942,18 @@ public enum ZOrthoExtractor {
         return rawVolumes.enumerated().map { idx, voxels in
             let nm = idx < source.channelWavelengths.count ? source.channelWavelengths[idx] : nil
             let label = idx < source.channelLabels.count ? source.channelLabels[idx] : "Channel \(idx + 1)"
-            let matched = bundle.channels.first { nm != nil && $0.wavelengthNm == nm }
-                ?? (idx < bundle.channels.count ? bundle.channels[idx] : nil)
+            let matched: LoadedChannel? = {
+                if let nm, let byNm = bundle.channels.first(where: { $0.wavelengthNm == nm }) {
+                    return byNm
+                }
+                if idx < bundle.channels.count {
+                    let cand = bundle.channels[idx]
+                    if nm == nil || cand.wavelengthNm == nil || cand.wavelengthNm == nm {
+                        return cand
+                    }
+                }
+                return nil
+            }()
 
             // Use the main window's exact overall-image B/W when viewing the same 3D stack.
             // When mapping from a 2D processed/stitched TIFF back into raw `.ims`, sample the full-FOV
@@ -921,6 +988,7 @@ public enum ZOrthoExtractor {
                 wavelengthNm: nm,
                 tint: tint,
                 lut: matched?.display.lut ?? .tint,
+                customLUTName: matched?.display.customLUTName,
                 customLUTPath: matched?.display.customLUTPath,
                 blackPoint: bw.0,
                 whitePoint: bw.1,
@@ -1001,9 +1069,10 @@ public enum ZOrthoExtractor {
         return nil
     }
 
-    private static func resolveCustomLUT(path: String?) -> FijiLUT? {
-        guard let path, !path.isEmpty else { return nil }
-        return FijiLUTLibrary.lookup(name: nil, path: path) ?? FijiLUTLibrary.load(from: URL(fileURLWithPath: path))
+    private static func resolveCustomLUT(name: String?, path: String?) -> FijiLUT? {
+        if let hit = FijiLUTLibrary.lookup(name: name, path: path) { return hit }
+        if let path, !path.isEmpty { return FijiLUTLibrary.load(from: URL(fileURLWithPath: path)) }
+        return nil
     }
 
     @inline(__always)

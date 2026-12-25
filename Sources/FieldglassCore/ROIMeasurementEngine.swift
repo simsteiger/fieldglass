@@ -52,7 +52,7 @@ public struct ROIMeasurementResult: Identifiable, Sendable, Equatable {
     public let roiName: String
     public let roiType: ImageJROI.ShapeType
     public let pixelCount: Int
-    /// Physical area in µm² (`nil` when image is uncalibrated).
+    /// Physical area in µm² (`nil` when image is uncalibrated or ROI is not a closed area).
     public let areaUm2: Double?
     /// Perimeter (or line length for Line ROIs) in pixels.
     public let perimeterPx: Double
@@ -230,13 +230,21 @@ public enum ROIMeasurementEngine {
     }
 
     public static func perimeterPixels(for roi: ImageJROI) -> Double {
+        perimeter(for: roi, scaleX: 1.0, scaleY: 1.0)
+    }
+
+    public static func perimeterMicrons(for roi: ImageJROI, pixelSizeXUm: Double, pixelSizeYUm: Double) -> Double {
+        perimeter(for: roi, scaleX: pixelSizeXUm, scaleY: pixelSizeYUm)
+    }
+
+    private static func perimeter(for roi: ImageJROI, scaleX: Double, scaleY: Double) -> Double {
         switch roi.type {
         case .rect:
-            return 2.0 * (Double(roi.bounds.width) + Double(roi.bounds.height))
+            return 2.0 * (Double(roi.bounds.width) * scaleX + Double(roi.bounds.height) * scaleY)
         case .oval:
-            // Ramanujan ellipse circumference approximation
-            let a = Double(roi.bounds.width) * 0.5
-            let b = Double(roi.bounds.height) * 0.5
+            // Ramanujan ellipse circumference approximation on scaled semi-axes (rx * scaleX, ry * scaleY)
+            let a = Double(roi.bounds.width) * 0.5 * scaleX
+            let b = Double(roi.bounds.height) * 0.5 * scaleY
             guard a + b > 0 else { return 0 }
             let h = pow(a - b, 2) / pow(a + b, 2)
             return Double.pi * (a + b) * (1.0 + (3.0 * h) / (10.0 + sqrt(max(0, 4.0 - 3.0 * h))))
@@ -246,19 +254,19 @@ public enum ROIMeasurementEngine {
             var total = 0.0
             for i in 0..<pts.count {
                 let next = pts[(i + 1) % pts.count]
-                total += hypot(Double(next.x - pts[i].x), Double(next.y - pts[i].y))
+                total += hypot(Double(next.x - pts[i].x) * scaleX, Double(next.y - pts[i].y) * scaleY)
             }
             return total
         case .line:
             let a = roi.lineStart ?? CGPoint(x: roi.bounds.minX, y: roi.bounds.minY)
             let b = roi.lineEnd ?? CGPoint(x: roi.bounds.maxX, y: roi.bounds.maxY)
-            return hypot(Double(b.x - a.x), Double(b.y - a.y))
+            return hypot(Double(b.x - a.x) * scaleX, Double(b.y - a.y) * scaleY)
         case .polyline, .freeline, .angle:
             let pts = roi.points
             guard pts.count >= 2 else { return 0 }
             var total = 0.0
             for i in 0..<(pts.count - 1) {
-                total += hypot(Double(pts[i + 1].x - pts[i].x), Double(pts[i + 1].y - pts[i].y))
+                total += hypot(Double(pts[i + 1].x - pts[i].x) * scaleX, Double(pts[i + 1].y - pts[i].y) * scaleY)
             }
             return total
         case .point, .noRoi:
@@ -308,7 +316,8 @@ public enum ROIMeasurementEngine {
         spots: [SpotiflowSpot]? = nil
     ) -> [ROIMeasurementResult] {
         let pxX = bundle.hasValidCalibration ? bundle.physicalSizeXUm : nil
-        let pxY = bundle.hasValidCalibration ? (bundle.effectivePhysicalSizeYUm ?? pxX) : nil
+        let rawPxY = bundle.hasValidCalibration ? (bundle.effectivePhysicalSizeYUm ?? pxX) : nil
+        let pxY = (rawPxY != nil && rawPxY!.isFinite && rawPxY! > 0) ? rawPxY : pxX
         let pxAreaUm2: Double? = (pxX != nil && pxY != nil) ? (pxX! * pxY!) : nil
         let effectiveMask16: TIFFPlane? = maskPlane ?? (bundle.isLabelMask ? bundle.channels.first?.plane : bundle.maskPlane)
 
@@ -322,9 +331,11 @@ public enum ROIMeasurementEngine {
             }
             let cx = count > 0 ? sumX / Double(count) : Double(roi.bounds.midX)
             let cy = count > 0 ? sumY / Double(count) : Double(roi.bounds.midY)
-            let areaUm2 = pxAreaUm2.map { Double(count) * $0 }
+            let areaUm2: Double? = roi.type.isClosedArea ? pxAreaUm2.map { Double(count) * $0 } : nil
             let perimPx = perimeterPixels(for: roi)
-            let perimUm = pxX.map { perimPx * $0 }
+            let perimUm: Double? = (pxX != nil && pxY != nil)
+                ? perimeterMicrons(for: roi, pixelSizeXUm: pxX!, pixelSizeYUm: pxY!)
+                : nil
             let areaForIntDen = areaUm2 ?? Double(count)
 
             var cellCount: Int? = nil
@@ -410,7 +421,6 @@ public enum ROIMeasurementEngine {
             )
         }
         var sum = 0.0
-        var sumSq = 0.0
         var lo: UInt16 = .max
         var hi: UInt16 = 0
         var values = [UInt16]()
@@ -421,9 +431,7 @@ public enum ROIMeasurementEngine {
             for idx in indices where idx >= 0 && idx < total {
                 let v = base[idx]
                 values.append(v)
-                let dv = Double(v)
-                sum += dv
-                sumSq += dv * dv
+                sum += Double(v)
                 if v < lo { lo = v }
                 if v > hi { hi = v }
             }
@@ -437,7 +445,12 @@ public enum ROIMeasurementEngine {
             )
         }
         let mean = sum / Double(actualN)
-        let variance = actualN > 1 ? max(0.0, (sumSq - sum * mean) / Double(actualN - 1)) : 0.0
+        var m2 = 0.0
+        for v in values {
+            let d = Double(v) - mean
+            m2 += d * d
+        }
+        let variance = actualN > 1 ? max(0.0, m2 / Double(actualN - 1)) : 0.0
         values.sort()
         let median: Double = actualN % 2 == 1
             ? Double(values[actualN / 2])

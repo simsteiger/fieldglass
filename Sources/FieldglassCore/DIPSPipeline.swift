@@ -605,7 +605,11 @@ private extension DIPSPipeline {
         var chosen = reports[0]
         for url in reports {
             let verdicts = qcVerdicts(url)
-            let fileFailed = verdicts.contains { $0.contains("fail") || $0.contains("error") }
+            let explicitFail = verdicts.contains { $0.contains("fail") || $0.contains("error") || $0.contains("severe") }
+            let concerningCount = verdicts.filter { isQCConcerning($0) }.count
+            // Match `dips denoise --qc` QC SEVERE threshold: >= 50% concerning verdicts triggers QC fail.
+            let severeRatio = !verdicts.isEmpty && (concerningCount * 2 >= verdicts.count)
+            let fileFailed = explicitFail || severeRatio
             let fileWarned = verdicts.contains { isQCWarning($0) }
             if fileFailed || fileWarned { chosen = url }
             failed = failed || fileFailed
@@ -617,9 +621,12 @@ private extension DIPSPipeline {
         return QCReport(url: chosen, warned: warned, failed: failed)
     }
 
+    static func isQCConcerning(_ verdict: String) -> Bool {
+        ["background_noise_increased", "signal_amplified", "signal_suppressed", "minimal_effect"].contains(verdict)
+    }
+
     static func isQCWarning(_ verdict: String) -> Bool {
-        ["warning", "warn", "background_noise_increased", "signal_amplified", "signal_suppressed"].contains(verdict)
-            || verdict.contains("warn")
+        isQCConcerning(verdict) || ["warning", "warn"].contains(verdict) || verdict.contains("warn")
     }
 
     static func qcText(_ url: URL) -> String {
@@ -801,6 +808,11 @@ private extension DIPSPipeline {
         let originOffsetY = (originOffsetArr?.count ?? 0) >= 2 ? (DIPSJSON.double(originOffsetArr?[1]) ?? 0.0) : 0.0
         let canvasW = DIPSJSON.double(canvasJSON["width_px"])
         let canvasH = DIPSJSON.double(canvasJSON["height_px"])
+        let borderCropJSON = outputJSON["border_crop"] as? [String: Any]
+        let borderCropX0 = DIPSJSON.double(borderCropJSON?["x0"]) ?? 0.0
+        let borderCropY0 = DIPSJSON.double(borderCropJSON?["y0"]) ?? 0.0
+        let borderCropW = DIPSJSON.double(borderCropJSON?["width"])
+        let borderCropH = DIPSJSON.double(borderCropJSON?["height"])
 
         // Parse channel_sources (e.g. "405": {"_denoised": 9}) so we find the exact pre-stitch stage tiles.
         var channelSources: [Int: String] = [:]
@@ -1125,14 +1137,18 @@ private extension DIPSPipeline {
             let minX = solved.map(\.x).min() ?? 0
             let minY = solved.map(\.y).min() ?? 0
             for t in 0..<tileCount {
-                solved[t] = (solved[t].x - minX, solved[t].y - minY)
+                solved[t] = (solved[t].x - minX - borderCropX0, solved[t].y - minY - borderCropY0)
+            }
+        } else if borderCropX0 != 0 || borderCropY0 != 0 {
+            for t in 0..<tileCount {
+                solved[t] = (solved[t].x - borderCropX0, solved[t].y - borderCropY0)
             }
         }
 
         let solvedW = solved.map { $0.x + Double(tileW) }.max() ?? Double(max(imageWidth, tileW))
         let solvedH = solved.map { $0.y + Double(tileH) }.max() ?? Double(max(imageHeight, tileH))
-        let spanW = max(1.0, imageWidth > 0 ? max(Double(imageWidth), solvedW) : solvedW)
-        let spanH = max(1.0, imageHeight > 0 ? max(Double(imageHeight), solvedH) : solvedH)
+        let spanW = max(1.0, borderCropW ?? (imageWidth > 0 ? max(Double(imageWidth), solvedW) : solvedW))
+        let spanH = max(1.0, borderCropH ?? (imageHeight > 0 ? max(Double(imageHeight), solvedH) : solvedH))
 
         let stitchTiles: [DIPSStitchTile] = (0..<tileCount).map { t in
             DIPSStitchTile(

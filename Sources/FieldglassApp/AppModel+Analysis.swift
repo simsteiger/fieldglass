@@ -225,7 +225,41 @@ extension AppModel {
 
     func openExportForRect(_ rect: CGRect) {
         pendingExportCropRect = rect
-        presentExportPanel(scope: .custom)
+        presentExportPanel(scope: .custom, mode: .imageFigure)
+    }
+
+    func openThresholdForROI(_ id: UUID) {
+        guard managedROIs.contains(where: { $0.id == id }) else { return }
+        setAnalysisScope(.roi(id))
+        analysisStudioTab = .threshold
+        if !thresholdEnabled { toggleThresholdOverlay() }
+        openAnalysisStudio()
+    }
+
+    func openColocalizationForROI(_ id: UUID) {
+        guard managedROIs.contains(where: { $0.id == id }) else { return }
+        setAnalysisScope(.roi(id))
+        analysisStudioTab = .colocalization
+        openAnalysisStudio()
+    }
+
+    func openCellposeForROI(_ id: UUID) {
+        guard managedROIs.contains(where: { $0.id == id }) else { return }
+        selectedROIID = id
+        selectedROIIDs = [id]
+        spotROIRect = nil
+        runner.cellposeConfig.roiScope = .selectedROIs
+        runner.cellposeConfig.outputMode = .addNewLayer
+        openRunner(.cellpose)
+    }
+
+    func extractMaskStatsForROI(_ id: UUID) {
+        guard managedROIs.contains(where: { $0.id == id }) else { return }
+        selectedROIID = id
+        selectedROIIDs = [id]
+        spotROIRect = nil
+        openMaskManager()
+        extractActiveMaskStats(scope: .selectedROIs)
     }
 
     /// Copies the exact cropped publication PNG (with active display windowing, masks, scale bar & channel legend)
@@ -357,12 +391,17 @@ extension AppModel {
         }
     }
 
-    func openCellposeForActiveRegion(restrictToROI: Bool = true, scope: ROIRunScope? = nil) {
+    func openCellposeForActiveRegion(
+        restrictToROI: Bool = true,
+        scope: ROIRunScope? = nil,
+        outputMode: CellposeOutputMode = .addNewLayer
+    ) {
         if let scope {
             runner.cellposeConfig.roiScope = scope
         } else {
             runner.cellposeConfig.roiScope = (restrictToROI && activeRegionContext != nil) ? .activeRegion : .fullImage
         }
+        runner.cellposeConfig.outputMode = outputMode
         openRunner(.cellpose)
     }
 
@@ -583,6 +622,7 @@ extension AppModel {
         if let e = draggingROIInitialLineEnd { roi.lineEnd = CGPoint(x: e.x + dx, y: e.y + dy) }
         managedROIs[idx] = roi
         draggingROILastImagePt = curPt
+        bumpROIGeometryRevision()
         if case .roi(let scopedID) = analysisScope, scopedID == id {
             thresholdPrefixCache = nil
         }
@@ -602,6 +642,7 @@ extension AppModel {
         draggingROIInitialLineEnd = nil
         draggingROIDidMutate = false
         if movedID != nil && didMutate {
+            bumpROIGeometryRevision()
             measureManagedROIs()
             scheduleAutoSaveSidecarIfEnabled()
             if case .roi(let scopedID) = analysisScope, scopedID == movedID {
@@ -715,6 +756,7 @@ extension AppModel {
         var roi = managedROIs[idx]
         roi.bounds = CGRect(x: x0, y: y0, width: max(minDim, x1 - x0), height: max(minDim, y1 - y0))
         managedROIs[idx] = roi
+        bumpROIGeometryRevision()
         if case .roi(let scopedID) = analysisScope, scopedID == id {
             thresholdPrefixCache = nil
         }
@@ -729,6 +771,7 @@ extension AppModel {
         resizingROIAnchorBounds = nil
         draggingROIDidMutate = false
         if resizedID != nil && didMutate {
+            bumpROIGeometryRevision()
             measureManagedROIs()
             scheduleAutoSaveSidecarIfEnabled()
             if case .roi(let scopedID) = analysisScope, scopedID == resizedID {
@@ -739,7 +782,7 @@ extension AppModel {
     }
 
     func deleteSelectedManagedROI() {
-        if selectedROIIDs.count > 1 {
+        if effectiveSelectedROIIDs.count > 1 {
             deleteSelectedROIs()
             return
         }
@@ -814,6 +857,7 @@ extension AppModel {
             setAnalysisScope(.fullImage)
         }
         roiMeasurements.removeAll { ids.contains($0.roiID) }
+        bumpROIGeometryRevision()
         scheduleAutoSaveSidecarIfEnabled()
         requestRedraw()
         flashStatus("Deleted \(ids.count) ROI\(ids.count == 1 ? "" : "s") (⌘Z to undo)")
@@ -826,6 +870,8 @@ extension AppModel {
         for i in managedROIs.indices where ids.contains(managedROIs[i].id) {
             managedROIs[i].isVisible = visible
         }
+        bumpROIGeometryRevision()
+        scheduleAutoSaveSidecarIfEnabled()
         requestRedraw()
     }
 
@@ -836,6 +882,8 @@ extension AppModel {
         for i in managedROIs.indices where ids.contains(managedROIs[i].id) {
             managedROIs[i].strokeColorARGB = argb
         }
+        bumpROIGeometryRevision()
+        scheduleAutoSaveSidecarIfEnabled()
         requestRedraw()
     }
 
@@ -856,7 +904,9 @@ extension AppModel {
             managedROIs[i] = roi
         }
         thresholdPrefixCache = nil
+        bumpROIGeometryRevision()
         scheduleDebouncedROIMeasure(delayMs: 120)
+        scheduleAutoSaveSidecarIfEnabled()
         requestRedraw()
     }
 
@@ -875,6 +925,7 @@ extension AppModel {
         guard let i = managedROIs.firstIndex(where: { $0.id == id }) else { return }
         recordUndo("Change ROI Color")
         managedROIs[i].strokeColorARGB = argb
+        bumpROIGeometryRevision()
         scheduleAutoSaveSidecarIfEnabled()
         requestRedraw()
     }
@@ -929,6 +980,7 @@ extension AppModel {
         guard let i = managedROIs.firstIndex(where: { $0.id == id }) else { return }
         recordUndo(managedROIs[i].isFlagged ? "Unflag ROI" : "Flag ROI")
         managedROIs[i].isFlagged.toggle()
+        bumpROIGeometryRevision()
         scheduleAutoSaveSidecarIfEnabled()
         requestRedraw()
         flashStatus(managedROIs[i].isFlagged ? "Flagged \(managedROIs[i].name)" : "Unflagged \(managedROIs[i].name)")
@@ -941,6 +993,7 @@ extension AppModel {
         for i in managedROIs.indices where ids.contains(managedROIs[i].id) {
             managedROIs[i].isFlagged = flagged
         }
+        bumpROIGeometryRevision()
         scheduleAutoSaveSidecarIfEnabled()
         requestRedraw()
         flashStatus("\(flagged ? "Flagged" : "Unflagged") \(ids.count) ROI\(ids.count == 1 ? "" : "s")")
@@ -956,6 +1009,7 @@ extension AppModel {
         for i in managedROIs.indices where managedROIs[i].isFlagged {
             managedROIs[i].isVisible = false
         }
+        bumpROIGeometryRevision()
         scheduleAutoSaveSidecarIfEnabled()
         requestRedraw()
         flashStatus("Hidden \(count) flagged ROI\(count == 1 ? "" : "s")")
@@ -972,53 +1026,106 @@ extension AppModel {
         selectedROIIDs.subtract(hiddenIDs)
         if let sel = selectedROIID, hiddenIDs.contains(sel) {
             selectedROIID = managedROIs.first?.id
+            if let next = selectedROIID {
+                selectedROIIDs = [next]
+            } else {
+                selectedROIIDs = []
+            }
+        }
+        if case .roi(let scopedID) = analysisScope, hiddenIDs.contains(scopedID) {
+            setAnalysisScope(.fullImage)
         }
         roiMeasurements.removeAll { hiddenIDs.contains($0.roiID) }
+        bumpROIGeometryRevision()
         scheduleAutoSaveSidecarIfEnabled()
         requestRedraw()
         flashStatus("Deleted \(hiddenIDs.count) hidden ROI\(hiddenIDs.count == 1 ? "" : "s")")
     }
 
-    // MARK: Open Crop / ROI / Cell in Independent Darkroom Window (⇧⌘N) + Black Border Trim
+    // MARK: Open Crop / ROI / Cell in Independent Darkroom Window (⇧⌘N) + Save Image / Dataset (⌘S)
 
-    func openActiveRegionInNewWindow() {
-        guard let ctx = activeRegionContext else {
-            flashStatus("Draw a Crop Box (X) or select an ROI first")
-            return
-        }
-        openCropInNewWindow(ctx.rect, title: ctx.title)
+    private struct CroppedDatasetSnapshot {
+        let cropRect: ExportCropRect
+        let bundle: ChannelBundle
+        let masks: [SegmentationMaskLayer]
+        let activeMaskIndex: Int
+        let customColoredMaskIndices: Set<Int>
+        let rois: [ImageJROI]
+        let spotRuns: [SpotiflowRun]
+        let spotRunMeta: [(run: SpotiflowRun, displayName: String, isVisible: Bool, colorARGB: UInt32)]
     }
 
-    func openCropInNewWindow(_ rect: CGRect, title: String) {
-        guard let b = bundle else { return }
-        let cropRect = ExportCropRect(
-            x: max(0, Int(rect.minX.rounded(.down))),
-            y: max(0, Int(rect.minY.rounded(.down))),
-            width: max(1, min(b.width, Int(rect.width.rounded()))),
-            height: max(1, min(b.height, Int(rect.height.rounded())))
-        ).clamped(toWidth: b.width, height: b.height)
-        guard cropRect.width >= 2, cropRect.height >= 2 else { return }
+    private func buildCroppedDataset(
+        for rect: CGRect,
+        title: String,
+        stageForWindow: Bool
+    ) -> CroppedDatasetSnapshot? {
+        guard let b = bundle else { return nil }
+        let imageBounds = CGRect(x: 0, y: 0, width: b.width, height: b.height)
+        let clipped = rect.intersection(imageBounds)
+        guard !clipped.isNull, !clipped.isEmpty else { return nil }
+        let x0 = max(0, min(b.width - 1, Int(floor(clipped.minX))))
+        let y0 = max(0, min(b.height - 1, Int(floor(clipped.minY))))
+        let x1 = max(x0 + 1, min(b.width, Int(ceil(clipped.maxX))))
+        let y1 = max(y0 + 1, min(b.height, Int(ceil(clipped.maxY))))
+        let cropRect = ExportCropRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+            .clamped(toWidth: b.width, height: b.height)
+        guard cropRect.width >= 2, cropRect.height >= 2 else { return nil }
 
-        var croppedBundle = HeadlessExporter.cropBundle(b, to: cropRect)
+        syncMaskLayersFromBundle()
+        var croppedBundle = HeadlessExporter.cropBundle(b, to: cropRect, recomputeStats: true)
+        let workspaceTitle = "\(b.title) · \(title)"
+        let ox = cropRect.x, oy = cropRect.y, cw = cropRect.width, ch = cropRect.height
+
+        var resolvedDir = b.sourceDirectory
+        var resolvedURLs: [URL] = []
+        var resolvedChannels = croppedBundle.channels
+        var stagedURLForMasks: URL? = nil
+
+        if stageForWindow {
+            let stageDir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Caches/Fieldglass/CroppedWorkspaces/\(UUID().uuidString.prefix(8))", isDirectory: true)
+            let safeStem = workspaceTitle
+                .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "_", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "._- "))
+            let stagedURL = stageDir.appendingPathComponent("\(safeStem.isEmpty ? "crop" : safeStem).tif")
+            if (try? HeadlessExporter.writeRaw16BitTIFF(bundle: croppedBundle, to: stagedURL, showRaw: showRaw, preserveAllChannels: true)) != nil {
+                resolvedDir = stageDir
+                resolvedURLs = [stagedURL]
+                stagedURLForMasks = stagedURL
+                resolvedChannels = croppedBundle.channels.map { c in
+                    let stagedPlane = TIFFPlane(url: stagedURL, metadata: c.plane.metadata, pixels: c.plane.pixels)
+                    return LoadedChannel(
+                        id: c.id, index: c.index, label: c.label, wavelengthNm: c.wavelengthNm,
+                        plane: stagedPlane, stats: c.stats,
+                        rawSiblingURL: nil, rawPlane: nil, display: c.display
+                    )
+                }
+            }
+        }
+
+        // Pass `maskPlane: nil, maskCellCount: 0` so `finishLoad` never synthesizes a duplicate "Primary Mask" layer.
         croppedBundle = ChannelBundle(
-            title: "\(b.title) · \(title)",
-            sourceDirectory: b.sourceDirectory,
+            title: workspaceTitle,
+            sourceDirectory: resolvedDir,
             width: croppedBundle.width,
             height: croppedBundle.height,
-            channels: croppedBundle.channels,
+            channels: resolvedChannels,
             isStandardRGB: croppedBundle.isStandardRGB,
             physicalSizeXUm: croppedBundle.physicalSizeXUm,
             physicalSizeYUm: croppedBundle.physicalSizeYUm,
             fileFormat: croppedBundle.fileFormat,
             isLabelMask: croppedBundle.isLabelMask,
-            maskPlane: croppedBundle.maskPlane,
-            maskCellCount: croppedBundle.maskCellCount,
-            sourceURLs: []
+            maskPlane: nil,
+            maskCellCount: 0,
+            sourceURLs: resolvedURLs
         )
 
-        // Crop every loaded mask layer (applying active cell exclusions cleanly)
-        let ox = cropRect.x, oy = cropRect.y, cw = cropRect.width, ch = cropRect.height
+        // Crop every loaded mask layer (applying active cell exclusions cleanly) and preserve active/color indices.
         var croppedMasks: [SegmentationMaskLayer] = []
+        var activeCroppedMaskIdx = 0
+        var customColorIndices = Set<Int>()
+        let activeSourceID = activeMaskLayer?.id
         for layer in maskLayers where layer.plane.width == b.width && layer.plane.height == b.height {
             let eff = layer.effectivePlane()
             var sub = [UInt16](repeating: 0, count: cw * ch)
@@ -1039,7 +1146,10 @@ extension AppModel {
                 ifdOffset: 0, imageDescription: nil,
                 physicalSizeXUm: b.physicalSizeXUm, physicalSizeYUm: b.physicalSizeYUm
             )
-            let subPlane = TIFFPlane(url: eff.url, metadata: subMeta, pixels: sub)
+            let subPlane = TIFFPlane(url: stagedURLForMasks ?? resolvedDir.appendingPathComponent("crop_mask.tif"), metadata: subMeta, pixels: sub)
+            let newIdx = croppedMasks.count
+            if layer.id == activeSourceID { activeCroppedMaskIdx = newIdx }
+            if customColoredMaskLayerIDs.contains(layer.id) { customColorIndices.insert(newIdx) }
             croppedMasks.append(SegmentationMaskLayer(
                 name: layer.name,
                 source: layer.source,
@@ -1053,7 +1163,7 @@ extension AppModel {
             ))
         }
 
-        // Translate overlapping managed ROIs into the crop's coordinate frame
+        // Translate overlapping managed ROIs into the crop's coordinate frame, dropping redundant full-frame source rect/oval ROIs.
         let cropCG = CGRect(x: Double(ox), y: Double(oy), width: Double(cw), height: Double(ch))
         let translatedROIs: [ImageJROI] = managedROIs.compactMap { roi in
             guard roi.bounds.intersects(cropCG) else { return nil }
@@ -1061,6 +1171,10 @@ extension AppModel {
             let shiftedBounds = roi.bounds.offsetBy(dx: dx, dy: dy)
                 .intersection(CGRect(x: 0, y: 0, width: Double(cw), height: Double(ch)))
             guard !shiftedBounds.isNull, shiftedBounds.width >= 1 || shiftedBounds.height >= 1 else { return nil }
+            if shiftedBounds.width >= Double(cw) - 2 && shiftedBounds.height >= Double(ch) - 2
+                && (roi.type == .rect || roi.type == .oval) {
+                return nil
+            }
             return ImageJROI(
                 name: roi.name,
                 type: roi.type,
@@ -1080,6 +1194,7 @@ extension AppModel {
 
         // Filter & translate Spotiflow / RS-FISH spots inside the crop
         var translatedRuns: [SpotiflowRun] = []
+        var translatedRunMeta: [(run: SpotiflowRun, displayName: String, isVisible: Bool, colorARGB: UInt32)] = []
         for run in allSpotiflowRuns {
             let localSpots: [SpotiflowSpot] = run.dataset.spots.compactMap { sp in
                 let nx = sp.xPx - Double(ox)
@@ -1139,69 +1254,465 @@ extension AppModel {
                 denseCluster: nil,
                 modelName: run.dataset.modelName
             )
-            translatedRuns.append(SpotiflowRun(
+            let displayName = spotLayerDisplayName(run)
+            let subRun = SpotiflowRun(
                 id: run.id + "-crop",
-                name: spotLayerDisplayName(run),
+                name: displayName,
                 modelName: run.modelName,
                 directory: run.directory,
                 dataset: subDS
+            )
+            translatedRuns.append(subRun)
+            translatedRunMeta.append((
+                run: subRun,
+                displayName: displayName,
+                isVisible: isSpotLayerVisible(run.id),
+                colorARGB: spotLayerColorARGB(run)
             ))
         }
 
-        let winTitle = "\(b.title) — \(title) (\(cw)×\(ch))"
+        return CroppedDatasetSnapshot(
+            cropRect: cropRect,
+            bundle: croppedBundle,
+            masks: croppedMasks,
+            activeMaskIndex: activeCroppedMaskIdx,
+            customColoredMaskIndices: customColorIndices,
+            rois: translatedROIs,
+            spotRuns: translatedRuns,
+            spotRunMeta: translatedRunMeta
+        )
+    }
+
+    func openActiveRegionInNewWindow() {
+        guard let ctx = activeRegionContext else {
+            flashStatus("Draw a Crop Box (X) or select an ROI first")
+            return
+        }
+        openCropInNewWindow(ctx.rect, title: ctx.title)
+    }
+
+    func openCropInNewWindow(_ rect: CGRect, title: String) {
+        guard let b = bundle,
+              let snap = buildCroppedDataset(for: rect, title: title, stageForWindow: true) else { return }
+
+        let displayState = CroppedWorkspaceDisplayState(
+            workspaceMode: workspaceMode,
+            activeInspectorTab: activeInspectorTab,
+            showMasks: showMasks,
+            maskOpacity: maskOpacity,
+            maskRenderStyle: maskRenderStyle,
+            activeMaskLayerIndex: snap.activeMaskIndex,
+            customColoredMaskIndices: snap.customColoredMaskIndices,
+            showSpotiflowOverlay: showSpotiflowOverlay,
+            spotProbThreshold: spotProbThreshold,
+            spotMarkerStyle: spotMarkerStyle,
+            spotColorMode: spotColorMode,
+            showScaleBar: showScaleBar,
+            showClipOverlay: showClipOverlay,
+            showPixelGrid: showPixelGrid
+        )
+        let winTitle = "\(b.title) — \(title) (\(snap.cropRect.width)×\(snap.cropRect.height))"
         if let openWin = onOpenBundleInNewWindow {
-            openWin(croppedBundle, croppedMasks, translatedROIs, translatedRuns, winTitle)
+            openWin(snap.bundle, snap.masks, snap.rois, snap.spotRuns, winTitle, displayState)
         } else {
             flashStatus("New window handler unavailable")
         }
     }
 
-    func previewBlackBorderTrim() {
-        guard let b = bundle, !b.isLabelMask else { return }
+    /// First-class Save Image / Dataset dialog (`⌘S`): saves the active workspace (including unsaved cropouts!)
+    /// OR an explicit crop region as:
+    ///   0. 16-bit Multi-Channel TIFF (`.tif`) + optional companion masks, ROIs, spots & display recipe
+    ///   1. Fieldglass Project (`.fgproject`) — self-contained package with embedded 16-bit image + all layers
+    ///   2. Split Per-Channel 16-bit TIFFs (Folder) — one calibrated TIFF per channel + optional masks & `RoiSet.zip`
+    func presentSaveDatasetPanel(cropRect: CGRect? = nil, suggestedTitle: String? = nil) {
+        guard let b = bundle else {
+            flashStatus("Open an image first")
+            return
+        }
+        syncMaskLayersFromBundle()
+
+        let targetBundle: ChannelBundle
+        let targetMasks: [SegmentationMaskLayer]
+        let targetROIs: [ImageJROI]
+        let targetSpotRuns: [(run: SpotiflowRun, displayName: String, isVisible: Bool, colorARGB: UInt32)]
+        let partnerForProject: ChannelBundle?
+        let defaultBaseName: String
+
+        if let cropRect {
+            let cropLabel = suggestedTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? suggestedTitle!
+                : "Crop"
+            guard let snap = buildCroppedDataset(for: cropRect, title: cropLabel, stageForWindow: false) else {
+                flashStatus("Invalid crop region")
+                return
+            }
+            targetBundle = snap.bundle
+            targetMasks = snap.masks
+            targetROIs = snap.rois
+            targetSpotRuns = snap.spotRunMeta
+            partnerForProject = nil
+            let cleanTitle = (b.title as NSString).deletingPathExtension
+            let base = cleanTitle.isEmpty ? b.title : cleanTitle
+            defaultBaseName = "\(base)_\(cropLabel)"
+                .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "_", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "._- "))
+        } else {
+            targetBundle = b
+            targetMasks = maskLayers
+            targetROIs = effectiveExportROIs()
+            targetSpotRuns = allSpotiflowRuns.map { run in
+                (run: run, displayName: spotLayerDisplayName(run), isVisible: isSpotLayerVisible(run.id), colorARGB: spotLayerColorARGB(run))
+            }
+            partnerForProject = compareBundle
+            let cleanTitle = (suggestedTitle ?? b.title)
+                .replacingOccurrences(of: " · ", with: "_")
+            let withoutExt = (cleanTitle as NSString).deletingPathExtension
+            let base = withoutExt.isEmpty ? cleanTitle : withoutExt
+            defaultBaseName = base
+                .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "_", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "._- "))
+        }
+
+        let safeBaseName = defaultBaseName.isEmpty ? "Fieldglass_Dataset" : defaultBaseName
+        let hasCompanions = !targetMasks.isEmpty || !targetROIs.isEmpty || !targetSpotRuns.isEmpty || !targetBundle.isLabelMask
+
+        let panel = NSSavePanel()
+        panel.title = cropRect != nil ? "Save Crop as Dataset" : "Save Image / Dataset"
+        panel.prompt = "Save"
+        panel.canCreateDirectories = true
+        if !isUnsavedCropWorkspace && !b.sourceDirectory.path.contains("/Library/Caches/Fieldglass/") {
+            panel.directoryURL = b.sourceDirectory
+        }
+        panel.allowedContentTypes = [.tiff]
+        panel.nameFieldStringValue = "\(safeBaseName).tif"
+
+        let controller = SaveDatasetAccessoryController(
+            panel: panel,
+            defaultCompanionsOn: hasCompanions,
+            channelCount: targetBundle.channels.count,
+            maskCount: targetMasks.count,
+            roiCount: targetROIs.count,
+            spotLayerCount: targetSpotRuns.count
+        )
+        panel.accessoryView = controller.view
+
+        let response = panel.runModal()
+        let selectedFormat = controller.selectedFormat
+        let saveCompanions = controller.saveCompanions
+        _ = controller // keep delegate/controller alive through modal lifecycle
+
+        guard response == .OK, let rawDest = panel.url else { return }
+
+        let recipe = DisplayRecipe.capture(
+            from: targetBundle,
+            showScaleBar: showScaleBar,
+            showMasks: showMasks,
+            showClipOverlay: showClipOverlay
+        )
+        let useRaw = showRaw
+        let isSavingActiveWindow = (cropRect == nil)
+        let activeMaskName = activeMaskLayer?.name
+        let activeSpotName = activeSpotiflowRun.map { spotLayerDisplayName($0) }
+        let spotThresh = targetSpotRuns.isEmpty ? nil : spotProbThreshold
+        let showSpotsFlag = targetSpotRuns.isEmpty ? nil : showSpotiflowOverlay
+        let compareModeRaw = isSavingActiveWindow ? compareMode.rawValue : nil
+        let partnerNudgeCopy = isSavingActiveWindow ? partnerNudge : nil
+        let wipePosCopy = isSavingActiveWindow ? wipePosition : nil
+        let partnerPathCopy = isSavingActiveWindow ? (arbitraryPartnerURL?.path ?? compareBundle?.sourceURLs.first?.path) : nil
+        let partnerLabelCopy = isSavingActiveWindow ? arbitraryPartnerLabel : nil
+        let landmarksCopy = isSavingActiveWindow ? bigWarpLandmarks : []
+        let zIdx = isSavingActiveWindow && targetBundle.stackDimensions?.hasZ == true ? displayZ : nil
+        let tIdx = isSavingActiveWindow && targetBundle.stackDimensions?.hasT == true ? displayT : nil
+        let mipFlag = isSavingActiveWindow && targetBundle.stackDimensions?.hasZ == true ? isMIP : nil
+        let channelIndexByLabel: [String: Int] = Dictionary(
+            targetBundle.channels.map { ($0.label, $0.index) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        flashStatus("Saving \(rawDest.lastPathComponent)…")
+
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<SaveDatasetOutcome, any Error> in
+                Result {
+                    let fm = FileManager.default
+                    switch selectedFormat {
+                    case .multiChannelTIFF:
+                        let ext = rawDest.pathExtension.lowercased()
+                        let dest = (ext == "tif" || ext == "tiff")
+                            ? rawDest
+                            : rawDest.appendingPathExtension("tif")
+                        try HeadlessExporter.writeRaw16BitTIFF(
+                            bundle: targetBundle,
+                            to: dest,
+                            showRaw: useRaw,
+                            preserveAllChannels: true
+                        )
+                        let stem = DIPSInspector.tiffStem(of: dest)
+                        let parentDir = dest.deletingLastPathComponent()
+                        var savedMaskURLs: [UUID: URL] = [:]
+                        var parts = ["\(targetBundle.channels.count) ch 16-bit TIFF"]
+
+                        if saveCompanions {
+                            try recipe.save(to: parentDir.appendingPathComponent("\(stem).fieldglass.json"))
+                            if !targetROIs.isEmpty {
+                                try ImageJROICodec.save(targetROIs, to: parentDir.appendingPathComponent("\(stem).fieldglass_rois.zip"))
+                                parts.append("\(targetROIs.count) ROIs")
+                            }
+                            if !targetMasks.isEmpty {
+                                let masksDir = parentDir.appendingPathComponent("_fieldglass_masks", isDirectory: true)
+                                try fm.createDirectory(at: masksDir, withIntermediateDirectories: true)
+                                var usedSlugs = Set<String>()
+                                for (i, layer) in targetMasks.enumerated() {
+                                    let slug = Self.uniqueDatasetSlug(layer.name, fallback: "layer\(i + 1)", used: &usedSlugs)
+                                    let maskURL = masksDir.appendingPathComponent("\(stem)_fg_\(slug)_mask.tif")
+                                    try AppModel.writeUint16LabelTIFF(
+                                        plane: layer.effectivePlane(),
+                                        physicalSizeXUm: targetBundle.physicalSizeXUm,
+                                        to: maskURL
+                                    )
+                                    savedMaskURLs[layer.id] = maskURL
+                                }
+                                parts.append("\(targetMasks.count) mask\(targetMasks.count == 1 ? "" : "s")")
+                            }
+                            if !targetSpotRuns.isEmpty {
+                                let spotsRoot = parentDir.appendingPathComponent("_spots", isDirectory: true)
+                                var usedRunSlugs = Set<String>()
+                                var writtenRuns = 0
+                                for (i, entry) in targetSpotRuns.enumerated() where !entry.run.dataset.spots.isEmpty {
+                                    let rSlug = Self.uniqueDatasetSlug(entry.displayName, fallback: "spots\(i + 1)", used: &usedRunSlugs)
+                                    let csvURL = spotsRoot
+                                        .appendingPathComponent(rSlug, isDirectory: true)
+                                        .appendingPathComponent("\(stem)_spots.csv")
+                                    try RadialSymmetrySpotCaller.exportRSFishCSV(
+                                        spots: entry.run.dataset.spots,
+                                        to: csvURL,
+                                        channelIndexByLabel: channelIndexByLabel
+                                    )
+                                    writtenRuns += 1
+                                }
+                                if writtenRuns > 0 {
+                                    parts.append("\(writtenRuns) spot layer\(writtenRuns == 1 ? "" : "s")")
+                                }
+                            }
+                        }
+                        return .tiff(dest: dest, stem: stem, savedMaskURLs: savedMaskURLs, summary: parts.joined(separator: " · "))
+
+                    case .fieldglassProject:
+                        let dest = rawDest.pathExtension.lowercased() == "fgproject"
+                            ? rawDest
+                            : rawDest.appendingPathExtension("fgproject")
+                        let session = FieldglassProjectSession(
+                            schemaVersion: 3,
+                            primaryPaths: targetBundle.sourceURLs.map(\.path),
+                            partnerPath: partnerPathCopy,
+                            partnerLabel: partnerLabelCopy,
+                            spatialBundlePath: nil,
+                            primaryRecipe: recipe,
+                            partnerNudge: partnerNudgeCopy,
+                            compareModeRaw: compareModeRaw,
+                            wipePosition: wipePosCopy,
+                            managedROIs: targetROIs,
+                            activeMaskLayerName: activeMaskName,
+                            activeSpotLayerName: activeSpotName,
+                            spotThreshold: spotThresh,
+                            showSpotOverlay: showSpotsFlag,
+                            bigWarpLandmarks: landmarksCopy,
+                            viewportCenterX: nil,
+                            viewportCenterY: nil,
+                            viewportScale: nil,
+                            zIndex: zIdx,
+                            tIndex: tIdx,
+                            isMIP: mipFlag
+                        )
+                        try FieldglassProjectSession.savePackage(
+                            session: session,
+                            primaryBundle: targetBundle,
+                            partnerBundle: partnerForProject,
+                            maskLayers: targetMasks,
+                            spotRuns: targetSpotRuns,
+                            embedImageData: true,
+                            to: dest
+                        )
+                        var parts = [
+                            "\(targetBundle.channels.count) ch",
+                            "\(targetROIs.count) ROIs",
+                            "\(targetMasks.count) mask\(targetMasks.count == 1 ? "" : "s")",
+                        ]
+                        if !targetSpotRuns.isEmpty {
+                            parts.append("\(targetSpotRuns.count) spot layer\(targetSpotRuns.count == 1 ? "" : "s")")
+                        }
+                        parts.append("Embedded")
+                        return .project(dest: dest, detail: parts.joined(separator: " · "))
+
+                    case .splitPerChannelFolder:
+                        let cleanPathExt = rawDest.pathExtension.lowercased()
+                        let dest = (cleanPathExt == "tif" || cleanPathExt == "tiff" || cleanPathExt == "fgproject")
+                            ? rawDest.deletingPathExtension()
+                            : rawDest
+                        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+                        let stem = dest.lastPathComponent
+                        var usedChSlugs = Set<String>()
+                        for ch in targetBundle.channels {
+                            let chSlug = Self.uniqueDatasetSlug(ch.label, fallback: "C\(ch.index + 1)", used: &usedChSlugs)
+                            let singleBundle = ChannelBundle(
+                                title: "\(stem)_\(chSlug)",
+                                sourceDirectory: dest,
+                                width: targetBundle.width,
+                                height: targetBundle.height,
+                                channels: [ch],
+                                isStandardRGB: false,
+                                physicalSizeXUm: targetBundle.physicalSizeXUm,
+                                physicalSizeYUm: targetBundle.physicalSizeYUm,
+                                fileFormat: "TIFF",
+                                isLabelMask: targetBundle.isLabelMask
+                            )
+                            let chURL = dest.appendingPathComponent("\(stem)_C\(ch.index + 1)_\(chSlug).tif")
+                            try HeadlessExporter.writeRaw16BitTIFF(
+                                bundle: singleBundle,
+                                to: chURL,
+                                showRaw: useRaw,
+                                preserveAllChannels: true
+                            )
+                        }
+                        var parts = ["\(targetBundle.channels.count) split 16-bit TIFF\(targetBundle.channels.count == 1 ? "" : "s")"]
+                        if saveCompanions {
+                            try recipe.save(to: dest.appendingPathComponent("\(stem).fieldglass.json"))
+                            if !targetROIs.isEmpty {
+                                try ImageJROICodec.save(targetROIs, to: dest.appendingPathComponent("RoiSet.zip"))
+                                parts.append("RoiSet.zip (\(targetROIs.count))")
+                            }
+                            if !targetMasks.isEmpty {
+                                let masksDir = dest.appendingPathComponent("_masks", isDirectory: true)
+                                try fm.createDirectory(at: masksDir, withIntermediateDirectories: true)
+                                var usedSlugs = Set<String>()
+                                for (i, layer) in targetMasks.enumerated() {
+                                    let slug = Self.uniqueDatasetSlug(layer.name, fallback: "layer\(i + 1)", used: &usedSlugs)
+                                    let maskURL = masksDir.appendingPathComponent("\(stem)_\(slug)_mask.tif")
+                                    try AppModel.writeUint16LabelTIFF(
+                                        plane: layer.effectivePlane(),
+                                        physicalSizeXUm: targetBundle.physicalSizeXUm,
+                                        to: maskURL
+                                    )
+                                }
+                                parts.append("\(targetMasks.count) mask\(targetMasks.count == 1 ? "" : "s")")
+                            }
+                            if !targetSpotRuns.isEmpty {
+                                let spotsRoot = dest.appendingPathComponent("_spots", isDirectory: true)
+                                var usedRunSlugs = Set<String>()
+                                var writtenRuns = 0
+                                for (i, entry) in targetSpotRuns.enumerated() where !entry.run.dataset.spots.isEmpty {
+                                    let rSlug = Self.uniqueDatasetSlug(entry.displayName, fallback: "spots\(i + 1)", used: &usedRunSlugs)
+                                    let csvURL = spotsRoot
+                                        .appendingPathComponent(rSlug, isDirectory: true)
+                                        .appendingPathComponent("\(stem)_spots.csv")
+                                    try RadialSymmetrySpotCaller.exportRSFishCSV(
+                                        spots: entry.run.dataset.spots,
+                                        to: csvURL,
+                                        channelIndexByLabel: channelIndexByLabel
+                                    )
+                                    writtenRuns += 1
+                                }
+                                if writtenRuns > 0 {
+                                    parts.append("\(writtenRuns) spot layer\(writtenRuns == 1 ? "" : "s")")
+                                }
+                            }
+                        }
+                        return .splitFolder(dest: dest, summary: parts.joined(separator: " · "))
+                    }
+                }
+            }.value
+
+            await MainActor.run {
+                guard let self else { return }
+                switch result {
+                case .success(let outcome):
+                    switch outcome {
+                    case .tiff(let dest, let stem, let savedMaskURLs, let summary):
+                        if isSavingActiveWindow {
+                            for i in self.maskLayers.indices {
+                                let id = self.maskLayers[i].id
+                                if let savedURL = savedMaskURLs[id] {
+                                    self.maskLayers[i].url = savedURL
+                                    self.dirtyMaskLayerIDs.remove(id)
+                                }
+                            }
+                            self.rebindSavedWorkspace(primaryURL: dest, displayTitle: stem)
+                        }
+                        self.flashStatus("Saved \(dest.lastPathComponent) (\(summary))")
+                    case .project(let dest, let detail):
+                        RecentItemsStore.recordProject(url: dest, detail: detail, projects: &self.recentProjects)
+                        if isSavingActiveWindow {
+                            self.isUnsavedCropWorkspace = false
+                        }
+                        self.flashStatus("Saved \(dest.lastPathComponent) (\(detail))")
+                    case .splitFolder(let dest, let summary):
+                        if isSavingActiveWindow {
+                            self.isUnsavedCropWorkspace = false
+                        }
+                        self.flashStatus("Saved \(dest.lastPathComponent)/ (\(summary))")
+                    }
+                case .failure(let error):
+                    self.errorMessage = "Save dataset failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func computeBlackBorderCrop(completion: @escaping @MainActor (BorderCropAnalysis?) -> Void) {
+        guard let b = bundle, !b.isLabelMask else {
+            completion(nil)
+            return
+        }
         let useRaw = showRaw
         let token = loadToken
-        flashStatus("Scanning stitched edges for black borders…")
         Task { [weak self] in
             let analysis = await Task.detached(priority: .userInitiated) {
                 StitchBorderCropper.analyze(bundle: b, showRaw: useRaw)
             }.value
             await MainActor.run {
-                guard let self, self.loadToken == token else { return }
-                guard analysis.hasBlackBorders else {
-                    self.flashStatus("No black stitch borders detected")
+                guard let self, self.loadToken == token else {
+                    completion(nil)
                     return
                 }
-                let r = analysis.cropRect
-                self.spotROIRect = CGRect(x: r.x, y: r.y, width: r.width, height: r.height)
-                self.spotROIMode = false
-                self.requestRedraw()
-                self.flashStatus("Black border trim ready: \(analysis.summaryText) — press ⇧⌘N to open trimmed in new window or Export")
+                completion(analysis)
             }
+        }
+    }
+
+    func previewBlackBorderTrim() {
+        guard let b = bundle, !b.isLabelMask else { return }
+        _ = b
+        flashStatus("Scanning stitched edges for black borders…")
+        computeBlackBorderCrop { [weak self] analysis in
+            guard let self, let analysis else { return }
+            guard analysis.hasBlackBorders else {
+                self.flashStatus("No black stitch borders detected")
+                return
+            }
+            let r = analysis.cropRect
+            self.spotROIRect = CGRect(x: r.x, y: r.y, width: r.width, height: r.height)
+            self.spotROIMode = false
+            self.requestRedraw()
+            self.flashStatus("Black border trim ready: \(analysis.summaryText) — press ⇧⌘N to open trimmed in new window or Export")
         }
     }
 
     func trimBlackBordersIntoNewWindow() {
         guard let b = bundle, !b.isLabelMask else { return }
-        let useRaw = showRaw
-        let token = loadToken
+        _ = b
         flashStatus("Trimming black stitch borders…")
-        Task { [weak self] in
-            let analysis = await Task.detached(priority: .userInitiated) {
-                StitchBorderCropper.analyze(bundle: b, showRaw: useRaw)
-            }.value
-            await MainActor.run {
-                guard let self, self.loadToken == token else { return }
-                guard analysis.hasBlackBorders else {
-                    self.flashStatus("No black stitch borders detected")
-                    return
-                }
-                let r = analysis.cropRect
-                self.openCropInNewWindow(
-                    CGRect(x: r.x, y: r.y, width: r.width, height: r.height),
-                    title: "Trimmed"
-                )
-                self.flashStatus("Trimmed black borders: \(analysis.summaryText)")
+        computeBlackBorderCrop { [weak self] analysis in
+            guard let self, let analysis else { return }
+            guard analysis.hasBlackBorders else {
+                self.flashStatus("No black stitch borders detected")
+                return
             }
+            let r = analysis.cropRect
+            self.openCropInNewWindow(
+                CGRect(x: r.x, y: r.y, width: r.width, height: r.height),
+                title: "Trimmed"
+            )
+            self.flashStatus("Trimmed black borders: \(analysis.summaryText)")
         }
     }
 
@@ -1385,6 +1896,7 @@ extension AppModel {
         selectedROIID = roi.id
         selectedROIIDs = [roi.id]
         showManagedROIs = true
+        bumpROIGeometryRevision()
         measureManagedROIs()
         scheduleAutoSaveSidecarIfEnabled()
         flashStatus("Added \(roi.name) (\(roi.type.displayName))")
@@ -1410,6 +1922,7 @@ extension AppModel {
             selectedROIID = newROI.id
             selectedROIIDs = [newROI.id]
             showManagedROIs = true
+            bumpROIGeometryRevision()
             measureManagedROIs()
             scheduleAutoSaveSidecarIfEnabled()
             flashStatus("Added \(newROI.name) (\(newROI.type.displayName))")
@@ -1437,6 +1950,7 @@ extension AppModel {
             setAnalysisScope(.fullImage)
         }
         roiMeasurements.removeAll { $0.roiID == id }
+        bumpROIGeometryRevision()
         scheduleAutoSaveSidecarIfEnabled()
         requestRedraw()
     }
@@ -1449,6 +1963,7 @@ extension AppModel {
         if case .roi = analysisScope { setAnalysisScope(.fullImage) }
         roiMeasurements.removeAll()
         cancelActiveROIDraw()
+        bumpROIGeometryRevision()
         scheduleAutoSaveSidecarIfEnabled()
         requestRedraw()
     }
@@ -1458,13 +1973,17 @@ extension AppModel {
         guard !trimmed.isEmpty, let i = managedROIs.firstIndex(where: { $0.id == id }) else { return }
         recordUndo("Rename ROI")
         managedROIs[i].name = trimmed
+        bumpROIGeometryRevision()
         measureManagedROIs()
         scheduleAutoSaveSidecarIfEnabled()
     }
 
     func toggleManagedROIVisibility(_ id: UUID) {
         guard let i = managedROIs.firstIndex(where: { $0.id == id }) else { return }
+        recordUndo(managedROIs[i].isVisible ? "Hide ROI" : "Show ROI")
         managedROIs[i].isVisible.toggle()
+        bumpROIGeometryRevision()
+        scheduleAutoSaveSidecarIfEnabled()
         requestRedraw()
     }
 
@@ -1634,6 +2153,7 @@ extension AppModel {
             selectedROIID = last.id
             selectedROIIDs = [last.id]
         }
+        bumpROIGeometryRevision()
         measureManagedROIs()
         scheduleAutoSaveSidecarIfEnabled()
         flashStatus("Promoted \(added) mask cell contour\(added == 1 ? "" : "s") into ROI Manager\(foundIDs.count > limit ? " (first \(limit) of \(foundIDs.count))" : "")")
@@ -1853,7 +2373,8 @@ extension AppModel {
         return lower + upper
     }
 
-    /// Builds a 16-bit connected-component label plane from the current threshold range and particle filters.
+    /// Builds a 16-bit connected-component label plane from the current threshold range and particle filters,
+    /// honoring exact Polygon/Oval/Freehand ROI shapes when scoped to a non-rectangular ROI.
     private func buildThresholdLabelPlane(
         minAreaPx: Int = 8,
         maxAreaPx: Int = Int.max,
@@ -1864,11 +2385,23 @@ extension AppModel {
         let plane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
         let w = plane.width, h = plane.height
         let lo = min(thresholdLower, thresholdUpper), hi = max(thresholdLower, thresholdUpper)
-        let roiRect = resolvedAnalysisROIRect
+        let activeROI = resolvedAnalysisROI
+        let roiRect = activeROI?.bounds
         let x0 = roiRect.map { max(0, min(w - 1, Int(floor($0.minX)))) } ?? 0
         let y0 = roiRect.map { max(0, min(h - 1, Int(floor($0.minY)))) } ?? 0
         let x1 = roiRect.map { max(x0, min(w - 1, Int(ceil($0.maxX)) - 1)) } ?? (w - 1)
         let y1 = roiRect.map { max(y0, min(h - 1, Int(ceil($0.maxY)) - 1)) } ?? (h - 1)
+
+        // Exact ROI shape membership mask for non-rectangular ROIs (Polygon / Oval / Freehand / Traced)
+        let shapeMask: [Bool]? = {
+            guard let roi = activeROI, roi.type != .rect else { return nil }
+            let indices = ROIMeasurementEngine.samplePixelIndices(for: roi, width: w, height: h)
+            var mask = [Bool](repeating: false, count: w * h)
+            for idx in indices where idx >= 0 && idx < mask.count {
+                mask[idx] = true
+            }
+            return mask
+        }()
 
         var visited = [Bool](repeating: false, count: w * h)
         var labels = [UInt16](repeating: 0, count: w * h)
@@ -1888,6 +2421,7 @@ extension AppModel {
                 for x in x0...x1 {
                     let start = row + x
                     guard !visited[start] else { continue }
+                    if let shapeMask, !shapeMask[start] { continue }
                     let v = base[start]
                     guard v >= lo && v <= hi else { continue }
                     visited[start] = true
@@ -1899,11 +2433,20 @@ extension AppModel {
                         component.append(idx)
                         let cx = idx % w, cy = idx / w
                         if cx == x0 || cx == x1 || cy == y0 || cy == y1 { touchesEdge = true }
+                        if let shapeMask, !touchesEdge {
+                            if cx > 0 && !shapeMask[idx - 1]
+                                || cx + 1 < w && !shapeMask[idx + 1]
+                                || cy > 0 && !shapeMask[idx - w]
+                                || cy + 1 < h && !shapeMask[idx + w] {
+                                touchesEdge = true
+                            }
+                        }
                         for ny in max(y0, cy - 1)...min(y1, cy + 1) {
                             let nrow = ny * w
                             for nx in max(x0, cx - 1)...min(x1, cx + 1) {
                                 let nIdx = nrow + nx
                                 if !visited[nIdx] {
+                                    if let shapeMask, !shapeMask[nIdx] { continue }
                                     let nv = base[nIdx]
                                     if nv >= lo && nv <= hi {
                                         visited[nIdx] = true
@@ -1976,29 +2519,59 @@ extension AppModel {
         }
     }
 
-    /// Loads any saved uint16 label mask TIFF (e.g. from Cellpose / SAM) into Fieldglass's multi-layer mask stack!
+    /// Loads any saved uint8/uint16/uint32 label mask TIFF (e.g. from Cellpose / SAM or import) into Fieldglass's multi-layer mask stack!
     func attachMaskOverlay(
         from maskURL: URL,
         mode: CellposeOutputMode = .addNewLayer,
         layerName: String? = nil,
         source: MaskLayerSource = .cellposeSAM,
         roiScopeLabel: String? = nil,
-        modelLabel: String? = nil
+        modelLabel: String? = nil,
+        expectedLoadToken: Int? = nil,
+        onResult: ((Bool) -> Void)? = nil
     ) {
-        let token = loadToken
+        let token = expectedLoadToken ?? loadToken
         Task { [weak self] in
-            let loaded = await Task.detached(priority: .userInitiated) { () -> (TIFFPlane, Int)? in
-                guard let plane = try? TIFFReader.read(url: maskURL) else { return nil }
-                return (plane, DIPSInspector.countUniqueLabels(in: plane.pixels))
+            let loaded: Result<(TIFFPlane, Int), Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    // Decode raw integer label IDs via `readMaskUInt32` FIRST so 8-bit masks never undergo ×257 scaling!
+                    let mask32 = try TIFFReader.readMaskUInt32(url: maskURL)
+                    let plane = mask32.toUInt16TIFFPlane()
+                    let count = mask32.maxLabelID <= UInt32(UInt16.max)
+                        ? mask32.uniqueCellCount
+                        : DIPSInspector.countUniqueLabels(in: plane.pixels)
+                    return .success((plane, count))
+                } catch let maskErr {
+                    if let plane = try? TIFFReader.read(url: maskURL) {
+                        return .success((plane, DIPSInspector.countUniqueLabels(in: plane.pixels)))
+                    }
+                    return .failure(maskErr)
+                }
             }.value
             await MainActor.run {
-                guard let self, self.loadToken == token, let cur = self.bundle else { return }
-                guard let (plane, cells) = loaded else {
-                    self.flashStatus("Could not decode mask file: \(maskURL.lastPathComponent)")
+                guard let self, self.loadToken == token, let cur = self.bundle else {
+                    onResult?(false)
+                    return
+                }
+                let plane: TIFFPlane
+                let cells: Int
+                switch loaded {
+                case .success(let pair):
+                    plane = pair.0
+                    cells = pair.1
+                case .failure(let err):
+                    self.errorMessage = "Could not decode mask \(maskURL.lastPathComponent): \(err.localizedDescription)"
+                    onResult?(false)
                     return
                 }
                 guard plane.width == cur.width && plane.height == cur.height else {
-                    self.flashStatus("Mask dimensions (\(plane.width)×\(plane.height)) don't match image (\(cur.width)×\(cur.height))")
+                    self.errorMessage = "Mask dimensions (\(plane.width)×\(plane.height)) don't match image (\(cur.width)×\(cur.height))"
+                    onResult?(false)
+                    return
+                }
+                guard cells > 0 else {
+                    self.flashStatus("Mask contains 0 objects — no blank mask layer added")
+                    onResult?(false)
                     return
                 }
                 let defaultName = layerName ?? maskURL.deletingPathExtension().lastPathComponent
@@ -2013,6 +2586,7 @@ extension AppModel {
                     modelLabel: modelLabel,
                     mode: mode
                 )
+                onResult?(true)
             }
         }
     }
@@ -2127,6 +2701,7 @@ extension AppModel {
             menu.addItem(target.makeItem(title: roi.isFlagged ? "Unflag ROI" : "Flag ROI", symbol: roi.isFlagged ? "flag.slash" : "flag") { [weak self] in self?.toggleFlagManagedROI(roiID) })
             menu.addItem(target.makeItem(title: "Hide ROI", symbol: "eye.slash") { [weak self] in self?.toggleManagedROIVisibility(roiID) })
             menu.addItem(target.makeItem(title: "Open ROI in New Window (⇧⌘N)", symbol: "macwindow.badge.plus") { [weak self] in self?.openCropInNewWindow(roi.bounds, title: roi.name) })
+            menu.addItem(target.makeItem(title: "Save Crop as Dataset…", symbol: "externaldrive.badge.plus") { [weak self] in self?.presentSaveDatasetPanel(cropRect: roi.bounds, suggestedTitle: roi.name) })
 
             let colorSub = NSMenu(title: "Color")
             for swatch in Self.roiPaletteNamed {
@@ -2190,6 +2765,7 @@ extension AppModel {
             menu.addItem(.separator())
             menu.addItem(target.makeItem(title: "Save as Managed ROI (T)", symbol: "plus") { [weak self] in self?.addCurrentSelectionToROIManager() })
             menu.addItem(target.makeItem(title: "Open Crop in New Window (⇧⌘N)", symbol: "macwindow.badge.plus") { [weak self] in self?.openCropInNewWindow(crop, title: "Crop") })
+            menu.addItem(target.makeItem(title: "Save Crop as Dataset…", symbol: "externaldrive.badge.plus") { [weak self] in self?.presentSaveDatasetPanel(cropRect: crop, suggestedTitle: "Crop") })
             menu.addItem(target.makeItem(title: "Copy Cropped PNG to Clipboard", symbol: "doc.on.doc") { [weak self] in self?.copyCroppedImageToClipboard(crop, title: "Crop") })
             menu.addItem(target.makeItem(title: "Crop & Export…", symbol: "square.and.arrow.up") { [weak self] in self?.openExportForRect(crop) })
             if canOpenZOrtho {
@@ -2273,22 +2849,25 @@ extension AppModel {
                 menu.addItem(target.makeItem(title: "Select & Inspect Cell #\(cid)", symbol: "scope") { [weak self] in
                     self?.selectCell(atDevice: device)
                 })
-                menu.addItem(target.makeItem(
-                    title: isMaskCellFlagged(cid) ? "Unflag Cell #\(cid)" : "Flag Cell #\(cid)",
-                    symbol: isMaskCellFlagged(cid) ? "flag.slash" : "flag"
-                ) { [weak self] in
-                    self?.toggleFlagMaskCell(cid)
-                })
-                menu.addItem(target.makeItem(title: "Hide / Exclude Cell #\(cid)", symbol: "eye.slash") { [weak self] in
-                    self?.toggleExcludeMaskCell(cid)
-                })
-                menu.addItem(target.makeItem(title: "Erase Cell #\(cid) from Mask", symbol: "trash") { [weak self] in
-                    self?.eraseMaskCellPermanently(cid)
-                })
-                if activeMaskExcludedCount > 0 {
-                    menu.addItem(target.makeItem(title: "Restore Hidden Cells (\(activeMaskExcludedCount))", symbol: "arrow.uturn.backward") { [weak self] in
-                        self?.unhideAllMaskCells()
+                let canCurateCell = (spatialMaskA == nil || !maskLayers.isEmpty) && cid <= UInt32(UInt16.max)
+                if canCurateCell {
+                    menu.addItem(target.makeItem(
+                        title: isMaskCellFlagged(cid) ? "Unflag Cell #\(cid)" : "Flag Cell #\(cid)",
+                        symbol: isMaskCellFlagged(cid) ? "flag.slash" : "flag"
+                    ) { [weak self] in
+                        self?.toggleFlagMaskCell(cid)
                     })
+                    menu.addItem(target.makeItem(title: "Hide / Exclude Cell #\(cid)", symbol: "eye.slash") { [weak self] in
+                        self?.toggleExcludeMaskCell(cid)
+                    })
+                    menu.addItem(target.makeItem(title: "Erase Cell #\(cid) from Mask", symbol: "trash") { [weak self] in
+                        self?.eraseMaskCellPermanently(cid)
+                    })
+                    if activeMaskExcludedCount > 0 {
+                        menu.addItem(target.makeItem(title: "Restore Hidden Cells (\(activeMaskExcludedCount))", symbol: "arrow.uturn.backward") { [weak self] in
+                            self?.unhideAllMaskCells()
+                        })
+                    }
                 }
                 menu.addItem(target.makeItem(title: "Promote Cell #\(cid) → Contour ROI", symbol: "selection.pin.in.out") { [weak self] in
                     self?.promoteMaskCellToROI(cellID: cid)
@@ -2328,6 +2907,9 @@ extension AppModel {
                 if let cellRect {
                     menu.addItem(target.makeItem(title: "Open Cell #\(cid) in New Window", symbol: "macwindow.badge.plus") { [weak self] in
                         self?.openCropInNewWindow(cellRect, title: "Cell-\(cid)")
+                    })
+                    menu.addItem(target.makeItem(title: "Save Crop as Dataset…", symbol: "externaldrive.badge.plus") { [weak self] in
+                        self?.presentSaveDatasetPanel(cropRect: cellRect, suggestedTitle: "Cell-\(cid)")
                     })
                     if canOpenZOrtho {
                         menu.addItem(target.makeItem(title: "3D Orthogonal Z-View of Cell #\(cid)", symbol: "cube") { [weak self] in
@@ -2446,6 +3028,7 @@ extension AppModel {
         }
 
         menu.addItem(.separator())
+        menu.addItem(target.makeItem(title: "Save Image / Dataset… (⌘S)", symbol: "externaldrive") { [weak self] in self?.presentSaveDatasetPanel() })
         menu.addItem(target.makeItem(title: "Open Active Stack in Fiji (⇧⌘F)", symbol: "arrow.up.forward.app") { [weak self] in self?.openActiveInFiji() })
         menu.addItem(target.makeItem(title: "Export & Crop Studio… (⌘E)", symbol: "square.and.arrow.up") { [weak self] in self?.presentExportPanel() })
         return menu
@@ -2528,10 +3111,11 @@ extension AppModel {
     func liveThresholdCoverage() -> (foreground: Int, total: Int, percent: Double) {
         guard let b = bundle, b.channels.indices.contains(thresholdChannelIndex) else { return (0, 0, 0) }
         let roiTag: String = {
-            guard let r = resolvedAnalysisROIRect else { return "full" }
-            return "\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height))"
+            guard let roi = resolvedAnalysisROI else { return "full" }
+            let r = roi.bounds
+            return "\(roiGeometryRevision):\(roi.id.uuidString):\(roi.type.rawValue):\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height))"
         }()
-        let key = "\(textureGeneration):\(thresholdChannelIndex):\(showRaw):\(roiTag)"
+        let key = "\(imagePixelGeneration):\(thresholdChannelIndex):\(showRaw):\(roiTag)"
         let prefix: [Int]
         let total: Int
         if let cached = thresholdPrefixCache, cached.key == key {
@@ -2570,6 +3154,184 @@ extension AppModel {
         requestRedraw()
     }
 
+    /// Runs connected-component particle analysis honoring non-rectangular `ImageJROI` shapes (Polygon/Oval/Freehand)
+    /// so `% Area`, Particle Counts, and Created Mask Layers agree pixel-for-pixel.
+    private nonisolated static func analyzeParticlesRespectingShape(
+        plane: TIFFPlane,
+        lower: UInt16,
+        upper: UInt16,
+        minAreaPx: Int,
+        maxAreaPx: Int,
+        excludeEdges: Bool,
+        roi: ImageJROI?,
+        physicalSizeXUm: Double?,
+        maxReportedParticles: Int = 2000
+    ) -> ParticleAnalysisSummary {
+        guard let roi else {
+            return ThresholdEngine.analyzeParticles(
+                plane: plane, lower: lower, upper: upper,
+                minAreaPx: minAreaPx, maxAreaPx: maxAreaPx,
+                excludeEdges: excludeEdges, roi: nil,
+                physicalSizeXUm: physicalSizeXUm,
+                maxReportedParticles: maxReportedParticles
+            )
+        }
+        if roi.type == .rect {
+            return ThresholdEngine.analyzeParticles(
+                plane: plane, lower: lower, upper: upper,
+                minAreaPx: minAreaPx, maxAreaPx: maxAreaPx,
+                excludeEdges: excludeEdges, roi: roi.bounds,
+                physicalSizeXUm: physicalSizeXUm,
+                maxReportedParticles: maxReportedParticles
+            )
+        }
+
+        let w = plane.width
+        let h = plane.height
+        let x0 = max(0, min(w, Int(floor(roi.bounds.minX))))
+        let y0 = max(0, min(h, Int(floor(roi.bounds.minY))))
+        let x1 = max(x0, min(w, Int(ceil(roi.bounds.maxX))))
+        let y1 = max(y0, min(h, Int(ceil(roi.bounds.maxY))))
+        let rw = max(0, x1 - x0)
+        let rh = max(0, y1 - y0)
+        let boxPx = rw * rh
+        guard rw > 0, rh > 0 else {
+            return ParticleAnalysisSummary(
+                lowerThreshold: lower, upperThreshold: upper, foregroundPixels: 0, totalPixels: 0,
+                areaFractionPercent: 0, particleCount: 0, excludedEdgeCount: 0,
+                meanParticleAreaPx: 0, meanParticleAreaUm2: nil, particles: []
+            )
+        }
+
+        let sampledIndices = ROIMeasurementEngine.samplePixelIndices(for: roi, width: w, height: h)
+        guard !sampledIndices.isEmpty else {
+            return ParticleAnalysisSummary(
+                lowerThreshold: lower, upperThreshold: upper, foregroundPixels: 0, totalPixels: 0,
+                areaFractionPercent: 0, particleCount: 0, excludedEdgeCount: 0,
+                meanParticleAreaPx: 0, meanParticleAreaUm2: nil, particles: []
+            )
+        }
+
+        let lo = min(lower, upper)
+        let hi = max(lower, upper)
+        var inShape = [Bool](repeating: false, count: boxPx)
+        var mask = [UInt8](repeating: 0, count: boxPx)
+        var totalShapePx = 0
+        var fgCount = 0
+
+        plane.pixels.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for flatIdx in sampledIndices {
+                let gx = flatIdx % w
+                let gy = flatIdx / w
+                let rx = gx - x0
+                let ry = gy - y0
+                guard rx >= 0 && rx < rw && ry >= 0 && ry < rh else { continue }
+                let localIdx = ry * rw + rx
+                if !inShape[localIdx] {
+                    inShape[localIdx] = true
+                    totalShapePx += 1
+                    let v = base[flatIdx]
+                    if v >= lo && v <= hi {
+                        mask[localIdx] = 1
+                        fgCount += 1
+                    }
+                }
+            }
+        }
+
+        var queue = [Int]()
+        queue.reserveCapacity(512)
+        var particles: [DetectedParticle] = []
+        var totalParticleCount = 0
+        var excludedEdgeCount = 0
+        var totalParticlePx = 0
+        let pxAreaUm2 = physicalSizeXUm.flatMap { $0 > 0 ? ($0 * $0) : nil }
+        let neighbors = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+
+        plane.pixels.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for startIdx in 0..<boxPx where mask[startIdx] == 1 {
+                mask[startIdx] = 2
+                queue.removeAll(keepingCapacity: true)
+                queue.append(startIdx)
+                var head = 0
+                var minX = rw, maxX = 0, minY = rh, maxY = 0
+                var sumX = 0.0, sumY = 0.0, sumVal = 0.0
+                var maxVal: UInt16 = 0
+                var touchesEdge = false
+                while head < queue.count {
+                    let cur = queue[head]
+                    head += 1
+                    let cx = cur % rw
+                    let cy = cur / rw
+                    if cx == 0 || cx == rw - 1 || cy == 0 || cy == rh - 1 {
+                        touchesEdge = true
+                    } else if !touchesEdge {
+                        if !inShape[cur - 1] || !inShape[cur + 1] || !inShape[cur - rw] || !inShape[cur + rw] {
+                            touchesEdge = true
+                        }
+                    }
+                    if cx < minX { minX = cx }
+                    if cx > maxX { maxX = cx }
+                    if cy < minY { minY = cy }
+                    if cy > maxY { maxY = cy }
+                    let gx = x0 + cx
+                    let gy = y0 + cy
+                    sumX += Double(gx) + 0.5
+                    sumY += Double(gy) + 0.5
+                    let v = base[gy * w + gx]
+                    sumVal += Double(v)
+                    if v > maxVal { maxVal = v }
+                    for (dx, dy) in neighbors {
+                        let nx = cx + dx, ny = cy + dy
+                        if nx >= 0 && nx < rw && ny >= 0 && ny < rh {
+                            let ni = ny * rw + nx
+                            if mask[ni] == 1 {
+                                mask[ni] = 2
+                                queue.append(ni)
+                            }
+                        }
+                    }
+                }
+                let area = queue.count
+                guard area >= minAreaPx && area <= maxAreaPx else { continue }
+                if excludeEdges && touchesEdge {
+                    excludedEdgeCount += 1
+                    continue
+                }
+                totalParticleCount += 1
+                totalParticlePx += area
+                if particles.count < maxReportedParticles {
+                    particles.append(DetectedParticle(
+                        id: totalParticleCount,
+                        pixelCount: area,
+                        areaUm2: pxAreaUm2.map { Double(area) * $0 },
+                        bounds: CGRect(x: x0 + minX, y: y0 + minY, width: maxX - minX + 1, height: maxY - minY + 1),
+                        centroid: CGPoint(x: sumX / Double(area), y: sumY / Double(area)),
+                        meanIntensity: sumVal / Double(area),
+                        maxIntensity: maxVal,
+                        integratedDensity: sumVal
+                    ))
+                }
+            }
+        }
+
+        let meanPx = totalParticleCount > 0 ? Double(totalParticlePx) / Double(totalParticleCount) : 0
+        return ParticleAnalysisSummary(
+            lowerThreshold: lo,
+            upperThreshold: hi,
+            foregroundPixels: fgCount,
+            totalPixels: totalShapePx,
+            areaFractionPercent: totalShapePx > 0 ? (Double(fgCount) / Double(totalShapePx)) * 100.0 : 0,
+            particleCount: totalParticleCount,
+            excludedEdgeCount: excludedEdgeCount,
+            meanParticleAreaPx: meanPx,
+            meanParticleAreaUm2: pxAreaUm2.map { meanPx * $0 },
+            particles: particles
+        )
+    }
+
     func runParticleAnalysis(
         minAreaPx: Int = 4,
         maxAreaPx: Int = Int.max,
@@ -2581,15 +3343,17 @@ extension AppModel {
         let ch = b.channels[thresholdChannelIndex]
         let plane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
         let useROI = restrictToROI ?? (analysisScope != .fullImage)
-        let roiRect: CGRect? = useROI ? (resolvedAnalysisROIRect ?? activeRegionContext?.rect) : nil
-        let summary = ThresholdEngine.analyzeParticles(
+        let targetROI: ImageJROI? = useROI
+            ? (resolvedAnalysisROI ?? activeRegionContext.map { ImageJROI.rectangle(name: $0.title, rect: $0.rect) })
+            : nil
+        let summary = Self.analyzeParticlesRespectingShape(
             plane: plane,
             lower: thresholdLower,
             upper: thresholdUpper,
             minAreaPx: max(1, minAreaPx),
             maxAreaPx: maxAreaPx,
             excludeEdges: excludeEdges,
-            roi: roiRect,
+            roi: targetROI,
             physicalSizeXUm: b.hasValidCalibration ? b.physicalSizeXUm : nil
         )
         lastParticleSummary = summary
@@ -2613,29 +3377,31 @@ extension AppModel {
         let ch = b.channels[thresholdChannelIndex]
         let plane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
         let useROI = restrictToROI ?? (analysisScope != .fullImage)
-        let roiRect: CGRect? = useROI ? (resolvedAnalysisROIRect ?? activeRegionContext?.rect) : nil
+        let targetROI: ImageJROI? = useROI
+            ? (resolvedAnalysisROI ?? activeRegionContext.map { ImageJROI.rectangle(name: $0.title, rect: $0.rect) })
+            : nil
         let lower = thresholdLower
         let upper = thresholdUpper
         let physX = b.hasValidCalibration ? b.physicalSizeXUm : nil
         let token = loadToken
-        let gen = textureGeneration
+        let pxGen = imagePixelGeneration
         let chIdx = thresholdChannelIndex
 
         Task { [weak self] in
             let summary = await Task.detached(priority: .userInitiated) {
-                ThresholdEngine.analyzeParticles(
+                Self.analyzeParticlesRespectingShape(
                     plane: plane,
                     lower: lower,
                     upper: upper,
                     minAreaPx: max(1, minAreaPx),
                     maxAreaPx: maxAreaPx,
                     excludeEdges: excludeEdges,
-                    roi: roiRect,
+                    roi: targetROI,
                     physicalSizeXUm: physX
                 )
             }.value
             await MainActor.run {
-                guard let self, self.loadToken == token, self.textureGeneration == gen,
+                guard let self, self.loadToken == token, self.imagePixelGeneration == pxGen,
                       self.thresholdChannelIndex == chIdx,
                       self.thresholdLower == lower, self.thresholdUpper == upper else {
                     onComplete?()
@@ -2662,6 +3428,7 @@ extension AppModel {
             ))
         }
         showManagedROIs = true
+        bumpROIGeometryRevision()
         measureManagedROIs()
         scheduleAutoSaveSidecarIfEnabled()
         flashStatus("Added \(slice.count) object ROIs to ROI Manager")
@@ -2742,7 +3509,10 @@ extension AppModel {
         let roi: ImageJROI? = roiID.flatMap { id in managedROIs.first(where: { $0.id == id }) } ?? resolvedAnalysisROI
         let labelA = chA.label
         let token = loadToken
-        let gen = textureGeneration
+        let pxGen = imagePixelGeneration
+        let dimMismatch = (planeA.width != planeB.width || planeA.height != planeB.height)
+        colocRequestToken += 1
+        let reqToken = colocRequestToken
 
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
@@ -2755,14 +3525,18 @@ extension AppModel {
                 )
             }.value
             await MainActor.run {
-                guard let self, self.loadToken == token, self.textureGeneration == gen else {
+                guard let self, self.loadToken == token, self.imagePixelGeneration == pxGen,
+                      self.colocRequestToken == reqToken else {
                     onComplete?(nil)
                     return
                 }
                 if let result {
                     self.lastColocalization = result
                 } else {
-                    self.flashStatus("Colocalization requires matching pixel dimensions")
+                    self.lastColocalization = nil
+                    self.flashStatus(dimMismatch
+                        ? "Colocalization requires matching pixel dimensions (\(planeA.width)×\(planeA.height) vs \(planeB.width)×\(planeB.height))"
+                        : "Colocalization unavailable for the selected region (insufficient pixels)")
                 }
                 onComplete?(result)
             }
@@ -3154,5 +3928,164 @@ extension AppModel {
                 }
             }
         }
+    }
+    private nonisolated static func uniqueDatasetSlug(_ raw: String, fallback: String, used: inout Set<String>) -> String {
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "_", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "._- "))
+        let base = cleaned.isEmpty ? fallback : cleaned
+        var slug = base
+        var n = 2
+        while used.contains(slug.lowercased()) {
+            slug = "\(base)_\(n)"
+            n += 1
+        }
+        used.insert(slug.lowercased())
+        return slug
+    }
+}
+
+// MARK: - Save Image / Dataset Panel Accessory Controller
+
+private enum SaveDatasetOutcome: Sendable {
+    case tiff(dest: URL, stem: String, savedMaskURLs: [UUID: URL], summary: String)
+    case project(dest: URL, detail: String)
+    case splitFolder(dest: URL, summary: String)
+}
+
+private enum SaveDatasetFormat: Int, CaseIterable {
+    case multiChannelTIFF = 0
+    case fieldglassProject = 1
+    case splitPerChannelFolder = 2
+}
+
+@MainActor
+private final class SaveDatasetAccessoryController: NSObject {
+    let view: NSView
+    private weak var panel: NSSavePanel?
+    private let formatPopup: NSPopUpButton
+    private let companionCheckbox: NSButton
+    private let subtitleLabel: NSTextField
+    private let companionDetailText: String
+
+    var selectedFormat: SaveDatasetFormat {
+        SaveDatasetFormat(rawValue: formatPopup.indexOfSelectedItem) ?? .multiChannelTIFF
+    }
+
+    var saveCompanions: Bool {
+        companionCheckbox.state == .on
+    }
+
+    init(
+        panel: NSSavePanel,
+        defaultCompanionsOn: Bool,
+        channelCount: Int,
+        maskCount: Int,
+        roiCount: Int,
+        spotLayerCount: Int
+    ) {
+        self.panel = panel
+        self.view = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 84))
+
+        var extras: [String] = ["display recipe"]
+        if maskCount > 0 { extras.append("\(maskCount) mask\(maskCount == 1 ? "" : "s")") }
+        if roiCount > 0 { extras.append("\(roiCount) ROI\(roiCount == 1 ? "" : "s")") }
+        if spotLayerCount > 0 { extras.append("\(spotLayerCount) spot layer\(spotLayerCount == 1 ? "" : "s")") }
+        self.companionDetailText = extras.joined(separator: ", ")
+
+        let formatLabel = NSTextField(labelWithString: "Format:")
+        formatLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        formatLabel.alignment = .right
+        formatLabel.frame = NSRect(x: 8, y: 54, width: 58, height: 20)
+
+        let popup = NSPopUpButton(frame: NSRect(x: 72, y: 51, width: 456, height: 26), pullsDown: false)
+        popup.addItems(withTitles: [
+            "16-bit Multi-Channel TIFF (.tif) — Lossless · Fieldglass & Fiji native",
+            "Fieldglass Project (.fgproject) — Self-contained package (image + all layers)",
+            "Split Per-Channel 16-bit TIFFs (Folder) — \(channelCount) TIFF\(channelCount == 1 ? "" : "s") + masks & RoiSet.zip"
+        ])
+        popup.selectItem(at: 0)
+        self.formatPopup = popup
+
+        let checkbox = NSButton(
+            checkboxWithTitle: "Save companion masks, ROIs, spots & display recipe beside TIFF",
+            target: nil,
+            action: nil
+        )
+        checkbox.state = defaultCompanionsOn ? .on : .off
+        checkbox.font = NSFont.systemFont(ofSize: 12)
+        checkbox.frame = NSRect(x: 72, y: 26, width: 456, height: 20)
+        self.companionCheckbox = checkbox
+
+        let note = NSTextField(labelWithString: "")
+        note.font = NSFont.systemFont(ofSize: 11)
+        note.textColor = NSColor.secondaryLabelColor
+        note.frame = NSRect(x: 90, y: 5, width: 438, height: 16)
+        self.subtitleLabel = note
+
+        super.init()
+
+        popup.target = self
+        popup.action = #selector(formatChanged)
+
+        view.addSubview(formatLabel)
+        view.addSubview(popup)
+        view.addSubview(checkbox)
+        view.addSubview(note)
+
+        updateUIForSelectedFormat(updatePanelName: false)
+    }
+
+    @objc private func formatChanged() {
+        updateUIForSelectedFormat(updatePanelName: true)
+    }
+
+    private func updateUIForSelectedFormat(updatePanelName: Bool) {
+        let fmt = selectedFormat
+        switch fmt {
+        case .multiChannelTIFF:
+            companionCheckbox.title = "Save companion masks, ROIs, spots & display recipe beside TIFF"
+            companionCheckbox.isEnabled = true
+            subtitleLabel.stringValue = "Writes lossless 16-bit calibrated TIFF (\(companionDetailText))."
+            if updatePanelName, let panel {
+                panel.allowedContentTypes = [.tiff]
+                panel.allowsOtherFileTypes = false
+                let stem = stripKnownDatasetExtension(panel.nameFieldStringValue)
+                panel.nameFieldStringValue = "\(stem).tif"
+            }
+        case .fieldglassProject:
+            companionCheckbox.title = "Embed 16-bit image, masks, ROIs, spots & display recipe in package"
+            companionCheckbox.state = .on
+            companionCheckbox.isEnabled = false
+            subtitleLabel.stringValue = "Single portable .fgproject bundle containing \(companionDetailText)."
+            if updatePanelName, let panel {
+                panel.allowedContentTypes = [UTType(filenameExtension: "fgproject") ?? .package]
+                panel.allowsOtherFileTypes = false
+                let stem = stripKnownDatasetExtension(panel.nameFieldStringValue)
+                panel.nameFieldStringValue = "\(stem).fgproject"
+            }
+        case .splitPerChannelFolder:
+            companionCheckbox.title = "Save companion masks, RoiSet.zip, spots & display recipe in folder"
+            companionCheckbox.isEnabled = true
+            subtitleLabel.stringValue = "Creates folder with per-channel 16-bit TIFFs ready for DIPS, Cellpose, or Fiji."
+            if updatePanelName, let panel {
+                panel.allowedContentTypes = []
+                panel.allowsOtherFileTypes = true
+                let stem = stripKnownDatasetExtension(panel.nameFieldStringValue)
+                panel.nameFieldStringValue = stem
+            }
+        }
+    }
+
+    private func stripKnownDatasetExtension(_ name: String) -> String {
+        let lower = name.lowercased()
+        for ext in [".fgproject", ".tiff", ".tif"] {
+            if lower.hasSuffix(ext) {
+                let stripped = String(name.dropLast(ext.count))
+                return stripped.isEmpty ? "Fieldglass_Dataset" : stripped
+            }
+        }
+        return name.isEmpty ? "Fieldglass_Dataset" : name
     }
 }

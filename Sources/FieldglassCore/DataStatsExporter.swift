@@ -249,7 +249,7 @@ public enum DataStatsExporter {
 
     public static func availability(for input: DataExportInput) -> [DataDatasetAvailability] {
         let layers = effectiveMaskLayers(for: input)
-        let totalMaskObjects = layers.reduce(0) { $0 + $1.objectCount }
+        let totalMaskObjects = layers.reduce(0) { $0 + $1.activeObjectCount }
         let roiCount = max(input.roiMeasurements.count, input.managedROIs.count)
         let lineCount = input.lineProfile?.sampleCount ?? 0
         let tsFrames = input.timeSeries?.frameCount ?? 0
@@ -349,7 +349,7 @@ public enum DataStatsExporter {
         if !input.roiMeasurements.isEmpty { return input.roiMeasurements }
         guard !input.managedROIs.isEmpty else { return [] }
         let layers = effectiveMaskLayers(for: input)
-        let maskPlane = layers.first?.plane
+        let maskPlane = layers.first?.effectivePlane()
         let spotsOpt: [SpotiflowSpot]? = input.spots.isEmpty ? nil : input.spots
         return ROIMeasurementEngine.measure(
             rois: input.managedROIs,
@@ -365,7 +365,7 @@ public enum DataStatsExporter {
         if let cached = input.cachedMaskStats,
            cached.layerName == layer.name,
            !cached.objects.isEmpty,
-           cached.objectCount == layer.objectCount {
+           cached.objectCount == layer.activeObjectCount {
             return cached
         }
         let spotsOpt: [SpotiflowSpot]? = input.spots.isEmpty ? nil : input.spots
@@ -376,7 +376,9 @@ public enum DataStatsExporter {
             showRaw: input.showRaw,
             scopeROIs: [],
             scopeLabel: layer.roiScopeLabel ?? "Full Image",
-            spots: spotsOpt
+            spots: spotsOpt,
+            excludedIDs: layer.excludedCellIDs,
+            flaggedIDs: layer.flaggedCellIDs
         )
     }
 
@@ -860,12 +862,14 @@ public enum DataStatsExporter {
                 let slug = uniqueSlug(layer.name, fallback: "layer_\(idx + 1)", used: &usedSlugs)
                 let filename = "\(slug)_mask.tif"
                 let url = masksDir.appendingPathComponent(filename)
+                let effPlane = layer.effectivePlane()
+                let activeCount = layer.activeObjectCount
                 let ch = LoadedChannel(
                     index: 0,
                     label: layer.name,
                     wavelengthNm: nil,
-                    plane: layer.plane,
-                    stats: HistogramMath.computeStats(pixels: layer.plane.pixels),
+                    plane: effPlane,
+                    stats: HistogramMath.computeStats(pixels: effPlane.pixels),
                     rawSiblingURL: nil,
                     rawPlane: nil,
                     display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, gamma: 1.0, tint: .gray, lut: .grayscale)
@@ -873,16 +877,16 @@ public enum DataStatsExporter {
                 let maskBundle = ChannelBundle(
                     title: layer.name,
                     sourceDirectory: masksDir,
-                    width: layer.plane.width,
-                    height: layer.plane.height,
+                    width: effPlane.width,
+                    height: effPlane.height,
                     channels: [ch],
                     physicalSizeXUm: input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil,
                     physicalSizeYUm: input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil,
                     isLabelMask: true,
-                    maskCellCount: layer.objectCount
+                    maskCellCount: activeCount
                 )
                 try HeadlessExporter.writeRaw16BitTIFF(bundle: maskBundle, to: url, showRaw: false, preserveAllChannels: true)
-                record(url, relativePath: "masks/\(filename)", kind: .maskTIFFs, rowCount: layer.objectCount)
+                record(url, relativePath: "masks/\(filename)", kind: .maskTIFFs, rowCount: activeCount)
             }
         }
 

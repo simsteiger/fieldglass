@@ -440,7 +440,7 @@ private struct DatasetHeaderStrip: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            // Filename + provenance info
+            // Filename + image info
             HStack(spacing: 6) {
                 Text(model.spatialBundle?.manifest.studyName ?? bundle.title)
                     .font(.system(size: 13, weight: .semibold))
@@ -449,9 +449,7 @@ private struct DatasetHeaderStrip: View {
                     .truncationMode(.middle)
                     .help(model.spatialBundle?.bundleURL.path ?? bundle.sourceDirectory.path)
                 Spacer(minLength: 4)
-                if let info = bundle.dipsInfo {
-                    DIPSInfoButton(model: model, bundle: bundle, info: info)
-                }
+                DIPSInfoButton(model: model, bundle: bundle, info: bundle.dipsInfo)
             }
 
             // Clean monospaced metadata readout
@@ -598,14 +596,16 @@ private struct FolderImageScrubberStrip: View {
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .help("Next image (⌥→)")
 
-            Button {
-                model.toggleContrastLock()
-            } label: {
-                Image(systemName: model.isContrastLocked ? "lock.fill" : "lock.open")
-                    .font(.system(size: 10.5))
+            if model.isContrastLocked || (model.bundle?.isStandardRGB != true && model.bundle?.isLabelMask != true) {
+                Button {
+                    model.toggleContrastLock()
+                } label: {
+                    Image(systemName: model.isContrastLocked ? "lock.fill" : "lock.open")
+                        .font(.system(size: 10.5))
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isContrastLocked))
+                .help("Lock contrast and LUTs across images (⌘K)")
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isContrastLocked))
-            .help("Lock contrast and LUTs across images (⌘K)")
         }
     }
 
@@ -735,6 +735,9 @@ private struct MasksLayerSection: View {
             let n = model.maskLayers.count
             return "\(n) layer\(n == 1 ? "" : "s")"
         }
+        if let mA = model.spatialMaskA {
+            return "\(Fmt.grouped(mA.uniqueCellCount)) cells"
+        }
         if bundle.hasMaskOverlay {
             return "\(Fmt.grouped(bundle.maskCellCount)) cells"
         }
@@ -745,7 +748,7 @@ private struct MasksLayerSection: View {
     }
 
     var body: some View {
-        let hasLoadedMasks = bundle.hasMaskOverlay || !model.maskLayers.isEmpty
+        let hasLoadedMasks = bundle.hasMaskOverlay || !model.maskLayers.isEmpty || model.spatialMaskA != nil
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "circle.hexagongrid")
@@ -759,26 +762,28 @@ private struct MasksLayerSection: View {
                     .foregroundStyle(Darkroom.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                if hasLoadedMasks {
-                    Button(model.showMasks ? "On" : "Off") {
-                        model.toggleMasks()
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMasks))
-                    .help("Toggle segmentation masks (M)")
-                } else if bundle.maskURL != nil {
-                    Button {
-                        model.toggleMasks()
-                    } label: {
-                        HStack(spacing: 4) {
-                            if model.isMaskLoading {
-                                ProgressView().controlSize(.mini).scaleEffect(0.75)
-                            }
-                            Text(model.isMaskLoading ? "Loading…" : "Load Mask")
+                if !bundle.isLabelMask {
+                    if hasLoadedMasks {
+                        Button(model.showMasks ? "On" : "Off") {
+                            model.toggleMasks()
                         }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMasks))
+                        .help("Toggle segmentation masks (M)")
+                    } else if bundle.maskURL != nil {
+                        Button {
+                            model.toggleMasks()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if model.isMaskLoading {
+                                    ProgressView().controlSize(.mini).scaleEffect(0.75)
+                                }
+                                Text(model.isMaskLoading ? "Loading…" : "Load Mask")
+                            }
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .disabled(model.isMaskLoading)
+                        .help("Load deferred segmentation mask on demand (M)")
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .disabled(model.isMaskLoading)
-                    .help("Load deferred segmentation mask on demand (M)")
                 }
             }
 
@@ -823,22 +828,22 @@ private struct EmptySpotsLayerSection: View {
 
             HStack(spacing: 6) {
                 Button {
-                    model.toggleSpotManager()
+                    model.openSpotManager(tab: .layers)
                 } label: {
-                    Label("Spots Manager…", systemImage: "square.stack.3d.up")
+                    Label("Spots…", systemImage: "sparkles")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
-                .help("Open Spots Manager (⇧⌘O)")
+                .help("Open unified Spots workspace — Find Spots, Layers, PSF & Overlap (⇧⌘O)")
 
                 Button {
-                    model.openSpotiflowInvestigator()
+                    model.openRunner(.spots)
                 } label: {
-                    Label("Spot Inspector…", systemImage: "scope")
+                    Label("Spotiflow…", systemImage: "play.rectangle")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotiflowInvestigator))
-                .help("Open Spot Inspector (⌥⌘O)")
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Run Spotiflow batch detection (MPS/GPU)")
             }
         }
         .padding(10)
@@ -945,22 +950,24 @@ private struct ToolsTabModule: View {
         VStack(alignment: .leading, spacing: 9) {
             // DIPS stages & pipeline stepper when present
             if !bundle.isStandardRGB && (bundle.dipsStages.count > 1 || bundle.dipsOverview != nil) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "wand.and.stars")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Darkroom.secondary)
-                        Text("DIPS Pipeline")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Darkroom.text)
-                        if let stage = bundle.dipsStages.first(where: \.isCurrent) {
-                            Text(verbatim: stage.displayName)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(Darkroom.secondary)
+                let stageSummary = bundle.dipsStages.first(where: \.isCurrent)?.displayName ?? ""
+                SidebarModuleSection(
+                    model: model,
+                    moduleID: "pipeline",
+                    icon: "wand.and.stars",
+                    title: "DIPS Pipeline",
+                    summary: stageSummary
+                ) {
+                    if model.isDIPSStudioInstalled {
+                        Button {
+                            model.openInDIPSStudio()
+                        } label: {
+                            Label("Studio", systemImage: "arrow.up.forward.app")
                         }
-                        Spacer(minLength: 4)
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Open this dataset in DIPS Studio (full pipeline, batch & remote GPU)")
                     }
-
+                } content: {
                     if bundle.dipsStages.count > 1 {
                         DIPSStageBar(model: model, stages: bundle.dipsStages)
                     }
@@ -968,9 +975,6 @@ private struct ToolsTabModule: View {
                         DIPSPipelineStepper(model: model, overview: overview)
                     }
                 }
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card.opacity(0.88)))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
             }
 
             // Primary Tools & Quantification grid
@@ -1002,13 +1006,13 @@ private struct ToolsTabModule: View {
 
                     if !bundle.isStandardRGB {
                         Button {
-                            model.openRunner(.spots)
+                            model.openSpotManager(tab: .layers)
                         } label: {
-                            Label("Find Spots…", systemImage: "sparkles")
+                            Label("Spots & RS-FISH…", systemImage: "sparkles")
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Find spots with Spotiflow, Radial Symmetry, or RS-FISH")
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
+                        .help("Open unified Spots & RS-FISH workspace — DoG + RS, Fiji RS-FISH, layers, PSF & Overlap (⇧⌘O)")
                     }
 
                     Button {
@@ -1273,24 +1277,24 @@ private struct SpotiflowSidebarModule: View {
             .help("Toggle spot overlay (O)")
         } content: {
             HStack(spacing: 5) {
-                Button { model.openSpotiflowInvestigator() } label: {
-                    Label("Spot Inspector…", systemImage: "scope")
+                Button { model.openSpotManager(tab: .layers) } label: {
+                    Label("Spots…", systemImage: "sparkles")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true, active: model.showSpotiflowInvestigator))
-                .help("Open Spot Inspector (⌥⌘O)")
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true, active: model.showSpotManager && model.activeSpotsTab == .layers))
+                .help("Open Spots — Layers, Detection & Table (⇧⌘O)")
 
-                Button { model.openSpotManager() } label: {
-                    Label("Manager…", systemImage: "square.stack.3d.up")
+                Button { model.openSpotiflowInvestigator() } label: {
+                    Label("PSF & Overlap", systemImage: "scope")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
-                .help("Open Spots Manager (⇧⌘O)")
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotiflowInvestigator))
+                .help("Open Spots on the PSF & Overlap tab (⌥⌘O)")
 
                 Button { model.openRunner(.spots) } label: {
                     Image(systemName: "plus")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
-                .help("Find additional spots with Spotiflow or RS-FISH")
+                .help("Run Spotiflow batch detection (MPS/GPU)")
             }
 
             if !runs.isEmpty {
@@ -1561,6 +1565,7 @@ private struct SpatialPartnerSidebarModule: View {
                                             model.partnerChannelStates[i].customLUTName = src.customLUTName
                                             model.partnerChannelStates[i].customLUTPath = src.customLUTPath
                                         }
+                                        model.bumpDisplayRevision()
                                         model.requestRedraw()
                                         model.flashStatus("Applied \(src.customLUTName ?? src.lut.shortLabel) to all partner channels")
                                     },
@@ -1615,7 +1620,11 @@ private struct SpatialPartnerSidebarModule: View {
                                         Slider(
                                             value: Binding(
                                                 get: { min(Double(pch.blackPoint), max(0, chMax - 1)) },
-                                                set: { model.setPartnerChannelWindow(idx, black: UInt16(clamping: Int($0)), white: max(pch.whitePoint, UInt16(clamping: Int($0)) &+ 1)) }
+                                                set: {
+                                                    let b = UInt16(clamping: Int($0))
+                                                    let minW: UInt16 = b < 65535 ? b + 1 : 65535
+                                                    model.setPartnerChannelWindow(idx, black: b, white: max(pch.whitePoint, minW))
+                                                }
                                             ), in: 0...max(1, chMax - 1)
                                         ).controlSize(.mini)
                                         Text(Fmt.grouped(pch.blackPoint)).font(.system(size: 10.5, design: .monospaced)).monospacedDigit().foregroundStyle(Darkroom.secondary).frame(width: 48, alignment: .trailing)
@@ -1625,7 +1634,11 @@ private struct SpatialPartnerSidebarModule: View {
                                         Slider(
                                             value: Binding(
                                                 get: { min(max(Double(pch.whitePoint), 1), chMax) },
-                                                set: { model.setPartnerChannelWindow(idx, black: min(pch.blackPoint, UInt16(clamping: Int($0))), white: max(UInt16(clamping: Int($0)), pch.blackPoint &+ 1)) }
+                                                set: {
+                                                    let val = UInt16(clamping: Int($0))
+                                                    let minW: UInt16 = pch.blackPoint < 65535 ? pch.blackPoint + 1 : 65535
+                                                    model.setPartnerChannelWindow(idx, black: pch.blackPoint, white: max(val, minW))
+                                                }
                                             ), in: 1...chMax
                                         ).controlSize(.mini)
                                         Text(Fmt.grouped(pch.whitePoint)).font(.system(size: 10.5, design: .monospaced)).monospacedDigit().foregroundStyle(Darkroom.secondary).frame(width: 48, alignment: .trailing)
@@ -1638,6 +1651,7 @@ private struct SpatialPartnerSidebarModule: View {
                                                 set: {
                                                     guard model.partnerChannelStates.indices.contains(idx) else { return }
                                                     model.partnerChannelStates[idx].gamma = Float($0)
+                                                    model.bumpDisplayRevision()
                                                     model.requestRedraw()
                                                 }
                                             ),
@@ -1656,6 +1670,7 @@ private struct SpatialPartnerSidebarModule: View {
                                                 guard model.partnerChannelStates.indices.contains(idx) else { return }
                                                 model.recordUndo("Reset Partner Ch \(idx + 1) Gamma")
                                                 model.partnerChannelStates[idx].gamma = 1.0
+                                                model.bumpDisplayRevision()
                                                 model.requestRedraw()
                                             }
                                             .help("Double-click to reset partner γ to 1.00")
@@ -1981,6 +1996,7 @@ private struct CompactChannelRow: View {
 
     private var d: ChannelDisplaySettings { channel.display }
     @ViewState private var isEditingWindow = false
+    @ViewState private var didCancelWindowEdit = false
     @ViewState private var blackText = ""
     @ViewState private var whiteText = ""
     @FocusState private var focusedField: WindowField?
@@ -2103,8 +2119,12 @@ private struct CompactChannelRow: View {
                             focusedField = .black
                         }
                         .onChange(of: focusedField) { _, new in
-                            if new == nil && isEditingWindow {
-                                commitEditing()
+                            if new == nil {
+                                if didCancelWindowEdit {
+                                    didCancelWindowEdit = false
+                                } else if isEditingWindow {
+                                    commitEditing()
+                                }
                             }
                         }
                     }
@@ -2125,6 +2145,7 @@ private struct CompactChannelRow: View {
     }
 
     private func beginEditing() {
+        didCancelWindowEdit = false
         blackText = String(d.blackPoint)
         whiteText = String(d.whitePoint)
         isEditingWindow = true
@@ -2146,6 +2167,7 @@ private struct CompactChannelRow: View {
     }
 
     private func cancelEditing() {
+        didCancelWindowEdit = true
         isEditingWindow = false
         focusedField = nil
         model.window?.makeFirstResponder(model.canvas)
@@ -2165,6 +2187,7 @@ private struct ChannelCard: View {
     private var d: ChannelDisplaySettings { channel.display }
     private var useFullAxis: Bool { model.usesFullAxis(channel) }
     @ViewState private var isEditingWindow = false
+    @ViewState private var didCancelWindowEdit = false
     @ViewState private var blackText = ""
     @ViewState private var whiteText = ""
     @FocusState private var focusedField: WindowField?
@@ -2339,13 +2362,18 @@ private struct ChannelCard: View {
         .onChange(of: d.blackPoint) { _, _ in if isEditingWindow { cancelEditing() } }
         .onChange(of: d.whitePoint) { _, _ in if isEditingWindow { cancelEditing() } }
         .onChange(of: focusedField) { _, new in
-            if new == nil && isEditingWindow {
-                commitEditing()
+            if new == nil {
+                if didCancelWindowEdit {
+                    didCancelWindowEdit = false
+                } else if isEditingWindow {
+                    commitEditing()
+                }
             }
         }
     }
 
     private func beginEditing() {
+        didCancelWindowEdit = false
         blackText = String(d.blackPoint)
         whiteText = String(d.whitePoint)
         isEditingWindow = true
@@ -2370,6 +2398,7 @@ private struct ChannelCard: View {
     }
 
     private func cancelEditing() {
+        didCancelWindowEdit = true
         isEditingWindow = false
         focusedField = nil
         model.window?.makeFirstResponder(model.canvas)

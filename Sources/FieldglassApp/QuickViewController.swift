@@ -37,7 +37,12 @@ final class QuickViewController: NSObject, NSWindowDelegate {
 
     func show(hint: String) {
         let panel = ensurePanel()
-        model.hint = hint
+        if model.bundle != nil {
+            model.hint = nil
+            model.flashStatus(hint)
+        } else {
+            model.hint = hint
+        }
         present(panel)
     }
 
@@ -106,7 +111,7 @@ final class QuickViewController: NSObject, NSWindowDelegate {
         p.backgroundColor = NSColor(srgbRed: 0x0B / 255, green: 0x0E / 255, blue: 0x13 / 255, alpha: 1)
         p.minSize = NSSize(width: 620, height: 440)
         p.delegate = self
-        p.contentView = NSHostingView(rootView: QuickViewHUD(model: model, controller: self))
+        p.contentView = makeResizableHostingView(QuickViewHUD(model: model, controller: self))
         if !p.setFrameUsingName("FieldglassQuickView") {
             if let screen = NSScreen.main?.visibleFrame {
                 p.setFrame(NSRect(x: screen.midX - 480, y: screen.midY - 370, width: 960, height: 740), display: false)
@@ -251,6 +256,13 @@ final class QuickViewController: NSObject, NSWindowDelegate {
 
     // MARK: NSWindowDelegate
 
+    func windowDidResignKey(_ notification: Notification) {
+        if model.isSpacePanning {
+            model.isSpacePanning = false
+            model.canvas?.refreshCanvasCursor()
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
         model.clear()
     }
@@ -375,12 +387,37 @@ private struct QuickTopBar: View {
             }
             .padding(.leading, 70) // traffic lights
 
-            HStack(spacing: 10) {
-                if model.bundle?.isStandardRGB == true {
-                    Button("Linear 0–65535") { model.resetLinearAll() }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Restore true photo colours (linear, γ 1)")
-                } else if model.bundle?.isLabelMask != true {
+            HStack(spacing: 8) {
+                ViewThatFits(in: .horizontal) {
+                    controlsRow(compact: false)
+                    controlsRow(compact: true)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        controlsRow(compact: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(verbatim: model.zoomBadge)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .fixedSize()
+            }
+            .disabled(model.bundle == nil)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 7)
+        .padding(.bottom, 8)
+        .background(Darkroom.sidebar)
+        .overlay(alignment: .bottom) { Rectangle().fill(Darkroom.hairline).frame(height: 1) }
+    }
+
+    @ViewBuilder
+    private func controlsRow(compact: Bool) -> some View {
+        HStack(spacing: compact ? 5 : 10) {
+            if model.bundle?.isStandardRGB == true {
+                Button(compact ? "Linear" : "Linear 0–65535") { model.resetLinearAll() }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Restore true photo colours (linear, γ 1)")
+            } else if model.bundle?.isLabelMask != true {
                 PillGroup {
                     Button("1–99%") { model.autoWindowAll() }
                         .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isAutoWindowAll))
@@ -393,37 +430,37 @@ private struct QuickTopBar: View {
                         .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isFullWindowAll))
                         .help("Toggle Full range on/off (⇧F)")
                 }
+                .fixedSize()
                 LUTMenu(selection: model.uniformLUT) { model.setLUTAll($0) }
+                    .fixedSize()
                     .help("LUT for all channels (F cycles)")
-                }
-                if model.bundle?.isLabelMask != true {
-                    Button { model.toggleClipOverlay() } label: {
+            }
+            if model.bundle?.isLabelMask != true {
+                Button { model.toggleClipOverlay() } label: {
+                    if compact {
+                        Image(systemName: "exclamationmark.square")
+                    } else {
                         Label("Clip", systemImage: "exclamationmark.square")
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showClipOverlay))
-                    .help("HiLo clipping & 65535 saturation overlay (C)")
                 }
-                if let b = model.bundle {
-                    MasksToggleButton(model: model, bundle: b)
-                }
-                if model.bundle?.dipsStages.count ?? 0 <= 1, model.bundle?.isLabelMask != true, model.bundle?.hasAnyRawSibling == true {
-                    Button(model.showRaw ? "RAW" : "Raw Blink") { model.toggleRawBlink() }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showRaw))
-                        .help("Blink raw sibling (Space)")
-                }
-                OverlayToggleButtons(model: model, allowWorkbenchTools: false)
-                Spacer(minLength: 0)
-                Text(verbatim: model.zoomBadge)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Darkroom.tertiary)
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showClipOverlay))
+                .fixedSize()
+                .help("HiLo clipping & 65535 saturation overlay (C)")
             }
-            .disabled(model.bundle == nil)
+            if let b = model.bundle {
+                MasksToggleButton(model: model, bundle: b)
+                    .fixedSize()
+            }
+            if model.bundle?.dipsStages.count ?? 0 <= 1, model.bundle?.isLabelMask != true, model.bundle?.hasAnyRawSibling == true {
+                Button(model.showRaw ? "RAW" : (compact ? "Raw" : "Raw Blink")) { model.toggleRawBlink() }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showRaw))
+                    .fixedSize()
+                    .help("Blink raw sibling (Space)")
+            }
+            OverlayToggleButtons(model: model, allowWorkbenchTools: false)
+                .fixedSize()
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 7)
-        .padding(.bottom, 8)
-        .background(Darkroom.sidebar)
-        .overlay(alignment: .bottom) { Rectangle().fill(Darkroom.hairline).frame(height: 1) }
+        .fixedSize()
     }
 }
 

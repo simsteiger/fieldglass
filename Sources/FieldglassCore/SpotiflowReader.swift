@@ -192,11 +192,12 @@ public enum SpotiflowReader {
         let r2 = r * r
         let cellSize = r
 
-        struct CellKey: Hashable { let x: Int; let y: Int; let nm: Int }
+        struct CellKey: Hashable { let x: Int; let y: Int; let chKey: String }
         var gridB: [CellKey: [Int]] = [:]
         gridB.reserveCapacity(spotsB.count)
         for (idx, s) in spotsB.enumerated() {
-            let key = CellKey(x: Int(floor(s.xPx / cellSize)), y: Int(floor(s.yPx / cellSize)), nm: s.wavelengthNm ?? 0)
+            let ck = s.wavelengthNm.map(String.init) ?? s.channelLabel
+            let key = CellKey(x: Int(floor(s.xPx / cellSize)), y: Int(floor(s.yPx / cellSize)), chKey: ck)
             gridB[key, default: []].append(idx)
         }
 
@@ -206,10 +207,10 @@ public enum SpotiflowReader {
         for (ia, a) in spotsA.enumerated() {
             let cx = Int(floor(a.xPx / cellSize))
             let cy = Int(floor(a.yPx / cellSize))
-            let nm = a.wavelengthNm ?? 0
+            let ck = a.wavelengthNm.map(String.init) ?? a.channelLabel
             for dy in -1...1 {
                 for dx in -1...1 {
-                    guard let bucket = gridB[CellKey(x: cx + dx, y: cy + dy, nm: nm)] else { continue }
+                    guard let bucket = gridB[CellKey(x: cx + dx, y: cy + dy, chKey: ck)] else { continue }
                     for ib in bucket {
                         let b = spotsB[ib]
                         let ddx = a.xPx - b.xPx

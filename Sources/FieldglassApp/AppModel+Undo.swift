@@ -116,12 +116,15 @@ extension AppModel {
         selectedROIIDs = snap.selectedROIIDs
         spotROIRect = snap.spotROIRect
         bigWarpLandmarks = snap.bigWarpLandmarks
+        spatialBundle?.bigWarpLandmarks = bigWarpLandmarks
+        recomputeLandmarkAffineFit()
         if !snap.partnerChannelStates.isEmpty, snap.partnerChannelStates.count == partnerChannelStates.count {
             partnerChannelStates = snap.partnerChannelStates
         }
         if !managedROIs.isEmpty { showManagedROIs = true }
         restoreUndoState(ruler: snap.ruler, channelDisplays: snap.channelDisplays)
         thresholdPrefixCache = nil
+        bumpROIGeometryRevision()
         if !managedROIs.isEmpty {
             measureManagedROIs()
         } else {

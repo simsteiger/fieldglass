@@ -11,9 +11,9 @@ public struct ColocalizationResult: Sendable, Equatable {
     public let pearsonR: Double
     /// Pearson's correlation coefficient `r_thr` restricted to pixels above `(thresholdA, thresholdB)`.
     public let pearsonAboveThreshold: Double
-    /// Manders' M1: fraction of Channel A total intensity overlapping pixels where `B >= thresholdB`.
+    /// Manders' tM1: fraction of Channel A total intensity in double-positive pixels (`A >= thresholdA && B >= thresholdB`).
     public let mandersM1: Double
-    /// Manders' M2: fraction of Channel B total intensity overlapping pixels where `A >= thresholdA`.
+    /// Manders' tM2: fraction of Channel B total intensity in double-positive pixels (`A >= thresholdA && B >= thresholdB`).
     public let mandersM2: Double
     /// Li's Intensity Correlation Quotient `ICQ ∈ [-0.5, +0.5]` (+0.5 = dependent, 0 = random, -0.5 = segregated).
     public let liICQ: Double
@@ -193,35 +193,43 @@ public enum ColocalizationEngine {
         }
 
         let denom = sqrt(max(0.0, sAA * sBB))
-        let pearsonR = denom > 1e-12 ? (sAB / denom) : 0.0
-        let slope = sAA > 1e-12 ? (sAB / sAA) : 1.0
+        let pearsonR = denom > 1e-12 ? min(1.0, max(-1.0, sAB / denom)) : 0.0
+        let slope = sAA > 1e-12 ? (sAB / sAA) : 0.0
         let intercept = meanB - slope * meanA
-        let liICQ = (Double(icqPos) / Double(totalCount)) - 0.5
+        let liICQ: Double = (sAA <= 1e-12 || sBB <= 1e-12)
+            ? 0.0
+            : (Double(icqPos) / Double(totalCount)) - 0.5
 
-        // Costes auto-threshold search (on the 128×128 2D histogram -> exact, <0.2 ms even for 16K images!)
+        // Costes auto-threshold search (on the 128×128 2D histogram -> exact, <0.2 ms even for 16K images!).
+        // When channels are uncorrelated, anti-correlated, or constant (pearsonR <= 0 or slope <= 0),
+        // Costes regression is undefined so fall back cleanly to Otsu thresholds on the sampled pixels.
         let threshA: UInt16
         let threshB: UInt16
         if let mA = manualThresholdA, let mB = manualThresholdB {
             threshA = mA
             threshB = mB
+        } else if pearsonR <= 0 || slope <= 0 {
+            threshA = manualThresholdA ?? otsuFallbackThreshold(plane: planeA, indices: indices)
+            threshB = manualThresholdB ?? otsuFallbackThreshold(plane: planeB, indices: indices)
         } else {
             let costes = costesThresholdFromGrid(
                 rawGrid: rawGrid, gridSize: gridSize,
                 minA: minA, spanA: spanA, minB: minB, spanB: spanB,
-                slope: slope > 0 ? slope : 1.0, intercept: slope > 0 ? intercept : 0.0
+                slope: slope, intercept: intercept
             )
             threshA = manualThresholdA ?? costes.0
             threshB = manualThresholdB ?? costes.1
         }
 
-        // Pass 2: Manders M1 / M2 + above-threshold Pearson r + quadrant pixel counts
+        // Pass 2: Thresholded Manders tM1 / tM2 + Welford/Pébay centered r_thr + quadrant pixel counts
         var sumAAll = 0.0, sumAColoc = 0.0
         var sumBAll = 0.0, sumBColoc = 0.0
         var thrCount = 0
         var aOnlyCount = 0
         var bOnlyCount = 0
         var doubleNegCount = 0
-        var thrSumA = 0.0, thrSumB = 0.0, thrSumAA = 0.0, thrSumBB = 0.0, thrSumAB = 0.0
+        var thrMeanA = 0.0, thrMeanB = 0.0
+        var thrM2A = 0.0, thrM2B = 0.0, thrC = 0.0
 
         planeA.pixels.withUnsafeBufferPointer { bufA in
             planeB.pixels.withUnsafeBufferPointer { bufB in
@@ -232,12 +240,20 @@ public enum ColocalizationEngine {
                     sumBAll += db
                     let aboveA = a >= threshA
                     let aboveB = b >= threshB
-                    if aboveB { sumAColoc += da }
-                    if aboveA { sumBColoc += db }
                     if aboveA && aboveB {
+                        sumAColoc += da
+                        sumBColoc += db
                         thrCount += 1
-                        thrSumA += da; thrSumB += db
-                        thrSumAA += da * da; thrSumBB += db * db; thrSumAB += da * db
+                        let invN = 1.0 / Double(thrCount)
+                        let deltaA = da - thrMeanA
+                        let deltaB = db - thrMeanB
+                        thrMeanA += deltaA * invN
+                        thrMeanB += deltaB * invN
+                        let deltaA2 = da - thrMeanA
+                        let deltaB2 = db - thrMeanB
+                        thrM2A += deltaA * deltaA2
+                        thrM2B += deltaB * deltaB2
+                        thrC += deltaA * deltaB2
                     } else if aboveA {
                         aOnlyCount += 1
                     } else if aboveB {
@@ -258,12 +274,10 @@ public enum ColocalizationEngine {
         let m2 = sumBAll > 0 ? (sumBColoc / sumBAll) : 0
         var rThr = 0.0
         if thrCount > 1 {
-            let n = Double(thrCount)
-            let cov = thrSumAB - (thrSumA * thrSumB) / n
-            let vA = max(0.0, thrSumAA - (thrSumA * thrSumA) / n)
-            let vB = max(0.0, thrSumBB - (thrSumB * thrSumB) / n)
-            let d = sqrt(vA * vB)
-            rThr = d > 1e-12 ? (cov / d) : 0.0
+            let d = sqrt(max(0.0, thrM2A * thrM2B))
+            if d > 1e-12 {
+                rThr = min(1.0, max(-1.0, thrC / d))
+            }
         }
 
         // Log-normalized cytofluorogram
@@ -299,6 +313,19 @@ public enum ColocalizationEngine {
         )
     }
 
+    private static func otsuFallbackThreshold(plane: TIFFPlane, indices: [Int]?) -> UInt16 {
+        var counts = [Int](repeating: 0, count: 65536)
+        plane.pixels.withUnsafeBufferPointer { buf in
+            let base = buf.baseAddress!
+            if let indices {
+                for idx in indices { counts[Int(base[idx])] += 1 }
+            } else {
+                for i in 0..<buf.count { counts[Int(base[i])] += 1 }
+            }
+        }
+        return ThresholdEngine.autoThreshold(method: .otsu, histogram65536: counts)
+    }
+
     private static func costesThresholdFromGrid(
         rawGrid: [Int],
         gridSize: Int,
@@ -309,39 +336,62 @@ public enum ColocalizationEngine {
         slope: Double,
         intercept: Double
     ) -> (UInt16, UInt16) {
-        // Walk threshold down along regression line until Pearson r of pixels strictly below (tA, tB) <= 0.
+        // Walk threshold down along regression line until Pearson r over the L-shaped
+        // sub-threshold region (A < tA || B < tB) drops to <= 0 (Costes et al. 2004).
         let stepA = spanA / Double(max(1, gridSize - 1))
         let stepB = spanB / Double(max(1, gridSize - 1))
         var bestTA = UInt16(clamping: Int((Double(minA) + spanA * 0.2).rounded()))
         var bestTB = UInt16(clamping: Int((Double(minB) + spanB * 0.2).rounded()))
 
-        for gxT in stride(from: gridSize - 2, through: 1, by: -1) {
-            let tAVal = Double(minA) + Double(gxT) * stepA
-            let tBVal = slope * tAVal + intercept
-            let gyT = min(gridSize - 1, max(1, Int(((tBVal - Double(minB)) / max(1.0, stepB)).rounded())))
-
-            var n = 0.0, sA = 0.0, sB = 0.0, sAA = 0.0, sBB = 0.0, sAB = 0.0
-            for gy in 0..<gyT {
-                let b = Double(minB) + Double(gy) * stepB
-                let row = gy * gridSize
-                for gx in 0..<gxT {
-                    let c = rawGrid[row + gx]
-                    if c == 0 { continue }
-                    let w = Double(c)
-                    let a = Double(minA) + Double(gx) * stepA
-                    n += w; sA += w * a; sB += w * b
-                    sAA += w * a * a; sBB += w * b * b; sAB += w * a * b
+        struct GridCell {
+            let gx: Int
+            let gy: Int
+            let w: Double
+        }
+        var cells: [GridCell] = []
+        cells.reserveCapacity(gridSize * 8)
+        for gy in 0..<gridSize {
+            let row = gy * gridSize
+            for gx in 0..<gridSize {
+                let c = rawGrid[row + gx]
+                if c > 0 {
+                    cells.append(GridCell(gx: gx, gy: gy, w: Double(c)))
                 }
             }
+        }
+
+        for gxT in stride(from: gridSize - 1, through: 1, by: -1) {
+            let tAVal = Double(minA) + Double(gxT) * stepA
+            let tBVal = slope * tAVal + intercept
+            let gyTFloat = ((tBVal - Double(minB)) / max(1e-9, stepB)).rounded()
+            let gyT = Int(max(0.0, min(Double(gridSize), gyTFloat)))
+
+            var n = 0.0, sX = 0.0, sY = 0.0
+            for cell in cells where cell.gx < gxT || cell.gy < gyT {
+                n += cell.w
+                sX += cell.w * Double(cell.gx)
+                sY += cell.w * Double(cell.gy)
+            }
             guard n > 10 else { break }
-            let cov = sAB - (sA * sB) / n
-            if cov <= 0 {
-                bestTA = UInt16(clamping: Int(tAVal.rounded()))
-                bestTB = UInt16(clamping: Int(max(Double(minB), min(65535.0, tBVal)).rounded()))
+
+            let meanX = sX / n
+            let meanY = sY / n
+            var cov = 0.0, vX = 0.0, vY = 0.0
+            for cell in cells where cell.gx < gxT || cell.gy < gyT {
+                let dx = Double(cell.gx) - meanX
+                let dy = Double(cell.gy) - meanY
+                vX += cell.w * dx * dx
+                vY += cell.w * dy * dy
+                cov += cell.w * dx * dy
+            }
+
+            let candTA = UInt16(clamping: Int(max(0.0, min(65535.0, tAVal)).rounded()))
+            let candTB = UInt16(clamping: Int(max(Double(minB), min(65535.0, tBVal)).rounded()))
+            bestTA = candTA
+            bestTB = candTB
+            if vX <= 1e-12 || vY <= 1e-12 || cov <= 0 {
                 return (bestTA, bestTB)
             }
-            bestTA = UInt16(clamping: Int(tAVal.rounded()))
-            bestTB = UInt16(clamping: Int(max(Double(minB), min(65535.0, tBVal)).rounded()))
         }
         return (bestTA, bestTB)
     }

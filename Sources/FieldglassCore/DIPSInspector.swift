@@ -459,9 +459,9 @@ public enum DIPSInspector {
                     }
                     let detail = field("detail", "flags", "flag", "verdict")
                     if let severity = field("severity") { return (severity, detail) }
-                    // DIPS denoise.qc.VERDICT_IS_CONCERNING flags these three outcomes for review.
+                    // DIPS denoise.qc.VERDICT_IS_CONCERNING flags these outcomes for review.
                     switch detail {
-                    case "background_noise_increased", "signal_amplified", "signal_suppressed": return ("warning", detail)
+                    case "background_noise_increased", "signal_amplified", "signal_suppressed", "minimal_effect": return ("warning", detail)
                     case "denoising_as_expected": return ("pass", detail)
                     default: return (nil, detail)
                     }
@@ -480,9 +480,15 @@ public enum DIPSInspector {
         let config = json(root.appendingPathComponent("_run_info.json"))["configuration"] as? JSON ?? [:]
         let stem = normalized(file)
         let metadata = acquisition(file)
-        let stitchFiles = contents(dir).filter { $0.lastPathComponent.hasSuffix("_stitching_metadata.json") }
-        let stitch = json(stitchFiles.first { stem.hasPrefix(String($0.lastPathComponent.dropLast("_stitching_metadata.json".count)).lowercased()) }
-                          ?? (stitchFiles.count == 1 ? stitchFiles[0] : nil))
+        let stitchFiles = contents(dir).filter { $0.lastPathComponent.lowercased().hasSuffix("stitching_metadata.json") }
+        let stitch = json(stitchFiles.first { file in
+            let lower = file.lastPathComponent.lowercased()
+            if lower == "stitching_metadata.json" { return false }
+            let suffix = lower.hasSuffix("_stitching_metadata.json") ? "_stitching_metadata.json" : "stitching_metadata.json"
+            let prefix = String(lower.dropLast(suffix.count))
+            return !prefix.isEmpty && stem.hasPrefix(prefix)
+        } ?? stitchFiles.first { $0.lastPathComponent.lowercased() == "stitching_metadata.json" }
+          ?? (stitchFiles.count == 1 ? stitchFiles[0] : nil))
         guard projection != nil || !metadata.isEmpty || !stitch.isEmpty || !config.isEmpty else { return nil }
         let registration = stitch["registration"] as? JSON ?? [:]
         let sizes = registration["resolution_um"] as? [Double] ?? []

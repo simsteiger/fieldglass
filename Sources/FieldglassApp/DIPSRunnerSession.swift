@@ -14,32 +14,38 @@ final class DIPSRunnerSession {
     var options = DIPSCommandOptions()
     var inputPath = ""
     private(set) var executableOverride = UserDefaults.standard.string(forKey: DIPSRunnerSession.executableKey) ?? ""
+    private(set) var supportsStitchBorderCrop = false
+    @ObservationIgnored private var probedBorderCropExecutablePath: String?
 
     // MARK: Multi-Run Spotiflow Batch State
     var spotiflowRuns: [SpotiflowRunConfig] = []
     var spotiflowOutputPath = ""
     var spotiflowROIScope: ROIRunScope = .fullImage
+    private(set) var lastSpotiflowOutputURL: URL?
     private(set) var spotiflowPythonOverride = UserDefaults.standard.string(forKey: DIPSRunnerSession.spotiflowPythonKey) ?? ""
 
     // MARK: Standalone Cellpose (Any Image / Single ROI / Batch Multi-ROI) State
     var cellposeConfig = CellposeRunConfig()
     var cellposeOutputMaskPath = ""
     var autoAttachCellposeMask = true
-    private(set) var lastCellposeDidAutoAttach = false
+    var lastCellposeDidAutoAttach = false
     private(set) var lastCellposeOutputMaskURL: URL?
     private(set) var lastCellposeOutputMode: CellposeOutputMode = .addNewLayer
     private(set) var lastCellposeLayerName: String = "CellposeSAM"
     private(set) var lastCellposeScopeLabel: String = "Full Image"
+    private(set) var lastCellposeLoadToken: Int?
+    private(set) var lastCellposeModelName: String?
     private(set) var cellposePythonOverride = UserDefaults.standard.string(forKey: DIPSRunnerSession.cellposePythonKey) ?? ""
     @ObservationIgnored private var cellposePrimaryChannelInitialized = false
     @ObservationIgnored private var userPickedCustomCellposePath = false
-    @ObservationIgnored var onCellposeSucceeded: (@MainActor (URL, CellposeOutputMode, String, String, String) -> Void)?
+    @ObservationIgnored var onCellposeSucceeded: (@MainActor (URL, CellposeOutputMode, String, String, String, Int?) -> Void)?
 
     private(set) var console = ""
     private(set) var isRunning = false
     private(set) var startedAt: Date?
     private(set) var finishedAt: Date?
     private(set) var exitCode: Int32?
+    var lastCompletedKind: DIPSCommandKind?
     private(set) var wasCancelled = false
     private(set) var launchError: String?
     @ObservationIgnored private var process: DIPSRunningProcess?
@@ -50,14 +56,22 @@ final class DIPSRunnerSession {
     /// Clears stale per-dataset Spotiflow channel lists & previous run results when opening a new image.
     func resetForNewDataset() {
         guard !isRunning else { return }
+        inputPath = ""
+        lastSuggested = ""
+        lastSuggestedSpotsOut = ""
         spotiflowRuns = []
         spotiflowOutputPath = ""
+        lastSpotiflowOutputURL = nil
+        cellposeConfig.secondaryChannelIndex = nil
         cellposeOutputMaskPath = ""
         lastCellposeOutputMaskURL = nil
         lastCellposeDidAutoAttach = false
+        lastCellposeLoadToken = nil
+        lastCellposeModelName = nil
         cellposePrimaryChannelInitialized = false
         userPickedCustomCellposePath = false
         lastSuggestedCellposeOut = ""
+        lastCompletedKind = nil
         exitCode = nil
         wasCancelled = false
         launchError = nil
@@ -78,12 +92,15 @@ final class DIPSRunnerSession {
     func setExecutableOverride(_ path: String) {
         executableOverride = path
         cachedExecutableKey = nil
+        probedBorderCropExecutablePath = nil
+        supportsStitchBorderCrop = false
         let trimmed = path.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty {
             UserDefaults.standard.removeObject(forKey: Self.executableKey)
         } else {
             UserDefaults.standard.set(trimmed, forKey: Self.executableKey)
         }
+        refreshStitchOptionSupportIfNeeded()
     }
 
     func setSpotiflowPythonOverride(_ path: String) {
@@ -147,8 +164,31 @@ final class DIPSRunnerSession {
         URL(fileURLWithPath: (spotiflowOutputPath as NSString).expandingTildeInPath)
     }
 
+    func refreshStitchOptionSupportIfNeeded() {
+        let exe = executable
+        let key = exe?.path ?? ""
+        if probedBorderCropExecutablePath == key { return }
+        probedBorderCropExecutablePath = key
+        guard let exe else {
+            supportsStitchBorderCrop = false
+            return
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            let supported = DIPSRunner.supportsOption("--crop-black-borders", subcommand: "stitch", executable: exe)
+            await MainActor.run { [weak self] in
+                guard let self, self.probedBorderCropExecutablePath == key else { return }
+                self.supportsStitchBorderCrop = supported
+            }
+        }
+    }
+
     var arguments: [String] {
-        DIPSRunner.buildArguments(kind: kind, inputURL: inputURL, options: options)
+        DIPSRunner.buildArguments(
+            kind: kind,
+            inputURL: inputURL,
+            options: options,
+            supportsBorderCrop: supportsStitchBorderCrop
+        )
     }
 
     var enabledSpotiflowCount: Int {
@@ -232,6 +272,9 @@ final class DIPSRunnerSession {
     func prepare(kind newKind: DIPSCommandKind, bundle: ChannelBundle?) {
         guard !isRunning else { return }
         kind = newKind
+        if newKind == .stitch {
+            refreshStitchOptionSupportIfNeeded()
+        }
         let suggested = Self.defaultInput(for: newKind, bundle: bundle)
         if inputPath.isEmpty || inputPath == lastSuggested { inputPath = suggested ?? inputPath }
         lastSuggested = suggested ?? lastSuggested
@@ -258,6 +301,11 @@ final class DIPSRunnerSession {
                 }
             } else if let b = bundle, !b.channels.indices.contains(cellposeConfig.primaryChannelIndex) {
                 cellposeConfig.primaryChannelIndex = nucIdx
+            }
+            if let sec = cellposeConfig.secondaryChannelIndex,
+               let b = bundle,
+               !b.channels.indices.contains(sec) {
+                cellposeConfig.secondaryChannelIndex = nil
             }
             refreshSuggestedCellposeOutputMaskPath(bundle: bundle)
         }
@@ -351,9 +399,17 @@ final class DIPSRunnerSession {
 
     static func defaultInput(for kind: DIPSCommandKind, bundle: ChannelBundle?) -> String? {
         guard let b = bundle else { return nil }
-        if let o = b.dipsOverview {
+        // Re-inspect disk live so newly created _TIF_MaxProj / _TIF_Stack folders after `dips process`
+        // are picked up immediately when stepping Process -> Denoise / Stitch / Segment / Stats!
+        let probeURL = b.sourceURLs.first ?? b.sourceDirectory
+        let liveOverview = DIPSPipeline.inspectOverview(
+            for: [probeURL],
+            currentMaskURL: b.maskURL,
+            currentMaskCellCount: b.maskCellCount
+        ) ?? b.dipsOverview
+        if let o = liveOverview {
             switch kind {
-            case .process: return o.experimentRoot.path
+            case .process, .denoise: return o.experimentRoot.path
             default: return (o.projectionRoot ?? o.experimentRoot).path
             }
         }
@@ -368,7 +424,8 @@ final class DIPSRunnerSession {
         isMIP: Bool = false,
         activeROIRect: CGRect? = nil,
         cellposeROIs: [ROIScopeGeometry] = [],
-        spotiflowROIs: [ROIScopeGeometry] = []
+        spotiflowROIs: [ROIScopeGeometry] = [],
+        loadToken: Int? = nil
     ) {
         guard !isRunning else { return }
         launchError = nil
@@ -378,7 +435,14 @@ final class DIPSRunnerSession {
             return
         }
         if kind == .cellpose {
-            startCellpose(bundle: bundle, currentZ: currentZ, isMIP: isMIP, activeROIRect: activeROIRect, roiGeometries: cellposeROIs)
+            startCellpose(
+                bundle: bundle,
+                currentZ: currentZ,
+                isMIP: isMIP,
+                activeROIRect: activeROIRect,
+                roiGeometries: cellposeROIs,
+                loadToken: loadToken
+            )
             return
         }
 
@@ -416,9 +480,14 @@ final class DIPSRunnerSession {
             launchError = "Enable at least one Spotiflow run configuration."
             return
         }
+        if let emptyRun = activeRuns.first(where: { $0.channels.isEmpty }) {
+            launchError = "Select at least one channel for Spotiflow run “\(emptyRun.label)”."
+            return
+        }
         let outDir = spotiflowOutputPath.trimmingCharacters(in: .whitespaces).isEmpty
             ? SpotiflowRunner.defaultSpotsDirectory(for: b, fallbackDirectory: b.sourceDirectory)
             : spotiflowOutputURL
+        lastSpotiflowOutputURL = outDir
         let spec = SpotiflowRunner.buildSpec(
             bundle: b, runs: activeRuns, outputSpotsDir: outDir,
             roiGeometries: roiGeometries, currentZ: currentZ, useMIP: isMIP
@@ -433,7 +502,14 @@ final class DIPSRunnerSession {
         }
     }
 
-    private func startCellpose(bundle: ChannelBundle?, currentZ: Int?, isMIP: Bool, activeROIRect: CGRect?, roiGeometries: [ROIScopeGeometry]) {
+    private func startCellpose(
+        bundle: ChannelBundle?,
+        currentZ: Int?,
+        isMIP: Bool,
+        activeROIRect: CGRect?,
+        roiGeometries: [ROIScopeGeometry],
+        loadToken: Int?
+    ) {
         guard let b = bundle else {
             launchError = "Open an image in Fieldglass first to run Cellpose."
             return
@@ -446,11 +522,12 @@ final class DIPSRunnerSession {
         if !userPickedCustomCellposePath && (cellposeOutputMaskPath.trimmingCharacters(in: .whitespaces).isEmpty || (cellposeConfig.outputMode == .addNewLayer && FileManager.default.fileExists(atPath: cellposeOutputMaskURL.path))) {
             refreshSuggestedCellposeOutputMaskPath(bundle: b)
         }
-        let outMask = cellposeOutputMaskPath.trimmingCharacters(in: .whitespaces).isEmpty
+        let requestedOut = cellposeOutputMaskPath.trimmingCharacters(in: .whitespaces).isEmpty
             ? CellposeRunner.defaultOutputMaskURL(for: b, modelName: cellposeConfig.modelNameOrPath, layerName: cellposeConfig.layerName)
             : cellposeOutputMaskURL
         lastCellposeDidAutoAttach = false
-        lastCellposeOutputMaskURL = outMask
+        lastCellposeLoadToken = loadToken
+        lastCellposeModelName = cellposeConfig.modelNameOrPath
         lastCellposeOutputMode = cellposeConfig.outputMode
         let trimmedLayer = cellposeConfig.layerName.trimmingCharacters(in: .whitespacesAndNewlines)
         lastCellposeLayerName = trimmedLayer.isEmpty
@@ -460,12 +537,20 @@ final class DIPSRunnerSession {
         let spec = CellposeRunner.buildSpec(
             bundle: b,
             config: cellposeConfig,
-            outputMaskURL: outMask,
+            outputMaskURL: requestedOut,
             activeROIRect: activeROIRect,
             roiGeometries: roiGeometries,
             currentZ: currentZ,
             useMIP: isMIP
         )
+        // Always record the actual resolved spec path (after non-overwrite protection) so auto-attach
+        // NEVER looks at a stale/pre-redirect path!
+        let actualOutMask = URL(fileURLWithPath: spec.outputMaskPath)
+        lastCellposeOutputMaskURL = actualOutMask
+        if !userPickedCustomCellposePath {
+            cellposeOutputMaskPath = spec.outputMaskPath
+            lastSuggestedCellposeOut = spec.outputMaskPath
+        }
         do {
             let (scriptURL, specURL) = try CellposeRunner.prepareExecutionFiles(spec: spec)
             let header = "$ \(CellposeRunner.shellPreview(python: py, spec: spec))\n"
@@ -479,12 +564,14 @@ final class DIPSRunnerSession {
     private func launchProcess(executable: URL, arguments: [String], workingDirectory: URL, header: String) {
         console = header
         exitCode = nil
+        lastCompletedKind = nil
         wasCancelled = false
         finishedAt = nil
         startedAt = Date()
         isRunning = true
         runToken += 1
         let token = runToken
+        let startedKind = kind
         do {
             let proc = try DIPSRunner.start(executable: executable, arguments: arguments, workingDirectory: workingDirectory) { [weak self] chunk in
                 Task { @MainActor in self?.append(chunk, token: token) }
@@ -493,7 +580,7 @@ final class DIPSRunnerSession {
             Task { [weak self] in
                 let code = await proc.waitForExit()
                 try? await Task.sleep(for: .milliseconds(150))
-                self?.finish(code: code, token: token)
+                self?.finish(code: code, token: token, completedKind: startedKind)
             }
         } catch {
             isRunning = false
@@ -528,21 +615,45 @@ final class DIPSRunnerSession {
         }
     }
 
-    private func finish(code: Int32, token: Int) {
+    private func finish(code: Int32, token: Int, completedKind: DIPSCommandKind) {
         guard token == runToken else { return }
         exitCode = code
+        lastCompletedKind = completedKind
         isRunning = false
         finishedAt = Date()
         process = nil
         if code == 0, !wasCancelled {
             ChannelLoader.invalidateCaches()
-            if kind == .cellpose, autoAttachCellposeMask,
-               let maskURL = lastCellposeOutputMaskURL,
-               FileManager.default.fileExists(atPath: maskURL.path),
-               let cb = onCellposeSucceeded {
-                lastCellposeDidAutoAttach = true
-                cb(maskURL, lastCellposeOutputMode, lastCellposeLayerName, lastCellposeScopeLabel, cellposeConfig.modelNameOrPath)
+            if completedKind == .cellpose {
+                // If Python's own non-overwrite guard redirected the output path, pick up the exact written path from the Done line.
+                if let redirected = Self.parseWrittenCellposeMaskPath(from: console),
+                   FileManager.default.fileExists(atPath: redirected.path) {
+                    lastCellposeOutputMaskURL = redirected
+                }
+                if autoAttachCellposeMask,
+                   let maskURL = lastCellposeOutputMaskURL,
+                   FileManager.default.fileExists(atPath: maskURL.path),
+                   let cb = onCellposeSucceeded {
+                    cb(
+                        maskURL,
+                        lastCellposeOutputMode,
+                        lastCellposeLayerName,
+                        lastCellposeScopeLabel,
+                        lastCellposeModelName ?? cellposeConfig.modelNameOrPath,
+                        lastCellposeLoadToken
+                    )
+                }
             }
         }
+    }
+
+    private static func parseWrittenCellposeMaskPath(from log: String) -> URL? {
+        for line in log.split(separator: "\n").reversed() {
+            if line.contains("[Fieldglass Cellpose] Done in "), let arrow = line.range(of: " -> ") {
+                let path = line[arrow.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !path.isEmpty { return URL(fileURLWithPath: path) }
+            }
+        }
+        return nil
     }
 }

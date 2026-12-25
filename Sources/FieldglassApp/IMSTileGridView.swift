@@ -61,7 +61,7 @@ struct IMSTileGridView: View {
                 footerBar(grid)
             }
         }
-        .frame(minWidth: 860, maxWidth: .infinity, minHeight: 620, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
         .onAppear { loadGrid(mip: false) }
@@ -90,7 +90,8 @@ struct IMSTileGridView: View {
                     .truncationMode(.middle)
                 }
             }
-            Spacer(minLength: 0)
+            .frame(minWidth: 0, alignment: .leading)
+            Spacer(minLength: 6)
             Button {
                 model.openRunner(.process)
             } label: {
@@ -140,7 +141,7 @@ struct IMSTileGridView: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             Button {
                 useMIP.toggle()
@@ -191,6 +192,9 @@ struct IMSTileGridView: View {
                         let spanY = max(1e-6, maxY - minY)
                         let gCols = max(1, grid.gridCols)
                         let gRows = max(1, grid.gridRows)
+                        let fallbackStep = max(0.5, 1.0 - grid.estimatedOverlapPercent / 100.0)
+                        let fallbackSpanX = Double(max(0, gCols - 1)) * fallbackStep + 1.0
+                        let fallbackSpanY = Double(max(0, gRows - 1)) * fallbackStep + 1.0
 
                         ForEach(grid.tiles) { tile in
                             let rect: CGRect = {
@@ -204,9 +208,12 @@ struct IMSTileGridView: View {
                                         height: (ty1 - ty0) / spanY * drawH
                                     )
                                 }
-                                let cw = drawW / CGFloat(gCols)
-                                let ch = drawH / CGFloat(gRows)
-                                return CGRect(x: CGFloat(tile.gridCol) * cw, y: CGFloat(tile.gridRow) * ch, width: cw, height: ch)
+                                return CGRect(
+                                    x: CGFloat(Double(tile.gridCol) * fallbackStep / fallbackSpanX) * drawW,
+                                    y: CGFloat(Double(tile.gridRow) * fallbackStep / fallbackSpanY) * drawH,
+                                    width: CGFloat(1.0 / fallbackSpanX) * drawW,
+                                    height: CGFloat(1.0 / fallbackSpanY) * drawH
+                                )
                             }()
                             let isHover = hoveredTileID == tile.id
                             Button { openTile(tile) } label: {

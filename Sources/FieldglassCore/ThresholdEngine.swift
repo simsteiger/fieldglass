@@ -200,12 +200,15 @@ public enum ThresholdEngine {
 
         let start = searchRight ? peakI : minI
         let end = searchRight ? maxI : peakI
+        let sign = searchRight ? 1.0 : -1.0
         var bestDist = -1.0
         var bestT = peakI
         for i in start...end {
-            let dist = abs(dy * Double(i) - dx * h[i] + x2 * y1 - y2 * x1) / denom
-            if dist > bestDist {
-                bestDist = dist
+            // Signed perpendicular distance strictly below the peak-to-tail chord
+            // (negative for secondary peaks protruding above the chord).
+            let signedDist = sign * (dy * Double(i) - dx * h[i] + x2 * y1 - y2 * x1) / denom
+            if signedDist > bestDist {
+                bestDist = signedDist
                 bestT = i
             }
         }

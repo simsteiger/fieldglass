@@ -14,9 +14,10 @@ public struct TimeSeriesChannelCurve: Identifiable, Sendable, Equatable {
     public let tint: ChannelTint
     /// Raw mean uint16 intensity at each timepoint `0..<sizeT`.
     public let meanByT: [Double]
-    /// Normalized intensity `mean(t) / max(mean(0), 1e-6)` (`F / F0`).
+    /// Normalized intensity `mean(t) / f0` (`F / F0`), where `f0` is the first positive baseline frame
+    /// (all `0` when every frame is non-positive).
     public let normalizedByT: [Double]
-    /// Fractional retention at last frame (`mean(T-1) / mean(0)`).
+    /// Fractional retention at last frame (`mean(T-1) / f0`, or `1.0` when every frame is non-positive).
     public let retentionFraction: Double
     /// Estimated photobleaching percent loss `(1 - retention) * 100`.
     public var bleachingPercent: Double { max(0.0, (1.0 - retentionFraction) * 100.0) }
@@ -26,10 +27,14 @@ public struct TimeSeriesChannelCurve: Identifiable, Sendable, Equatable {
         self.label = label
         self.tint = tint
         self.meanByT = meanByT
-        let f0 = max(meanByT.first ?? 1.0, 1e-6)
-        self.normalizedByT = meanByT.map { $0 / f0 }
-        let last = meanByT.last ?? f0
-        self.retentionFraction = last / f0
+        if let f0 = meanByT.first(where: { $0.isFinite && $0 > 0 }) {
+            self.normalizedByT = meanByT.map { $0 / f0 }
+            let last = meanByT.last ?? f0
+            self.retentionFraction = last / f0
+        } else {
+            self.normalizedByT = [Double](repeating: 0.0, count: meanByT.count)
+            self.retentionFraction = 1.0
+        }
     }
 }
 
@@ -125,7 +130,7 @@ public enum TimeSeriesAnalyzer {
 
         var perChannelMeans: [[Double]] = Array(repeating: [Double](repeating: 0, count: dims.sizeT), count: chCount)
         for t in 0..<dims.sizeT {
-            guard let frameBundle = try? ChannelLoader.load(urls: urls, zIndex: zIndex, tIndex: t, mip: isMIP) else { continue }
+            guard let frameBundle = try? ChannelLoader.load(urls: urls, zIndex: zIndex, tIndex: t, mip: isMIP, includeDIPSContext: false) else { continue }
             for c in 0..<min(chCount, frameBundle.channels.count) {
                 let plane = frameBundle.channels[c].plane
                 guard plane.width == w, plane.height == h else { continue }

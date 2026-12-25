@@ -532,7 +532,33 @@ public enum BioFormatsImportCache {
             .appendingPathComponent("Library/Caches/Fieldglass/ImportCache", isDirectory: true)
     }
 
-    /// Locates an installed `bfconvert` CLI or `/Applications/Fiji.app` Bio-Formats executable to convert
+    /// Standard macOS installation locations for `Fiji.app` (consistent across FieldglassCore & FieldglassApp).
+    public static func fijiAppCandidateURLs(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        [
+            URL(fileURLWithPath: "/Applications/Fiji.app", isDirectory: true),
+            URL(fileURLWithPath: "/Applications/Fiji/Fiji.app", isDirectory: true),
+            homeDirectory.appendingPathComponent("Applications/Fiji.app", isDirectory: true),
+        ]
+    }
+
+    /// Headless Fiji executable candidate paths across all 3 standard macOS installation locations.
+    public static func fijiExecutableCandidatePaths(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [String] {
+        let binaries = [
+            "Contents/MacOS/ImageJ-macosx",
+            "Contents/MacOS/fiji-macos-arm64",
+            "Contents/MacOS/fiji-macos",
+            "Contents/MacOS/fiji-macos-x64",
+        ]
+        return fijiAppCandidateURLs(homeDirectory: homeDirectory).flatMap { app in
+            binaries.map { app.appendingPathComponent($0).path }
+        }
+    }
+
+    /// Locates an installed `bfconvert` CLI or `Fiji.app` Bio-Formats executable to convert
     /// proprietary vendor formats (`.czi`, `.nd2`, `.lif`, `.lsm`) into lossless cached OME-TIFFs.
     public static func resolveConvertedOMETIFF(for url: URL) throws -> URL {
         let fm = FileManager.default
@@ -561,12 +587,8 @@ public enum BioFormatsImportCache {
             }
         }
 
-        // Fallback: headless Fiji Bio-Formats macro
-        let fijiCandidates = [
-            "/Applications/Fiji.app/Contents/MacOS/ImageJ-macosx",
-            "/Applications/Fiji.app/Contents/MacOS/fiji-macos-arm64",
-            "/Applications/Fiji.app/Contents/MacOS/fiji-macos",
-        ]
+        // Fallback: headless Fiji Bio-Formats macro across all standard macOS Fiji.app locations
+        let fijiCandidates = fijiExecutableCandidatePaths()
         if let fijiExe = fijiCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
             let escSrc = url.path.replacingOccurrences(of: "]", with: "\\]")
             let escDst = cached.path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
@@ -590,7 +612,7 @@ public enum BioFormatsImportCache {
 
         throw FieldglassError.fileUnreadable(
             url,
-            "Proprietary \(url.pathExtension.uppercased()) files require Fiji (/Applications/Fiji.app with Bio-Formats) or `bfconvert` (brew install bftools) for automatic lossless OME-TIFF import."
+            "Proprietary \(url.pathExtension.uppercased()) files require Fiji (/Applications/Fiji.app, /Applications/Fiji/Fiji.app, or ~/Applications/Fiji.app with Bio-Formats) or `bfconvert` (brew install bftools) for automatic lossless OME-TIFF import."
         )
     }
 }

@@ -47,6 +47,7 @@ struct AnalysisToolsView: View {
     @ViewState private var manualThreshAText: String = ""
     @ViewState private var manualThreshBText: String = ""
     @ViewState private var isComputingColoc: Bool = false
+    @ViewState private var suppressColocChangeTriggers: Bool = false
 
     // Chrome popovers
     @ViewState private var showROIScopePopover: Bool = false
@@ -94,7 +95,7 @@ struct AnalysisToolsView: View {
                 }
             }
         }
-        .frame(minWidth: 860, maxWidth: .infinity, minHeight: 580, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .onAppear {
             syncThresholdTextFields()
@@ -137,12 +138,21 @@ struct AnalysisToolsView: View {
                 scheduleLiveParticleCount(immediate: true)
             }
         }
-        .onChange(of: model.textureGeneration) { _, _ in
+        .onChange(of: model.imagePixelGeneration) { _, _ in
             invalidateThresholdCache()
             reconcileChannelIndices()
             if activeScopePixelCount > Self.liveCountPixelLimit {
                 liveAutoCount = false
             }
+            if model.analysisStudioTab == .colocalization {
+                recomputeColocalization()
+            } else {
+                scheduleLiveParticleCount(immediate: true)
+            }
+        }
+        .onChange(of: model.roiGeometryRevision) { _, _ in
+            guard case .roi = model.analysisScope else { return }
+            invalidateThresholdCache()
             if model.analysisStudioTab == .colocalization {
                 recomputeColocalization()
             } else {
@@ -170,22 +180,22 @@ struct AnalysisToolsView: View {
             }
         }
         .onChange(of: model.managedROIs.count) { _, _ in
-            invalidateThresholdCache()
             if case .roi(let id) = model.analysisScope,
                !model.managedROIs.contains(where: { $0.id == id }) {
                 model.setAnalysisScope(.fullImage)
             }
-            if model.analysisStudioTab == .colocalization {
-                recomputeColocalization()
-            }
         }
         .onChange(of: model.spotROIRect) { _, _ in
-            invalidateThresholdCache()
-            if model.analysisScope == .quickCrop && model.spotROIRect == nil {
+            guard model.analysisScope == .quickCrop else { return }
+            if model.spotROIRect == nil {
                 model.setAnalysisScope(.fullImage)
-            }
-            if model.analysisStudioTab == .colocalization {
-                recomputeColocalization()
+            } else {
+                invalidateThresholdCache()
+                if model.analysisStudioTab == .colocalization {
+                    recomputeColocalization()
+                } else {
+                    scheduleLiveParticleCount(immediate: true)
+                }
             }
         }
     }
@@ -249,26 +259,46 @@ struct AnalysisToolsView: View {
     }
 
     private func reconcileChannelIndices() {
-        if colocUsePartnerB && (model.compareBundle?.channels.isEmpty ?? true) {
+        let hasPartner = !(model.compareBundle?.channels.isEmpty ?? true)
+        if colocUsePartnerB && !hasPartner {
             colocUsePartnerB = false
         }
         if let b = model.bundle, !b.channels.isEmpty {
             if colocChannelA >= b.channels.count { colocChannelA = 0 }
-            if !colocUsePartnerB && colocChannelB >= b.channels.count {
-                colocChannelB = min(1, b.channels.count - 1)
+            if !colocUsePartnerB {
+                if b.channels.count >= 2 {
+                    if colocChannelB >= b.channels.count || colocChannelB == colocChannelA {
+                        colocChannelB = (colocChannelA == 0 ? 1 : 0)
+                    }
+                } else if hasPartner {
+                    colocUsePartnerB = true
+                    colocChannelB = 0
+                } else {
+                    colocChannelB = 0
+                }
+            } else if let p = model.compareBundle, colocChannelB >= p.channels.count {
+                colocChannelB = 0
             }
         }
     }
 
     private func reconcilePartnerChannelIndices() {
-        if colocUsePartnerB {
-            let pCount = model.compareBundle?.channels.count ?? 0
-            if pCount == 0 {
-                colocUsePartnerB = false
-                colocChannelB = min(1, max(0, (model.bundle?.channels.count ?? 1) - 1))
-            } else if colocChannelB >= pCount {
+        let pCount = model.compareBundle?.channels.count ?? 0
+        if pCount > 0 {
+            if (model.bundle?.channels.count ?? 0) < 2 && !colocUsePartnerB {
+                suppressColocChangeTriggers = true
+                colocUsePartnerB = true
+                colocChannelB = 0
+                DispatchQueue.main.async { suppressColocChangeTriggers = false }
+            } else if colocUsePartnerB && colocChannelB >= pCount {
                 colocChannelB = 0
             }
+        } else if colocUsePartnerB {
+            suppressColocChangeTriggers = true
+            colocUsePartnerB = false
+            let chCount = model.bundle?.channels.count ?? 0
+            colocChannelB = chCount >= 2 ? (colocChannelA == 0 ? 1 : 0) : 0
+            DispatchQueue.main.async { suppressColocChangeTriggers = false }
         }
     }
 
@@ -308,6 +338,18 @@ struct AnalysisToolsView: View {
         }
     }
 
+    private func parseClampedManualThreshold(_ raw: String, fallback: UInt16) -> (value: UInt16, text: String) {
+        let digits = raw.filter(\.isNumber)
+        guard !digits.isEmpty else {
+            return (fallback, "\(fallback)")
+        }
+        if let parsed = Int(digits) {
+            let clamped = UInt16(clamping: min(max(0, parsed), 65535))
+            return (clamped, "\(clamped)")
+        }
+        return (UInt16.max, "\(UInt16.max)")
+    }
+
     private func recomputeColocalization() {
         guard let b = model.bundle, !b.channels.isEmpty else { return }
         let hasPartner = !(model.compareBundle?.channels.isEmpty ?? true)
@@ -321,8 +363,19 @@ struct AnalysisToolsView: View {
             : max(0, b.channels.count - 1)
         let safeB = min(colocChannelB, maxB)
 
-        let manualA: UInt16? = colocManualThresholds ? UInt16(manualThreshAText.filter(\.isNumber)) : nil
-        let manualB: UInt16? = colocManualThresholds ? UInt16(manualThreshBText.filter(\.isNumber)) : nil
+        let manualA: UInt16?
+        let manualB: UInt16?
+        if colocManualThresholds {
+            let parsedA = parseClampedManualThreshold(manualThreshAText, fallback: model.lastColocalization?.thresholdA ?? 0)
+            let parsedB = parseClampedManualThreshold(manualThreshBText, fallback: model.lastColocalization?.thresholdB ?? 0)
+            if manualThreshAText != parsedA.text { manualThreshAText = parsedA.text }
+            if manualThreshBText != parsedB.text { manualThreshBText = parsedB.text }
+            manualA = parsedA.value
+            manualB = parsedB.value
+        } else {
+            manualA = nil
+            manualB = nil
+        }
 
         isComputingColoc = true
         model.runColocalizationAsync(
@@ -576,11 +629,14 @@ struct AnalysisToolsView: View {
                 }
                 .padding(14)
             }
-            .frame(width: 396)
+            .frame(width: 380)
+            .clipped()
 
             Divider().overlay(Darkroom.hairline)
 
             particleResultsColumn(cov: cov)
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
         }
     }
 
@@ -648,8 +704,11 @@ struct AnalysisToolsView: View {
     }
 
     private func thresholdRangeCard(activeCh: LoadedChannel?, cov: (foreground: Int, total: Int, percent: Double)) -> some View {
-        let domainMin = Double(activeCh?.stats.adaptiveDomainMin ?? 0)
-        let domainMax = Double(max(Int(activeCh?.stats.maxValue ?? 65535), Int(activeCh?.stats.adaptiveDomainMax ?? 1000) + 1))
+        let domainMin = min(Double(model.thresholdLower), Double(activeCh?.stats.minValue ?? 0), 0.0)
+        let domainMax = max(
+            Double(model.thresholdUpper),
+            Double(max(Int(activeCh?.stats.maxValue ?? 65535), Int(activeCh?.stats.adaptiveDomainMax ?? 1000) + 1))
+        )
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
@@ -1071,8 +1130,11 @@ struct AnalysisToolsView: View {
             } else {
                 HStack(spacing: 0) {
                     colocControlsColumn(channels: channels, partnerChannels: partnerChannels)
+                        .clipped()
                     Divider().overlay(Darkroom.hairline)
                     colocPlotColumn(channels: channels, partnerChannels: partnerChannels)
+                        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
                 }
             }
         }
@@ -1105,10 +1167,17 @@ struct AnalysisToolsView: View {
                         }
                         if !colocUsePartnerB && channels.count >= 2 {
                             Button {
+                                suppressColocChangeTriggers = true
                                 let tmp = colocChannelA
                                 colocChannelA = colocChannelB
                                 colocChannelB = tmp
+                                if colocManualThresholds {
+                                    let tmpT = manualThreshAText
+                                    manualThreshAText = manualThreshBText
+                                    manualThreshBText = tmpT
+                                }
                                 recomputeColocalization()
+                                DispatchQueue.main.async { suppressColocChangeTriggers = false }
                             } label: {
                                 Label("Swap", systemImage: "arrow.up.arrow.down")
                             }
@@ -1136,7 +1205,10 @@ struct AnalysisToolsView: View {
                             }
                         }
                         .labelsHidden()
-                        .onChange(of: colocChannelA) { _, _ in recomputeColocalization() }
+                        .onChange(of: colocChannelA) { _, _ in
+                            guard !suppressColocChangeTriggers else { return }
+                            recomputeColocalization()
+                        }
                     }
 
                     HStack(spacing: 7) {
@@ -1157,7 +1229,10 @@ struct AnalysisToolsView: View {
                             }
                         }
                         .labelsHidden()
-                        .onChange(of: colocChannelB) { _, _ in recomputeColocalization() }
+                        .onChange(of: colocChannelB) { _, _ in
+                            guard !suppressColocChangeTriggers else { return }
+                            recomputeColocalization()
+                        }
                     }
 
                     if !partnerChannels.isEmpty {
@@ -1165,9 +1240,16 @@ struct AnalysisToolsView: View {
                             .toggleStyle(.checkbox)
                             .font(.system(size: 11.5))
                             .foregroundStyle(Darkroom.secondary)
-                            .onChange(of: colocUsePartnerB) { _, _ in
-                                colocChannelB = 0
+                            .onChange(of: colocUsePartnerB) { _, usePartner in
+                                guard !suppressColocChangeTriggers else { return }
+                                suppressColocChangeTriggers = true
+                                if usePartner {
+                                    colocChannelB = 0
+                                } else {
+                                    colocChannelB = channels.count >= 2 ? (colocChannelA == 0 ? 1 : 0) : 0
+                                }
                                 recomputeColocalization()
+                                DispatchQueue.main.async { suppressColocChangeTriggers = false }
                             }
                     }
 
@@ -1291,7 +1373,7 @@ struct AnalysisToolsView: View {
             }
             .padding(14)
         }
-        .frame(width: 390)
+        .frame(width: 380)
     }
 
     private func colocPlotColumn(channels: [LoadedChannel], partnerChannels: [LoadedChannel]) -> some View {
@@ -1300,34 +1382,35 @@ struct AnalysisToolsView: View {
             ? (partnerChannels.indices.contains(colocChannelB) ? partnerChannels[colocChannelB] : nil)
             : (channels.indices.contains(colocChannelB) ? channels[colocChannelB] : nil)
 
+        let legend = HStack(spacing: 10) {
+            Text("— Regression").foregroundStyle(Darkroom.amber)
+            Text("┄ Threshold").foregroundStyle(Color(red: 0.22, green: 0.86, blue: 0.98))
+        }
+        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+        .fixedSize()
+
         return VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 8) {
-                Text("2D Cytofluorogram")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Darkroom.text)
-                Spacer()
-                HStack(spacing: 10) {
-                    Text("— Regression").foregroundStyle(Darkroom.amber)
-                    Text("┄ Threshold").foregroundStyle(Color(red: 0.22, green: 0.86, blue: 0.98))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text("2D Cytofluorogram")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                        .fixedSize()
+                    Spacer(minLength: 4)
+                    legend
+                    colocPlotExportButtons
                 }
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
 
-                if let r = model.lastColocalization {
-                    Button {
-                        copyCytofluorogramPNG(r)
-                    } label: {
-                        Label("Copy Plot", systemImage: "doc.on.doc")
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text("2D Cytofluorogram")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.text)
+                            .fixedSize()
+                        Spacer(minLength: 4)
+                        colocPlotExportButtons
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Copy publication-ready PNG cytofluorogram to clipboard")
-
-                    Button {
-                        exportCytofluorogramPNG(r)
-                    } label: {
-                        Label("PNG…", systemImage: "square.and.arrow.up")
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Save publication-ready PNG cytofluorogram")
+                    legend
                 }
             }
 
@@ -1486,6 +1569,31 @@ struct AnalysisToolsView: View {
             model.flashStatus("Saved cytofluorogram to \(url.lastPathComponent)")
         } catch {
             model.errorMessage = "Failed to save PNG: \(error.localizedDescription)"
+        }
+    }
+
+    @ViewBuilder
+    private var colocPlotExportButtons: some View {
+        if let r = model.lastColocalization {
+            HStack(spacing: 6) {
+                Button {
+                    copyCytofluorogramPNG(r)
+                } label: {
+                    Label("Copy Plot", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .fixedSize()
+                .help("Copy publication-ready PNG cytofluorogram to clipboard")
+
+                Button {
+                    exportCytofluorogramPNG(r)
+                } label: {
+                    Label("PNG…", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .fixedSize()
+                .help("Save publication-ready PNG cytofluorogram")
+            }
         }
     }
 
@@ -1713,15 +1821,22 @@ private struct CytofluorogramCanvas: View {
         let spanA = max(1.0, Double(Int(result.axisAMax) - Int(result.axisAMin)))
         let spanB = max(1.0, Double(Int(result.axisBMax) - Int(result.axisBMin)))
 
-        // Linear regression line (amber)
-        if result.regressionSlope.isFinite && result.regressionIntercept.isFinite {
-            let yAtMinA = result.regressionSlope * Double(result.axisAMin) + result.regressionIntercept
-            let yAtMaxA = result.regressionSlope * Double(result.axisAMax) + result.regressionIntercept
-            let f0 = min(1, max(0, (yAtMinA - Double(result.axisBMin)) / spanB))
-            let f1 = min(1, max(0, (yAtMaxA - Double(result.axisBMin)) / spanB))
+        // Linear regression line (amber) — exact Liang–Barsky line-box clipping against [axisAMin, axisAMax] × [axisBMin, axisBMax]
+        if let (p0, p1) = clipRegressionLine(
+            slope: result.regressionSlope,
+            intercept: result.regressionIntercept,
+            minX: Double(result.axisAMin),
+            maxX: Double(result.axisAMax),
+            minY: Double(result.axisBMin),
+            maxY: Double(result.axisBMax)
+        ) {
+            let x0 = plotRect.minX + CGFloat((p0.x - Double(result.axisAMin)) / spanA) * plotRect.width
+            let y0 = plotRect.maxY - CGFloat((p0.y - Double(result.axisBMin)) / spanB) * plotRect.height
+            let x1 = plotRect.minX + CGFloat((p1.x - Double(result.axisAMin)) / spanA) * plotRect.width
+            let y1 = plotRect.maxY - CGFloat((p1.y - Double(result.axisBMin)) / spanB) * plotRect.height
             var regPath = Path()
-            regPath.move(to: CGPoint(x: plotRect.minX, y: plotRect.maxY - CGFloat(f0) * plotRect.height))
-            regPath.addLine(to: CGPoint(x: plotRect.maxX, y: plotRect.maxY - CGFloat(f1) * plotRect.height))
+            regPath.move(to: CGPoint(x: x0, y: y0))
+            regPath.addLine(to: CGPoint(x: x1, y: y1))
             ctx.stroke(regPath, with: .color(Darkroom.amber.opacity(0.9)), lineWidth: 1.6)
         }
 
@@ -1860,16 +1975,23 @@ private enum CytofluorogramPNGExporter {
         let spanA = max(1.0, Double(Int(result.axisAMax) - Int(result.axisAMin)))
         let spanB = max(1.0, Double(Int(result.axisBMax) - Int(result.axisBMin)))
 
-        // Regression line
-        if result.regressionSlope.isFinite && result.regressionIntercept.isFinite {
-            let y0 = result.regressionSlope * Double(result.axisAMin) + result.regressionIntercept
-            let y1 = result.regressionSlope * Double(result.axisAMax) + result.regressionIntercept
-            let f0 = min(1, max(0, (y0 - Double(result.axisBMin)) / spanB))
-            let f1 = min(1, max(0, (y1 - Double(result.axisBMin)) / spanB))
+        // Regression line — exact Liang–Barsky clipping against [axisAMin, axisAMax] × [axisBMin, axisBMax]
+        if let (p0, p1) = clipRegressionLine(
+            slope: result.regressionSlope,
+            intercept: result.regressionIntercept,
+            minX: Double(result.axisAMin),
+            maxX: Double(result.axisAMax),
+            minY: Double(result.axisBMin),
+            maxY: Double(result.axisBMax)
+        ) {
+            let x0 = plot.minX + CGFloat((p0.x - Double(result.axisAMin)) / spanA) * plot.width
+            let y0 = plot.minY + CGFloat((p0.y - Double(result.axisBMin)) / spanB) * plot.height
+            let x1 = plot.minX + CGFloat((p1.x - Double(result.axisAMin)) / spanA) * plot.width
+            let y1 = plot.minY + CGFloat((p1.y - Double(result.axisBMin)) / spanB) * plot.height
             ctx.setStrokeColor(red: 1.0, green: 0.71, blue: 0.20, alpha: 0.92)
             ctx.setLineWidth(2.4)
-            ctx.move(to: CGPoint(x: plot.minX, y: plot.minY + CGFloat(f0) * plot.height))
-            ctx.addLine(to: CGPoint(x: plot.maxX, y: plot.minY + CGFloat(f1) * plot.height))
+            ctx.move(to: CGPoint(x: x0, y: y0))
+            ctx.addLine(to: CGPoint(x: x1, y: y1))
             ctx.strokePath()
         }
 
@@ -1975,4 +2097,43 @@ private enum CytofluorogramPNGExporter {
         guard CGImageDestinationFinalize(dest) else { return nil }
         return data as Data
     }
+}
+
+/// Exact Liang–Barsky clipping of `y = slope * x + intercept` against `[minX, maxX] × [minY, maxY]`.
+private func clipRegressionLine(
+    slope: Double,
+    intercept: Double,
+    minX: Double,
+    maxX: Double,
+    minY: Double,
+    maxY: Double
+) -> (CGPoint, CGPoint)? {
+    guard slope.isFinite, intercept.isFinite, maxX > minX, maxY > minY else { return nil }
+    let x0 = minX
+    let y0 = slope * minX + intercept
+    let dx = maxX - minX
+    let dy = slope * dx
+    let p = [-dx, dx, -dy, dy]
+    let q = [x0 - minX, maxX - x0, y0 - minY, maxY - y0]
+    var t0 = 0.0
+    var t1 = 1.0
+    for i in 0..<4 {
+        if abs(p[i]) < 1e-12 {
+            if q[i] < 0 { return nil }
+        } else {
+            let r = q[i] / p[i]
+            if p[i] < 0 {
+                if r > t1 { return nil }
+                if r > t0 { t0 = r }
+            } else {
+                if r < t0 { return nil }
+                if r < t1 { t1 = r }
+            }
+        }
+    }
+    guard t0 <= t1 else { return nil }
+    return (
+        CGPoint(x: x0 + t0 * dx, y: y0 + t0 * dy),
+        CGPoint(x: x0 + t1 * dx, y: y0 + t1 * dy)
+    )
 }

@@ -24,6 +24,7 @@ struct ProcessInspectorView: View {
     @ViewState private var isAnalyzing = false
     @ViewState private var isBatchRunning = false
     @ViewState private var batchProgress = ""
+    @ViewState private var batchGen = 0
     @ViewState private var errorText: String?
 
     @ViewState private var viewMode: ProcessViewMode = .curtain
@@ -42,10 +43,12 @@ struct ProcessInspectorView: View {
             if let ctx = context {
                 HStack(spacing: 0) {
                     leftInspector(ctx: ctx)
-                        .frame(width: 372)
+                        .frame(width: 368)
+                        .clipped()
                     Rectangle().fill(Darkroom.hairline).frame(width: 1)
                     rightStage(ctx: ctx)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
                 }
             } else if isDiscovering {
                 VStack(spacing: 12) {
@@ -59,7 +62,7 @@ struct ProcessInspectorView: View {
                 emptyState
             }
         }
-        .frame(minWidth: 940, maxWidth: .infinity, minHeight: 640, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.sidebar)
         .preferredColorScheme(.dark)
         .onAppear { bootstrap() }
@@ -67,7 +70,12 @@ struct ProcessInspectorView: View {
         .onChange(of: viewMode) { renderCurrent() }
         .onChange(of: sliderValue) { renderCurrent() }
         .onChange(of: selectedWavelength) { renderCurrent() }
-        .onDisappear { isBlinking = false }
+        .onDisappear {
+            isBlinking = false
+            batchGen += 1
+            isBatchRunning = false
+            batchProgress = ""
+        }
     }
 
     // MARK: - Header
@@ -155,6 +163,7 @@ struct ProcessInspectorView: View {
                         .truncationMode(.middle)
                 }
             }
+            .frame(minWidth: 0, alignment: .leading)
             Spacer(minLength: 6)
             if let ctx = context, ctx.tiles.count > 1 {
                 Button { runBatchAllTiles(ctx: ctx) } label: {
@@ -170,6 +179,15 @@ struct ProcessInspectorView: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .disabled(isBatchRunning)
                 .help("Measure chromatic shift & FFC corner boost across every tile in the experiment")
+            }
+            if model.isDIPSStudioInstalled {
+                Button {
+                    model.openInDIPSStudio(stage: .process, singleStageOnly: true)
+                } label: {
+                    Label("DIPS Studio", systemImage: "arrow.up.forward.app")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Re-run Process in DIPS Studio (full calibration, batch & remote GPU)")
             }
             Button { copyProcessMetricsTSV() } label: {
                 Label("Copy TSV", systemImage: "doc.on.doc")
@@ -495,7 +513,7 @@ struct ProcessInspectorView: View {
 
     private func provenanceCard(ctx: ProcessExperimentContext) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("dips process Provenance")
+            Text("Processing Info")
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(Darkroom.secondary)
             if let proj = ctx.projectionMethod {
@@ -884,17 +902,35 @@ struct ProcessInspectorView: View {
             vectorMode = initMode
             userPickedVectorMode = true
         }
-        guard let bundle = model.bundle else { return }
+        guard let bundle = model.bundle else {
+            batchGen += 1
+            context = nil
+            tileCache = [:]
+            analysis = nil
+            previewImage = nil
+            isBatchRunning = false
+            batchProgress = ""
+            return
+        }
         if let cached = model.cachedProcessContext {
             applyContext(cached)
             return
         }
+        batchGen += 1
+        let gen = batchGen
+        context = nil
+        tileCache = [:]
+        analysis = nil
+        previewImage = nil
+        isBatchRunning = false
+        batchProgress = ""
         isDiscovering = true
         Task {
             let discovered = await Task.detached(priority: .userInitiated) {
                 ProcessCorrectionAnalyzer.discoverContext(for: bundle)
             }.value
             await MainActor.run {
+                guard gen == batchGen else { return }
                 isDiscovering = false
                 if let ctx = discovered {
                     model.cachedProcessContext = ctx
@@ -905,10 +941,11 @@ struct ProcessInspectorView: View {
     }
 
     private func applyContext(_ ctx: ProcessExperimentContext) {
+        batchGen += 1
+        isBatchRunning = false
+        batchProgress = ""
         context = ctx
-        if !model.processTileCache.isEmpty {
-            tileCache = model.processTileCache
-        }
+        tileCache = model.processTileCache
         if let stitch = ctx.stitchTile, ctx.initialTileID == stitch.id {
             selectTile(stitch, ctx: ctx)
         } else if let tile = ctx.tiles.first(where: { $0.id == ctx.initialTileID }) ?? ctx.tiles.first {
@@ -940,12 +977,13 @@ struct ProcessInspectorView: View {
         analysis = nil
         previewImage = nil
         let targetID = tile.id
+        let gen = batchGen
         Task {
             let result = await Task.detached(priority: .userInitiated) { () -> Result<ProcessTileAnalysis, Error> in
                 Result { try ProcessCorrectionAnalyzer.analyzeTile(tile, context: ctx) }
             }.value
             await MainActor.run {
-                guard selectedTileID == targetID else { return }
+                guard gen == batchGen, selectedTileID == targetID else { return }
                 isAnalyzing = false
                 switch result {
                 case .success(let a):
@@ -963,29 +1001,30 @@ struct ProcessInspectorView: View {
 
     private func runBatchAllTiles(ctx: ProcessExperimentContext) {
         guard !isBatchRunning else { return }
+        let gen = batchGen
         isBatchRunning = true
         let remaining = ctx.tiles.filter { tileCache[$0.id] == nil }
         let total = ctx.tiles.count
-        var done = total - remaining.count
-        batchProgress = "\(done)/\(total)"
-        Task {
+        let initialDone = total - remaining.count
+        batchProgress = "\(initialDone)/\(total)"
+        Task { @MainActor in
+            var done = initialDone
             for tile in remaining {
+                guard gen == batchGen else { return }
                 let res = await Task.detached(priority: .utility) {
                     try? ProcessCorrectionAnalyzer.analyzeTile(tile, context: ctx)
                 }.value
-                await MainActor.run {
-                    if let res {
-                        tileCache[tile.id] = res
-                        model.processTileCache[tile.id] = res
-                    }
-                    done += 1
-                    batchProgress = "\(done)/\(total)"
+                guard gen == batchGen else { return }
+                if let res {
+                    tileCache[tile.id] = res
+                    model.processTileCache[tile.id] = res
                 }
+                done += 1
+                batchProgress = "\(done)/\(total)"
             }
-            await MainActor.run {
-                isBatchRunning = false
-                batchProgress = ""
-            }
+            guard gen == batchGen else { return }
+            isBatchRunning = false
+            batchProgress = ""
         }
     }
 

@@ -22,6 +22,7 @@ public enum CellposeRunner {
         public let displayBlack: Double?
         public let displayWhite: Double?
         public let displayGamma: Double?
+        public let tIndex: Int?
 
         public init(
             wavelengthNm: Int?,
@@ -34,7 +35,8 @@ public enum CellposeRunner {
             useMIP: Bool,
             displayBlack: Double? = nil,
             displayWhite: Double? = nil,
-            displayGamma: Double? = nil
+            displayGamma: Double? = nil,
+            tIndex: Int? = nil
         ) {
             self.wavelengthNm = wavelengthNm
             self.channelIndex = channelIndex
@@ -47,6 +49,7 @@ public enum CellposeRunner {
             self.displayBlack = displayBlack
             self.displayWhite = displayWhite
             self.displayGamma = displayGamma
+            self.tIndex = tIndex
         }
     }
 
@@ -257,7 +260,8 @@ public enum CellposeRunner {
         activeROIRect: CGRect? = nil,
         roiGeometries: [ROIScopeGeometry] = [],
         currentZ: Int? = nil,
-        useMIP: Bool = false
+        useMIP: Bool = false,
+        currentT: Int? = nil
     ) -> JobSpec {
         let uniqueFiles = Set(bundle.channels.map { $0.plane.url.standardizedFileURL.path })
         let isMultichannelFile = uniqueFiles.count == 1 && bundle.channels.count > 1
@@ -275,7 +279,8 @@ public enum CellposeRunner {
                 useMIP: useMIP,
                 displayBlack: Double(ch.display.blackPoint),
                 displayWhite: Double(ch.display.whitePoint),
-                displayGamma: Double(ch.display.gamma)
+                displayGamma: Double(ch.display.gamma),
+                tIndex: currentT
             )
         }
 
@@ -294,7 +299,9 @@ public enum CellposeRunner {
         if config.roiScope != .fullImage {
             if !roiGeometries.isEmpty {
                 resolvedROIs = roiGeometries
-            } else if let r = activeROIRect, let geom = ROIScopeGeometry.from(rect: r, name: "Active_ROI", imageWidth: bundle.width, imageHeight: bundle.height) {
+            } else if config.roiScope == .activeRegion,
+                      let r = activeROIRect,
+                      let geom = ROIScopeGeometry.from(rect: r, name: "Active_ROI", imageWidth: bundle.width, imageHeight: bundle.height) {
                 resolvedROIs = [geom]
             }
         }
@@ -352,6 +359,39 @@ public enum CellposeRunner {
 import json, os, sys, time
 import numpy as np
 
+def _ims_sort_key(k):
+    parts = k.split()
+    try:
+        return (0, int(parts[-1]), k)
+    except Exception:
+        return (1, 0, k)
+
+def _read_ims_int(attrs, key):
+    if attrs is None or key not in attrs:
+        return None
+    val = attrs[key]
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (bytes, bytearray, np.bytes_)):
+        s = bytes(val).decode("utf-8", "ignore").strip("\x00 \t\r\n")
+    elif isinstance(val, str):
+        s = val.strip("\x00 \t\r\n")
+    elif isinstance(val, np.ndarray):
+        if val.dtype.kind == "S":
+            s = val.tobytes().decode("utf-8", "ignore").strip("\x00 \t\r\n")
+        elif val.dtype.kind == "U":
+            s = "".join(val.ravel().tolist()).strip("\x00 \t\r\n")
+        elif val.size == 1:
+            return int(val.ravel()[0])
+        else:
+            return None
+    else:
+        s = str(val).strip("\x00 \t\r\n")
+    try:
+        return int(float(s)) if s else None
+    except Exception:
+        return None
+
 def load_plane(ch):
     path = ch["filePath"]
     ext = os.path.splitext(path)[1].lower()
@@ -359,39 +399,114 @@ def load_plane(ch):
         import h5py
         with h5py.File(path, "r") as f:
             rl = f["DataSet"]["ResolutionLevel 0"]
-            tp = sorted(rl.keys())[0]
-            ch_keys = sorted(rl[tp].keys(), key=lambda k: int(k.split()[-1]))
-            c_idx = min(ch["channelIndex"], len(ch_keys) - 1)
-            ds = rl[tp][ch_keys[c_idx]]["Data"]
-            img_info = f["DataSetInfo"]["Image"].attrs
-            raw_z = img_info.get("Z")
-            if raw_z is not None:
-                z_len = int(raw_z.tobytes().decode("utf-8", "ignore")) if hasattr(raw_z, "tobytes") else int(raw_z)
-            else:
-                z_len = ds.shape[0]
-            z_len = min(z_len, ds.shape[0])
-            if ch.get("useMIP") or ch.get("zIndex") is None:
-                arr = np.max(ds[:z_len], axis=0)
-            else:
-                zi = max(0, min(z_len - 1, int(ch["zIndex"])))
-                arr = ds[zi]
-            return np.squeeze(np.asarray(arr))
+            tp_keys = sorted(
+                [k for k in rl.keys() if k.startswith("TimePoint ")],
+                key=_ims_sort_key,
+            ) or sorted(rl.keys())
+            raw_t = ch.get("tIndex")
+            t_idx = max(0, min(len(tp_keys) - 1, int(raw_t))) if raw_t is not None else 0
+            tp = tp_keys[t_idx]
+            ch_keys = sorted(
+                [k for k in rl[tp].keys() if k.startswith("Channel ")],
+                key=_ims_sort_key,
+            ) or sorted(rl[tp].keys())
+            c_idx = max(0, min(len(ch_keys) - 1, int(ch["channelIndex"])))
+            ch_grp = rl[tp][ch_keys[c_idx]]
+            ds = ch_grp["Data"]
+            img_info = f["DataSetInfo"]["Image"].attrs if ("DataSetInfo" in f and "Image" in f["DataSetInfo"]) else None
+            z_raw = _read_ims_int(ch_grp.attrs, "ImageSizeZ") or _read_ims_int(img_info, "Z")
+            y_raw = _read_ims_int(ch_grp.attrs, "ImageSizeY") or _read_ims_int(img_info, "Y")
+            x_raw = _read_ims_int(ch_grp.attrs, "ImageSizeX") or _read_ims_int(img_info, "X")
+            if ds.ndim >= 3:
+                z_len = min(z_raw, ds.shape[0]) if (z_raw is not None and z_raw > 0) else ds.shape[0]
+                y_len = min(y_raw, ds.shape[1]) if (y_raw is not None and y_raw > 0) else ds.shape[1]
+                x_len = min(x_raw, ds.shape[2]) if (x_raw is not None and x_raw > 0) else ds.shape[2]
+                if ch.get("useMIP") or ch.get("zIndex") is None:
+                    arr = np.max(ds[:z_len, :y_len, :x_len], axis=0)
+                else:
+                    zi = max(0, min(z_len - 1, int(ch["zIndex"])))
+                    arr = ds[zi, :y_len, :x_len]
+                return np.asarray(arr)[:y_len, :x_len]
+            arr = np.squeeze(np.asarray(ds))
+            y_len = min(y_raw, arr.shape[0]) if (y_raw is not None and y_raw > 0) else arr.shape[0]
+            x_len = min(x_raw, arr.shape[1]) if (x_raw is not None and x_raw > 0) else arr.shape[1]
+            return arr[:y_len, :x_len]
     if ext == ".npy":
         arr = np.squeeze(np.load(path))
         if arr.ndim == 2:
-            return arr
-        c_idx = min(ch["channelIndex"], arr.shape[0] - 1)
-        return np.asarray(arr[c_idx])
+            return np.asarray(arr)
+        c_idx = int(ch["channelIndex"])
+        if arr.ndim == 3:
+            if arr.shape[0] <= 12 and arr.shape[0] > c_idx:
+                return np.asarray(arr[c_idx])
+            if arr.shape[-1] <= 12 and arr.shape[-1] > c_idx:
+                return np.asarray(arr[..., c_idx])
+        return np.asarray(arr[max(0, min(arr.shape[0] - 1, c_idx))])
+    axes = None
     try:
         import tifffile
-        arr = np.squeeze(tifffile.imread(path))
+        with tifffile.TiffFile(path) as tf:
+            if tf.series:
+                axes = str(tf.series[0].axes or "").upper() if hasattr(tf.series[0], "axes") else ""
+                arr = tf.series[0].asarray()
+            else:
+                arr = tf.asarray()
     except Exception:
         from PIL import Image
         arr = np.asarray(Image.open(path))
+    if axes and len(axes) == arr.ndim and "Y" in axes and "X" in axes:
+        axes_list = list(axes)
+        if "T" in axes_list:
+            t_ax = axes_list.index("T")
+            raw_t = ch.get("tIndex")
+            ti = max(0, min(arr.shape[t_ax] - 1, int(raw_t))) if raw_t is not None else 0
+            arr = np.take(arr, ti, axis=t_ax)
+            axes_list.pop(t_ax)
+        sliced_c = False
+        if "C" in axes_list:
+            c_ax = axes_list.index("C")
+            ci = max(0, min(arr.shape[c_ax] - 1, int(ch["channelIndex"])))
+            arr = np.take(arr, ci, axis=c_ax)
+            axes_list.pop(c_ax)
+            sliced_c = True
+        if "S" in axes_list:
+            s_ax = axes_list.index("S")
+            si = 0 if sliced_c else max(0, min(arr.shape[s_ax] - 1, int(ch["channelIndex"])))
+            arr = np.take(arr, si, axis=s_ax)
+            axes_list.pop(s_ax)
+            sliced_c = True
+        if "Z" in axes_list:
+            z_ax = axes_list.index("Z")
+            if ch.get("useMIP") or ch.get("zIndex") is None:
+                arr = np.max(arr, axis=z_ax)
+            else:
+                zi = max(0, min(arr.shape[z_ax] - 1, int(ch["zIndex"])))
+                arr = np.take(arr, zi, axis=z_ax)
+            axes_list.pop(z_ax)
+        while len(axes_list) > 2:
+            ax = next(i for i, a in enumerate(axes_list) if a not in ("Y", "X"))
+            ax_name = axes_list.pop(ax)
+            c_idx = int(ch["channelIndex"])
+            if ax_name in ("I", "Q"):
+                if ch.get("isMultichannelFile") and not sliced_c and arr.shape[ax] <= 12 and arr.shape[ax] > c_idx:
+                    arr = np.take(arr, c_idx, axis=ax)
+                    sliced_c = True
+                elif ch.get("useMIP") or ch.get("zIndex") is None:
+                    arr = np.max(arr, axis=ax)
+                else:
+                    zi = max(0, min(arr.shape[ax] - 1, int(ch["zIndex"])))
+                    arr = np.take(arr, zi, axis=ax)
+            else:
+                arr = np.take(arr, 0, axis=ax)
+        if axes_list == ["X", "Y"]:
+            arr = np.swapaxes(arr, 0, 1)
+        if arr.ndim == 2:
+            return np.asarray(arr)
+    arr = np.squeeze(arr)
     if arr.ndim == 2:
-        return arr
+        return np.asarray(arr)
     if ch.get("isMultichannelFile"):
-        c_idx = ch["channelIndex"]
+        c_idx = int(ch["channelIndex"])
         if arr.ndim == 3:
             if arr.shape[0] <= 12 and arr.shape[0] > c_idx:
                 return np.asarray(arr[c_idx])
@@ -401,16 +516,16 @@ def load_plane(ch):
             if arr.shape[1] <= 12 and arr.shape[1] > c_idx:
                 vol = arr[:, c_idx, :, :]
             else:
-                vol = arr[min(c_idx, arr.shape[0] - 1)]
+                vol = arr[max(0, min(c_idx, arr.shape[0] - 1))]
             if ch.get("useMIP") or ch.get("zIndex") is None:
                 return np.max(vol, axis=0)
-            return vol[max(0, min(vol.shape[0] - 1, int(ch["zIndex"])))]
+            return np.asarray(vol[max(0, min(vol.shape[0] - 1, int(ch["zIndex"])))])
     if arr.ndim == 3:
-        if arr.shape[-1] in (3, 4) and ch["channelIndex"] < arr.shape[-1]:
-            return np.asarray(arr[..., ch["channelIndex"]])
+        if arr.shape[-1] in (3, 4) and int(ch["channelIndex"]) < arr.shape[-1]:
+            return np.asarray(arr[..., int(ch["channelIndex"])])
         if ch.get("useMIP") or ch.get("zIndex") is None:
             return np.max(arr, axis=0)
-        return arr[max(0, min(arr.shape[0] - 1, int(ch["zIndex"])))]
+        return np.asarray(arr[max(0, min(arr.shape[0] - 1, int(ch["zIndex"])))])
     raise ValueError(f"Unsupported array shape {arr.shape} for {path}")
 
 def build_roi_interior_mask(roi, x0, y0, cw, ch_h):
@@ -526,7 +641,9 @@ def main():
     t_model = time.time()
     def make_model(dev_obj, gpu_flag):
         if is_v4:
-            model_arg = model_name if (os.path.exists(model_name) or model_name == "cpsam") else "cpsam"
+            builtin_v4 = set(getattr(models, "MODEL_NAMES", ["cpsam"]) or ["cpsam"])
+            builtin_v4.add("cpsam")
+            model_arg = model_name if (os.path.exists(model_name) or model_name in builtin_v4) else "cpsam"
             if model_arg != model_name:
                 print(f"[Fieldglass Cellpose] Cellpose v4 detected: using CellposeSAM ('cpsam') instead of legacy '{model_name}'", flush=True)
             return models.CellposeModel(gpu=gpu_flag, pretrained_model=model_arg, device=dev_obj)
@@ -605,8 +722,10 @@ def main():
             r_name = roi.get("name") or f"ROI-{r_i}"
             x0 = max(0, min(full_w - 1, int(roi["x"])))
             y0 = max(0, min(full_h - 1, int(roi["y"])))
-            cw = max(8, min(full_w - x0, int(roi["width"])))
-            ch_h = max(8, min(full_h - y0, int(roi["height"])))
+            cw = min(full_w - x0, max(1, int(roi["width"])))
+            ch_h = min(full_h - y0, max(1, int(roi["height"])))
+            if cw <= 0 or ch_h <= 0:
+                continue
             px0 = max(0, x0 - pad_ctx)
             py0 = max(0, y0 - pad_ctx)
             px1 = min(full_w, x0 + cw + pad_ctx)
@@ -623,7 +742,10 @@ def main():
             oy = y0 - py0
             ox = x0 - px0
             masks_sub = masks_padded[oy:oy+ch_h, ox:ox+cw].copy()
-            interior = build_roi_interior_mask(roi, x0, y0, cw, ch_h)
+            sub_h, sub_w = masks_sub.shape[:2]
+            if sub_h <= 0 or sub_w <= 0:
+                continue
+            interior = build_roi_interior_mask(roi, x0, y0, masks_sub.shape[1], masks_sub.shape[0])
             if interior is not None:
                 masks_sub = np.where(interior, masks_sub, 0)
             uniq = np.unique(masks_sub)
@@ -634,9 +756,9 @@ def main():
                     remap[int(u)] = next_id
                     next_id += 1
                 relabeled = remap[masks_sub.astype(np.int64)]
-                target = full_mask_32[y0:y0+ch_h, x0:x0+cw]
-                full_mask_32[y0:y0+ch_h, x0:x0+cw] = np.where(relabeled > 0, relabeled, target)
-            roi_summaries.append({"name": r_name, "shape": roi.get("shape", "rect"), "x": x0, "y": y0, "width": cw, "height": ch_h, "object_count": int(len(uniq))})
+                target = full_mask_32[y0:y0+sub_h, x0:x0+sub_w]
+                full_mask_32[y0:y0+sub_h, x0:x0+sub_w] = np.where(relabeled > 0, relabeled, target)
+            roi_summaries.append({"name": r_name, "shape": roi.get("shape", "rect"), "x": x0, "y": y0, "width": sub_w, "height": sub_h, "object_count": int(len(uniq))})
             print(f"[Fieldglass Cellpose]   '{r_name}': {len(uniq):,} objects", flush=True)
             if len(uniq) == 0:
                 print_zero_hint(raw_sub1, peak_cp)

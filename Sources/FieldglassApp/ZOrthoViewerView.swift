@@ -59,6 +59,7 @@ struct ZOrthoViewerView: View {
     @ViewState private var channelPresetMode: [Int: ZChannelPresetMode] = [:]
     @ViewState private var channelRangeBounds: [Int: (min: UInt16, max: UInt16)] = [:]
     @ViewState private var tintPickerChannelID: Int? = nil
+    @ViewState private var cachedAvailableCellIDs: [UInt16] = []
 
     private var currentRequest: ZOrthoRequest { activeRequest ?? request }
 
@@ -129,7 +130,7 @@ struct ZOrthoViewerView: View {
                 lineZBody(sec)
             }
         }
-        .frame(minWidth: 920, maxWidth: .infinity, minHeight: 640, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
         .onAppear {
@@ -140,11 +141,9 @@ struct ZOrthoViewerView: View {
         }
         .onChange(of: model.zOrthoRequestToken) { _, _ in
             guard let nextReq = model.pendingZOrthoRequest else { return }
-            if nextReq != activeRequest {
-                activeRequest = nextReq
-                if case .line(_, _, let w) = nextReq { activeLineWidth = max(1, w) }
-                loadRequest(preserveViewSettings: true)
-            }
+            activeRequest = nextReq
+            if case .line(_, _, let w) = nextReq { activeLineWidth = max(1, w) }
+            loadRequest(preserveViewSettings: true)
         }
     }
 
@@ -157,29 +156,30 @@ struct ZOrthoViewerView: View {
 
     // MARK: - Header
 
-    private var availableCellIDs: [UInt16] {
-        if let ids = model.bundle?.cellTable?.orderedCellIDs, !ids.isEmpty { return ids }
-        guard let mask = model.bundle?.maskPlane else { return [] }
-        var seen = Set<UInt16>()
-        for v in mask.pixels where v > 0 { seen.insert(v) }
-        return seen.sorted()
-    }
-
     private func stepCell(by delta: Int) {
         guard case .cell(let cid, _, _) = currentRequest, let cid, let b = model.bundle else { return }
-        let ids = availableCellIDs
+        let ids = cachedAvailableCellIDs
         guard let idx = ids.firstIndex(of: cid), ids.count > 1 else { return }
         let nextID = ids[(idx + delta + ids.count) % ids.count]
         model.selectCell(id: nextID)
         let rect: CGRect
-        if let mask = b.maskPlane, let r = ZOrthoExtractor.cellBoundingRect(in: mask, cellID: nextID, padPx: 28) {
+        if let mask = b.maskPlane, let r = ZOrthoExtractor.cellBoundingRect(in: mask, cellID: nextID, padPx: 40) {
             rect = r
         } else if let s = b.cellTable?.cellsByID[nextID], let cx = s.centroidX, let cy = s.centroidY {
-            rect = CGRect(x: max(0, cx - 80), y: max(0, cy - 80), width: 160, height: 160)
+            rect = CGRect(x: max(0, cx - 110), y: max(0, cy - 110), width: 220, height: 220)
         } else {
             return
         }
-        activeRequest = .cell(cellID: nextID, rect: rect, title: "Cell #\(nextID)")
+        let nextTitle = "Cell #\(nextID)"
+        let nextReq: ZOrthoRequest = .cell(cellID: nextID, rect: rect, title: nextTitle)
+        activeRequest = nextReq
+        model.pendingZOrthoRequest = nextReq
+        let dataset = b.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let winTitle = (!dataset.isEmpty && dataset != nextTitle)
+            ? "3D Orthogonal Z-View — \(nextTitle) (\(dataset))"
+            : "3D Orthogonal Z-View — \(nextTitle)"
+        model.windowManager?.window(for: .zOrtho)?.title = winTitle
+        model.focus(onImage: CGPoint(x: rect.midX, y: rect.midY), atScale: max(model.scale, 1.0))
         loadRequest(preserveViewSettings: true)
     }
 
@@ -217,10 +217,12 @@ struct ZOrthoViewerView: View {
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(Darkroom.secondary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
+            .frame(minWidth: 0, alignment: .leading)
             Spacer(minLength: 8)
-            if case .cell(let cid, _, _) = currentRequest, cid != nil, availableCellIDs.count > 1 {
+            if case .cell(let cid, _, _) = currentRequest, cid != nil, cachedAvailableCellIDs.count > 1 {
                 HStack(spacing: 3) {
                     Button { stepCell(by: -1) } label: { Image(systemName: "chevron.left") }
                         .buttonStyle(DarkroomButtonStyle(compact: true))
@@ -281,15 +283,57 @@ struct ZOrthoViewerView: View {
 
     // MARK: - Cutout-Local Smart & Overall Image Brightness Toggles (Deterministic 2nd-Click Revert!)
 
-    private func bundleCustomLUTPath(forChannelID id: Int, wavelengthNm: Int?, label: String) -> String? {
+    private func matchingBundleChannel(forChannelID id: Int, wavelengthNm: Int?, label: String) -> LoadedChannel? {
         guard let channels = model.bundle?.channels else { return nil }
-        if let match = channels.first(where: { $0.index == id }) {
-            return match.display.customLUTPath
+        if let nm = wavelengthNm, let byNm = channels.first(where: { $0.wavelengthNm == nm }) {
+            return byNm
         }
-        if let nm = wavelengthNm, let match = channels.first(where: { $0.wavelengthNm == nm }) {
-            return match.display.customLUTPath
+        if let byIdx = channels.first(where: { $0.index == id }),
+           wavelengthNm == nil || byIdx.wavelengthNm == nil || byIdx.wavelengthNm == wavelengthNm {
+            return byIdx
         }
-        return channels.first(where: { $0.label == label })?.display.customLUTPath
+        if let byLabel = channels.first(where: { $0.label == label }),
+           wavelengthNm == nil || byLabel.wavelengthNm == nil || byLabel.wavelengthNm == wavelengthNm {
+            return byLabel
+        }
+        return nil
+    }
+
+    private func bundleCustomLUTPath(forChannelID id: Int, wavelengthNm: Int?, label: String) -> String? {
+        matchingBundleChannel(forChannelID: id, wavelengthNm: wavelengthNm, label: label)?.display.customLUTPath
+    }
+
+    private func bundleCustomLUTName(forChannelID id: Int, wavelengthNm: Int?, label: String) -> String? {
+        matchingBundleChannel(forChannelID: id, wavelengthNm: wavelengthNm, label: label)?.display.customLUTName
+    }
+
+    private func displayCustomLUTName(for disp: ZChannelDisplayOverride) -> String? {
+        if let name = disp.customLUTName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        if let path = disp.customLUTPath, !path.isEmpty {
+            return URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        }
+        return nil
+    }
+
+    private func representativeColor(for disp: ZChannelDisplayOverride) -> Color {
+        if let custom = FijiLUTLibrary.lookup(name: disp.customLUTName, path: disp.customLUTPath) {
+            let c = custom.sample(0.72)
+            return Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))
+        }
+        switch disp.lut {
+        case .tint:
+            return disp.tint.color
+        case .grayscale, .invertedGray:
+            return Color(red: 0.92, green: 0.92, blue: 0.95)
+        case .fire:
+            return Color(red: 1.0, green: 0.64, blue: 0.18)
+        case .viridis:
+            return Color(red: 0.28, green: 0.88, blue: 0.56)
+        case .cyanHot:
+            return Color(red: 0.20, green: 0.90, blue: 1.0)
+        }
     }
 
     private func baselineDisplay(for ch: CellZOrthoVolume.ChannelVolume) -> ZChannelDisplayOverride {
@@ -300,6 +344,7 @@ struct ZOrthoViewerView: View {
             gamma: base.gamma,
             tint: base.tint,
             lut: base.lut,
+            customLUTName: base.customLUTName ?? bundleCustomLUTName(forChannelID: ch.id, wavelengthNm: ch.wavelengthNm, label: ch.label),
             customLUTPath: base.customLUTPath ?? bundleCustomLUTPath(forChannelID: ch.id, wavelengthNm: ch.wavelengthNm, label: ch.label)
         )
     }
@@ -312,6 +357,7 @@ struct ZOrthoViewerView: View {
             gamma: base.gamma,
             tint: base.tint,
             lut: base.lut,
+            customLUTName: base.customLUTName ?? bundleCustomLUTName(forChannelID: ch.id, wavelengthNm: ch.wavelengthNm, label: ch.label),
             customLUTPath: base.customLUTPath ?? bundleCustomLUTPath(forChannelID: ch.id, wavelengthNm: ch.wavelengthNm, label: ch.label)
         )
     }
@@ -657,6 +703,9 @@ struct ZOrthoViewerView: View {
         let on = visibleChannelIDs.contains(ch.id)
         let solo = soloChannelID == ch.id
         let disp = effectiveDisplay(for: ch)
+        let swatchColor = representativeColor(for: disp)
+        let activeCustomLUTName = displayCustomLUTName(for: disp)
+        let hasNoCustomLUT = disp.customLUTPath == nil && disp.customLUTName == nil
         let isSmart = channelPresetMode[ch.id] == .cutoutSmart
         let bounds = channelRangeBounds[ch.id] ?? (min: 0, max: max(ch.whitePoint, 1024))
         let loBound = Double(min(bounds.min, min(ch.blackPoint, disp.blackPoint)))
@@ -669,13 +718,13 @@ struct ZOrthoViewerView: View {
                     tintPickerChannelID = (tintPickerChannelID == ch.id) ? nil : ch.id
                 } label: {
                     Circle()
-                        .fill(disp.tint.color)
+                        .fill(swatchColor)
                         .frame(width: 11, height: 11)
                         .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
                         .opacity(on ? 1 : 0.3)
                 }
                 .buttonStyle(.plain)
-                .help("Change 3D channel tint color")
+                .help("Change 3D channel tint or LUT")
                 .popover(
                     isPresented: Binding(
                         get: { tintPickerChannelID == ch.id },
@@ -687,15 +736,31 @@ struct ZOrthoViewerView: View {
                         Text("\(ch.label) Tint & LUT")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(Darkroom.text)
+                        if let activeCustomLUTName {
+                            HStack(spacing: 5) {
+                                Circle().fill(swatchColor).frame(width: 7, height: 7)
+                                Text(verbatim: "Fiji .lut: \(activeCustomLUTName)")
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Darkroom.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        }
                         LazyVGrid(columns: Array(repeating: GridItem(.fixed(58), spacing: 5), count: 4), spacing: 5) {
                             ForEach(ChannelTint.presets, id: \.self) { preset in
+                                let isSelectedTint = hasNoCustomLUT && disp.lut == .tint && preset == disp.tint
                                 Button {
-                                    updateChannel(ch.id, in: vol, mutate: { $0.tint = preset; $0.lut = .tint; $0.customLUTPath = nil }, markCustom: false)
+                                    updateChannel(ch.id, in: vol, mutate: {
+                                        $0.tint = preset
+                                        $0.lut = .tint
+                                        $0.customLUTName = nil
+                                        $0.customLUTPath = nil
+                                    }, markCustom: false)
                                     tintPickerChannelID = nil
                                 } label: {
                                     VStack(spacing: 3) {
                                         Circle().fill(preset.color).frame(width: 16, height: 16)
-                                            .overlay(Circle().strokeBorder(preset == disp.tint ? Color.white : Color.white.opacity(0.2), lineWidth: preset == disp.tint ? 2 : 1))
+                                            .overlay(Circle().strokeBorder(isSelectedTint ? Color.white : Color.white.opacity(0.2), lineWidth: isSelectedTint ? 2 : 1))
                                         Text(preset.name).font(.system(size: 9)).foregroundStyle(Darkroom.secondary)
                                     }
                                     .frame(width: 58, height: 38)
@@ -707,10 +772,14 @@ struct ZOrthoViewerView: View {
                         HStack(spacing: 4) {
                             ForEach(ChannelLUT.allCases, id: \.self) { lut in
                                 Button(lut.shortLabel) {
-                                    updateChannel(ch.id, in: vol, mutate: { $0.lut = lut; $0.customLUTPath = nil }, markCustom: false)
+                                    updateChannel(ch.id, in: vol, mutate: {
+                                        $0.lut = lut
+                                        $0.customLUTName = nil
+                                        $0.customLUTPath = nil
+                                    }, markCustom: false)
                                     tintPickerChannelID = nil
                                 }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: disp.lut == lut))
+                                .buttonStyle(DarkroomButtonStyle(compact: true, active: hasNoCustomLUT && disp.lut == lut))
                             }
                         }
                     }
@@ -802,7 +871,13 @@ struct ZOrthoViewerView: View {
                         .foregroundStyle(WorkbenchPalette.gold)
                 }
                 Spacer(minLength: 0)
-                if disp.lut != .tint {
+                if let activeCustomLUTName {
+                    Text(verbatim: "\(activeCustomLUTName) .lut")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(swatchColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else if disp.lut != .tint {
                     Text(verbatim: disp.lut.shortLabel)
                         .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(Darkroom.secondary)
@@ -816,7 +891,7 @@ struct ZOrthoViewerView: View {
         }
         .padding(.horizontal, 8).padding(.vertical, 6)
         .background(RoundedRectangle(cornerRadius: 7).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(on ? disp.tint.color.opacity(0.35) : Darkroom.hairline))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(on ? swatchColor.opacity(0.35) : Darkroom.hairline))
         .opacity(on ? 1 : 0.6)
     }
 
@@ -830,12 +905,19 @@ struct ZOrthoViewerView: View {
             let panelPadH: CGFloat = 14
             let availW = max(200, outer.size.width - pad * 2)
             let availH = max(200, outer.size.height - pad * 2)
-            let zBand = min(190.0, max(96.0, CGFloat(vol.sizeZ) * CGFloat(vol.zAspectRatio) * 2.2))
-            let maxXYW = max(80, availW - zBand - panelPadH - gap - panelPadH)
-            let maxXYH = max(80, availH - zBand - panelHeaderH - gap - panelHeaderH)
-            let aspect = CGFloat(vol.width) / CGFloat(max(1, vol.height))
-            let xyW = (maxXYW / maxXYH > aspect) ? maxXYH * aspect : maxXYW
-            let xyH = xyW / aspect
+            let volW = max(1.0, Double(vol.width))
+            let volH = max(1.0, Double(vol.height))
+            let zPhysPx = max(1.0, Double(vol.sizeZ) * max(0.05, vol.zAspectRatio))
+            let contentW = max(140.0, Double(availW - panelPadH * 2 - gap))
+            let contentH = max(140.0, Double(availH - panelHeaderH * 2 - gap))
+            let ptsPerXYPx = min(contentW / (volW + zPhysPx), contentH / (volH + zPhysPx))
+            let rawZBand = zPhysPx * ptsPerXYPx
+            let zBand: CGFloat = max(48.0, CGFloat(rawZBand))
+            let xyScale: Double = rawZBand >= 48.0
+                ? ptsPerXYPx
+                : min(max(40.0, contentW - Double(zBand)) / volW, max(40.0, contentH - Double(zBand)) / volH)
+            let xyW = CGFloat(volW * xyScale)
+            let xyH = CGFloat(volH * xyScale)
 
             VStack(alignment: .leading, spacing: gap) {
                 HStack(alignment: .top, spacing: gap) {
@@ -1063,6 +1145,7 @@ struct ZOrthoViewerView: View {
                     }
                     .padding(9)
                     .frame(width: zBand + panelPadH, height: zBand + panelHeaderH, alignment: .topLeading)
+                    .clipped()
                     .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
                 }
@@ -1087,7 +1170,7 @@ struct ZOrthoViewerView: View {
                     let imgs = splitOrthoImages[ch.id]
                     miniOrthoCard(
                         title: "\(ch.label) · \(orthoMIP ? "MIP" : "Z \(crossZ + 1)/\(vol.sizeZ)")",
-                        accent: disp.tint.color,
+                        accent: representativeColor(for: disp),
                         xy: imgs?.xy, xz: imgs?.xz, yz: imgs?.yz,
                         vol: vol
                     )
@@ -1249,7 +1332,7 @@ struct ZOrthoViewerView: View {
                                 rerenderLineZ(sec)
                             } label: {
                                 HStack(spacing: 4) {
-                                    Circle().fill(disp.tint.color).frame(width: 7, height: 7).opacity(on ? 1 : 0.25)
+                                    Circle().fill(representativeColor(for: disp)).frame(width: 7, height: 7).opacity(on ? 1 : 0.25)
                                     Text(verbatim: ch.label)
                                 }
                             }
@@ -1342,7 +1425,7 @@ struct ZOrthoViewerView: View {
                         .foregroundStyle(Darkroom.secondary)
 
                     ForEach(sec.channels.filter { visibleChannelIDs.contains($0.id) }) { ch in
-                        orthoPanel(title: ch.label, accent: effectiveDisplay(for: ch).tint.color) {
+                        orthoPanel(title: ch.label, accent: representativeColor(for: effectiveDisplay(for: ch))) {
                             lineZStripImage(image: lineChannelImages[ch.id], sec: sec)
                                 .frame(height: chH)
                         }
@@ -1429,12 +1512,49 @@ struct ZOrthoViewerView: View {
             errorMessage = "No image is loaded."
             return
         }
+        struct SavedColorOverride: Sendable {
+            let tint: ChannelTint
+            let lut: ChannelLUT
+            let customLUTName: String?
+            let customLUTPath: String?
+        }
         loadToken += 1
         let myToken = loadToken
         isLoading = true
         errorMessage = nil
         let savedVisibleIDs = preserveViewSettings ? visibleChannelIDs : []
         let savedSoloID = preserveViewSettings ? soloChannelID : nil
+        let savedPresetModes = preserveViewSettings ? channelPresetMode : [:]
+        let savedColorOverrides: [Int: SavedColorOverride] = {
+            guard preserveViewSettings else { return [:] }
+            var map: [Int: SavedColorOverride] = [:]
+            for (chID, ov) in channelOverrides {
+                let prevBase: ZChannelDisplayOverride? = {
+                    if let ch = volume?.channels.first(where: { $0.id == chID }) {
+                        return ch.overallDisplay
+                    }
+                    if let ch = lineSection?.channels.first(where: { $0.id == chID }) {
+                        return ch.overallDisplay
+                    }
+                    return nil
+                }()
+                let colorChanged = prevBase.map { base in
+                    ov.tint != base.tint
+                        || ov.lut != base.lut
+                        || ov.customLUTName != base.customLUTName
+                        || ov.customLUTPath != base.customLUTPath
+                } ?? true
+                if colorChanged {
+                    map[chID] = SavedColorOverride(
+                        tint: ov.tint,
+                        lut: ov.lut,
+                        customLUTName: ov.customLUTName,
+                        customLUTPath: ov.customLUTPath
+                    )
+                }
+            }
+            return map
+        }()
         if !preserveViewSettings {
             soloChannelID = nil
             globalGamma = 1.0
@@ -1452,8 +1572,15 @@ struct ZOrthoViewerView: View {
         }()
 
         Task {
-            let result = await Task.detached(priority: .userInitiated) { () -> Result<(CellZOrthoVolume?, LineZCrossSection?), Error> in
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<(CellZOrthoVolume?, LineZCrossSection?, [UInt16]), Error> in
                 Result {
+                    let availableIDs: [UInt16] = {
+                        if let ids = bundle.cellTable?.orderedCellIDs, !ids.isEmpty { return ids }
+                        guard let mask = bundle.maskPlane else { return [] }
+                        var seen = Set<UInt16>()
+                        for v in mask.pixels where v > 0 { seen.insert(v) }
+                        return seen.sorted()
+                    }()
                     switch req {
                     case .cell(let cid, let rect, let title):
                         let center = CGPoint(x: rect.midX, y: rect.midY)
@@ -1464,7 +1591,7 @@ struct ZOrthoViewerView: View {
                             bundle: bundle, source: src, rectInBundle: rect,
                             title: title, highlightCellID: cid, spots: spots
                         )
-                        return (vol, nil)
+                        return (vol, nil, availableIDs)
 
                     case .line(let start, let end, _):
                         let mid = CGPoint(x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5)
@@ -1476,7 +1603,7 @@ struct ZOrthoViewerView: View {
                             startInBundle: start, endInBundle: end,
                             lineWidthPx: lw
                         )
-                        return (nil, sec)
+                        return (nil, sec, availableIDs)
                     }
                 }
             }.value
@@ -1485,7 +1612,8 @@ struct ZOrthoViewerView: View {
                 guard myToken == loadToken else { return }
                 isLoading = false
                 switch result {
-                case .success(let (vol, sec)):
+                case .success(let (vol, sec, availableIDs)):
+                    cachedAvailableCellIDs = availableIDs
                     if let vol {
                         volume = vol
                         lineSection = nil
@@ -1550,7 +1678,41 @@ struct ZOrthoViewerView: View {
                         }
                         if visibleChannelIDs.isEmpty { visibleChannelIDs = validIDs }
                         if !preserveViewSettings && initialSplitChannels { splitChannelsMode = true }
-                        if initialCutoutSmart {
+                        if preserveViewSettings {
+                            for ch in vol.channels {
+                                var cur = baselineDisplay(for: ch)
+                                var modified = false
+                                if let savedColor = savedColorOverrides[ch.id] {
+                                    cur.tint = savedColor.tint
+                                    cur.lut = savedColor.lut
+                                    cur.customLUTName = savedColor.customLUTName
+                                    cur.customLUTPath = savedColor.customLUTPath
+                                    modified = true
+                                }
+                                switch savedPresetModes[ch.id] {
+                                case .cutoutSmart:
+                                    let smart = ZOrthoExtractor.smartCutoutWindow(for: ch.voxels)
+                                    cur.blackPoint = smart.black
+                                    cur.whitePoint = max(smart.white, smart.black &+ 1)
+                                    cur.gamma = smart.gamma
+                                    channelPresetMode[ch.id] = .cutoutSmart
+                                    modified = true
+                                case .cutoutPercentile:
+                                    let p = ZOrthoExtractor.percentileCutoutWindow(for: ch.voxels)
+                                    cur.blackPoint = p.black
+                                    cur.whitePoint = max(p.white, p.black &+ 1)
+                                    cur.gamma = 1.0
+                                    channelPresetMode[ch.id] = .cutoutPercentile
+                                    modified = true
+                                default:
+                                    break
+                                }
+                                if modified {
+                                    channelOverrides[ch.id] = cur
+                                }
+                            }
+                            rerenderOrtho(vol)
+                        } else if initialCutoutSmart {
                             toggleSmartCutoutAll()
                         } else {
                             rerenderOrtho(vol)
@@ -1568,7 +1730,45 @@ struct ZOrthoViewerView: View {
                             soloChannelID = nil
                         }
                         if visibleChannelIDs.isEmpty { visibleChannelIDs = validIDs }
-                        rerenderLineZ(sec)
+                        if preserveViewSettings {
+                            for ch in sec.channels {
+                                var cur = baselineDisplay(for: ch)
+                                var modified = false
+                                if let savedColor = savedColorOverrides[ch.id] {
+                                    cur.tint = savedColor.tint
+                                    cur.lut = savedColor.lut
+                                    cur.customLUTName = savedColor.customLUTName
+                                    cur.customLUTPath = savedColor.customLUTPath
+                                    modified = true
+                                }
+                                switch savedPresetModes[ch.id] {
+                                case .cutoutSmart:
+                                    let smart = ZOrthoExtractor.smartCutoutWindow(for: ch.pixels)
+                                    cur.blackPoint = smart.black
+                                    cur.whitePoint = max(smart.white, smart.black &+ 1)
+                                    cur.gamma = smart.gamma
+                                    channelPresetMode[ch.id] = .cutoutSmart
+                                    modified = true
+                                case .cutoutPercentile:
+                                    let p = ZOrthoExtractor.percentileCutoutWindow(for: ch.pixels)
+                                    cur.blackPoint = p.black
+                                    cur.whitePoint = max(p.white, p.black &+ 1)
+                                    cur.gamma = 1.0
+                                    channelPresetMode[ch.id] = .cutoutPercentile
+                                    modified = true
+                                default:
+                                    break
+                                }
+                                if modified {
+                                    channelOverrides[ch.id] = cur
+                                }
+                            }
+                            rerenderLineZ(sec)
+                        } else if initialCutoutSmart {
+                            toggleSmartCutoutAll()
+                        } else {
+                            rerenderLineZ(sec)
+                        }
                     }
                 case .failure(let err):
                     errorMessage = err.localizedDescription
@@ -1594,7 +1794,9 @@ struct ZOrthoViewerView: View {
         }
         if splitChannelsMode {
             var perCh: [Int: (xy: NSImage, xz: NSImage, yz: NSImage)] = [:]
-            for ch in vol.channels where vis.contains(ch.id) {
+            let active = vol.channels.filter { vis.contains($0.id) }
+            let splitTargets = active.isEmpty ? vol.channels : active
+            for ch in splitTargets {
                 let s: Set<Int> = [ch.id]
                 if let cXY = ZOrthoExtractor.renderXY(volume: vol, zIndex: z, mip: mip, visibleChannelIDs: s, displayOverrides: ov, mergeMode: .additive, globalGamma: g),
                    let cXZ = ZOrthoExtractor.renderXZ(volume: vol, yIndex: y, mip: mip, visibleChannelIDs: s, displayOverrides: ov, mergeMode: .additive, globalGamma: g),
@@ -1841,7 +2043,7 @@ struct ZOrthoViewerView: View {
         } else if let sec = lineSection,
                   let compCG = lineCompositeImage?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
             let stripW = max(sec.lengthPx, 480)
-            let stripH = max(80, Int((Double(sec.sizeZ) * sec.zAspectRatio * Double(stripW) / Double(max(1, sec.lengthPx))).rounded()))
+            let stripH = min(1024, max(80, Int((Double(sec.sizeZ) * sec.zAspectRatio * Double(stripW) / Double(max(1, sec.lengthPx))).rounded())))
             let visChs = sec.channels.filter { visibleChannelIDs.contains($0.id) }
             let subH = max(56, stripH * 2 / 3)
             let gap = 10, pad = 12

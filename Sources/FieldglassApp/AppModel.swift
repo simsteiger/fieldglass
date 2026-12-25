@@ -82,14 +82,31 @@ enum LineProfileViewMode: String, CaseIterable {
     case both = "1D+2D"
 }
 
-/// Raw uint16 samples along the ruler (center line + perpendicular width band), one series per loaded channel.
+/// Raw uint16 samples along the ruler (uniform Euclidean 1-px samples + perpendicular width band), one series per loaded channel.
 struct LineProfile: Equatable {
     let points: [PixelCoord]
     let widthPx: Int
+    /// Exact Euclidean length of the ruler in image pixels.
+    let lengthPx: Double
+    /// Calibrated physical Euclidean length in µm (`nil` when uncalibrated).
+    let lengthUm: Double?
     /// Width-averaged raw uint16 values: `values[c][i]` = channel `c` at `points[i]`.
     let values: [[UInt16]]
     /// Straightened 2D strip: `stripValues[c][row * points.count + col]` (`row` in `0..<widthPx`, `col` in `0..<points.count`).
     let stripValues: [[UInt16]]
+
+    func distancePx(at index: Int) -> Double {
+        guard points.count > 1 else { return 0 }
+        let clamped = min(max(index, 0), points.count - 1)
+        return lengthPx * Double(clamped) / Double(points.count - 1)
+    }
+
+    func distanceUm(at index: Int) -> Double? {
+        guard let lengthUm else { return nil }
+        guard points.count > 1 else { return 0 }
+        let clamped = min(max(index, 0), points.count - 1)
+        return lengthUm * Double(clamped) / Double(points.count - 1)
+    }
 }
 
 /// Unified single active sheet for `ContentView` so cross-sheet handoffs never collide or drop.
@@ -97,7 +114,6 @@ enum ActiveWorkbenchSheet: Identifiable, Equatable {
     case runner
     case stitchInspector
     case imsTileGrid
-    case spotiflowInvestigator
     case processInspector
     case zOrtho(ZOrthoRequest)
     case exportStudio(ExportCropScope)
@@ -114,7 +130,6 @@ enum ActiveWorkbenchSheet: Identifiable, Equatable {
         case .runner: return "runner"
         case .stitchInspector: return "stitchInspector"
         case .imsTileGrid: return "imsTileGrid"
-        case .spotiflowInvestigator: return "spotiflowInvestigator"
         case .processInspector: return "processInspector"
         case .zOrtho(let req): return "zOrtho-\(req.id)"
         case .exportStudio(let sc): return "exportStudio-\(sc.rawValue)"
@@ -127,6 +142,30 @@ enum ActiveWorkbenchSheet: Identifiable, Equatable {
         case .preferences: return "preferences"
         }
     }
+}
+
+enum SpotsWorkspaceTab: String, CaseIterable, Identifiable {
+    case layers = "Layers & Table"
+    case inspector = "PSF & Overlap"
+    var id: String { rawValue }
+}
+
+/// Parent display & overlay state carried cleanly into a cropped workspace window (`⇧⌘N`).
+struct CroppedWorkspaceDisplayState: Sendable {
+    var workspaceMode: WorkspaceComplexityMode = .advanced
+    var activeInspectorTab: SidebarInspectorTab = .channels
+    var showMasks: Bool = true
+    var maskOpacity: Float = 0.55
+    var maskRenderStyle: Int = 0
+    var activeMaskLayerIndex: Int = 0
+    var customColoredMaskIndices: Set<Int> = []
+    var showSpotiflowOverlay: Bool = true
+    var spotProbThreshold: Double = 0.5
+    var spotMarkerStyle: Int = 0
+    var spotColorMode: SpotColorMode = .channel
+    var showScaleBar: Bool = true
+    var showClipOverlay: Bool = false
+    var showPixelGrid: Bool = false
 }
 
 enum WorkspaceComplexityMode: String, CaseIterable, Identifiable, Sendable {
@@ -562,11 +601,22 @@ final class AppModel {
         set { if newValue { presentSheet(.imsTileGrid) } else { closeSubwindow(.imsTileGrid) } }
     }
     var imsTileGridURLs: [URL] = []
-    /// Spot overlay & Spot Inspector (supports multiple runs, ROI box, per-channel toggles & A↔B compare).
+    /// Spot overlay & unified Spots workspace (Layers & Table + PSF & Overlap).
     var showSpotiflowOverlay = false
+    var activeSpotsTab: SpotsWorkspaceTab = .layers
+    /// Channel indices selected for native DoG + Radial Symmetry & Fiji RS-FISH spot detection.
+    var spotDetectionChannelIndices: Set<Int> = []
+    var spotDetectionChannelsInitialized: Bool = false
     var showSpotiflowInvestigator: Bool {
-        get { openWorkbenchWindows.contains(.spotiflowInvestigator) }
-        set { if newValue { presentSheet(.spotiflowInvestigator) } else { closeSubwindow(.spotiflowInvestigator) } }
+        get { openWorkbenchWindows.contains(.spotManager) && activeSpotsTab == .inspector }
+        set {
+            if newValue {
+                activeSpotsTab = .inspector
+                presentSheet(.spotManager)
+            } else if activeSpotsTab == .inspector {
+                closeSubwindow(.spotManager)
+            }
+        }
     }
     var customSpotiflowRuns: [SpotiflowRun] = []
     var activeSpotiflowRunID: String?
@@ -619,11 +669,31 @@ final class AppModel {
     /// Multi-Layer Segmentation Mask Stack & Direct Object Quantification (NO ROI conversion needed!).
     var maskLayers: [SegmentationMaskLayer] = []
     var activeMaskLayerID: UUID?
+    /// Tracks which `SegmentationMaskLayer.id` currently backs `bundle.maskPlane` so `syncMaskLayersFromBundle()`
+    /// never overwrites raw pixels with a curated `effectivePlane()` or inserts phantom duplicates.
+    var bundleMaskSourceLayerID: UUID? = nil
+    /// Layers modified in memory (erase, merge, replace, curation) that still need persistence on Auto-Save.
+    var dirtyMaskLayerIDs: Set<UUID> = []
     /// Layers whose tint color was explicitly customized in Masks Manager (triggers tinted live compositing).
     var customColoredMaskLayerIDs: Set<UUID> = []
     var lastMaskStats: MaskStatsSummary?
     var isExtractingMaskStats = false
     var maskStatsScope: ROIRunScope = .fullImage
+    var maskStatsRequestToken: Int = 0
+    var colocRequestToken: Int = 0
+    private(set) var maskLayerVersionToken: Int = 0
+    private(set) var roiGeometryRevision: Int = 0
+    private(set) var imagePixelGeneration: Int = 0
+    var isUnsavedCropWorkspace: Bool = false
+
+    func bumpMaskLayerVersion() {
+        maskLayerVersionToken &+= 1
+    }
+
+    func bumpROIGeometryRevision() {
+        roiGeometryRevision &+= 1
+        bumpDisplayRevision()
+    }
 
     /// Optional Auto-Save ROIs & Mask Layers as clean ImageJ sidecars (`<stem>.fieldglass_rois.zip` + `*_mask.tif`) beside the image.
     var autoSaveROIsAndMasks: Bool = UserDefaults.standard.bool(forKey: "FGAutoSaveROIsAndMasks")
@@ -671,7 +741,7 @@ final class AppModel {
     }
 
     func toggleCompactChannelCards() {
-        setCompactChannelCards(!effectiveCompactChannelCards)
+        setCompactChannelCards(compactChannelCardsOverride == true ? false : true)
     }
 
     func setSidebarWidth(_ width: CGFloat, persist: Bool = true) {
@@ -802,7 +872,7 @@ final class AppModel {
     @ObservationIgnored var draggingRulerDidMutate = false
     @ObservationIgnored var lastCoalescedUndo: (actionName: String, timestamp: Date)?
     @ObservationIgnored var roiMeasureDebounceTask: Task<Void, Never>?
-    @ObservationIgnored var onOpenBundleInNewWindow: ((ChannelBundle, [SegmentationMaskLayer], [ImageJROI], [SpotiflowRun], String) -> Void)?
+    @ObservationIgnored var onOpenBundleInNewWindow: ((ChannelBundle, [SegmentationMaskLayer], [ImageJROI], [SpotiflowRun], String, CroppedWorkspaceDisplayState) -> Void)?
     @ObservationIgnored var pendingRestoredROIs: [ImageJROI]?
     @ObservationIgnored var pendingRestoredMaskLayers: [SegmentationMaskLayer]?
     @ObservationIgnored var pendingDroppedLUTs: [URL] = []
@@ -812,6 +882,7 @@ final class AppModel {
     @ObservationIgnored var spotROIDragStart: CGPoint?
     var spotInvestigationScope: SpotInvestigationScope = .fullImage
     var selectedSpotID: Int?
+    var selectedSpotRunID: String? = nil
     var hoveredSpotID: Int?
     /// Highlight only cross-channel colocalized spots on the live canvas when toggled from Investigator.
     var spotColocOnlyOverlay = false
@@ -910,6 +981,7 @@ final class AppModel {
         smartAutoChannels.removeAll()
         preSmartDisplay.removeAll()
         textureGeneration += 1
+        imagePixelGeneration += 1
         bumpDisplayRevision()
         if !sameShape {
             ruler = nil
@@ -923,6 +995,7 @@ final class AppModel {
             lastColocalization = nil
             selectedCellID = nil
             selectedSpotID = nil
+            selectedSpotRunID = nil
             fit()
         } else {
             clampCenter()
@@ -1236,6 +1309,10 @@ final class AppModel {
         customBrowseURLs = nil
         cachedFolderDirectoryPath = nil
         customColoredMaskLayerIDs = []
+        bundleMaskSourceLayerID = nil
+        dirtyMaskLayerIDs = []
+        isUnsavedCropWorkspace = false
+        selectedSpotRunID = nil
         showRaw = false
         ruler = nil
         rulerMode = false
@@ -1245,8 +1322,10 @@ final class AppModel {
         profileHoverIndex = nil
         lockedRecipe = nil
         resetWorkbenchState()
+        WindowSyncManager.shared.broadcastCursor(from: self, imageCoord: nil)
         canvas?.purgeGPUBuffers()
         textureGeneration += 1
+        imagePixelGeneration += 1
         window?.title = "Fieldglass"
         if purgeCaches { ChannelLoader.invalidateCaches() }
     }
@@ -1573,7 +1652,8 @@ final class AppModel {
         preserveExistingDisplay: Bool = false,
         isFolderStep: Bool = false,
         previousSize: (Int, Int)? = nil,
-        previousViewport: (scale: Double, center: CGPoint, isFitMode: Bool)? = nil
+        previousViewport: (scale: Double, center: CGPoint, isFitMode: Bool)? = nil,
+        recordInRecents: Bool = true
     ) {
         guard token == loadToken else { return }
         isLoading = false
@@ -1625,12 +1705,23 @@ final class AppModel {
                     }
                 } else if !loaded.isLabelMask, projectRestore?.session.primaryRecipe == nil, let locked = lockedRecipe {
                     loaded = locked.applied(to: loaded)
+                } else if !loaded.isLabelMask, projectRestore?.session.primaryRecipe == nil,
+                          let primaryFile = loaded.sourceURLs.first ?? loaded.channels.first?.plane.url {
+                    let stem = DIPSInspector.tiffStem(of: primaryFile)
+                    let sidecarRecipeURL = loaded.sourceDirectory.appendingPathComponent("\(stem).fieldglass.json")
+                    if FileManager.default.fileExists(atPath: sidecarRecipeURL.path),
+                       let sidecarRecipe = try? DisplayRecipe.load(from: sidecarRecipeURL) {
+                        loaded = sidecarRecipe.applied(to: loaded)
+                    }
                 }
             }
             stageCache = nil
             preDepthColorDisplay = nil
             pendingExportCropRect = nil
             customColoredMaskLayerIDs = []
+            bundleMaskSourceLayerID = nil
+            dirtyMaskLayerIDs = []
+            isUnsavedCropWorkspace = false
             resetWorkbenchState()
             if let restored = pendingRestoredROIs {
                 pendingRestoredROIs = nil
@@ -1678,6 +1769,7 @@ final class AppModel {
             }
             cursor = nil
             textureGeneration += 1
+            imagePixelGeneration += 1
             bumpDisplayRevision()
 
             if isFolderStep,
@@ -1709,7 +1801,9 @@ final class AppModel {
             if let timing, timing.totalMs >= 500 || timing.isRemoteVolume {
                 flashStatus("Loaded · \(timing.compactSummary) · bottleneck: \(timing.dominantBottleneck)")
             }
-            recordRecentOpen(urls: lastRequestedPaths.map { URL(fileURLWithPath: $0) }, bundle: loaded)
+            if recordInRecents {
+                recordRecentOpen(urls: lastRequestedPaths.map { URL(fileURLWithPath: $0) }, bundle: loaded)
+            }
             refreshNeighbours(isFolderStep: isFolderStep)
             if let restoredMasks, !restoredMasks.isEmpty {
                 let matching = restoredMasks.filter { $0.plane.width == loaded.width && $0.plane.height == loaded.height }
@@ -1980,13 +2074,14 @@ final class AppModel {
     }
 
     /// Installs an already-cropped lossless 16-bit workspace (channels, cropped masks, translated ROIs, translated spots)
-    /// directly into this darkroom window without touching disk.
+    /// directly into this darkroom window without polluting Recent Files or hijacking canvas interactions.
     func installCroppedWorkspace(
         bundle cropped: ChannelBundle,
         maskLayers croppedMasks: [SegmentationMaskLayer],
         rois translatedROIs: [ImageJROI],
         spotRuns translatedSpots: [SpotiflowRun],
-        title windowTitle: String
+        title windowTitle: String,
+        displayState: CroppedWorkspaceDisplayState = CroppedWorkspaceDisplayState()
     ) {
         loadToken += 1
         stageHUDToken += 1
@@ -1995,29 +2090,49 @@ final class AppModel {
         errorMessage = nil
         lastRequestedPaths = []
         cleanView = false
-        finishLoad(.success(cropped), token: loadToken, preserveExistingDisplay: true)
+        finishLoad(.success(cropped), token: loadToken, preserveExistingDisplay: true, recordInRecents: false)
+        isUnsavedCropWorkspace = true
+        workspaceMode = displayState.workspaceMode
+        userPinnedWorkspaceMode = true
+        activeInspectorTab = displayState.activeInspectorTab
+        maskOpacity = displayState.maskOpacity
+        maskRenderStyle = displayState.maskRenderStyle
+        showScaleBar = displayState.showScaleBar
+        showClipOverlay = displayState.showClipOverlay
+        showPixelGrid = displayState.showPixelGrid
+        spotProbThreshold = displayState.spotProbThreshold
+        spotMarkerStyle = displayState.spotMarkerStyle
+        spotColorMode = displayState.spotColorMode
         window?.title = windowTitle
+
+        // Install spots BEFORE measuring ROIs so translated ROI measurements immediately include spot counts.
+        if !translatedSpots.isEmpty {
+            customSpotiflowRuns = translatedSpots
+            activeSpotiflowRunID = translatedSpots.first?.id
+            showSpotiflowOverlay = displayState.showSpotiflowOverlay
+            invalidateSpotCaches()
+        }
         if !croppedMasks.isEmpty {
             maskLayers = croppedMasks
-            activeMaskLayerID = croppedMasks.first?.id
-            if let first = croppedMasks.first {
-                let eff = first.effectivePlane()
-                attachMaskPlane(eff, url: first.url ?? eff.url, cellCount: first.activeObjectCount)
-            }
-            showMasks = croppedMasks.contains(where: \.isVisible)
+            let activeIdx = croppedMasks.indices.contains(displayState.activeMaskLayerIndex)
+                ? displayState.activeMaskLayerIndex : 0
+            let active = croppedMasks[activeIdx]
+            activeMaskLayerID = active.id
+            customColoredMaskLayerIDs = Set(displayState.customColoredMaskIndices.compactMap {
+                croppedMasks.indices.contains($0) ? croppedMasks[$0].id : nil
+            })
+            let eff = active.effectivePlane()
+            let wantsMasks = displayState.showMasks && croppedMasks.contains(where: \.isVisible)
+            attachMaskPlane(eff, url: active.url, cellCount: active.activeObjectCount, sourceLayerID: active.id, forceShowMasks: wantsMasks)
+            showMasks = wantsMasks
         }
         if !translatedROIs.isEmpty {
             managedROIs = translatedROIs
             showManagedROIs = true
-            selectedROIID = translatedROIs.first?.id
-            selectedROIIDs = selectedROIID.map { [$0] } ?? []
+            // Never auto-select translated ROIs on cropout open so pan/zoom/cell inspection work immediately.
+            selectedROIID = nil
+            selectedROIIDs = []
             measureManagedROIs()
-        }
-        if !translatedSpots.isEmpty {
-            customSpotiflowRuns = translatedSpots
-            activeSpotiflowRunID = translatedSpots.first?.id
-            showSpotiflowOverlay = true
-            invalidateSpotCaches()
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.bundle != nil else { return }
@@ -2026,7 +2141,57 @@ final class AppModel {
             self.bumpDisplayRevision()
             self.requestRedraw()
         }
-        flashStatus("Opened \(cropped.width)×\(cropped.height) workspace (\(cropped.channels.count) ch)")
+        flashStatus("Opened \(cropped.width)×\(cropped.height) crop workspace (\(cropped.channels.count) ch) — press ⌘S to save")
+    }
+
+    /// Re-binds an unsaved cropout (or active) workspace to a newly saved lossless TIFF on disk so Cellpose,
+    /// Spotiflow, Fiji, Auto-Save, and Recents treat it as a first-class saved dataset.
+    func rebindSavedWorkspace(primaryURL: URL, displayTitle: String) {
+        guard let cur = bundle else { return }
+        let savedDir = primaryURL.deletingLastPathComponent()
+        let updatedChannels = cur.channels.map { ch -> LoadedChannel in
+            let reboundPlane = TIFFPlane(url: primaryURL, metadata: ch.plane.metadata, pixels: ch.plane.pixels)
+            return LoadedChannel(
+                id: ch.id, index: ch.index, label: ch.label, wavelengthNm: ch.wavelengthNm,
+                plane: reboundPlane, stats: ch.stats,
+                rawSiblingURL: nil, rawPlane: nil, display: ch.display
+            )
+        }
+        bundle = ChannelBundle(
+            title: displayTitle,
+            sourceDirectory: savedDir,
+            width: cur.width, height: cur.height,
+            channels: updatedChannels,
+            isStandardRGB: cur.isStandardRGB,
+            physicalSizeXUm: cur.physicalSizeXUm,
+            physicalSizeYUm: cur.physicalSizeYUm,
+            fileFormat: "TIFF",
+            isLabelMask: cur.isLabelMask,
+            maskURL: cur.maskURL,
+            maskPlane: cur.maskPlane,
+            maskCellCount: cur.maskCellCount,
+            stackDimensions: cur.stackDimensions,
+            sourceURLs: [primaryURL],
+            dipsStages: cur.dipsStages,
+            dipsInfo: cur.dipsInfo,
+            dipsOverview: cur.dipsOverview,
+            stitchOverlay: cur.stitchOverlay,
+            cellTable: cur.cellTable,
+            spotiflow: cur.spotiflow,
+            spotiflowRuns: cur.spotiflowRuns,
+            overviewDownsampleFactor: cur.overviewDownsampleFactor,
+            originalWidth: cur.originalWidth,
+            originalHeight: cur.originalHeight
+        )
+        isUnsavedCropWorkspace = false
+        lastRequestedPaths = [primaryURL.standardizedFileURL.path]
+        window?.title = "Fieldglass — \(displayTitle)"
+        windowManager?.refreshDataBoundTitles(model: self)
+        if let updated = bundle {
+            recordRecentOpen(urls: [primaryURL], bundle: updated)
+        }
+        refreshNeighbours(isFolderStep: false)
+        bumpDisplayRevision()
     }
 
     /// Forces a reload even if the same paths were opened before.
@@ -2467,8 +2632,8 @@ final class AppModel {
         return min(c.width / Double(b.width), c.height / Double(b.height)) * 0.97
     }
 
-    private var minScale: Double { min(0.02, fitScale * 0.5) }
-    private let maxScale: Double = 32
+    private var minScale: Double { min(0.02, fitScale * 0.25) }
+    private var maxScale: Double { max(32.0, fitScale * 8.0) }
 
     private var viewportCenter: CGPoint {
         let c = contentPixelSize
@@ -2484,7 +2649,7 @@ final class AppModel {
     func fit() {
         isFitMode = true
         guard let b = bundle else { return }
-        scale = fitScale
+        scale = min(max(fitScale, minScale), maxScale)
         center = CGPoint(x: Double(b.width) / 2, y: Double(b.height) / 2)
         requestRedraw()
         WindowSyncManager.shared.broadcastViewport(from: self, center: center, scale: scale, isFitMode: true)
@@ -2716,7 +2881,7 @@ final class AppModel {
             // while preserving placed `ruler` and `spotROIRect` so leaving Split Grid restores them intact.
             exitAllInteractiveModes()
             setCompare(.off)
-            selectCell(id: nil)
+            clearSpatialCellSelection()
         }
         cursor = nil
         if isFitMode { fit() } else { clampCenter() }
@@ -3116,7 +3281,7 @@ final class AppModel {
         return (px, um, angle)
     }
 
-    /// Raw uint16 samples along the ruler (center Bresenham walk + perpendicular width band for 1D averaging & 2D strip).
+    /// Raw uint16 samples along the ruler at uniform Euclidean 1-px intervals (+ perpendicular width band for 1D averaging & 2D strip).
     var lineProfile: LineProfile? {
         guard let r = ruler, let b = bundle, !b.isLabelMask else { return nil }
         let dx = Double(r.end.x - r.start.x)
@@ -3127,12 +3292,22 @@ final class AppModel {
         if let c = profileCache, c.ruler == r, c.generation == textureGeneration, c.raw == showRaw, c.widthPx == lw {
             return c.profile
         }
-        let points = Self.bresenham(from: PixelCoord(x: Int(r.start.x), y: Int(r.start.y)),
-                                    to: PixelCoord(x: Int(r.end.x), y: Int(r.end.y)))
-        let count = points.count
+        let steps = max(2, Int(len.rounded()) + 1)
         let nx = -dy / len
         let ny = dx / len
         let halfW = Double(lw - 1) * 0.5
+
+        var sampleCenters: [(x: Double, y: Double)] = []
+        var points: [PixelCoord] = []
+        sampleCenters.reserveCapacity(steps)
+        points.reserveCapacity(steps)
+        for i in 0..<steps {
+            let t = Double(i) / Double(steps - 1)
+            let cx = Double(r.start.x) + dx * t
+            let cy = Double(r.start.y) + dy * t
+            sampleCenters.append((cx, cy))
+            points.append(PixelCoord(x: Int(cx.rounded(.down)), y: Int(cy.rounded(.down))))
+        }
 
         var values: [[UInt16]] = []
         var strips: [[UInt16]] = []
@@ -3146,11 +3321,10 @@ final class AppModel {
                 values.append(row)
                 strips.append(row)
             } else {
-                var avg = [UInt16](repeating: 0, count: count)
-                var strip = [UInt16](repeating: 0, count: lw * count)
-                for i in 0..<count {
-                    let cx = Double(points[i].x) + 0.5
-                    let cy = Double(points[i].y) + 0.5
+                var avg = [UInt16](repeating: 0, count: steps)
+                var strip = [UInt16](repeating: 0, count: lw * steps)
+                for i in 0..<steps {
+                    let (cx, cy) = sampleCenters[i]
                     var sum = 0
                     var valid = 0
                     for row in 0..<lw {
@@ -3158,7 +3332,7 @@ final class AppModel {
                         let sx = Int((cx + nx * off).rounded(.down))
                         let sy = Int((cy + ny * off).rounded(.down))
                         let v = plane.sample(x: sx, y: sy) ?? 0
-                        strip[row * count + i] = v
+                        strip[row * steps + i] = v
                         if sx >= 0 && sx < plane.width && sy >= 0 && sy < plane.height {
                             sum += Int(v)
                             valid += 1
@@ -3170,7 +3344,18 @@ final class AppModel {
                 strips.append(strip)
             }
         }
-        let profile = LineProfile(points: points, widthPx: lw, values: values, stripValues: strips)
+        var lengthUm: Double?
+        if b.hasValidCalibration, let sx = b.physicalSizeXUm, let sy = b.effectivePhysicalSizeYUm, sy.isFinite, sy > 0 {
+            lengthUm = hypot(dx * sx, dy * sy)
+        }
+        let profile = LineProfile(
+            points: points,
+            widthPx: lw,
+            lengthPx: len,
+            lengthUm: lengthUm,
+            values: values,
+            stripValues: strips
+        )
         profileCache = (r, textureGeneration, showRaw, lw, profile)
         return profile
     }
@@ -3194,10 +3379,20 @@ final class AppModel {
 
     func copyProfileCSV() {
         guard let p = lineProfile, let b = bundle else { return }
-        var lines = ["index,x,y," + b.channels.map { "\"\($0.label.replacingOccurrences(of: "\"", with: "'"))\"" }.joined(separator: ",")]
+        let hasCal = p.lengthUm != nil
+        let channelHeaders = b.channels.map { "\"\($0.label.replacingOccurrences(of: "\"", with: "'"))\"" }.joined(separator: ",")
+        let baseHeader = hasCal ? "index,distance_px,distance_um,x,y" : "index,distance_px,x,y"
+        var lines = [baseHeader + (channelHeaders.isEmpty ? "" : "," + channelHeaders)]
         lines.reserveCapacity(p.points.count + 1)
         for (i, pt) in p.points.enumerated() {
-            lines.append("\(i),\(pt.x),\(pt.y)," + p.values.map { String($0[i]) }.joined(separator: ","))
+            let dPx = String(format: "%.3f", p.distancePx(at: i))
+            let vals = p.values.map { String($0[i]) }.joined(separator: ",")
+            if let dUmVal = p.distanceUm(at: i) {
+                let dUm = String(format: "%.4f", dUmVal)
+                lines.append("\(i),\(dPx),\(dUm),\(pt.x),\(pt.y)" + (vals.isEmpty ? "" : "," + vals))
+            } else {
+                lines.append("\(i),\(dPx),\(pt.x),\(pt.y)" + (vals.isEmpty ? "" : "," + vals))
+            }
         }
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -3532,9 +3727,63 @@ final class AppModel {
 
     private var exportScaleBar: Bool { showScaleBar && canShowScaleBar }
 
+    var isDIPSStudioInstalled: Bool {
+        DIPSRunner.findDIPSStudioApp() != nil
+    }
+
+    /// Hands off the active dataset (or explicit path) into the companion DIPS Studio app via `dipsstudio://`
+    /// for full schema-driven pipeline composition, multi-folder batching, and Remote SSH/Slurm GPU execution.
+    func openInDIPSStudio(
+        stage: DIPSCommandKind? = nil,
+        singleStageOnly: Bool = false,
+        customPath: URL? = nil,
+        options: DIPSCommandOptions? = nil
+    ) {
+        guard DIPSRunner.findDIPSStudioApp() != nil else {
+            openRunner(stage)
+            flashStatus("DIPS Studio not found in /Applications — opened built-in Quick Runner")
+            return
+        }
+        let targetDir: URL? = {
+            if let customPath {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: customPath.path, isDirectory: &isDir) {
+                    return isDir.boolValue ? customPath : customPath.deletingLastPathComponent()
+                }
+            }
+            if let expRoot = bundle?.dipsOverview?.experimentRoot {
+                return expRoot
+            }
+            return bundle?.sourceDirectory
+        }()
+        guard let targetDir,
+              let deepLink = DIPSRunner.dipsStudioDeepLink(
+                path: targetDir,
+                stage: stage,
+                singleStageOnly: singleStageOnly,
+                options: options
+              ) else {
+            if let appURL = DIPSRunner.findDIPSStudioApp() {
+                NSWorkspace.shared.open(appURL)
+                flashStatus("Opened DIPS Studio")
+            }
+            return
+        }
+        if NSWorkspace.shared.open(deepLink) {
+            let stageTag = stage.map { " (\($0.rawValue))" } ?? ""
+            flashStatus("Opened \(targetDir.lastPathComponent) in DIPS Studio\(stageTag)")
+        } else if let appURL = DIPSRunner.findDIPSStudioApp() {
+            NSWorkspace.shared.open(appURL)
+            flashStatus("Launched DIPS Studio")
+        }
+    }
+
     /// Internal Undo/Redo helper so `AppModel+Undo.swift` restores `private(set)` state without leaking setters.
     func restoreUndoState(ruler newRuler: RulerLine?, channelDisplays: [ChannelDisplaySettings]) {
         ruler = newRuler
+        smartAutoChannels.removeAll()
+        preSmartDisplay.removeAll()
+        preFullDisplay.removeAll()
         if var b = bundle, b.channels.count == channelDisplays.count {
             for i in b.channels.indices {
                 b.channels[i].display = channelDisplays[i]
@@ -3859,6 +4108,7 @@ extension AppModel {
 
     /// Tint → Gray → Fire → Viridis → Cyan Hot → Inv → Tint, applied to all channels.
     func cycleLUT() {
+        guard let b = bundle, !b.isLabelMask else { return }
         let all = ChannelLUT.allCases
         let current = uniformLUT ?? .tint
         let next = all[(all.firstIndex(of: current)! + 1) % all.count]
@@ -4083,6 +4333,20 @@ extension AppModel {
             requestRedraw()
             return
         }
+        // If auto-discovered or imported mask layers exist without an attached primary maskPlane, activate one cleanly.
+        if !maskLayers.isEmpty {
+            if let target = maskLayers.first(where: \.isVisible) ?? maskLayers.first {
+                if !showMasks {
+                    selectMaskLayer(target.id)
+                    flashStatus("Segmentation masks on (\(Fmt.grouped(target.activeObjectCount)) objects)")
+                } else {
+                    showMasks = false
+                    flashStatus("Segmentation masks off")
+                    requestRedraw()
+                }
+            }
+            return
+        }
         // Lazy on-demand load for huge masks deferred on remote SMB shares.
         guard let maskURL = b.maskURL, !isMaskLoading else { return }
         isMaskLoading = true
@@ -4090,6 +4354,10 @@ extension AppModel {
         flashStatus("Loading segmentation mask from share…")
         Task { [weak self] in
             let loaded = await Task.detached(priority: .userInitiated) { () -> (TIFFPlane, Int)? in
+                if let m32 = try? TIFFReader.readMaskUInt32(url: maskURL) {
+                    let plane = m32.toUInt16TIFFPlane()
+                    return (plane, m32.uniqueCellCount)
+                }
                 guard let plane = try? TIFFReader.read(url: maskURL) else { return nil }
                 return (plane, DIPSInspector.countUniqueLabels(in: plane.pixels))
             }.value
@@ -4121,15 +4389,24 @@ extension AppModel {
     }
 
     /// Attaches a decoded `TIFFPlane` label mask directly onto `bundle` and triggers immediate Metal upload.
-    func attachMaskPlane(_ plane: TIFFPlane, url: URL?, cellCount: Int) {
+    func attachMaskPlane(_ plane: TIFFPlane, url: URL?, cellCount: Int, sourceLayerID: UUID? = nil, forceShowMasks: Bool = true) {
         guard let cur = bundle else { return }
+        var updatedChannels = cur.channels
+        if cur.isLabelMask && !updatedChannels.isEmpty {
+            let c0 = updatedChannels[0]
+            updatedChannels[0] = LoadedChannel(
+                id: c0.id, index: c0.index, label: c0.label, wavelengthNm: c0.wavelengthNm,
+                plane: plane, stats: HistogramMath.computeStats(pixels: plane.pixels),
+                rawSiblingURL: c0.rawSiblingURL, rawPlane: c0.rawPlane, display: c0.display
+            )
+        }
         bundle = ChannelBundle(
             title: cur.title, sourceDirectory: cur.sourceDirectory,
-            width: cur.width, height: cur.height, channels: cur.channels,
+            width: cur.width, height: cur.height, channels: updatedChannels,
             isStandardRGB: cur.isStandardRGB,
             physicalSizeXUm: cur.physicalSizeXUm, physicalSizeYUm: cur.physicalSizeYUm,
             fileFormat: cur.fileFormat, isLabelMask: cur.isLabelMask,
-            maskURL: url ?? cur.maskURL, maskPlane: plane, maskCellCount: cellCount,
+            maskURL: url, maskPlane: plane, maskCellCount: cellCount,
             stackDimensions: cur.stackDimensions, sourceURLs: cur.sourceURLs,
             dipsStages: cur.dipsStages, dipsInfo: cur.dipsInfo,
             dipsOverview: cur.dipsOverview, stitchOverlay: cur.stitchOverlay,
@@ -4137,8 +4414,10 @@ extension AppModel {
             overviewDownsampleFactor: cur.overviewDownsampleFactor,
             originalWidth: cur.originalWidth, originalHeight: cur.originalHeight
         )
-        showMasks = true
+        bundleMaskSourceLayerID = sourceLayerID
+        if forceShowMasks { showMasks = true }
         textureGeneration += 1
+        bumpMaskLayerVersion()
         if !managedROIs.isEmpty { measureManagedROIs() }
         requestRedraw()
     }
@@ -4160,10 +4439,12 @@ extension AppModel {
             overviewDownsampleFactor: cur.overviewDownsampleFactor,
             originalWidth: cur.originalWidth, originalHeight: cur.originalHeight
         )
+        bundleMaskSourceLayerID = nil
         showMasks = false
         selectedCellID = nil
         lastMaskStats = nil
         textureGeneration += 1
+        bumpMaskLayerVersion()
         if !managedROIs.isEmpty { measureManagedROIs() }
         bumpDisplayRevision()
         requestRedraw()

@@ -335,7 +335,7 @@ public struct ExportCornerAllocator: Sendable {
 extension HeadlessExporter {
     /// Slices every channel plane, optional raw sibling, optional Cellpose mask, and Spotiflow coordinates
     /// to an exact pixel sub-rectangle while preserving calibration and display settings.
-    public static func cropBundle(_ bundle: ChannelBundle, to rawCrop: ExportCropRect) -> ChannelBundle {
+    public static func cropBundle(_ bundle: ChannelBundle, to rawCrop: ExportCropRect, recomputeStats: Bool = false) -> ChannelBundle {
         let crop = rawCrop.clamped(toWidth: bundle.width, height: bundle.height)
         if crop.coversFullImage(width: bundle.width, height: bundle.height) {
             return bundle
@@ -344,13 +344,14 @@ extension HeadlessExporter {
         let croppedChannels: [LoadedChannel] = bundle.channels.map { ch in
             let p = cropPlane(ch.plane, crop: crop)
             let rp = ch.rawPlane.map { cropPlane($0, crop: crop) }
+            let st = recomputeStats ? HistogramMath.computeStats(pixels: p.pixels) : ch.stats
             return LoadedChannel(
                 id: ch.id,
                 index: ch.index,
                 label: ch.label,
                 wavelengthNm: ch.wavelengthNm,
                 plane: p,
-                stats: ch.stats,
+                stats: st,
                 rawSiblingURL: ch.rawSiblingURL,
                 rawPlane: rp,
                 display: ch.display
@@ -540,18 +541,14 @@ extension HeadlessExporter {
         switch config.layout {
         case .stageDifference:
             if let p = targetPartner {
-                if let pSpec = effectivePartnerSpec, !pSpec.partnerNudge.isIdentity || !pSpec.partnerChannelDisplay.isEmpty {
-                    var diffSpec = pSpec
-                    diffSpec.mode = .difference(gain: config.diffGain)
-                    baseImage = try renderCGImage(
-                        bundle: target, showRaw: config.showRaw, showClipOverlay: false,
-                        showMasks: config.showMasks, showScaleBar: false, showStitchSeams: false,
-                        maskLayers: croppedMasks, thresholdOverlay: croppedThreshold,
-                        partner: p, partnerSpec: diffSpec, labelSize: config.labelSize
-                    )
-                } else {
-                    baseImage = try renderStageDifferenceCGImage(current: target, partner: p, gain: config.diffGain, showScaleBar: false)
-                }
+                var diffSpec = effectivePartnerSpec ?? ExportPartnerSpec(mode: .difference(gain: config.diffGain))
+                diffSpec.mode = .difference(gain: config.diffGain)
+                baseImage = try renderCGImage(
+                    bundle: target, showRaw: config.showRaw, showClipOverlay: false,
+                    showMasks: config.showMasks, showScaleBar: false, showStitchSeams: false,
+                    maskLayers: croppedMasks, thresholdOverlay: croppedThreshold,
+                    partner: p, partnerSpec: diffSpec, labelSize: config.labelSize
+                )
             } else if target.hasAnyRawSibling {
                 let rawSpec = ExportPartnerSpec(mode: .difference(gain: config.diffGain), useRawSiblingAsPartner: true)
                 baseImage = try renderCGImage(
@@ -730,7 +727,7 @@ extension HeadlessExporter {
                     showClipOverlay: config.showClipOverlay,
                     showMasks: config.showMasks,
                     showScaleBar: false,
-                    showStitchSeams: false,
+                    showStitchSeams: config.showStitchSeams && config.cropRect == nil,
                     maskLayers: croppedMasks,
                     thresholdOverlay: croppedThreshold,
                     partner: includePartner ? partner : nil,

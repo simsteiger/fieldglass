@@ -195,6 +195,8 @@ extension AppModel {
                 self.initPartnerChannelStates(from: loaded, manifest: self.spatialBundle?.manifest)
                 self.compareMode = defaultMode
                 self.compareGeneration += 1
+                if !self.managedROIs.isEmpty { self.measureManagedROIs() }
+                self.bumpDisplayRevision()
                 self.flashStatus("Comparing with \(self.arbitraryPartnerLabel ?? url.lastPathComponent) (\(loaded.channels.count) ch)")
                 self.requestRedraw()
             case .failure(let error):
@@ -216,6 +218,8 @@ extension AppModel {
         showPartnerBlink = false
         isCompareLoading = false
         compareGeneration += 1
+        if !managedROIs.isEmpty { measureManagedROIs() }
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -386,6 +390,7 @@ extension AppModel {
         spatialMaskAId = id
         guard let id, let desc = sb.maskDescriptors.first(where: { $0.id == id }) else {
             spatialMaskA = nil
+            showDualMaskOverlay = false
             spatialMaskGeneration += 1
             requestRedraw()
             return
@@ -541,7 +546,32 @@ extension AppModel {
 
     func flyToSpatialPoint(x: Double, y: Double, cellID: UInt32? = nil, scale targetScale: Double = 3.0) {
         if splitGrid { toggleSplitGrid() }
-        if let cellID { selectCell32(id: cellID) }
+        if let cellID {
+            selectCell32(id: cellID)
+            if let sb = spatialBundle, let b = bundle, cellID > 0 {
+                let cx = min(max(0, Int(x.rounded())), max(0, b.width - 1))
+                let cy = min(max(0, Int(y.rounded())), max(0, b.height - 1))
+                let coord = PixelCoord(x: cx, y: cy)
+                let cellA = spatialMaskA?.label(x: coord.x, y: coord.y) ?? 0
+                let cellB = spatialMaskB?.label(x: coord.x, y: coord.y) ?? 0
+                if cellA > 0 || cellB > 0 {
+                    inspectSpatialCell(at: coord)
+                } else {
+                    let labelA = sb.maskDescriptors.first(where: { $0.id == spatialMaskAId })?.label ?? "Mask A"
+                    let labelB = sb.maskDescriptors.first(where: { $0.id == spatialMaskBId })?.label ?? "Mask B"
+                    selectedSpatialCellForensics = SpatialCellForensics.analyze(
+                        cellA: cellID,
+                        cellB: 0,
+                        at: coord,
+                        spatial: sb,
+                        maskALabel: labelA,
+                        maskBLabel: labelB,
+                        imageWidth: b.width,
+                        imageHeight: b.height
+                    )
+                }
+            }
+        }
         focus(onImage: CGPoint(x: x, y: y), atScale: targetScale)
     }
 
@@ -558,8 +588,8 @@ extension AppModel {
         let cleanedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
         let record = SpatialAdjudicationRecord(
             roiId: roiID,
-            cellIdA: cellIdA,
-            cellIdB: cellIdB,
+            cellIdA: cellIdA.flatMap { $0 > 0 ? $0 : nil },
+            cellIdB: cellIdB.flatMap { $0 > 0 ? $0 : nil },
             xPx: xPx,
             yPx: yPx,
             verdict: verdict,
@@ -617,8 +647,8 @@ extension AppModel {
     }
 
     func labelIDs32(at p: PixelCoord) -> (a: UInt32?, b: UInt32?) {
-        if let mA = spatialMaskA {
-            let la = mA.label(x: p.x, y: p.y)
+        if spatialMaskA != nil || spatialMaskB != nil {
+            let la = spatialMaskA?.label(x: p.x, y: p.y)
             let lb = spatialMaskB?.label(x: p.x, y: p.y)
             return ((la ?? 0) > 0 ? la : nil, (lb ?? 0) > 0 ? lb : nil)
         }
@@ -854,9 +884,15 @@ extension AppModel {
             partnerLabels: qLabels,
             partnerWavelengths: qNms
         )
-        for i in b.channels.indices where i < palettes.primary.count {
-            setTint(i, palettes.primary[i])
-            setLUT(i, .tint)
+        if !silent {
+            recordUndo("Assign Smart Colors")
+        }
+        mutateAllChannelDisplays { i, display in
+            guard i < palettes.primary.count else { return }
+            display.tint = palettes.primary[i]
+            display.lut = .tint
+            display.customLUTName = nil
+            display.customLUTPath = nil
         }
         for j in partnerChannelStates.indices where j < palettes.partner.count {
             partnerChannelStates[j].tint = palettes.partner[j]
@@ -864,6 +900,8 @@ extension AppModel {
             partnerChannelStates[j].customLUTName = nil
             partnerChannelStates[j].customLUTPath = nil
         }
+        syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
         requestRedraw()
         if !silent {
             flashStatus("Assigned \(pLabels.count + qLabels.count) distinct non-colliding fluorescence colors")
@@ -1141,13 +1179,76 @@ extension AppModel {
             if outcome.exitCode == 0 {
                 if let regData = try? Data(contentsOf: regURL),
                    let updated = try? JSONDecoder().decode(SpatialRegistrationReport.self, from: regData),
-                   var currentSB = self.spatialBundle {
-                    currentSB.registration = updated
-                    self.spatialBundle = currentSB
+                   let currentSB = self.spatialBundle,
+                   currentSB.bundleURL == outDir {
+                    var reloadedErrorMap = currentSB.errorMap
+                    let errRelPath = updated.errorMapPath ?? "registration_error_um.f32bin"
+                    let ew = updated.errorMapWidth ?? currentSB.errorMap?.width
+                    let eh = updated.errorMapHeight ?? currentSB.errorMap?.height
+                    if let errURL = SpatialCompanionLoader.resolveRelative(errRelPath, in: currentSB.bundleURL),
+                       FileManager.default.fileExists(atPath: errURL.path),
+                       let ew, let eh, ew > 0, eh > 0,
+                       let freshMap = try? SpatialCompanionLoader.loadErrorMap(at: errURL, width: ew, height: eh) {
+                        reloadedErrorMap = freshMap
+                        self.registrationErrorMaxUm = max(0.5, min(25.0, freshMap.p95ErrorUm > 0.05 ? freshMap.p95ErrorUm * 1.25 : 2.0))
+                    }
+                    self.spatialBundle = SpatialBundle(
+                        bundleURL: currentSB.bundleURL,
+                        manifest: currentSB.manifest,
+                        primaryImageURL: currentSB.primaryImageURL,
+                        partnerImageURL: currentSB.partnerImageURL,
+                        registration: updated,
+                        errorMap: reloadedErrorMap,
+                        maskDescriptors: currentSB.maskDescriptors,
+                        maskA: currentSB.maskA,
+                        maskB: currentSB.maskB,
+                        maskAId: currentSB.maskAId,
+                        maskBId: currentSB.maskBId,
+                        maskDiff: currentSB.maskDiff,
+                        genes: currentSB.genes,
+                        points: currentSB.points,
+                        priorityROIs: currentSB.priorityROIs,
+                        adjudicationsURL: currentSB.adjudicationsURL,
+                        adjudications: currentSB.adjudications,
+                        registrationURL: currentSB.registrationURL,
+                        bigWarpLandmarksURL: currentSB.bigWarpLandmarksURL,
+                        bigWarpLandmarks: currentSB.bigWarpLandmarks
+                    )
+                    self.spatialGeneration += 1
                     let med = updated.medianErrorUm.map { String(format: "%.3f µm", $0) } ?? "—"
                     let p95 = updated.p95ErrorUm.map { String(format: "%.3f µm", $0) } ?? "—"
                     self.lastRefitStatus = "Re-fit succeeded · Median \(med) · P95 \(p95)"
                 } else {
+                    if let currentSB = self.spatialBundle,
+                       currentSB.bundleURL == outDir,
+                       let existingMap = currentSB.errorMap,
+                       FileManager.default.fileExists(atPath: existingMap.url.path),
+                       let freshMap = try? SpatialCompanionLoader.loadErrorMap(at: existingMap.url, width: existingMap.width, height: existingMap.height) {
+                        self.spatialBundle = SpatialBundle(
+                            bundleURL: currentSB.bundleURL,
+                            manifest: currentSB.manifest,
+                            primaryImageURL: currentSB.primaryImageURL,
+                            partnerImageURL: currentSB.partnerImageURL,
+                            registration: currentSB.registration,
+                            errorMap: freshMap,
+                            maskDescriptors: currentSB.maskDescriptors,
+                            maskA: currentSB.maskA,
+                            maskB: currentSB.maskB,
+                            maskAId: currentSB.maskAId,
+                            maskBId: currentSB.maskBId,
+                            maskDiff: currentSB.maskDiff,
+                            genes: currentSB.genes,
+                            points: currentSB.points,
+                            priorityROIs: currentSB.priorityROIs,
+                            adjudicationsURL: currentSB.adjudicationsURL,
+                            adjudications: currentSB.adjudications,
+                            registrationURL: currentSB.registrationURL,
+                            bigWarpLandmarksURL: currentSB.bigWarpLandmarksURL,
+                            bigWarpLandmarks: currentSB.bigWarpLandmarks
+                        )
+                        self.registrationErrorMaxUm = max(0.5, min(25.0, freshMap.p95ErrorUm > 0.05 ? freshMap.p95ErrorUm * 1.25 : 2.0))
+                        self.spatialGeneration += 1
+                    }
                     self.lastRefitStatus = "dips-spatial re-fit completed"
                 }
                 self.flashStatus(self.lastRefitStatus ?? "Re-fit complete")
@@ -1166,6 +1267,7 @@ extension AppModel {
         if let envOverride = ProcessInfo.processInfo.environment["DIPS_SPATIAL_BIN"], !envOverride.isEmpty {
             candidates.append(NSString(string: envOverride).expandingTildeInPath)
         }
+        candidates.append(ManagedPythonEnvironment.defaultRootURL.appendingPathComponent("bin/dips-spatial").path)
         candidates.append(home.appendingPathComponent(".local/bin/dips-spatial").path)
         candidates.append("/opt/homebrew/bin/dips-spatial")
         candidates.append("/usr/local/bin/dips-spatial")

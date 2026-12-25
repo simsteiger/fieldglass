@@ -1225,8 +1225,8 @@ public struct DIPSCellChannelStats: Identifiable, Sendable, Equatable {
 }
 
 public struct DIPSCellStats: Identifiable, Sendable, Equatable {
-    public var id: UInt16 { cellID }
-    public let cellID: UInt16
+    public var id: UInt32 { cellID }
+    public let cellID: UInt32
     public let areaPx: Double?
     public let areaUm2: Double?
     public let centroidX: Double?
@@ -1240,7 +1240,7 @@ public struct DIPSCellStats: Identifiable, Sendable, Equatable {
     public let channels: [DIPSCellChannelStats]
 
     public init(
-        cellID: UInt16,
+        cellID: UInt32,
         areaPx: Double? = nil,
         areaUm2: Double? = nil,
         centroidX: Double? = nil,
@@ -1270,12 +1270,58 @@ public struct DIPSCellStats: Identifiable, Sendable, Equatable {
 
 public struct DIPSCellTable: Sendable, Equatable {
     public let csvURL: URL
+    /// Full 32-bit cell map supporting >65,535 cells without dropping high IDs.
+    public let cellsByID32: [UInt32: DIPSCellStats]
+    /// Full 32-bit ordered cell IDs in CSV row order.
+    public let orderedCellIDs32: [UInt32]
+    /// 16-bit projection of `cellsByID32` (`cellID <= 65535`) preserved for legacy UI callers.
     public let cellsByID: [UInt16: DIPSCellStats]
+    /// 16-bit projection of `orderedCellIDs32` (`cellID <= 65535`) preserved for legacy UI callers.
     public let orderedCellIDs: [UInt16]
     public let wavelengths: [Int]
     public let signalProfileCounts: [String: Int]
 
-    public var cellCount: Int { orderedCellIDs.count }
+    public var cellCount: Int { orderedCellIDs32.count }
+
+    public subscript(_ id: UInt32) -> DIPSCellStats? { cellsByID32[id] }
+    public subscript(_ id: UInt16) -> DIPSCellStats? { cellsByID32[UInt32(id)] }
+    public subscript(_ id: Int) -> DIPSCellStats? {
+        guard id >= 0, id <= Int(UInt32.max) else { return nil }
+        return cellsByID32[UInt32(id)]
+    }
+
+    public init(
+        csvURL: URL,
+        cellsByID32: [UInt32: DIPSCellStats],
+        orderedCellIDs32: [UInt32],
+        wavelengths: [Int],
+        signalProfileCounts: [String: Int]
+    ) {
+        self.csvURL = csvURL
+        self.cellsByID32 = cellsByID32
+        self.orderedCellIDs32 = orderedCellIDs32
+        var map16: [UInt16: DIPSCellStats] = [:]
+        map16.reserveCapacity(min(cellsByID32.count, Int(UInt16.max)))
+        var order16: [UInt16] = []
+        order16.reserveCapacity(min(orderedCellIDs32.count, Int(UInt16.max)))
+        for id32 in orderedCellIDs32 where id32 <= UInt32(UInt16.max) {
+            let id16 = UInt16(id32)
+            order16.append(id16)
+            if let cell = cellsByID32[id32] {
+                map16[id16] = cell
+            }
+        }
+        for (id32, cell) in cellsByID32 where id32 <= UInt32(UInt16.max) {
+            let id16 = UInt16(id32)
+            if map16[id16] == nil {
+                map16[id16] = cell
+            }
+        }
+        self.cellsByID = map16
+        self.orderedCellIDs = order16
+        self.wavelengths = wavelengths
+        self.signalProfileCounts = signalProfileCounts
+    }
 
     public init(
         csvURL: URL,
@@ -1287,6 +1333,13 @@ public struct DIPSCellTable: Sendable, Equatable {
         self.csvURL = csvURL
         self.cellsByID = cellsByID
         self.orderedCellIDs = orderedCellIDs
+        var map32: [UInt32: DIPSCellStats] = [:]
+        map32.reserveCapacity(cellsByID.count)
+        for (k, v) in cellsByID {
+            map32[UInt32(k)] = v
+        }
+        self.cellsByID32 = map32
+        self.orderedCellIDs32 = orderedCellIDs.map(UInt32.init)
         self.wavelengths = wavelengths
         self.signalProfileCounts = signalProfileCounts
     }

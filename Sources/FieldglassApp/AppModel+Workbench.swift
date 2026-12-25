@@ -36,6 +36,7 @@ extension AppModel {
         selectedCellID32 = nil
         activeSignalProfileFilter = nil
         showPopulationPopover = false
+        showProvenancePopover = false
         showStitchSeams = false
         closeDataBoundSubwindows(keepRunningRunner: true)
         inspectedSeamID = nil
@@ -50,6 +51,8 @@ extension AppModel {
         spotLayerCustomNames = [:]
         hiddenSpotLayerIDs = []
         removedSpotLayerIDs = []
+        spotDetectionChannelIndices = []
+        spotDetectionChannelsInitialized = false
         isRunningInstantSpots = false
         fijiRSFishWatchTask?.cancel()
         fijiRSFishWatchTask = nil
@@ -64,6 +67,7 @@ extension AppModel {
         spotROIDragStart = nil
         spotInvestigationScope = .fullImage
         selectedSpotID = nil
+        selectedSpotRunID = nil
         hoveredSpotID = nil
         spotColocOnlyOverlay = false
         spotColocHighlightIDs = []
@@ -91,6 +95,8 @@ extension AppModel {
         roiMeasurements = []
         maskLayers = []
         activeMaskLayerID = nil
+        bundleMaskSourceLayerID = nil
+        dirtyMaskLayerIDs = []
         lastMaskStats = nil
         isExtractingMaskStats = false
         maskStatsScope = .fullImage
@@ -122,8 +128,9 @@ extension AppModel {
 
     /// A same-shape partner exists: external partner (⌘D / .fgspatial), cached stage, another stage on disk, or raw sibling planes.
     var canCompare: Bool {
-        guard let b = bundle, !b.isLabelMask, !b.isStandardRGB, !splitGrid else { return false }
+        guard let b = bundle, !b.isLabelMask, !splitGrid else { return false }
         if compareSource == .externalPartner && compareBundle != nil { return true }
+        guard !b.isStandardRGB else { return false }
         return hasValidStageCache() || b.dipsStages.count > 1 || b.hasAnyRawSibling
     }
 
@@ -419,6 +426,11 @@ extension AppModel {
         selectCell(id: id)
         if let s = bundle?.cellTable?.cellsByID[id], let cx = s.centroidX, let cy = s.centroidY {
             focus(onImage: CGPoint(x: cx, y: cy), atScale: 2.0)
+            return
+        }
+        if let mask = activeMaskLayer?.effectivePlane() ?? bundle?.maskPlane,
+           let rect = ZOrthoExtractor.cellBoundingRect(in: mask, cellID: id, padPx: 0) {
+            focus(onImage: CGPoint(x: rect.midX, y: rect.midY), atScale: 2.0)
         }
     }
 
@@ -561,6 +573,25 @@ extension AppModel {
 
     func openRunner(_ kind: DIPSCommandKind? = nil) {
         if let kind { runnerKind = kind }
+        // Wire Cellpose auto-attach permanently on the model so closing the runner window mid-job still attaches the new mask layer!
+        runner.onCellposeSucceeded = { [weak self] maskURL, mode, layerName, scopeLabel, modelLabel, capturedToken in
+            guard let self else { return }
+            if let capturedToken, capturedToken != self.loadToken { return }
+            self.attachMaskOverlay(
+                from: maskURL,
+                mode: mode,
+                layerName: layerName,
+                source: .cellposeSAM,
+                roiScopeLabel: scopeLabel,
+                modelLabel: modelLabel,
+                expectedLoadToken: capturedToken,
+                onResult: { [weak self] attached in
+                    if attached {
+                        self?.runner.lastCellposeDidAutoAttach = true
+                    }
+                }
+            )
+        }
         runner.prepare(kind: runnerKind, bundle: bundle)
         showRunnerSheet = true
     }
@@ -687,16 +718,18 @@ extension AppModel {
     }
 
     var effectiveSpotiflow: SpotiflowDataset? {
-        activeSpotiflowRun?.dataset ?? bundle?.spotiflow
+        activeSpotiflowRun?.dataset
     }
     var canShowSpots: Bool { effectiveSpotiflow != nil }
 
     func selectSpotiflowRun(_ runID: String) {
         activeSpotiflowRunID = runID
         if compareSpotiflowRunID == runID { compareSpotiflowRunID = nil }
+        spotCompareFilter = .all
         hiddenSpotChannels = []
         spotChannelThresholds = [:]
         selectedSpotID = nil
+        selectedSpotRunID = nil
         hoveredSpotID = nil
         clearSpotColocHighlight()
         spotSpatialIndexCache = nil
@@ -716,6 +749,9 @@ extension AppModel {
         guard let runID, runID != activeSpotiflowRun?.id else {
             compareSpotiflowRunID = nil
             spotCompareFilter = .all
+            clearSpotColocHighlight()
+            invalidateSpotCaches()
+            requestRedraw()
             return
         }
         if compareSpotiflowRunID == runID {
@@ -726,6 +762,9 @@ extension AppModel {
             spotCompareFilter = .all
             showSpotiflowOverlay = true
         }
+        clearSpotColocHighlight()
+        invalidateSpotCaches()
+        requestRedraw()
     }
 
     func toggleSpots() {
@@ -746,7 +785,9 @@ extension AppModel {
             spotInvestigationScope = .region(minX: r.minX, minY: r.minY, maxX: r.maxX, maxY: r.maxY)
         } else if let cid = selectedCellID, let ds = effectiveSpotiflow, (ds.totalSpotsPerCell[cid] ?? 0) > 0 {
             spotInvestigationScope = .cell(cid)
-        } else if let sid = selectedSpotID, let sp = effectiveSpotiflow?.spots.first(where: { $0.id == sid }) {
+        } else if let sid = selectedSpotID,
+                  let targetDS = allSpotiflowRuns.first(where: { $0.id == selectedSpotRunID })?.dataset ?? effectiveSpotiflow,
+                  let sp = targetDS.spots.first(where: { $0.id == sid }) {
             spotInvestigationScope = .spotNeighborhood(spotID: sp.id, centerX: sp.xPx, centerY: sp.yPx, radiusPx: 64)
         } else if !isFitMode, let vp = currentViewportImageRect(), let b = bundle,
                   vp.width < Double(b.width) * 0.85 || vp.height < Double(b.height) * 0.85 {
@@ -754,7 +795,8 @@ extension AppModel {
         } else {
             spotInvestigationScope = .fullImage
         }
-        presentSheet(.spotiflowInvestigator)
+        activeSpotsTab = .inspector
+        presentSheet(.spotManager)
     }
 
     /// Image-pixel rectangle currently visible on the main canvas (tile 0).
@@ -929,7 +971,8 @@ extension AppModel {
             if autoSpot {
                 if handleSpotClick(atDevice: p),
                    let sid = selectedSpotID,
-                   let sp = effectiveSpotiflow?.spots.first(where: { $0.id == sid }) {
+                   let targetDS = allSpotiflowRuns.first(where: { $0.id == selectedSpotRunID })?.dataset ?? effectiveSpotiflow,
+                   let sp = targetDS.spots.first(where: { $0.id == sid }) {
                     openSpotiflowInvestigator(scope: .spotNeighborhood(spotID: sp.id, centerX: sp.xPx, centerY: sp.yPx, radiusPx: 64))
                 } else {
                     selectCell(atDevice: p)
@@ -977,9 +1020,8 @@ extension AppModel {
         return idx
     }
 
-    /// Shared O(1) spot hit-test (used by BOTH hover ring AND click selection, generous 18 pt radius!)
-    /// across all visible spot layers + A↔B `onlyInB` comparison spots, strictly on Primary / Merged tiles.
-    func hitTestSpot(atDevice devicePoint: CGPoint) -> SpotiflowSpot? {
+    /// Shared O(1) spot hit-test returning both the matched spot and its owning run ID (prevents cross-layer ID collisions!).
+    func hitTestSpotWithRun(atDevice devicePoint: CGPoint) -> (spot: SpotiflowSpot, runID: String?)? {
         guard showSpotiflowOverlay else { return nil }
         let loc = localize(devicePoint)
         guard let tileIdx = loc.tile else { return nil }
@@ -1000,21 +1042,33 @@ extension AppModel {
         }()
 
         var bestSpot: SpotiflowSpot? = nil
+        var bestRunID: String? = nil
         var bestD2 = maxR2
 
-        // 1. Primary active run via cached O(1) spatial index (if its layer is visible)
         let activeID = activeSpotiflowRun?.id
-        if let ds = effectiveSpotiflow,
-           (activeID == nil || isSpotLayerVisible(activeID!)),
+        let cmp = compareSpotiflowRun != nil ? activeSpotiflowComparison() : nil
+
+        // 1. Primary active run via cached O(1) spatial index (if its layer is visible and not hidden by A↔B filter)
+        let allowRunA = (cmp == nil) || (spotCompareFilter != .onlyB)
+        if allowRunA,
+           let ds = effectiveSpotiflow,
+           (cmp != nil || activeID == nil || isSpotLayerVisible(activeID!)),
            let index = activeSpotSpatialIndex() {
             let hidden = effectiveHiddenSpotChannelLabels(for: ds, ignoringImageSync: tileChannel != nil)
-            let colocOnly = spotColocOnlyOverlay && !spotColocHighlightIDs.isEmpty
+            let colocOnly = (cmp == nil) && spotColocOnlyOverlay
             let colocIDs = spotColocHighlightIDs
+            let showConsensus = spotCompareFilter == .all || spotCompareFilter == .consensus
+            let showOnlyA = spotCompareFilter == .all || spotCompareFilter == .onlyA
             if let hit = index.nearestSpot(toX: Double(ip.x), y: Double(ip.y), maxRadiusPx: maxRadiusImg, matching: { spot in
                 guard spot.probability >= effectiveSpotThreshold(for: spot.channelLabel) else { return false }
                 if colocOnly && !colocIDs.contains(spot.id) { return false }
                 if hidden.contains(spot.channelLabel) { return false }
                 if let tileChannel, !SpotiflowReader.spotMatchesChannel(spot, channel: tileChannel) { return false }
+                if let cmp {
+                    let isShared = cmp.sharedIDsA.contains(spot.id)
+                    if isShared && !showConsensus { return false }
+                    if !isShared && !showOnlyA { return false }
+                }
                 switch spotCellFilter {
                 case .all: return true
                 case .inCell: return spot.isInsideCell
@@ -1027,57 +1081,74 @@ extension AppModel {
                 if d2 <= bestD2 {
                     bestD2 = d2
                     bestSpot = hit
+                    bestRunID = activeID
                 }
             }
         }
 
-        // 2. Additional visible Spot Layers (Layer 2..N)
-        let extraLayers = visibleSpotLayers.filter { $0.id != activeID }
-        for layer in extraLayers {
-            let hidden = effectiveHiddenSpotChannelLabels(for: layer.dataset, ignoringImageSync: tileChannel != nil)
-            for spot in layer.dataset.spots {
-                let dx = spot.xPx - Double(ip.x)
-                let dy = spot.yPx - Double(ip.y)
-                let d2 = dx * dx + dy * dy
-                guard d2 < bestD2 else { continue }
-                guard spot.probability >= effectiveSpotThreshold(for: spot.channelLabel) else { continue }
-                if hidden.contains(spot.channelLabel) { continue }
-                if let tileChannel, !SpotiflowReader.spotMatchesChannel(spot, channel: tileChannel) { continue }
-                switch spotCellFilter {
-                case .all: break
-                case .inCell: if !spot.isInsideCell { continue }
-                case .outsideCell: if spot.isInsideCell { continue }
+        // 2. Additional visible Spot Layers (Layer 2..N, only when not in A↔B compare mode)
+        if cmp == nil {
+            let extraLayers = visibleSpotLayers.filter { $0.id != activeID }
+            for layer in extraLayers {
+                let hidden = effectiveHiddenSpotChannelLabels(for: layer.dataset, ignoringImageSync: tileChannel != nil)
+                for spot in layer.dataset.spots {
+                    let dx = spot.xPx - Double(ip.x)
+                    let dy = spot.yPx - Double(ip.y)
+                    let d2 = dx * dx + dy * dy
+                    guard d2 < bestD2 else { continue }
+                    guard spot.probability >= effectiveSpotThreshold(for: spot.channelLabel) else { continue }
+                    if hidden.contains(spot.channelLabel) { continue }
+                    if let tileChannel, !SpotiflowReader.spotMatchesChannel(spot, channel: tileChannel) { continue }
+                    switch spotCellFilter {
+                    case .all: break
+                    case .inCell: if !spot.isInsideCell { continue }
+                    case .outsideCell: if spot.isInsideCell { continue }
+                    }
+                    bestD2 = d2
+                    bestSpot = spot
+                    bestRunID = layer.id
                 }
-                bestD2 = d2
-                bestSpot = spot
             }
         }
 
         // 3. A↔B comparison `onlyInB` spots when comparing two runs
-        if compareSpotiflowRun != nil,
-           (spotCompareFilter == .all || spotCompareFilter == .onlyB),
-           let cmp = activeSpotiflowComparison() {
+        if let runB = compareSpotiflowRun,
+           let cmp,
+           (spotCompareFilter == .all || spotCompareFilter == .onlyB) {
+            let hiddenBComposite = tileChannel == nil
+                ? effectiveHiddenSpotChannelLabels(for: runB.dataset, ignoringImageSync: false)
+                : []
             for spot in cmp.onlyInB {
                 let dx = spot.xPx - Double(ip.x)
                 let dy = spot.yPx - Double(ip.y)
                 let d2 = dx * dx + dy * dy
                 guard d2 < bestD2 else { continue }
+                if tileChannel == nil && hiddenBComposite.contains(spot.channelLabel) { continue }
                 if let tileChannel, !SpotiflowReader.spotMatchesChannel(spot, channel: tileChannel) { continue }
                 bestD2 = d2
                 bestSpot = spot
+                bestRunID = runB.id
             }
         }
 
-        return bestSpot
+        guard let bestSpot else { return nil }
+        return (bestSpot, bestRunID)
+    }
+
+    /// Shared O(1) spot hit-test (used by BOTH hover ring AND click selection, generous 18 pt radius!)
+    /// across all visible spot layers + A↔B `onlyInB` comparison spots, strictly on Primary / Merged tiles.
+    func hitTestSpot(atDevice devicePoint: CGPoint) -> SpotiflowSpot? {
+        hitTestSpotWithRun(atDevice: devicePoint)?.spot
     }
 
     /// Single-click spot hit-test on canvas when Spotiflow overlay is visible.
     func handleSpotClick(atDevice devicePoint: CGPoint) -> Bool {
-        guard let hit = hitTestSpot(atDevice: devicePoint) else { return false }
-        selectedSpotID = hit.id
+        guard let hit = hitTestSpotWithRun(atDevice: devicePoint) else { return false }
+        selectedSpotID = hit.spot.id
+        selectedSpotRunID = hit.runID
         flashStatus(String(format: "Spot #%d (%@) · p=%.3f · peak %@ — click Spot #%d pill to inspect",
-                           hit.id, hit.channelLabel, hit.probability,
-                           hit.peakIntensity.map { Fmt.grouped(Int($0)) } ?? "—", hit.id))
+                           hit.spot.id, hit.spot.channelLabel, hit.spot.probability,
+                           hit.spot.peakIntensity.map { Fmt.grouped(Int($0)) } ?? "—", hit.spot.id))
         return true
     }
 
@@ -1268,7 +1339,7 @@ extension AppModel {
 
     func filteredSpots(in dataset: SpotiflowDataset, ignoringImageSync: Bool = false, applyColocFilter: Bool = true) -> [SpotiflowSpot] {
         let hiddenLabels = effectiveHiddenSpotChannelLabels(for: dataset, ignoringImageSync: ignoringImageSync)
-        let colocOnly = applyColocFilter && spotColocOnlyOverlay && !spotColocHighlightIDs.isEmpty
+        let colocOnly = applyColocFilter && spotColocOnlyOverlay
         let colocIDs = spotColocHighlightIDs
         let overrides = spotChannelThresholds
         let globalP = spotProbThreshold
@@ -1291,7 +1362,9 @@ extension AppModel {
         let visMask = (spotSyncWithImageChannels && !ignoringImageSync)
             ? (bundle?.channels.map { $0.display.isVisible ? "1" : "0" }.joined() ?? "")
             : "indep"
-        let colocKey = spotColocOnlyOverlay ? "coloc:\(spotColocHighlightIDs.count)" : "all"
+        let colocXor = spotColocHighlightIDs.reduce(0, ^)
+        let colocPairTag = spotColocPairLabels.map { "\($0.0)|\($0.1)" } ?? ""
+        let colocKey = spotColocOnlyOverlay ? "coloc:\(colocPairTag):\(spotColocHighlightIDs.count):\(colocXor)" : "all"
         let perChKey = spotChannelThresholds.isEmpty
             ? "u"
             : spotChannelThresholds.keys.sorted().map { "\($0)=\(String(format: "%.2f", spotChannelThresholds[$0] ?? spotProbThreshold))" }.joined(separator: ";")
@@ -1317,20 +1390,25 @@ extension AppModel {
 
     func activeSpotiflowComparison() -> SpotiflowComparison? {
         guard let runA = activeSpotiflowRun, let runB = compareSpotiflowRun else { return nil }
-        let hiddenKey = effectiveHiddenSpotChannelLabels(for: runA.dataset, ignoringImageSync: splitGrid).sorted().joined(separator: ",")
+        let ignoreSync = splitGrid
+        let hiddenKeyA = effectiveHiddenSpotChannelLabels(for: runA.dataset, ignoringImageSync: ignoreSync).sorted().joined(separator: ",")
+        let hiddenKeyB = effectiveHiddenSpotChannelLabels(for: runB.dataset, ignoringImageSync: ignoreSync).sorted().joined(separator: ",")
+        let visMask = (spotSyncWithImageChannels && !ignoreSync)
+            ? (bundle?.channels.map { $0.display.isVisible ? "1" : "0" }.joined() ?? "")
+            : "indep"
         let perChKey = spotChannelThresholds.isEmpty
             ? "u"
             : spotChannelThresholds.keys.sorted().map { "\($0)=\(String(format: "%.2f", spotChannelThresholds[$0] ?? spotProbThreshold))" }.joined(separator: ";")
-        let key = "\(textureGeneration)|\(runA.id)|\(runB.id)|\(splitGrid)|\(String(format: "%.4f", spotProbThreshold))|\(perChKey)|\(spotCellFilter.rawValue)|\(hiddenKey)|\(String(format: "%.2f", spotMatchRadiusPx))"
+        let key = "\(textureGeneration)|\(runA.id)|\(runB.id)|\(ignoreSync)|\(String(format: "%.4f", spotProbThreshold))|\(perChKey)|\(spotCellFilter.rawValue)|\(hiddenKeyA)|\(hiddenKeyB)|\(visMask)|\(String(format: "%.2f", spotMatchRadiusPx))"
         if let cached = spotCompareCache, cached.key == key {
             return cached.comparison
         }
         // NEVER apply Run A's colocalization IDs to Run B!
         let cmp = SpotiflowReader.compare(
             runAName: runA.name,
-            spotsA: filteredSpots(in: runA.dataset, ignoringImageSync: splitGrid, applyColocFilter: false),
+            spotsA: filteredSpots(in: runA.dataset, ignoringImageSync: ignoreSync, applyColocFilter: false),
             runBName: runB.name,
-            spotsB: filteredSpots(in: runB.dataset, ignoringImageSync: splitGrid, applyColocFilter: false),
+            spotsB: filteredSpots(in: runB.dataset, ignoringImageSync: ignoreSync, applyColocFilter: false),
             matchRadiusPx: spotMatchRadiusPx
         )
         spotCompareCache = (key, cmp)
@@ -1377,20 +1455,23 @@ extension AppModel {
     func applyDisplayRecipe(_ recipe: DisplayRecipe, lock: Bool = false) {
         guard let b = bundle, !b.isLabelMask else { return }
         let updated = recipe.applied(to: b)
-        for i in updated.channels.indices {
-            let d = updated.channels[i].display
-            setWindow(i, black: d.blackPoint, white: d.whitePoint)
-            setGamma(i, d.gamma)
-            setTint(i, d.tint)
-            setLUT(i, d.lut)
-            if bundle?.channels[i].display.isVisible != d.isVisible {
-                toggleVisibility(i)
-            }
+        recordUndo("Apply Display Recipe")
+        let savedLocked = lockedRecipe
+        let wasApplyingUndo = isApplyingUndoRedo
+        lockedRecipe = nil
+        isApplyingUndoRedo = true
+        for i in b.channels.indices {
+            applyPreset(.p1to99, channel: i)
         }
+        isApplyingUndoRedo = wasApplyingUndo
+        lockedRecipe = savedLocked
+        mutateAllChannelDisplays { i, display in
+            display = updated.channels[i].display
+        }
+        invalidateSpotCaches()
         if lock || isContrastLocked {
             lockedRecipe = currentDisplayRecipe()
         }
-        requestRedraw()
     }
 
     func presentSaveRecipePanel() {

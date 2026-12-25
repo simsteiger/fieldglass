@@ -52,11 +52,14 @@ struct ContentView: View {
                                 .layoutPriority(1)
                         }
                     }
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
                     if !model.cleanView {
                         SidebarResizeDivider(model: model)
                         ChannelSidebarView(model: model)
                             .frame(width: model.sidebarWidth)
                             .frame(maxHeight: .infinity)
+                            .clipped()
                             .layoutPriority(1)
                     }
                 }
@@ -362,9 +365,7 @@ struct WelcomeView: View {
     private func recentProjectRow(_ item: RecentOpenItem) -> some View {
         HStack(spacing: 9) {
             Button {
-                if let path = item.paths.first {
-                    model.openProjectSession(from: URL(fileURLWithPath: path))
-                }
+                model.openRecentProject(item)
             } label: {
                 HStack(spacing: 9) {
                     Image(systemName: "shippingbox.fill")
@@ -588,16 +589,18 @@ struct InspectorBar: View {
             let isSimple = model.isSimpleMode
             let isCompact = !isSimple && barW < 860
             let isTightActions = barW < (isSimple ? 620 : 720)
+            let isCompactToolsLabel = !isSimple && barW < 640
 
             HStack(spacing: isCompact || isTightActions ? 6 : 8) {
                 CursorReadoutView(model: model)
-                    .frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
+                    .frame(minWidth: barW < 700 ? 0 : 160, maxWidth: .infinity, alignment: .leading)
                     .clipped()
                     .layoutPriority(-1)
                 OverlayToggleButtons(
                     model: model,
                     allowWorkbenchTools: !isSimple,
-                    collapseManagersToPopover: isCompact
+                    collapseManagersToPopover: isCompact,
+                    compactToolsLabel: isCompactToolsLabel
                 )
                 .fixedSize()
                 Divider().frame(height: 16).overlay(Darkroom.hairline)

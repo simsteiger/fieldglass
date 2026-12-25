@@ -28,14 +28,14 @@ public enum DIPSStatsReader {
         }
         let metrics = channelColumns(titles)
         let wavelengths = metrics.keys.sorted()
-        var cells: [UInt16: DIPSCellStats] = [:]
-        var order: [UInt16] = []
+        var cells: [UInt32: DIPSCellStats] = [:]
+        var order: [UInt32] = []
         var profiles: [String: Int] = [:]
         for raw in rows where !raw.allSatisfy(\.isEmpty) {
             if filterCombined, let source = field("source_file", in: raw), !sourceMatches(source, fov: fov, stems: stems) {
                 continue
             }
-            guard let idText = field("cell_id", in: raw), let cellID = parseUInt16(idText), cells[cellID] == nil else { continue }
+            guard let idText = field("cell_id", in: raw), let cellID = parseUInt32(idText), cells[cellID] == nil else { continue }
             let channels = wavelengths.map { nm -> DIPSCellChannelStats in
                 let column = metrics[nm] ?? [:]
                 func value(_ metric: ChannelMetric) -> String? {
@@ -52,7 +52,7 @@ public enum DIPSStatsReader {
                     localBleed: parseDouble(value(.bleed)),
                     signalPositive: parseBool(value(.positive)),
                     signalPositiveOtsu: parseBool(value(.positiveOtsu)),
-                    gmmState: value(.gmm)
+                    gmmState: value(.gmmLabel) ?? value(.gmm)
                 )
             }
             let profile = field("signal_profile", in: raw)
@@ -76,8 +76,8 @@ public enum DIPSStatsReader {
         }
         return DIPSCellTable(
             csvURL: csv,
-            cellsByID: cells,
-            orderedCellIDs: order,
+            cellsByID32: cells,
+            orderedCellIDs32: order,
             wavelengths: wavelengths,
             signalProfileCounts: profiles
         )
@@ -122,14 +122,35 @@ private extension DIPSStatsReader {
         return best?.url
     }
 
+    private static let maskStatsSuffixes = [
+        "_mask.ome_stats.csv",
+        "_masks.ome_stats.csv",
+        "_mask_stats.csv",
+        "_masks_stats.csv"
+    ]
+
     static func scoreCSV(_ url: URL, fov: String?, stems: [String]) -> Int {
         let name = url.lastPathComponent.lowercased()
         guard name.hasSuffix(".csv") else { return 0 }
         if name == "combined_stats.csv" { return 10 }
-        guard name.hasSuffix("_mask_stats.csv") || name.contains("mask_stats") else { return 0 }
-        let base = name.replacingOccurrences(of: "_mask_stats.csv", with: "")
+        let matchedSuffix = maskStatsSuffixes.first { name.hasSuffix($0) }
+        guard matchedSuffix != nil || name.contains("mask_stats") || name.contains("mask.ome_stats") else { return 0 }
+        let base: String
+        if let suffix = matchedSuffix {
+            base = String(name.dropLast(suffix.count))
+        } else {
+            base = name
+                .replacingOccurrences(of: "_mask.ome_stats.csv", with: "")
+                .replacingOccurrences(of: "_masks.ome_stats.csv", with: "")
+                .replacingOccurrences(of: "_mask_stats.csv", with: "")
+                .replacingOccurrences(of: "_masks_stats.csv", with: "")
+        }
         if stems.contains(base) { return 100 }
-        if let fov, name.contains("_" + fov + "_") || name.hasSuffix("_" + fov + "_mask_stats.csv") { return 80 }
+        if let fov,
+           name.contains("_" + fov + "_")
+            || maskStatsSuffixes.contains(where: { name.hasSuffix("_" + fov + $0) }) {
+            return 80
+        }
         if stems.contains(where: { stemSharesPrefix($0, base) }) { return 60 }
         return 0
     }
@@ -154,7 +175,12 @@ private extension DIPSStatsReader {
 
     static func stripStem(_ stem: String) -> String {
         var text = stem.lowercased()
-        for suffix in ["_mask_stats", "_masks", "_mask", "_seg"] where text.hasSuffix(suffix) {
+        for suffix in [
+            "_mask.ome_stats", "_masks.ome_stats",
+            "_mask_stats", "_masks_stats",
+            "_mask.ome", "_masks.ome",
+            "_masks", "_mask", "_seg"
+        ] where text.hasSuffix(suffix) {
             text.removeLast(suffix.count)
         }
         return text
@@ -172,7 +198,7 @@ private extension DIPSStatsReader {
 // MARK: - Field parsing
 
 private enum ChannelMetric: Hashable {
-    case mean, median, corrected, snr, bleed, positive, positiveOtsu, gmm
+    case mean, median, corrected, snr, bleed, positive, positiveOtsu, gmm, gmmLabel
 }
 
 private extension DIPSStatsReader {
@@ -184,6 +210,7 @@ private extension DIPSStatsReader {
             ("signal_positive_otsu_", .positiveOtsu),
             ("signal_positive_", .positive),
             ("local_bleed_", .bleed),
+            ("gmm_label_", .gmmLabel),
             ("gmm_state_", .gmm),
             ("snr_", .snr)
         ]
@@ -213,9 +240,16 @@ private extension DIPSStatsReader {
         return Int(value)
     }
 
-    static func parseUInt16(_ text: String) -> UInt16? {
-        guard let value = parseDouble(text), value >= 0, value <= Double(UInt16.max) else { return nil }
-        return UInt16(value)
+    static func parseUInt32(_ text: String) -> UInt32? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = UInt32(trimmed) { return exact }
+        guard let value = parseDouble(trimmed),
+              value >= 0,
+              value <= Double(UInt32.max),
+              value.rounded() == value else {
+            return nil
+        }
+        return UInt32(value)
     }
 
     static func parseBool(_ text: String?) -> Bool? {

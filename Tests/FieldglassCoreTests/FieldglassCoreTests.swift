@@ -1756,7 +1756,7 @@ struct DIPSStackTests {
             "stats", input.path, "--background-mode", "regional", "--snr-threshold", "3.0"
         ])
         #expect(DIPSRunner.buildArguments(kind: .zproject, inputURL: input, options: options) == [
-            "zproject", input.path, "--method", "maximum"
+            "zproject", input.path, "/tmp/dips-input_maximum.tif", "--method", "maximum"
         ])
         var full = options
         full.skipFFC = true
@@ -1778,7 +1778,7 @@ struct DIPSStackTests {
         #expect(DIPSRunner.buildArguments(kind: .segment, inputURL: input, options: full).contains("--no-gpu"))
         #expect(DIPSRunner.buildArguments(kind: .stats, inputURL: input, options: full).contains("--visualize"))
         #expect(DIPSRunner.buildArguments(kind: .zproject, inputURL: input, options: full) == [
-            "zproject", input.path, "--method", "maximum"
+            "zproject", input.path, "/tmp/dips-input_maximum.tif", "--method", "maximum"
         ])
         let fallback = URL(fileURLWithPath: "/tmp/fallback")
         #expect(DIPSRunner.recommendedInputURL(for: .process, overview: nil, fallbackDirectory: fallback) == fallback)
@@ -4438,5 +4438,773 @@ struct MultimodalFijiAndUniversalFormatsTests {
         let mtimeAfter = (try fm.attributesOfItem(atPath: cached.firstFieldURL.path)[.modificationDate]) as? Date
         #expect(cached.firstFieldURL == result.firstFieldURL)
         #expect(mtimeBefore == mtimeAfter)
+    }
+
+    @Test func cropBundleRecomputesStatsAndDataStatsExporterRespectsExcludedCells() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let w = 64, h = 64
+        // Bright corner outside the crop (x >= 40) vs dim interior inside the crop (0..<32, 0..<32)
+        var px = [UInt16](repeating: 200, count: w * h)
+        for y in 0..<h {
+            for x in 40..<w { px[y * w + x] = 50_000 }
+        }
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: 0.25, physicalSizeYUm: 0.25
+        )
+        let imgURL = tmp.url.appendingPathComponent("bright_corner.tif")
+        let plane = TIFFPlane(url: imgURL, metadata: meta, pixels: px)
+        let ch = LoadedChannel(
+            index: 0, label: "488 nm", wavelengthNm: 488, plane: plane,
+            stats: HistogramMath.computeStats(pixels: px),
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 100, whitePoint: 1000, gamma: 1.0, tint: .green, lut: .tint)
+        )
+        let bundle = ChannelBundle(
+            title: "bright_corner", sourceDirectory: tmp.url, width: w, height: h,
+            channels: [ch], physicalSizeXUm: 0.25, physicalSizeYUm: 0.25, sourceURLs: [imgURL]
+        )
+        #expect(bundle.channels[0].stats.maxValue == 50_000)
+
+        let crop = ExportCropRect(x: 0, y: 0, width: 32, height: 32)
+        let cropped = HeadlessExporter.cropBundle(bundle, to: crop, recomputeStats: true)
+        #expect(cropped.width == 32 && cropped.height == 32)
+        #expect(cropped.channels[0].stats.maxValue == 200)
+        #expect(cropped.channels[0].display.whitePoint == 1000)
+
+        // Build a 2-cell mask where Cell #2 is excluded and Cell #1 is flagged
+        var maskPx = [UInt16](repeating: 0, count: w * h)
+        for y in 4..<12 { for x in 4..<12 { maskPx[y * w + x] = 1 } }
+        for y in 20..<28 { for x in 20..<28 { maskPx[y * w + x] = 2 } }
+        let maskPlane = TIFFPlane(url: tmp.url.appendingPathComponent("m.tif"), metadata: meta, pixels: maskPx)
+        var layer = SegmentationMaskLayer(
+            name: "Nuclei", source: .cellposeSAM, url: nil, plane: maskPlane,
+            objectCount: 2, isVisible: true, colorARGB: 0xFF34D399
+        )
+        layer.excludedCellIDs = [2]
+        layer.flaggedCellIDs = [1]
+
+        let input = DataExportInput(bundle: bundle, maskLayers: [layer])
+        let avail = DataStatsExporter.availability(for: input)
+        let maskStatsAvail = try #require(avail.first(where: { $0.kind == .maskObjectStats }))
+        #expect(maskStatsAvail.itemCount == 1)
+
+        let exportDir = tmp.url.appendingPathComponent("bundle_out", isDirectory: true)
+        let sel = DataExportSelection(includedKinds: [.maskObjectStats, .maskTIFFs, .manifest])
+        _ = try DataStatsExporter.exportBundle(input: input, selection: sel, to: exportDir)
+
+        let statsCSV = try String(contentsOf: exportDir.appendingPathComponent("mask_stats_Nuclei.csv"), encoding: .utf8)
+        let dataLines = statsCSV.split(separator: "\n").dropFirst()
+        #expect(dataLines.count == 1)
+        #expect(!statsCSV.contains(",2,"))
+
+        let exportedMask = try MaskReader.read(url: exportDir.appendingPathComponent("masks/Nuclei_mask.tif"), expectedWidth: w, expectedHeight: h)
+        #expect(exportedMask.uniqueCellCount == 1)
+    }
+
+    @Test func dipsRunnerBorderCropGuardZProjectOutputAndDeepLink() throws {
+        let dir = URL(fileURLWithPath: "/tmp/My Experiment/_TIF_MaxProj", isDirectory: true)
+        var opts = DIPSCommandOptions()
+        opts.stitchRegistration = "fiji"
+        opts.stitchCropBlackBorders = true
+
+        let withCrop = DIPSRunner.buildArguments(kind: .stitch, inputURL: dir, options: opts, supportsBorderCrop: true)
+        #expect(withCrop.contains("--crop-black-borders"))
+
+        let withoutCrop = DIPSRunner.buildArguments(kind: .stitch, inputURL: dir, options: opts, supportsBorderCrop: false)
+        #expect(!withoutCrop.contains("--crop-black-borders"))
+
+        let zproj = DIPSRunner.buildArguments(kind: .zproject, inputURL: dir, options: opts)
+        #expect(zproj.count == 5)
+        #expect(zproj[0] == "zproject")
+        #expect(zproj[1] == dir.path)
+        #expect(zproj[3] == "--method")
+
+        let link = try #require(DIPSRunner.dipsStudioDeepLink(
+            path: dir, stage: .stitch, singleStageOnly: true, options: opts
+        ))
+        #expect(link.scheme == "dipsstudio")
+        #expect(link.host == "open")
+        let query = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(query.first(where: { $0.name == "path" })?.value == dir.standardizedFileURL.path)
+        #expect(query.first(where: { $0.name == "stage" })?.value == "stitch")
+        #expect(query.first(where: { $0.name == "mode" })?.value == "single")
+        #expect(query.first(where: { $0.name == "crop_black_borders" })?.value == "1")
+        #expect(query.first(where: { $0.name == "source" })?.value == "fieldglass")
+    }
+
+    @Test func managedPythonSolverDryRunParsersAndGitDipsScript() throws {
+        // 1. uv pip install --upgrade --dry-run parser (PEP 503 normalization + ignores removals)
+        let uvOutput = """
+        Resolved 42 packages in 412ms
+        Would uninstall 2 packages
+         - cellpose==4.0.6
+         - scikit-image==0.25.0
+        Would install 2 packages
+         + cellpose==4.0.9
+         + scikit_image==0.25.2
+         + TorchVision==0.22.1
+        """
+        let uvUpgrades = ManagedPythonEnvironment.parseUVDryRunUpgrades(uvOutput)
+        #expect(uvUpgrades["cellpose"] == "4.0.9")
+        #expect(uvUpgrades["scikit-image"] == "0.25.2")
+        #expect(uvUpgrades["torchvision"] == "0.22.1")
+        #expect(uvUpgrades["numpy"] == nil)
+
+        // 2. pip --dry-run --report - parser (handles wrapped warning prefix)
+        let pipStdout = """
+        WARNING: some benign pip notice
+        {
+          "version": "1",
+          "install": [
+            {"metadata": {"name": "scikit_image", "version": "0.25.2"}},
+            {"metadata": {"name": "cellpose", "version": "4.0.9"}}
+          ]
+        }
+        """
+        let pipUpgrades = try #require(ManagedPythonEnvironment.parsePipReportUpgrades(Data(pipStdout.utf8)))
+        #expect(pipUpgrades["scikit-image"] == "0.25.2")
+        #expect(pipUpgrades["cellpose"] == "4.0.9")
+        #expect(ManagedPythonEnvironment.parsePipReportUpgrades(Data("not json".utf8)) == nil)
+
+        // 3. Solver latest resolution: Python-3.11-constrained packages with no solver upgrade show zero updates
+        let installed: [String: String] = [
+            "numpy": "2.2.6",
+            "scipy": "1.15.3",
+            "tifffile": "2025.5.10",
+            "cellpose": "4.0.6",
+            "scikit-image": "0.25.2"
+        ]
+        let resolved = ManagedPythonEnvironment.resolveSolverLatestVersions(
+            installedVersions: installed,
+            proposedUpgrades: ["cellpose": "4.0.9", "scikit-image": "0.25.2", "numpy": "2.2.1"]
+        )
+        #expect(resolved["numpy"] == "2.2.6")
+        #expect(resolved["scipy"] == "1.15.3")
+        #expect(resolved["tifffile"] == "2025.5.10")
+        #expect(resolved["cellpose"] == "4.0.9")
+        #expect(resolved["scikit-image"] == "0.25.2")
+
+        let statuses = ManagedPythonEnvironment.corePackages.map { spec in
+            ManagedPackageStatus(spec: spec, installedVersion: installed[spec.id], latestVersion: resolved[spec.id])
+        }
+        #expect(statuses.filter(\.hasUpdate).map(\.id) == ["cellpose"])
+
+        // 4. git+https / git+ssh validation & setup script generation
+        #expect(ManagedPythonEnvironment.validateDipsSourcePath("git+https://github.com/RippeLab/dips.git").isValidForInstall)
+        #expect(ManagedPythonEnvironment.validateDipsSourcePath("git+https://github.com/RippeLab/dips.git@main").isValidForInstall)
+        #expect(ManagedPythonEnvironment.validateDipsSourcePath("git+ssh://git@github.com/RippeLab/dips.git").isValidForInstall)
+        #expect(ManagedPythonEnvironment.validateDipsSourcePath("git+https://github.com/RippeLab/dips.git; rm -rf /").isInvalid)
+        #expect(ManagedPythonEnvironment.validateDipsSourcePath("git+https://github.com/RippeLab/dips.git $(id)").isInvalid)
+
+        let script = ManagedPythonEnvironment.buildSetupScript(
+            rootURL: URL(fileURLWithPath: "/tmp/fg-test-env", isDirectory: true),
+            uvURL: URL(fileURLWithPath: "/opt/homebrew/bin/uv"),
+            bootstrapPython: nil,
+            corePyPIPackages: ["numpy", "cellpose>=4,<5"],
+            upgrade: true,
+            installCore: true,
+            dipsSourcePath: "git+https://github.com/RippeLab/dips.git"
+        )
+        #expect(script.contains("git+https://github.com/RippeLab/dips.git"))
+        #expect(script.contains("git+https://*"))
+        #expect(script.contains("git+ssh://*"))
+        #expect(script.contains("rm -f \"$0\""))
+        #expect(script.contains("trap cleanup EXIT INT TERM"))
+    }
+
+    @Test func dipsRunnerDenoiseRootRecursiveZProjectAndGenericDeepLinkParams() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let expRoot = tmp.url.appendingPathComponent("exp_01", isDirectory: true)
+        let maxProj = expRoot.appendingPathComponent("_TIF_MaxProj", isDirectory: true)
+        let stackDir = expRoot.appendingPathComponent("_TIF_Stack", isDirectory: true)
+        try FileManager.default.createDirectory(at: maxProj, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stackDir, withIntermediateDirectories: true)
+
+        let defaultOverview = DIPSDatasetOverview(
+            experimentRoot: expRoot,
+            projectionRoot: maxProj,
+            experimentName: "exp_01",
+            experimentYAMLURL: nil,
+            steps: []
+        )
+        let stackOverview = DIPSDatasetOverview(
+            experimentRoot: expRoot,
+            projectionRoot: stackDir,
+            experimentName: "exp_01",
+            experimentYAMLURL: nil,
+            steps: []
+        )
+
+        #expect(DIPSRunner.recommendedInputURL(for: .denoise, overview: defaultOverview, fallbackDirectory: tmp.url) == expRoot)
+        #expect(DIPSRunner.recommendedInputURL(for: .stitch, overview: defaultOverview, fallbackDirectory: tmp.url) == maxProj)
+        #expect(DIPSRunner.denoiseSourceFolder(for: defaultOverview) == nil)
+        #expect(DIPSRunner.denoiseSourceFolder(for: stackOverview) == "_TIF_Stack")
+
+        let opts = DIPSCommandOptions()
+        let defaultDenoise = DIPSRunner.buildArguments(
+            kind: .denoise,
+            inputURL: expRoot,
+            options: opts,
+            denoiseSourceFolder: DIPSRunner.denoiseSourceFolder(for: defaultOverview)
+        )
+        #expect(!defaultDenoise.contains("--source-folder"))
+
+        let stackDenoise = DIPSRunner.buildArguments(
+            kind: .denoise,
+            inputURL: expRoot,
+            options: opts,
+            denoiseSourceFolder: DIPSRunner.denoiseSourceFolder(for: stackOverview)
+        )
+        #expect(stackDenoise.contains("--source-folder"))
+        #expect(stackDenoise.contains("_TIF_Stack"))
+
+        // Existing directory -> zproject includes --recursive; single file omits it
+        let dirZProj = DIPSRunner.buildArguments(kind: .zproject, inputURL: stackDir, options: opts)
+        #expect(dirZProj.contains("--recursive"))
+        let singleFile = try tmp.write(Data([0, 1]), "stack.tif")
+        let fileZProj = DIPSRunner.buildArguments(kind: .zproject, inputURL: singleFile, options: opts)
+        #expect(!fileZProj.contains("--recursive"))
+
+        // Generic param.<key>=<value> and init-experiment stage override in dipsstudio:// deep link
+        let link = try #require(DIPSRunner.dipsStudioDeepLink(
+            path: expRoot,
+            singleStageOnly: true,
+            parameters: ["epochs": "25", "source_folder": "_TIF_Stack"],
+            stageNameOverride: "init-experiment"
+        ))
+        let qItems = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(qItems.first(where: { $0.name == "stage" })?.value == "init-experiment")
+        #expect(qItems.first(where: { $0.name == "mode" })?.value == "single")
+        #expect(qItems.first(where: { $0.name == "param.epochs" })?.value == "25")
+        #expect(qItems.first(where: { $0.name == "param.source_folder" })?.value == "_TIF_Stack")
+    }
+
+    @Test func dipsInspectorBareStitchingMetadataAndDenoiseQCSevereThreshold() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let exp = tmp.url.appendingPathComponent("exp_qc", isDirectory: true)
+        let proj = exp.appendingPathComponent("_TIF_MaxProj", isDirectory: true)
+        let stitched = proj.appendingPathComponent("_stitched", isDirectory: true)
+        let denoised405 = proj.appendingPathComponent("_denoised/_405", isDirectory: true)
+        let qcDir = denoised405.appendingPathComponent("_qc", isDirectory: true)
+        let fm = FileManager.default
+        for d in [stitched, qcDir] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        try "experiment:\n  name: qc_test\n".write(
+            to: exp.appendingPathComponent("experiment.yaml"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        // 1. Bare stitching_metadata.json (no leading underscore) discovered by DIPSInspector
+        let tiffData = TIFFBytes.grayscale(width: 4, height: 4, samples: [UInt16](repeating: 500, count: 16)).data
+        let mosaicURL = stitched.appendingPathComponent("405nm_stitched.tif")
+        try tiffData.write(to: mosaicURL)
+        let bareMeta = """
+        {
+          "tiles": { "grid_dimensions": [3, 2] },
+          "registration": {
+            "strategy": "fiji",
+            "resolution_um": [0.16, 0.16, 0.5],
+            "quality_summary": { "excellent": 5, "good": 1 }
+          }
+        }
+        """
+        try bareMeta.write(
+            to: stitched.appendingPathComponent("stitching_metadata.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let summary = try #require(DIPSInspector.readMetadataSummary(for: [mosaicURL]))
+        #expect(summary.stitchGrid == "3×2 (6 tiles)")
+        #expect(summary.stitchStrategy == "fiji")
+        #expect(summary.stitchQuality == "5/6 excellent")
+        #expect(summary.resolutionXUm == 0.16)
+
+        // 2. Denoise QC badge: >=50% concerning verdicts (including minimal_effect) -> "QC fail", <50% -> "QC warn"
+        let denoisedImg = denoised405.appendingPathComponent("405nm_f1_denoised.tif")
+        try tiffData.write(to: denoisedImg)
+        let qcCSV = qcDir.appendingPathComponent("denoise_qc.csv")
+
+        try """
+        file,verdict
+        405nm_f1.tif,minimal_effect
+        405nm_f2.tif,denoising_as_expected
+        405nm_f3.tif,denoising_as_expected
+        405nm_f4.tif,denoising_as_expected
+        """.write(to: qcCSV, atomically: true, encoding: .utf8)
+        let warnOverview = try #require(DIPSPipeline.inspectOverview(for: [denoisedImg], currentMaskURL: nil, currentMaskCellCount: 0))
+        #expect(warnOverview.steps.first(where: { $0.step == .denoise })?.badge == "QC warn")
+
+        try """
+        file,verdict
+        405nm_f1.tif,minimal_effect
+        405nm_f2.tif,background_noise_increased
+        405nm_f3.tif,denoising_as_expected
+        405nm_f4.tif,denoising_as_expected
+        """.write(to: qcCSV, atomically: true, encoding: .utf8)
+        let failOverview = try #require(DIPSPipeline.inspectOverview(for: [denoisedImg], currentMaskURL: nil, currentMaskCellCount: 0))
+        #expect(failOverview.steps.first(where: { $0.step == .denoise })?.badge == "QC fail")
+    }
+
+    @Test func dipsStatsReaderSupportsUInt32CellIDsOmeStatsAndGMMLabelPreference() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let fm = FileManager.default
+        let statsDir = tmp.url.appendingPathComponent("_statistics", isDirectory: true)
+        try fm.createDirectory(at: statsDir, withIntermediateDirectories: true)
+
+        let imgURL = tmp.url.appendingPathComponent("sample_f1.ome.tif")
+        let maskURL = tmp.url.appendingPathComponent("sample_f1_mask.ome.tif")
+        try TIFFBytes.grayscale(width: 2, height: 2, samples: [1, 2, 3, 4]).data.write(to: imgURL)
+        try TIFFBytes.grayscale(width: 2, height: 2, samples: [1, 1, 0, 0]).data.write(to: maskURL)
+
+        let omeStatsCSV = statsDir.appendingPathComponent("sample_f1_mask.ome_stats.csv")
+        let csvBody = """
+        cell_id,area,area_um2,centroid_x,centroid_y,signal_profile,n_positive_channels,mean_intensity_488,snr_488,signal_positive_488,gmm_state_488,gmm_label_488
+        1,120,12.5,10,20,488+,1,950.0,6.2,true,2,on
+        65535,110,11.0,30,40,488-,0,120.0,1.1,false,0,off
+        65536,130,13.5,50,60,488+,1,810.0,4.8,true,1,dim
+        120000,140,14.2,70,80,488-,0,95.0,0.8,false,0,excluded
+        200000.0,150,15.0,90,100,488+,1,900.0,5.5,true,2,
+        """
+        try csvBody.write(to: omeStatsCSV, atomically: true, encoding: .utf8)
+
+        let table = try #require(DIPSStatsReader.findAndLoadCellTable(for: imgURL, maskURL: maskURL))
+        #expect(table.csvURL.lastPathComponent == "sample_f1_mask.ome_stats.csv")
+        #expect(table.cellCount == 5)
+        #expect(table.orderedCellIDs32 == [1, 65_535, 65_536, 120_000, 200_000])
+        #expect(table.orderedCellIDs == [1, 65_535])
+
+        // Subscripts work seamlessly for UInt32, UInt16, and Int
+        let highCell = try #require(table[UInt32(120_000)])
+        #expect(highCell.cellID == 120_000)
+        #expect(table[120_000]?.cellID == 120_000)
+        #expect(table[UInt16(1)]?.cellID == 1)
+        #expect(table.cellsByID[65_535]?.cellID == 65_535)
+
+        // Prefers gmm_label_<ch> over gmm_state_<ch>, falling back to gmm_state_<ch> when label is blank
+        #expect(table[1]?.channels.first(where: { $0.wavelengthNm == 488 })?.gmmState == "on")
+        #expect(table[65_535]?.channels.first(where: { $0.wavelengthNm == 488 })?.gmmState == "off")
+        #expect(table[65_536]?.channels.first(where: { $0.wavelengthNm == 488 })?.gmmState == "dim")
+        #expect(table[120_000]?.channels.first(where: { $0.wavelengthNm == 488 })?.gmmState == "excluded")
+        #expect(table[200_000]?.channels.first(where: { $0.wavelengthNm == 488 })?.gmmState == "2")
+    }
+
+    @Test func cellposeDriverAllowsV4BuiltinsAndBioFormatsChecksAllThreeFijiLocations() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let spec = CellposeRunner.JobSpec(
+            outputMaskPath: tmp.url.appendingPathComponent("out_mask.tif").path,
+            outputMetaPath: tmp.url.appendingPathComponent("out_mask.cellpose.json").path,
+            imageWidth: 16,
+            imageHeight: 16,
+            channels: [
+                CellposeRunner.ChannelInput(
+                    wavelengthNm: 405, channelIndex: 0, label: "405 nm",
+                    filePath: tmp.url.appendingPathComponent("in.tif").path,
+                    isMultichannelFile: false, isIMS: false, zIndex: nil, useMIP: false
+                )
+            ],
+            config: CellposeRunConfig(modelNameOrPath: "cpsam_v2"),
+            crop: nil,
+            rois: []
+        )
+        let files = try CellposeRunner.prepareExecutionFiles(spec: spec)
+        defer {
+            try? FileManager.default.removeItem(at: files.scriptURL)
+            try? FileManager.default.removeItem(at: files.specURL)
+        }
+        let driver = try String(contentsOf: files.scriptURL, encoding: .utf8)
+        #expect(driver.contains("getattr(models, \"MODEL_NAMES\""))
+        #expect(driver.contains("model_name in builtin_v4"))
+
+        let fakeHome = URL(fileURLWithPath: "/Users/example", isDirectory: true)
+        let appPaths = BioFormatsImportCache.fijiAppCandidateURLs(homeDirectory: fakeHome).map(\.path)
+        #expect(appPaths == [
+            "/Applications/Fiji.app",
+            "/Applications/Fiji/Fiji.app",
+            "/Users/example/Applications/Fiji.app"
+        ])
+        let exePaths = BioFormatsImportCache.fijiExecutableCandidatePaths(homeDirectory: fakeHome)
+        #expect(exePaths.contains("/Applications/Fiji.app/Contents/MacOS/ImageJ-macosx"))
+        #expect(exePaths.contains("/Applications/Fiji/Fiji.app/Contents/MacOS/fiji-macos-arm64"))
+        #expect(exePaths.contains("/Users/example/Applications/Fiji.app/Contents/MacOS/fiji-macos"))
+    }
+
+    @Test func spotPSFAnalyzerRecoversSubpixelEllipticalGaussianFWHMAndEnsembleMeanPSF() throws {
+        let width = 128
+        let height = 128
+        let bg = 200.0
+        let amp = 8000.0
+        let trueSigmaMajor = 2.1
+        let trueSigmaMinor = 1.4
+        let trueTheta = 0.45
+        let cosT = cos(trueTheta)
+        let sinT = sin(trueTheta)
+        let centers: [(Double, Double)] = [
+            (32.35, 34.70),
+            (64.20, 62.80),
+            (95.60, 40.25),
+            (48.80, 96.15),
+        ]
+
+        var pixels = [UInt16](repeating: UInt16(bg), count: width * height)
+        for y in 0..<height {
+            for x in 0..<width {
+                var val = bg
+                for (cx, cy) in centers {
+                    let dx = Double(x) - cx
+                    let dy = Double(y) - cy
+                    let u = dx * cosT + dy * sinT
+                    let v = -dx * sinT + dy * cosT
+                    let q = (u * u) / (trueSigmaMajor * trueSigmaMajor) + (v * v) / (trueSigmaMinor * trueSigmaMinor)
+                    if q < 30.0 {
+                        val += amp * exp(-0.5 * q)
+                    }
+                }
+                pixels[y * width + x] = UInt16(min(65535.0, max(0.0, val.rounded())))
+            }
+        }
+        let plane = TIFFPlane(
+            url: URL(fileURLWithPath: "/tmp/synthetic_psf.tif"),
+            metadata: TIFFMetadata(
+                width: width,
+                height: height,
+                bitsPerSample: 16,
+                samplesPerPixel: 1,
+                compression: 1,
+                photometricInterpretation: 1,
+                isBigEndian: false,
+                ifdOffset: UInt64(0),
+                imageDescription: nil
+            ),
+            pixels: pixels
+        )
+        let pixelUm = 0.12
+        let spots = centers.enumerated().map { idx, c in
+            SpotiflowSpot(
+                id: idx + 1,
+                xPx: c.0.rounded(),
+                yPx: c.1.rounded(),
+                probability: 0.99,
+                wavelengthNm: 561,
+                channelLabel: "561 nm",
+                peakIntensity: UInt16(bg + amp)
+            )
+        }
+
+        let fit = try #require(SpotPSFAnalyzer.fitSpot(plane: plane, spot: spots[0], physicalSizeXUm: pixelUm, halfRadiusPx: 7))
+        #expect(fit.isReliable)
+        #expect(abs(fit.centerX - centers[0].0) < 0.08)
+        #expect(abs(fit.centerY - centers[0].1) < 0.08)
+        let expectedFWHM = sqrt(trueSigmaMajor * trueSigmaMinor) * SpotPSFFit.sigmaToFWHM
+        #expect(abs(fit.fwhmXYPx - expectedFWHM) / expectedFWHM < 0.03)
+        #expect(abs(fit.ellipticity - (trueSigmaMajor / trueSigmaMinor)) < 0.08)
+        #expect(fit.rSquared > 0.995)
+        let fwhmNm = try #require(fit.fwhmXYNm)
+        #expect(abs(fwhmNm - expectedFWHM * pixelUm * 1000.0) < 10.0)
+
+        let ch = LoadedChannel(
+            index: 0,
+            label: "561 nm",
+            wavelengthNm: 561,
+            plane: plane,
+            stats: HistogramMath.computeStats(pixels: plane.pixels),
+            rawSiblingURL: nil,
+            rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 150, whitePoint: 9000, tint: ChannelTint(name: "Magenta", r: 1, g: 0.3, b: 0.8))
+        )
+        let ensemble = SpotPSFAnalyzer.analyzeEnsemble(spots: spots, channels: [ch], physicalSizeXUm: pixelUm)
+        #expect(ensemble.totalReliable == 4)
+        #expect(abs(ensemble.overallMedianFWHMPx - expectedFWHM) / expectedFWHM < 0.03)
+        let chSum = try #require(ensemble.channels.first)
+        #expect(chSum.meanPatch.count == 15 * 15)
+        let meanCG = SpotPSFAnalyzer.renderMeanPSFCGImage(patch: chSum.meanPatch, patchSize: chSum.patchSize, tint: ch.display.tint, pixelScale: 8)
+        #expect(meanCG != nil && meanCG?.width == 120 && meanCG?.height == 120)
+    }
+
+    @Test func colocalizationRegressionThresholdedMandersNarrowCostesAndConstantChannels() throws {
+        let meta = TIFFMetadata(
+            width: 32, height: 32, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil
+        )
+        let url = URL(fileURLWithPath: "/tmp/coloc_reg.tif")
+
+        // 1. Thresholded Manders tM1/tM2 must exclude below-threshold noise in A under B+ pixels (and vice versa)
+        var a1 = [UInt16](repeating: 0, count: 32 * 32)
+        var b1 = [UInt16](repeating: 0, count: 32 * 32)
+        for y in 0..<10 {
+            for x in 0..<10 { a1[y * 32 + x] = 5000; b1[y * 32 + x] = 5000 } // 100 A+B+
+        }
+        for y in 0..<10 {
+            for x in 10..<30 { a1[y * 32 + x] = 200; b1[y * 32 + x] = 5000 } // 200 A-B+ (below-threshold A noise!)
+        }
+        for y in 10..<20 {
+            for x in 0..<10 { a1[y * 32 + x] = 5000; b1[y * 32 + x] = 300 } // 100 A+B- (below-threshold B noise!)
+        }
+        let mRes = try #require(ColocalizationEngine.analyze(
+            planeA: TIFFPlane(url: url, metadata: meta, pixels: a1), labelA: "A",
+            planeB: TIFFPlane(url: url, metadata: meta, pixels: b1), labelB: "B",
+            manualThresholdA: 2000, manualThresholdB: 2000
+        ))
+        let expectedM1 = 500_000.0 / 1_040_000.0
+        let expectedM2 = 500_000.0 / 1_530_000.0
+        #expect(abs(mRes.mandersM1 - expectedM1) < 1e-6)
+        #expect(abs(mRes.mandersM2 - expectedM2) < 1e-6)
+
+        // 2. Narrow-range channel Costes (span < 127) must not distort stepB and must find clean foreground thresholds
+        let w = 64, h = 64
+        let meta64 = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil
+        )
+        var aNarrow = [UInt16](repeating: 1, count: w * h)
+        var bNarrow = [UInt16](repeating: 2, count: w * h)
+        for y in 16..<40 {
+            for x in 16..<40 {
+                let v = UInt16(20 + ((x - 16) + (y - 16)) / 2) // 20...43 -> spanA = 42 < 127
+                aNarrow[y * w + x] = v
+                bNarrow[y * w + x] = v + 5                     // 25...48 -> spanB = 46 < 127
+            }
+        }
+        let narrowRes = try #require(ColocalizationEngine.analyze(
+            planeA: TIFFPlane(url: url, metadata: meta64, pixels: aNarrow), labelA: "NarrowA",
+            planeB: TIFFPlane(url: url, metadata: meta64, pixels: bNarrow), labelB: "NarrowB"
+        ))
+        #expect(narrowRes.thresholdA >= 15 && narrowRes.thresholdA <= 25)
+        #expect(narrowRes.thresholdB >= 20 && narrowRes.thresholdB <= 30)
+        #expect(narrowRes.mandersM1 > 0.80 && narrowRes.mandersM2 > 0.70)
+        #expect(narrowRes.pearsonAboveThreshold > 0.99 && narrowRes.pearsonAboveThreshold <= 1.0)
+
+        // 3. Anti-correlated channels fall back to Otsu (not pinned at 99.2% of max) with valid r_thr in [-1, 1]
+        var aAnti = [UInt16](repeating: 100, count: w * h)
+        var bAnti = [UInt16](repeating: 10_000, count: w * h)
+        for y in 12..<44 {
+            for x in 12..<44 { aAnti[y * w + x] = 10_000; bAnti[y * w + x] = 100 }
+        }
+        let antiRes = try #require(ColocalizationEngine.analyze(
+            planeA: TIFFPlane(url: url, metadata: meta64, pixels: aAnti), labelA: "A",
+            planeB: TIFFPlane(url: url, metadata: meta64, pixels: bAnti), labelB: "Anti"
+        ))
+        #expect(antiRes.pearsonR < -0.9)
+        #expect(antiRes.thresholdA > 100 && antiRes.thresholdA < 9_500)
+        #expect(antiRes.thresholdB > 100 && antiRes.thresholdB < 9_500)
+        #expect(antiRes.pearsonAboveThreshold >= -1.0 && antiRes.pearsonAboveThreshold <= 1.0)
+
+        // 4. Constant channel returns liICQ == 0.0 (not -0.5) and valid r_thr in [-1, 1]
+        let constPlane = TIFFPlane(url: url, metadata: meta64, pixels: [UInt16](repeating: 500, count: w * h))
+        let constRes = try #require(ColocalizationEngine.analyze(
+            planeA: constPlane, labelA: "Const",
+            planeB: TIFFPlane(url: url, metadata: meta64, pixels: aAnti), labelB: "Var"
+        ))
+        #expect(constRes.liICQ == 0.0)
+        #expect(constRes.pearsonR == 0.0)
+        #expect(constRes.pearsonAboveThreshold >= -1.0 && constRes.pearsonAboveThreshold <= 1.0)
+
+        // 5. High-pedestal r_thr has zero catastrophic cancellation and stays clamped to [-1, 1]
+        let highW = 200, highH = 200
+        let highMeta = TIFFMetadata(
+            width: highW, height: highH, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil
+        )
+        var hpA = [UInt16](repeating: 65_000, count: highW * highH)
+        var hpB = [UInt16](repeating: 65_000, count: highW * highH)
+        for i in 0..<(highW * highH) where i % 2 == 1 {
+            hpA[i] = 65_001
+            hpB[i] = 65_001
+        }
+        let hpRes = try #require(ColocalizationEngine.analyze(
+            planeA: TIFFPlane(url: url, metadata: highMeta, pixels: hpA), labelA: "HighA",
+            planeB: TIFFPlane(url: url, metadata: highMeta, pixels: hpB), labelB: "HighB",
+            manualThresholdA: 60_000, manualThresholdB: 60_000
+        ))
+        #expect(hpRes.pearsonAboveThreshold >= -1.0 && hpRes.pearsonAboveThreshold <= 1.0)
+        #expect(abs(hpRes.pearsonAboveThreshold - 1.0) < 1e-9)
+    }
+
+    @Test func thresholdEngineTrianglePicksValleyNotProtrudingSecondaryPeak() {
+        // Dark-background bimodal histogram (0...255 -> 1:1 bin mapping) where secondary foreground peak
+        // at bin 220 protrudes farther ABOVE the peak-to-tail chord (~8071) than the valley at bin 105
+        // drops BELOW it (~6022). Old abs(...) picked 220; signed distance strictly picks the valley!
+        var histRight = [Int](repeating: 0, count: 65536)
+        histRight[0] = 10
+        histRight[10] = 10_000 // primary background peak (bin 10)
+        for b in 11..<255 {
+            let chord = Int((10_000.0 * Double(255 - b) / 245.0).rounded())
+            histRight[b] = chord
+        }
+        for b in 105...115 { histRight[b] = 100 } // deep valley below chord
+        histRight[220] = 9_500                    // secondary peak protruding far ABOVE chord
+        histRight[255] = 10                       // tail endpoint (bin 255)
+
+        let tRight = ThresholdEngine.autoThreshold(method: .triangle, histogram65536: histRight)
+        #expect(tRight >= 105 && tRight <= 120, "Expected valley threshold near 105...116, got \(tRight)")
+
+        // Mirrored bright-background bimodal histogram (searchRight == false)
+        var histLeft = [Int](repeating: 0, count: 65536)
+        histLeft[0] = 10
+        for b in 1..<245 {
+            let chord = Int((10_000.0 * Double(b) / 245.0).rounded())
+            histLeft[b] = chord
+        }
+        histLeft[35] = 9_500                      // protruding secondary peak ABOVE chord
+        for b in 140...150 { histLeft[b] = 100 }  // deep valley below chord
+        histLeft[245] = 10_000                    // primary peak on right (bin 245)
+        histLeft[255] = 10
+
+        let tLeft = ThresholdEngine.autoThreshold(method: .triangle, histogram65536: histLeft)
+        #expect(tLeft >= 135 && tLeft <= 155, "Expected valley threshold near 140...150, got \(tLeft)")
+    }
+
+    @Test func timeSeriesChannelCurveUsesFirstPositiveBaselineAndSafeAllZero() {
+        let darkStart = TimeSeriesChannelCurve(
+            channelIndex: 0, label: "488 nm", tint: .green,
+            meanByT: [0.0, 1000.0, 800.0, 600.0]
+        )
+        #expect(darkStart.normalizedByT.count == 4)
+        #expect(abs(darkStart.normalizedByT[0] - 0.0) < 1e-9)
+        #expect(abs(darkStart.normalizedByT[1] - 1.0) < 1e-9)
+        #expect(abs(darkStart.normalizedByT[2] - 0.8) < 1e-9)
+        #expect(abs(darkStart.normalizedByT[3] - 0.6) < 1e-9)
+        #expect(abs(darkStart.retentionFraction - 0.6) < 1e-9)
+        #expect(abs(darkStart.bleachingPercent - 40.0) < 1e-9)
+
+        let allZero = TimeSeriesChannelCurve(
+            channelIndex: 1, label: "637 nm", tint: .cyan,
+            meanByT: [0.0, 0.0, 0.0]
+        )
+        #expect(allZero.normalizedByT == [0.0, 0.0, 0.0])
+        #expect(allZero.retentionFraction == 1.0)
+        #expect(allZero.bleachingPercent == 0.0)
+    }
+
+    @Test func roiMeasurementAnisotropicPerimeterOneDAreaNilAndHighPedestalStdDev() throws {
+        let w = 512, h = 512
+        var pixels = [UInt16](repeating: 65_000, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w where (x + y) % 2 == 1 {
+                pixels[y * w + x] = 65_001
+            }
+        }
+        let pxX = 0.5
+        let pxY = 2.0
+        let url = URL(fileURLWithPath: "/tmp/aniso_roi.tif")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: pxX, physicalSizeYUm: pxY
+        )
+        let plane = TIFFPlane(url: url, metadata: meta, pixels: pixels)
+        let ch = LoadedChannel(
+            index: 0, label: "488 nm", wavelengthNm: 488, plane: plane,
+            stats: HistogramMath.computeStats(pixels: pixels), rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 64_000, whitePoint: 65_535, tint: .green)
+        )
+        let bundle = ChannelBundle(
+            title: "aniso", sourceDirectory: url.deletingLastPathComponent(),
+            width: w, height: h, channels: [ch],
+            physicalSizeXUm: pxX, physicalSizeYUm: pxY, sourceURLs: [url]
+        )
+
+        let rectROI = ImageJROI.rectangle(name: "AnisoRect", rect: CGRect(x: 10, y: 10, width: 10, height: 20))
+        let lineROI = ImageJROI.line(name: "DiagLine", start: CGPoint(x: 10, y: 10), end: CGPoint(x: 16, y: 18))
+        let ovalROI = ImageJROI.oval(name: "AnisoOval", rect: CGRect(x: 20, y: 20, width: 20, height: 10))
+        let fullROI = ImageJROI.rectangle(name: "FullHighPedestal", rect: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let results = ROIMeasurementEngine.measure(rois: [rectROI, lineROI, ovalROI, fullROI], in: bundle)
+        #expect(results.count == 4)
+
+        // Rect 10x20 px with (0.5, 2.0) um/px -> perim = 2*(5 + 40) = 90 um, area = 200 * 1.0 = 200 um^2
+        #expect(abs(results[0].perimeterPx - 60.0) < 1e-6)
+        #expect(abs((results[0].perimeterUm ?? 0) - 90.0) < 1e-6)
+        #expect(abs((results[0].areaUm2 ?? 0) - 200.0) < 1e-6)
+
+        // 1D line ROI: areaUm2 MUST be nil, anisotropic length = hypot(6*0.5, 8*2.0) = hypot(3, 16)
+        #expect(results[1].areaUm2 == nil)
+        #expect(abs(results[1].perimeterPx - 10.0) < 1e-6)
+        #expect(abs((results[1].perimeterUm ?? 0) - hypot(3.0, 16.0)) < 1e-6)
+
+        // Oval 20x10 px -> scaled semi-axes a = 10*0.5 = 5.0 um, b = 5*2.0 = 10.0 um (Ramanujan)
+        let a = 5.0, b = 10.0
+        let hOval = pow(a - b, 2) / pow(a + b, 2)
+        let expectedOvalPerim = Double.pi * (a + b) * (1.0 + (3.0 * hOval) / (10.0 + sqrt(4.0 - 3.0 * hOval)))
+        #expect(abs((results[2].perimeterUm ?? 0) - expectedOvalPerim) < 1e-6)
+        #expect(results[2].areaUm2 != nil)
+
+        // Large high-pedestal ROI (262,144 pixels alternating 65000/65001): exact sample StdDev without cancellation
+        let fullCh = try #require(results[3].channels.first)
+        let n = Double(w * h)
+        let expectedStdDev = sqrt(0.25 * n / (n - 1.0))
+        #expect(abs(fullCh.mean - 65_000.5) < 1e-9)
+        #expect(abs(fullCh.stdDev - expectedStdDev) < 1e-6)
+    }
+
+    @Test func cellposeAndSpotiflowDriversSliceIMSXYTIFFAxesAndSafeROIMask() throws {
+        let w = 64, h = 64
+        let url = URL(fileURLWithPath: "/tmp/stack_12ch.ims")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil
+        )
+        let plane = TIFFPlane(url: url, metadata: meta, pixels: [UInt16](repeating: 100, count: w * h))
+        let ch = LoadedChannel(
+            index: 0, label: "488 nm", wavelengthNm: 488, plane: plane,
+            stats: HistogramMath.computeStats(pixels: plane.pixels), rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, tint: .green)
+        )
+        let bundle = ChannelBundle(
+            title: "stack_12ch.ims", sourceDirectory: url.deletingLastPathComponent(),
+            width: w, height: h, channels: [ch], sourceURLs: [url]
+        )
+
+        let cpSpec = CellposeRunner.buildSpec(
+            bundle: bundle,
+            config: CellposeRunConfig(modelNameOrPath: "cpsam", primaryChannelIndex: 0),
+            currentZ: 3, useMIP: false, currentT: 2
+        )
+        #expect(cpSpec.channels.first?.tIndex == 2)
+        let cpFiles = try CellposeRunner.prepareExecutionFiles(spec: cpSpec)
+        defer {
+            try? FileManager.default.removeItem(at: cpFiles.scriptURL)
+            try? FileManager.default.removeItem(at: cpFiles.specURL)
+        }
+        let cpScript = try String(contentsOf: cpFiles.scriptURL, encoding: .utf8)
+
+        let sfSpec = SpotiflowRunner.buildSpec(
+            bundle: bundle,
+            runs: SpotiflowRunner.singleDefaultPreset(for: bundle),
+            currentZ: 3, useMIP: false, currentT: 2
+        )
+        #expect(sfSpec.channels.first?.tIndex == 2)
+        let sfFiles = try SpotiflowRunner.prepareExecutionFiles(spec: sfSpec)
+        defer {
+            try? FileManager.default.removeItem(at: sfFiles.scriptURL)
+            try? FileManager.default.removeItem(at: sfFiles.specURL)
+        }
+        let sfScript = try String(contentsOf: sfFiles.scriptURL, encoding: .utf8)
+
+        for script in [cpScript, sfScript] {
+            #expect(script.contains("ImageSizeY"))
+            #expect(script.contains("ImageSizeX"))
+            #expect(script.contains("[:y_len, :x_len]"))
+            #expect(script.contains("TimePoint "))
+            #expect(script.contains("series[0].axes"))
+            #expect(script.contains("<= 12"))
+            #expect(script.contains("ext == \".npy\""))
+            #expect(script.contains("from PIL import Image"))
+            #expect(script.contains("min(full_w - x0, max(1, int(roi[\"width\"])))"))
+            #expect(script.contains("min(full_h - y0, max(1, int(roi[\"height\"])))"))
+        }
+        #expect(cpScript.contains("build_roi_interior_mask(roi, x0, y0, masks_sub.shape[1], masks_sub.shape[0])"))
     }
 }

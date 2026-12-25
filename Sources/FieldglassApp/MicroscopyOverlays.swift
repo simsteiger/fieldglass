@@ -70,36 +70,37 @@ struct CanvasOverlays: View {
                     SyncedCursorCrosshairOverlay(model: model, coord: remote)
                 }
 
+                let showLineProfile = model.lineProfile != nil && model.gridLayout == nil
                 if showWorkbench, let forensics = model.selectedSpatialCellForensics, model.spatialBundle != nil {
-                    let dockTopRight = model.lineProfile != nil && canvasH < 720
-                    let alignment: Alignment = model.lineProfile != nil ? (dockTopRight ? .topTrailing : .topLeading) : .bottomLeading
-                    let maxCardH = max(160, canvasH - (model.lineProfile != nil ? (cellTopPad + safeCornerBottomPad + 16) : (topBasePad + safeCornerBottomPad + 16)))
+                    let dockTopRight = showLineProfile && canvasH < 720
+                    let alignment: Alignment = showLineProfile ? (dockTopRight ? .topTrailing : .topLeading) : .bottomLeading
+                    let maxCardH = max(160, canvasH - (showLineProfile ? (cellTopPad + safeCornerBottomPad + 16) : (topBasePad + safeCornerBottomPad + 16)))
                     ScrollView {
                         SpatialCellInspectorCard(model: model, forensics: forensics)
                     }
                     .scrollIndicators(.never)
                     .fixedSize(horizontal: true, vertical: false)
                     .frame(maxHeight: maxCardH, alignment: .top)
-                    .padding(.top, model.lineProfile != nil ? cellTopPad : 12)
+                    .padding(.top, showLineProfile ? cellTopPad : 12)
                     .padding(.horizontal, 12)
                     .padding(.bottom, safeCornerBottomPad)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
                 } else if showWorkbench, let id = model.selectedCellID, let b = model.bundle, model.spatialBundle == nil {
-                    let dockTopRight = model.lineProfile != nil && canvasH < 720
-                    let alignment: Alignment = model.lineProfile != nil ? (dockTopRight ? .topTrailing : .topLeading) : .bottomLeading
+                    let dockTopRight = showLineProfile && canvasH < 720
+                    let alignment: Alignment = showLineProfile ? (dockTopRight ? .topTrailing : .topLeading) : .bottomLeading
                     CellInspectorCard(model: model, bundle: b, id: id)
-                        .padding(.top, model.lineProfile != nil ? cellTopPad : 12)
+                        .padding(.top, showLineProfile ? cellTopPad : 12)
                         .padding(.horizontal, 12)
                         .padding(.bottom, safeCornerBottomPad)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
                 }
-                if model.ruler != nil {
+                if model.ruler != nil && model.gridLayout == nil {
                     RulerOverlay(model: model)
                 }
                 if model.showScaleBar, let b = model.bundle, b.hasValidCalibration {
                     ScaleBarOverlay(model: model, physicalSizeXUm: b.physicalSizeXUm, bottomPadding: scaleBarBottomPad)
                 }
-                if model.lineProfile != nil {
+                if showLineProfile {
                     LineProfilePanel(
                         model: model,
                         showWorkbench: showWorkbench,
@@ -136,18 +137,42 @@ struct CanvasOverlays: View {
                     }
 
                     if showWorkbench {
-                        if (model.spatialBundle != nil || (model.compareSource == .externalPartner && model.compareBundle != nil)),
-                           !model.isPlacingLandmark, !model.spotROIMode {
+                        let hasModalDrawBar = model.isPlacingLandmark || model.spotROIMode || model.roiDrawTool != .none
+                        if !hasModalDrawBar, model.isUnsavedCropWorkspace, let b = model.bundle {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(Darkroom.amber)
+                                    .frame(width: 6, height: 6)
+                                Text(verbatim: "Unsaved Crop · \(b.width)×\(b.height)")
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Darkroom.text)
+                                    .lineLimit(1)
+                                Button("Save… ⌘S") {
+                                    model.presentSaveDatasetPanel()
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                                .fixedSize()
+                                .help("Save cropped dataset as lossless 16-bit OME-TIFF (⌘S)")
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.black.opacity(0.84)))
+                            .overlay(Capsule().strokeBorder(Darkroom.amber.opacity(0.45)))
+                            .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+                            .fixedSize()
+                        }
+                        if !hasModalDrawBar,
+                           (model.spatialBundle != nil || (model.compareSource == .externalPartner && model.compareBundle != nil)) {
                             SpatialCanvasTopRibbon(model: model, spatial: model.spatialBundle, maxWidth: maxRibbonW)
                         }
-                        if model.showRegistrationErrorHeatmap, let em = model.spatialBundle?.errorMap {
+                        if !hasModalDrawBar, model.showRegistrationErrorHeatmap, let em = model.spatialBundle?.errorMap {
                             RegistrationErrorLegendPill(model: model, errorMap: em)
                         }
-                        if model.showStitchSeams, let overlay = model.bundle?.stitchOverlay {
+                        if !hasModalDrawBar, model.showStitchSeams, let overlay = model.bundle?.stitchOverlay {
                             StitchSeamTopRibbon(model: model, overlay: overlay)
                         }
-                        if model.showSpotiflowOverlay, let ds = model.effectiveSpotiflow {
-                            SpotiflowTopRibbon(model: model, dataset: ds)
+                        if !hasModalDrawBar, model.showSpotiflowOverlay, let ds = model.effectiveSpotiflow {
+                            SpotiflowTopRibbon(model: model, dataset: ds, maxWidth: maxRibbonW)
                         }
                         if model.isPlacingLandmark {
                             HStack(spacing: 6) {
@@ -172,7 +197,7 @@ struct CanvasOverlays: View {
                             .frame(maxWidth: maxRibbonW)
                         }
                         if model.roiDrawTool != .none {
-                            HStack(spacing: 5) {
+                            let drawRow = HStack(spacing: 5) {
                                 ForEach([ROIDrawTool.rectangle, .oval, .polygon, .line, .multiPoint], id: \.self) { t in
                                     Button {
                                         model.setROIDrawTool(t)
@@ -183,30 +208,45 @@ struct CanvasOverlays: View {
                                         }
                                     }
                                     .buttonStyle(DarkroomButtonStyle(compact: true, active: model.roiDrawTool == t))
+                                    .fixedSize()
                                 }
                                 Divider().frame(height: 14).overlay(Darkroom.hairline)
                                 Button(model.roiKeepDrawingAfterCreate ? "Multi" : "1×") {
                                     model.roiKeepDrawingAfterCreate.toggle()
                                 }
                                 .buttonStyle(DarkroomButtonStyle(compact: true, active: model.roiKeepDrawingAfterCreate))
+                                .fixedSize()
                                 .help(model.roiKeepDrawingAfterCreate ? "Keep drawing multiple ROIs" : "Draw one ROI then return to Select/Move")
                                 if model.roiDrawTool == .polygon && model.activePolygonPoints.count >= 3 {
                                     Button("Close") { model.commitActivePolygonROI() }
                                         .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                                        .fixedSize()
                                 } else if model.roiDrawTool == .multiPoint && !model.activeMultiPoints.isEmpty {
                                     Button("Finish") { model.commitActiveMultiPointROI() }
                                         .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                                        .fixedSize()
                                 }
                                 Button("Done") { model.setROIDrawTool(.none) }
                                     .buttonStyle(DarkroomButtonStyle(compact: true))
+                                    .fixedSize()
                             }
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(Capsule().fill(Color.black.opacity(0.86)))
-                            .overlay(Capsule().strokeBorder(Color(red: 0.14, green: 0.92, blue: 1.0).opacity(0.55)))
-                            .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
-                            .frame(maxWidth: maxRibbonW)
+                            ViewThatFits(in: .horizontal) {
+                                drawRow
+                                    .padding(.horizontal, 10).padding(.vertical, 5)
+                                    .background(Capsule().fill(Color.black.opacity(0.86)))
+                                    .overlay(Capsule().strokeBorder(Color(red: 0.14, green: 0.92, blue: 1.0).opacity(0.55)))
+                                    .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    drawRow.padding(.horizontal, 10).padding(.vertical, 5)
+                                }
+                                .frame(maxWidth: maxRibbonW)
+                                .background(Capsule().fill(Color.black.opacity(0.86)))
+                                .overlay(Capsule().strokeBorder(Color(red: 0.14, green: 0.92, blue: 1.0).opacity(0.55)))
+                                .clipShape(Capsule())
+                                .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+                            }
                         }
-                        if model.thresholdEnabled, let b = model.bundle, !b.isLabelMask {
+                        if !hasModalDrawBar, model.thresholdEnabled, let b = model.bundle, !b.isLabelMask {
                             let cov = model.liveThresholdCoverage()
                             let chLabel = b.channels.indices.contains(model.thresholdChannelIndex) ? b.channels[model.thresholdChannelIndex].label : "Ch 1"
                             let scopeTag = model.analysisScope == .fullImage ? "" : " · \(model.analysisScopeDisplayLabel)"
@@ -224,11 +264,13 @@ struct CanvasOverlays: View {
                                     model.openAnalysisStudio()
                                 }
                                 .buttonStyle(DarkroomButtonStyle(compact: true))
+                                .fixedSize()
                                 Button("Off") {
                                     model.thresholdEnabled = false
                                     model.requestRedraw()
                                 }
                                 .buttonStyle(DarkroomButtonStyle(compact: true))
+                                .fixedSize()
                             }
                             .padding(.horizontal, 10).padding(.vertical, 5)
                             .background(Capsule().fill(Color.black.opacity(0.84)))
@@ -266,15 +308,15 @@ struct CanvasOverlays: View {
                 .animation(.easeOut(duration: 0.16), value: model.statusMessage)
                 .animation(.easeOut(duration: 0.15), value: model.stageHUD)
 
-                // Unified bottom-center Region / Selected-ROI action bar (compact & non-overlapping!)
+                // Unified bottom-center Region / Selected-ROI action bar (adaptive & non-overflowing!)
                 if showWorkbench, !model.spotROIMode, model.roiDrawTool == .none, let region = model.activeRegionContext {
-                    CanvasROIActionRibbon(model: model, region: region)
+                    CanvasROIActionRibbon(model: model, region: region, maxWidth: maxRibbonW)
                         .padding(.bottom, hasBottomLegend ? 50 : 12)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 }
 
                 if showClipLegend {
-                    ClipLegendPill(model: model)
+                    ClipLegendPill(model: model, maxWidth: maxRibbonW)
                         .padding(.bottom, 12)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 }
@@ -335,12 +377,39 @@ struct CanvasROIOverlay: View {
 struct CanvasROIActionRibbon: View {
     let model: AppModel
     let region: ActiveRegionContext
+    var maxWidth: CGFloat = 760
     @ViewState private var showMoreActions = false
 
     var body: some View {
-        let roi = region.rect
         let accent: Color = region.isManagedROI ? Color(red: 0.14, green: 0.92, blue: 1.0) : WorkbenchPalette.emerald
-        HStack(spacing: 5) {
+        ViewThatFits(in: .horizontal) {
+            ribbonRow(compact: false, accent: accent)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Capsule().fill(Color.black.opacity(0.88)))
+                .overlay(Capsule().strokeBorder(accent.opacity(0.55)))
+                .shadow(color: .black.opacity(0.5), radius: 8, y: 3)
+
+            ribbonRow(compact: true, accent: accent)
+                .padding(.horizontal, 9).padding(.vertical, 5)
+                .background(Capsule().fill(Color.black.opacity(0.88)))
+                .overlay(Capsule().strokeBorder(accent.opacity(0.55)))
+                .shadow(color: .black.opacity(0.5), radius: 8, y: 3)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                ribbonRow(compact: true, accent: accent)
+                    .padding(.horizontal, 9).padding(.vertical, 5)
+            }
+            .frame(maxWidth: max(260, maxWidth))
+            .background(Capsule().fill(Color.black.opacity(0.88)))
+            .overlay(Capsule().strokeBorder(accent.opacity(0.55)))
+            .clipShape(Capsule())
+            .shadow(color: .black.opacity(0.5), radius: 8, y: 3)
+        }
+    }
+
+    private func ribbonRow(compact: Bool, accent: Color) -> some View {
+        let roi = region.rect
+        return HStack(spacing: compact ? 4 : 5) {
             Image(systemName: region.isManagedROI ? "selection.pin.in.out" : "crop")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(accent)
@@ -348,12 +417,15 @@ struct CanvasROIActionRibbon: View {
                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                 .foregroundStyle(Darkroom.text)
                 .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: compact ? 135 : 190, alignment: .leading)
 
             if !region.isManagedROI {
                 Button { model.addCurrentSelectionToROIManager() } label: {
-                    Label("Save ROI", systemImage: "plus")
+                    Label(compact ? "ROI" : "Save ROI", systemImage: "plus")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .fixedSize()
                 .help("Promote Crop Box into Multi-ROI Manager (T)")
             }
 
@@ -362,30 +434,59 @@ struct CanvasROIActionRibbon: View {
                     Label("3D Z", systemImage: "cube")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: region.isManagedROI))
+                .fixedSize()
                 .help("Inspect exact region across all Z planes")
             }
 
             Button { model.copyCroppedImageToClipboard(region.rect, title: region.title) } label: {
-                Label("Copy", systemImage: "doc.on.doc")
+                if compact {
+                    Image(systemName: "doc.on.doc")
+                } else {
+                    Label("Copy", systemImage: "doc.on.doc")
+                }
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
+            .fixedSize()
             .help("Copy cropped publication PNG to clipboard")
 
             Button { model.openActiveRegionInNewWindow() } label: {
-                Label("New Window", systemImage: "macwindow.badge.plus")
+                if compact {
+                    Image(systemName: "macwindow.badge.plus")
+                } else {
+                    Label("New Window", systemImage: "macwindow.badge.plus")
+                }
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
+            .fixedSize()
             .help("Open this region in an independent Fieldglass darkroom window (⇧⌘N)")
 
-            Button { model.openExportForActiveRegion() } label: {
-                Label("Export", systemImage: "square.and.arrow.up")
+            Button { model.presentSaveDatasetPanel(cropRect: region.rect, suggestedTitle: region.title) } label: {
+                if compact {
+                    Image(systemName: "square.and.arrow.down")
+                } else {
+                    Label("Save…", systemImage: "square.and.arrow.down")
+                }
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
+            .fixedSize()
+            .help("Save this region as a lossless 16-bit dataset")
+
+            Button { model.openExportForActiveRegion() } label: {
+                if compact {
+                    Image(systemName: "square.and.arrow.up")
+                } else {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                }
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .fixedSize()
+            .help("Open Export cropped to this region")
 
             Button { model.sendActiveRegionToFiji() } label: {
                 Label("Fiji", systemImage: "arrow.up.forward.app")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
+            .fixedSize()
             .help("Send 16-bit lossless ImageJ crop with native LUTs to Fiji")
 
             Button {
@@ -397,6 +498,7 @@ struct CanvasROIActionRibbon: View {
                 }
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, active: showMoreActions))
+            .fixedSize()
             .popover(isPresented: $showMoreActions, arrowEdge: .top) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(verbatim: "ACTIONS FOR \(region.title.uppercased())")
@@ -463,11 +565,6 @@ struct CanvasROIActionRibbon: View {
             .foregroundStyle(Darkroom.secondary)
             .help(region.isManagedROI ? "Deselect ROI (Esc)" : "Clear crop box (Esc)")
         }
-        .padding(.horizontal, 10).padding(.vertical, 5)
-        .background(Capsule().fill(Color.black.opacity(0.88)))
-        .overlay(Capsule().strokeBorder(accent.opacity(0.55)))
-        .shadow(color: .black.opacity(0.5), radius: 8, y: 3)
-        .fixedSize()
     }
 }
 
@@ -748,9 +845,10 @@ private struct RegistrationErrorLegendPill: View {
 
 private struct ClipLegendPill: View {
     let model: AppModel
+    var maxWidth: CGFloat = 520
 
     var body: some View {
-        HStack(spacing: 10) {
+        let content = HStack(spacing: 10) {
             Text("CLIP")
                 .font(.system(size: 9, weight: .heavy, design: .rounded))
                 .tracking(0.8)
@@ -767,11 +865,24 @@ private struct ClipLegendPill: View {
             .help("Hide clipping overlay (C)")
         }
         .font(.system(size: 10, weight: .semibold, design: .monospaced))
-        .padding(.horizontal, 10).padding(.vertical, 5)
-        .background(Capsule().fill(Color.black.opacity(0.76)))
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18)))
-        .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
         .fixedSize()
+
+        ViewThatFits(in: .horizontal) {
+            content
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Capsule().fill(Color.black.opacity(0.76)))
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.18)))
+                .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                content.padding(.horizontal, 10).padding(.vertical, 5)
+            }
+            .frame(maxWidth: max(220, maxWidth))
+            .background(Capsule().fill(Color.black.opacity(0.76)))
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.18)))
+            .clipShape(Capsule())
+            .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+        }
     }
 
     private func swatch(_ color: Color, _ label: String) -> some View {
@@ -1007,7 +1118,7 @@ private struct LineProfilePanel: View {
                     Text("Line Profile")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(Darkroom.text)
-                    Text(verbatim: "\(profile.points.count) px")
+                    Text(verbatim: String(format: "%.1f px", profile.lengthPx))
                         .font(.system(size: 9.5, design: .monospaced))
                         .foregroundStyle(Darkroom.tertiary)
                     Spacer(minLength: 4)
@@ -1022,7 +1133,7 @@ private struct LineProfilePanel: View {
                         Label("CSV", systemImage: "tablecells")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Copy x, y and width-averaged raw uint16 values of every channel along the line")
+                    .help("Copy calibrated distance, x, y, and width-averaged raw uint16 values of every channel along the line")
                     Button { model.clearRuler() } label: {
                         Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
                     }
@@ -1235,8 +1346,15 @@ private struct LineProfilePanel: View {
     @ViewBuilder
     private func hoverReadout(profile: LineProfile, channels: [Int], bundle b: ChannelBundle) -> some View {
         if let i = model.profileHoverIndex, profile.points.indices.contains(i) {
+            let distPx = profile.distancePx(at: i)
+            let distPrefix: String = {
+                if let um = profile.distanceUm(at: i) {
+                    return String(format: "d %.1f px (%.2f µm)  ", distPx, um)
+                }
+                return String(format: "d %.1f px  ", distPx)
+            }()
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: "x \(profile.points[i].x)  y \(profile.points[i].y)" + (profile.widthPx > 1 ? "  (\(profile.widthPx)-px avg)" : ""))
+                Text(verbatim: "\(distPrefix)x \(profile.points[i].x)  y \(profile.points[i].y)" + (profile.widthPx > 1 ? "  (\(profile.widthPx)-px avg)" : ""))
                     .foregroundStyle(Darkroom.tertiary)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 68), spacing: 6)], alignment: .leading, spacing: 2) {
                     ForEach(channels, id: \.self) { c in
@@ -1262,6 +1380,7 @@ struct OverlayToggleButtons: View {
     let model: AppModel
     var allowWorkbenchTools = true
     var collapseManagersToPopover = false
+    var compactToolsLabel = false
     @ViewState private var showToolsPopover = false
 
     private var anyManagerActive: Bool {
@@ -1308,7 +1427,9 @@ struct OverlayToggleButtons: View {
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "square.stack.3d.up")
-                            Text("Tools")
+                            if !compactToolsLabel {
+                                Text("Tools")
+                            }
                             if totalManagerItems > 0 {
                                 Text(verbatim: "\(totalManagerItems)")
                                     .font(.system(size: 9, weight: .bold, design: .monospaced))
@@ -1356,7 +1477,7 @@ struct OverlayToggleButtons: View {
 
                             Button { showToolsPopover = false; model.toggleSpotManager() } label: {
                                 HStack {
-                                    Label("Spots Manager", systemImage: "sparkles")
+                                    Label("Spots", systemImage: "sparkles")
                                     Spacer(minLength: 8)
                                     if !model.allSpotiflowRuns.isEmpty {
                                         Text(verbatim: "\(model.allSpotiflowRuns.count)").font(.system(size: 9.5, design: .monospaced))
@@ -1421,7 +1542,7 @@ struct OverlayToggleButtons: View {
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager || model.showSpotiflowOverlay))
                     .disabled(model.bundle == nil || model.bundle?.isLabelMask == true)
-                    .help("Spots & RS-FISH Manager (⇧⌘O)")
+                    .help("Spots — Layers, Detection, PSF & Overlap (⇧⌘O)")
 
                     Button { model.toggleAnalysisStudio() } label: {
                         Image(systemName: "waveform.path.ecg")

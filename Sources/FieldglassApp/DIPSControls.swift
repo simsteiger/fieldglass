@@ -125,18 +125,32 @@ struct StageHUDPill: View {
     }
 }
 
-// MARK: - Provenance popover
+// MARK: - Image Info popover
 
 struct DIPSInfoButton: View {
     let model: AppModel
     let bundle: ChannelBundle
-    let info: DIPSMetadataSummary
+    let info: DIPSMetadataSummary?
 
     private var qcLevel: String? {
-        guard let sev = info.denoiseQCSeverity?.lowercased(), !sev.isEmpty else { return nil }
+        guard let sev = info?.denoiseQCSeverity?.lowercased(), !sev.isEmpty else { return nil }
         if sev.contains("fail") || sev.contains("error") || sev.contains("red") { return "fail" }
         if sev.contains("warn") || sev.contains("amber") || sev.contains("yellow") { return "warn" }
         return nil
+    }
+
+    private var primaryURL: URL {
+        if let spatialURL = model.spatialBundle?.bundleURL { return spatialURL }
+        if bundle.sourceURLs.count == 1, let only = bundle.sourceURLs.first { return only }
+        return bundle.sourceDirectory
+    }
+
+    private var revealURLs: [URL] {
+        if let spatialURL = model.spatialBundle?.bundleURL { return [spatialURL] }
+        let existing = bundle.sourceURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
+        if !existing.isEmpty { return existing }
+        if FileManager.default.fileExists(atPath: bundle.sourceDirectory.path) { return [bundle.sourceDirectory] }
+        return []
     }
 
     var body: some View {
@@ -148,7 +162,7 @@ struct DIPSInfoButton: View {
                     .foregroundStyle(Darkroom.secondary)
             }
             .buttonStyle(.plain)
-            .help("DIPS provenance (i)")
+            .help("Image Info (I)")
             .popover(isPresented: isPresented, arrowEdge: .bottom) { popover }
             if let level = qcLevel {
                 Button { model.showProvenancePopover.toggle() } label: {
@@ -159,7 +173,7 @@ struct DIPSInfoButton: View {
                         .background(Capsule().fill((level == "fail" ? Darkroom.clipRed : Darkroom.amber).opacity(0.16)))
                 }
                 .buttonStyle(.plain)
-                .help(info.denoiseQCDetail ?? "Denoise QC: \(info.denoiseQCSeverity ?? "") — click for details")
+                .help(info?.denoiseQCDetail ?? "Denoise QC: \(info?.denoiseQCSeverity ?? "") — click for details")
             }
         }
     }
@@ -167,32 +181,77 @@ struct DIPSInfoButton: View {
     private var rows: [(String, String)] {
         var out: [(String, String)] = []
         func add(_ k: String, _ v: String?) { if let v, !v.isEmpty { out.append((k, v)) } }
-        add("Stage", bundle.dipsStages.first(where: \.isCurrent)?.displayName ?? info.stageName)
-        add("Projection", info.projectionMethod)
-        add("Format", info.tiffFormat)
-        add("Objective", info.objective)
-        add("Camera", [info.camera, info.binning.map { "bin \($0)" }].compactMap { $0 }.joined(separator: " · "))
-        var cal: [String] = []
-        if let x = info.resolutionXUm ?? bundle.physicalSizeXUm { cal.append(String(format: "XY %.3f µm/px", x)) }
-        if let z = info.resolutionZUm ?? bundle.stackDimensions?.spacingZUm { cal.append(String(format: "Z %.3f µm", z)) }
-        add("Calibration", cal.joined(separator: " · "))
-        add("Stitch", [info.stitchGrid, info.stitchStrategy, info.stitchQuality].compactMap { $0 }.joined(separator: " · "))
-        if bundle.hasMaskOverlay || bundle.isLabelMask {
-            add("Segmentation", "\(Fmt.grouped(bundle.maskCellCount)) cells\(bundle.maskURL.map { " · \($0.lastPathComponent)" } ?? "")")
+        add("Dimensions", "\(bundle.width) × \(bundle.height) px · \(bundle.channels.count) ch")
+        if bundle.sourceURLs.count > 1 {
+            add("Files", "\(bundle.sourceURLs.count) files in \(bundle.sourceDirectory.lastPathComponent)")
         }
+        var cal: [String] = []
+        if let x = info?.resolutionXUm ?? bundle.physicalSizeXUm { cal.append(String(format: "XY %.3f µm/px", x)) }
+        if let z = info?.resolutionZUm ?? bundle.stackDimensions?.spacingZUm { cal.append(String(format: "Z %.3f µm", z)) }
+        add("Calibration", cal.joined(separator: " · "))
         if let d = bundle.stackDimensions, d.hasZ || d.hasT {
             add("Hyperstack", "Z \(d.sizeZ) · T \(d.sizeT) · C \(d.sizeC)")
         }
-        add("Denoise QC", [info.denoiseQCSeverity, info.denoiseQCDetail].compactMap { $0 }.joined(separator: " — "))
+        if let info {
+            add("Stage", bundle.dipsStages.first(where: \.isCurrent)?.displayName ?? info.stageName)
+            add("Projection", info.projectionMethod)
+            add("Format", info.tiffFormat)
+            add("Objective", info.objective)
+            add("Camera", [info.camera, info.binning.map { "bin \($0)" }].compactMap { $0 }.joined(separator: " · "))
+            add("Stitch", [info.stitchGrid, info.stitchStrategy, info.stitchQuality].compactMap { $0 }.joined(separator: " · "))
+            add("Denoise QC", [info.denoiseQCSeverity, info.denoiseQCDetail].compactMap { $0 }.joined(separator: " — "))
+        }
+        if bundle.hasMaskOverlay || bundle.isLabelMask {
+            add("Masks", "\(Fmt.grouped(bundle.maskCellCount)) objects\(bundle.maskURL.map { " · \($0.lastPathComponent)" } ?? "")")
+        }
         return out
     }
 
     private var popover: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("DIPS Provenance")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Darkroom.text)
+        let canReveal = !revealURLs.isEmpty
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Image Info")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+                Spacer()
+                Button {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(primaryURL.path, forType: .string)
+                    model.flashStatus("Path copied")
+                } label: {
+                    Label("Copy Path", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting(revealURLs)
+                } label: {
+                    Label("Show in Finder", systemImage: "folder")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .disabled(!canReveal)
+            }
+
+            // Full path readout
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.isUnsavedCropWorkspace ? "Source Location (Unsaved Crop)" : "Path")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Darkroom.tertiary)
+                Text(verbatim: primaryURL.path)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Darkroom.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.28)))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
+
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                     GridRow {
@@ -209,7 +268,7 @@ struct DIPSInfoButton: View {
             }
         }
         .padding(14)
-        .frame(width: 360, alignment: .leading)
+        .frame(width: 400, alignment: .leading)
         .background(Darkroom.card)
     }
 }

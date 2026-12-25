@@ -47,11 +47,13 @@ struct StitchInspectorView: View {
             if let overlay {
                 HStack(spacing: 0) {
                     graphColumn(overlay)
-                        .frame(width: 400)
+                        .frame(width: 392)
+                        .clipped()
                         .background(Darkroom.sidebar)
                     Rectangle().fill(Darkroom.hairline).frame(width: 1)
                     preStitchColumn(overlay)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
                         .background(Darkroom.canvas)
                 }
             } else {
@@ -60,7 +62,7 @@ struct StitchInspectorView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(minWidth: 940, maxWidth: .infinity, minHeight: 640, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
         .onAppear {
@@ -115,6 +117,7 @@ struct StitchInspectorView: View {
                     .truncationMode(.tail)
                 }
             }
+            .frame(minWidth: 0, alignment: .leading)
             Spacer(minLength: 4)
             if let ov = overlay, !ov.seams.isEmpty {
                 Button { copySeamsTSV(ov) } label: {
@@ -128,6 +131,15 @@ struct StitchInspectorView: View {
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Export all seam graph metrics as CSV")
+            }
+            if model.isDIPSStudioInstalled {
+                Button {
+                    model.openInDIPSStudio(stage: .stitch, singleStageOnly: true)
+                } label: {
+                    Label("DIPS Studio", systemImage: "arrow.up.forward.app")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Re-run Stitch in DIPS Studio (full CLI options, batch & remote GPU)")
             }
             if let seam = selectedSeam {
                 Button { model.jumpToSeam(seam) } label: {

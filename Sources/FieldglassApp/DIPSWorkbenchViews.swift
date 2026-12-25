@@ -209,264 +209,6 @@ struct DIPSPipelineStepper: View {
     }
 }
 
-// MARK: - Sidebar compare + seam controls
-
-struct WorkbenchControlRow: View {
-    let model: AppModel
-    let bundle: ChannelBundle
-
-    var body: some View {
-        let isSpatial = model.spatialBundle != nil
-        let canLaunchSpotiflow = !isSpatial && !bundle.isLabelMask && !bundle.isStandardRGB && (bundle.dipsOverview != nil || !bundle.channels.isEmpty)
-        let hasCompareCapability = !isSpatial && (model.canCompare || model.compareMode != .off)
-        let showSpotiflowLaunch = model.effectiveSpotiflow == nil && canLaunchSpotiflow
-        let showIMSGridButton = model.canOpenIMSTileGrid && bundle.dipsOverview == nil
-        if hasCompareCapability || bundle.stitchOverlay != nil || showSpotiflowLaunch || model.canInspectProcessCorrection || showIMSGridButton || model.canOpenZOrtho {
-            VStack(alignment: .leading, spacing: 5) {
-                if hasCompareCapability || bundle.stitchOverlay != nil {
-                    HStack(spacing: 5) {
-                        if hasCompareCapability {
-                            Button { model.toggleCompare(.wipe) } label: {
-                                Label("Wipe", systemImage: "rectangle.split.2x1")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.activeCompare == .wipe))
-                            .disabled(model.splitGrid)
-                            .help(model.splitGrid ? "Exit Split Grid (G) to compare stages" : "Wipe (W)")
-                            Button { model.toggleCompare(.difference) } label: {
-                                Label("Residual", systemImage: "plusminus")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.activeCompare == .difference))
-                            .disabled(model.splitGrid)
-                            .help(model.splitGrid ? "Exit Split Grid (G) to compare stages" : "Signed residual: current − partner stage (D)")
-                            if model.isCompareLoading { ProgressView().controlSize(.mini) }
-                        }
-                        if bundle.stitchOverlay != nil {
-                            Button { model.toggleSeams() } label: {
-                                Label("Seams", systemImage: "square.grid.3x3")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showStitchSeams))
-                            .help("Show exact pixel overlap corridors & seam confidence (S)")
-                            Button { model.openStitchInspector() } label: {
-                                Label("Stitch QC", systemImage: "point.3.connected.trianglepath.dotted")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showStitchInspector))
-                            .help("Open Stitch Graph Optimization & Pre-Stitch Alignment Inspector (⌥⌘S)")
-                        }
-                        Spacer(minLength: 0)
-                    }
-                }
-                if showSpotiflowLaunch || model.canInspectProcessCorrection || showIMSGridButton || model.canOpenZOrtho {
-                    HStack(spacing: 5) {
-                        if showSpotiflowLaunch {
-                            Button { model.openRunner(.spots) } label: {
-                                Label("Spotiflow…", systemImage: "sparkles")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("Run Spotiflow (single or multi-model comparison batch) directly on this image")
-                        }
-                        if model.canInspectProcessCorrection {
-                            Button { model.openProcessInspector() } label: {
-                                Label("Process QC", systemImage: "wand.and.rays")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showProcessInspector))
-                            .help("Investigate dips process Flat-Field (FFC) & Chromatic Aberration (CA) shifts on each tile & final stitch (⌥⌘P)")
-                        }
-                        if model.canOpenZOrtho {
-                            Button { model.openZOrthoForSelectedCell() } label: {
-                                Label(model.zOrthoTargetLabel, systemImage: "cube")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.openWorkbenchWindows.contains(.zOrtho)))
-                            .help("Inspect selected cell, drawn ROI crop box (X), or ruler line (R) in 3D orthogonal XY/XZ/YZ from the original .ims or Z-stack (⌥⌘Z)")
-                        }
-                        if showIMSGridButton {
-                            Button { model.openIMSTileGrid() } label: {
-                                Label("IMS Grid (\(model.stitchableIMSTileURLs.count))", systemImage: "square.grid.3x3.topleft.filled")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showIMSTileGrid))
-                            .help("Preview all \(model.stitchableIMSTileURLs.count) stitchable raw .ims tiles in their stage grid (⌥⌘I)")
-                        }
-                        Spacer(minLength: 0)
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Dedicated, visually separated Spotiflow control card in the main darkroom sidebar:
-/// clearly distinct from DIPS pipeline & display contrast controls, with live global + per-channel `p` sliders.
-struct SpotiflowSidebarCard: View {
-    let model: AppModel
-    let dataset: SpotiflowDataset
-    @ViewState private var showPerChannelSliders = false
-
-    var body: some View {
-        let runCount = model.allSpotiflowRuns.count
-        let filteredCount = model.filteredSpotiflowSpots().count
-        let compactCount = filteredCount >= 10_000
-            ? String(format: "%.1fk", Double(filteredCount) / 1000.0)
-            : Fmt.grouped(filteredCount)
-        let hasOverrides = model.hasCustomPerChannelSpotThresholds
-
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(WorkbenchPalette.emerald)
-                Text("SPOTIFLOW")
-                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                    .tracking(0.8)
-                    .foregroundStyle(WorkbenchPalette.emerald.opacity(0.95))
-                Text(verbatim: "\(compactCount) / \(Fmt.grouped(dataset.totalCount))")
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundStyle(Darkroom.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                Button { model.toggleSpots() } label: {
-                    Text(model.showSpotiflowOverlay ? "On" : "Off")
-                        .font(.system(size: 9.5, weight: .semibold))
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotiflowOverlay))
-                .help("Toggle Spotiflow subpixel spot overlay on main image (O)")
-            }
-
-            HStack(spacing: 5) {
-                Button { model.openSpotiflowInvestigator() } label: {
-                    Label(runCount >= 2 ? "Spot Inspector (\(runCount))" : "Spot Inspector", systemImage: "scope")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true, active: model.showSpotiflowInvestigator))
-                .help("Open Spot Inspector (⌥⌘O)")
-
-                Button { model.openRunner(.spots) } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .help("Run another Spotiflow model or multi-model batch inside DIPS")
-            }
-
-            // Live global probability threshold slider right on the main sidebar
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 5) {
-                    Text(verbatim: hasOverrides ? "Global p" : String(format: "p ≥ %.2f", model.spotProbThreshold))
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(hasOverrides ? Darkroom.amber : WorkbenchPalette.emerald)
-                        .frame(width: 58, alignment: .leading)
-                    Slider(
-                        value: Binding(
-                            get: { model.spotProbThreshold },
-                            set: { model.setSpotProbThreshold($0) }
-                        ),
-                        in: 0.0...0.99
-                    )
-                    .controlSize(.mini)
-                    if dataset.channels.count > 1 {
-                        Button {
-                            showPerChannelSliders.toggle()
-                        } label: {
-                            HStack(spacing: 2) {
-                                Image(systemName: "slider.horizontal.3")
-                                    .font(.system(size: 9))
-                                Text("Ch p")
-                                    .font(.system(size: 9, weight: .semibold))
-                            }
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: showPerChannelSliders || hasOverrides))
-                        .help("Adjust independent Spotiflow probability threshold per channel")
-                    }
-                }
-
-                if showPerChannelSliders && dataset.channels.count > 1 {
-                    VStack(spacing: 4) {
-                        HStack {
-                            Text("PER-CHANNEL PROBABILITY")
-                                .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                                .tracking(0.6)
-                                .foregroundStyle(Darkroom.tertiary)
-                            Spacer()
-                            if hasOverrides {
-                                Button("Sync All") { model.resetSpotChannelThresholds() }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                            }
-                        }
-                        ForEach(dataset.channels) { ch in
-                            let chP = model.effectiveSpotThreshold(for: ch.label)
-                            let tint = model.spotChannelColor(wavelengthNm: ch.wavelengthNm, label: ch.label)
-                            let short = ch.wavelengthNm.map { "\($0)" } ?? ch.label
-                            HStack(spacing: 5) {
-                                Circle().fill(tint).frame(width: 6, height: 6)
-                                Text(verbatim: short)
-                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(Darkroom.text)
-                                    .frame(width: 30, alignment: .leading)
-                                Slider(
-                                    value: Binding(
-                                        get: { model.effectiveSpotThreshold(for: ch.label) },
-                                        set: { model.setSpotChannelThreshold($0, for: ch.label) }
-                                    ),
-                                    in: 0.0...0.99
-                                )
-                                .controlSize(.mini)
-                                Text(verbatim: String(format: "%.2f", chP))
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(model.spotChannelThresholds[ch.label] != nil ? tint : Darkroom.secondary)
-                                    .frame(width: 30, alignment: .trailing)
-                            }
-                        }
-                    }
-                    .padding(6)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.24)))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
-                }
-            }
-
-            // Per-channel spot visibility toggles (when overlay is on & >1 channel)
-            if model.showSpotiflowOverlay && dataset.channels.count > 1 {
-                let hiddenLabels = model.effectiveHiddenSpotChannelLabels(for: dataset)
-                ScrollView(.horizontal) {
-                    HStack(spacing: 4) {
-                        Button("All") { model.showAllSpotChannels() }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: !model.spotSyncWithImageChannels && model.hiddenSpotChannels.isEmpty))
-                            .help("Show spots from all channels")
-                        ForEach(dataset.channels) { ch in
-                            let hidden = hiddenLabels.contains(ch.label)
-                            let solo = model.isSpotChannelSoloed(ch.id)
-                            let tint = model.spotChannelColor(wavelengthNm: ch.wavelengthNm, label: ch.label)
-                            let short = ch.wavelengthNm.map { "\($0)" } ?? ch.label
-                            HStack(spacing: 2) {
-                                Button {
-                                    model.toggleSpotChannel(ch.id)
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Circle().fill(tint).frame(width: 6, height: 6).opacity(hidden ? 0.25 : 1)
-                                        Text(verbatim: short).font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                    }
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: !hidden))
-                                .help("Toggle \(ch.label) spots")
-                                Button("S") { model.soloSpotChannel(ch.id) }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true, active: solo))
-                                    .help("Solo \(ch.label) spots")
-                            }
-                        }
-                        Button {
-                            model.toggleSpotSyncWithImageChannels()
-                        } label: {
-                            Image(systemName: "link")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotSyncWithImageChannels))
-                        .help("Sync visible spot channels with the image's visible/soloed channels")
-                    }
-                }
-                .scrollIndicators(.never)
-            }
-        }
-        .padding(9)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card.opacity(0.92)))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(WorkbenchPalette.emerald.opacity(model.showSpotiflowOverlay ? 0.36 : 0.16)))
-    }
-}
-
 // MARK: - Population summary strip + quick-jump list
 
 struct CellPopulationStrip: View {
@@ -1185,36 +927,59 @@ struct StitchSeamTopRibbon: View {
 struct DIPSRunnerSheet: View {
     let model: AppModel
     @ViewState private var copied = false
-    @ViewState private var rsSigma: Double = 1.5
-    @ViewState private var rsSNR: Double = 5.0
-    @ViewState private var rsStatus: String?
-    @ViewState private var rsError: String? = nil
-    @ViewState private var rsInstalled: Bool = FijiRSFishLauncher.isRSFishInstalled()
 
     private var session: DIPSRunnerSession { model.runner }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            header
-            stepPicker
-            if session.kind == .spots {
-                spotiflowBatchCard
-            } else if session.kind == .cellpose {
-                cellposeAnyImageCard
-            } else {
-                optionsCard
+        GeometryReader { geo in
+            let consoleHeight = max(84.0, min(176.0, floor(geo.size.height * 0.22)))
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 8) {
+                    header
+                    stepPicker
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
+
+                Divider().overlay(Darkroom.hairline)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if session.kind == .spots {
+                            spotiflowBatchCard
+                        } else if session.kind == .cellpose {
+                            cellposeAnyImageCard
+                        } else {
+                            optionsCard
+                        }
+                        executableRow
+                        commandPreview
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                }
+                .frame(minHeight: 160, maxHeight: .infinity)
+
+                Divider().overlay(Darkroom.hairline)
+
+                console
+                    .frame(height: consoleHeight)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+
+                Divider().overlay(Darkroom.hairline)
+
+                footer
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
             }
-            executableRow
-            commandPreview
-            console
-            footer
+            .frame(width: geo.size.width, height: geo.size.height)
         }
-        .padding(16)
-        .frame(minWidth: 760, maxWidth: .infinity, minHeight: 600, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.sidebar)
         .preferredColorScheme(.dark)
         .onAppear {
-            rsInstalled = FijiRSFishLauncher.isRSFishInstalled()
             configureCellposeAutoAttachCallback()
         }
         .onChange(of: session.cellposeConfig.modelNameOrPath) { _, _ in
@@ -1230,27 +995,58 @@ struct DIPSRunnerSheet: View {
 
     private func configureCellposeAutoAttachCallback() {
         let appModel = model
-        session.onCellposeSucceeded = { [weak appModel] maskURL, mode, layerName, scopeLabel, modelLabel in
+        session.onCellposeSucceeded = { [weak appModel] maskURL, mode, layerName, scopeLabel, modelLabel, capturedToken in
             guard let appModel else { return }
+            if let capturedToken, capturedToken != appModel.loadToken { return }
             appModel.attachMaskOverlay(
                 from: maskURL,
                 mode: mode,
                 layerName: layerName,
                 source: .cellposeSAM,
                 roiScopeLabel: scopeLabel,
-                modelLabel: modelLabel
+                modelLabel: modelLabel,
+                expectedLoadToken: capturedToken,
+                onResult: { [weak appModel] attached in
+                    if attached {
+                        appModel?.runner.lastCellposeDidAutoAttach = true
+                    }
+                }
             )
-            appModel.flashStatus("Cellpose attached “\(layerName)” (\(scopeLabel))")
         }
     }
 
     private var header: some View {
-        HStack {
+        let isDIPSCLIStage = (session.kind != .cellpose && session.kind != .spots)
+        return HStack(spacing: 8) {
             Image(systemName: "play.rectangle.fill").foregroundStyle(WorkbenchPalette.emerald)
-            Text("DIPS Pipeline Runner")
+            Text(isDIPSCLIStage ? "Quick Pipeline Runner" : "DIPS & AI Runner")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Darkroom.text)
             Spacer()
+            if session.kind == .spots && model.bundle != nil {
+                Button {
+                    model.openSpotManager(tab: .layers)
+                } label: {
+                    Label("Open Spots…", systemImage: "sparkles")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
+                .help("Open unified Spots & RS-FISH workspace — DoG + RS, Fiji RS-FISH, layers, PSF & Overlap (⇧⌘O)")
+            }
+            if isDIPSCLIStage && model.isDIPSStudioInstalled {
+                Button {
+                    let customDir: URL? = session.inputPath.trimmingCharacters(in: .whitespaces).isEmpty ? nil : session.inputURL
+                    model.openInDIPSStudio(
+                        stage: session.kind,
+                        singleStageOnly: true,
+                        customPath: customDir,
+                        options: session.options
+                    )
+                } label: {
+                    Label("Open in DIPS Studio", systemImage: "arrow.up.forward.app")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help("Open this dataset and stage in DIPS Studio for full CLI options, multi-folder batching, and Remote SSH/Slurm GPU")
+            }
             Button("Done") { model.showRunnerSheet = false }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .keyboardShortcut(.cancelAction)
@@ -1492,21 +1288,33 @@ struct DIPSRunnerSheet: View {
         .disabled(session.isRunning)
     }
 
-    private var availableSpotWavelengths: [Int] {
-        guard let b = model.bundle else { return [488, 561, 637] }
-        let nms = b.channels.compactMap(\.wavelengthNm)
-        if !nms.isEmpty { return nms }
-        return Array(1...max(1, b.channels.count))
+    private var availableSpotChannelOptions: [(token: Int, label: String)] {
+        guard let b = model.bundle, !b.channels.isEmpty else {
+            return [(488, "488"), (561, "561"), (637, "637")]
+        }
+        var seen = Set<Int>()
+        var options: [(token: Int, label: String)] = []
+        for (idx, ch) in b.channels.enumerated() {
+            let token = ch.wavelengthNm ?? (idx + 1)
+            guard seen.insert(token).inserted else { continue }
+            let label: String
+            if let nm = ch.wavelengthNm {
+                label = "\(nm)"
+            } else {
+                let trimmed = ch.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                label = (!trimmed.isEmpty && trimmed.count <= 8) ? trimmed : "C\(idx + 1)"
+            }
+            options.append((token, label))
+        }
+        return options
+    }
+
+    private var hasEmptyEnabledSpotiflowRun: Bool {
+        session.spotiflowRuns.contains { $0.enabled && $0.channels.isEmpty }
     }
 
     private var spotiflowBatchCard: some View {
         let resolvedSpotROIs = model.resolveROIGeometries(for: session.spotiflowROIScope)
-        let fijiRSFishTip: String = {
-            if rsInstalled {
-                return "Launch Fiji RS-FISH plugin on the active image and auto-watch for its output CSV (RS-FISH detected in Fiji.app)"
-            }
-            return "Launch Fiji RS-FISH plugin (RS-FISH plugin not detected in Fiji.app — enable Radial Symmetry update site in Fiji)"
-        }()
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -1584,7 +1392,13 @@ struct DIPSRunnerSheet: View {
                     }
                 }
             }
-            .frame(minHeight: 112, maxHeight: 172)
+            .frame(minHeight: 104, maxHeight: 184)
+
+            if hasEmptyEnabledSpotiflowRun {
+                Text("Select at least one channel for each enabled Spotiflow run.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Darkroom.amber)
+            }
 
             HStack(spacing: 6) {
                 Text("Output").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
@@ -1593,139 +1407,6 @@ struct DIPSRunnerSheet: View {
                     .font(.system(size: 10.5, design: .monospaced))
                 Button("Choose…") { chooseSpotiflowOutput() }.buttonStyle(DarkroomButtonStyle(compact: true))
             }
-
-            Divider().overlay(Darkroom.hairline)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Image(systemName: "bolt.fill")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(WorkbenchPalette.amber)
-                    Text("Native Spot Calling (DoG + Radial Symmetry) & Fiji RS-FISH")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Darkroom.text)
-                    Spacer(minLength: 4)
-                    if let rsStatus {
-                        Text(verbatim: rsStatus)
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(WorkbenchPalette.emerald)
-                            .lineLimit(1)
-                    }
-                }
-                // Row 1: Native Instant RS-FISH parameters + Detect + Spot Layers
-                HStack(spacing: 8) {
-                    HStack(spacing: 4) {
-                        Text("σ").font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
-                        TextField("1.5", value: $rsSigma, format: .number.precision(.fractionLength(1)))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 10, design: .monospaced))
-                            .frame(width: 44)
-                    }
-                    HStack(spacing: 4) {
-                        Text("SNR").font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
-                        TextField("5.0", value: $rsSNR, format: .number.precision(.fractionLength(1)))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 10, design: .monospaced))
-                            .frame(width: 44)
-                    }
-                    Button {
-                        runInstantRadialSymmetry()
-                    } label: {
-                        HStack(spacing: 4) {
-                            if model.isRunningInstantSpots { ProgressView().controlSize(.mini) }
-                            Label("Find Spots", systemImage: "bolt.circle.fill")
-                        }
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                    .disabled(model.isRunningInstantSpots || model.bundle == nil)
-                    .help("Find subpixel spots with native 2D DoG + Radial Symmetry on the active scope")
-
-                    Spacer(minLength: 4)
-
-                    Button {
-                        model.openSpotManager()
-                    } label: {
-                        Label("Spot Layers…", systemImage: "square.stack.3d.up")
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
-                    .disabled(model.bundle == nil)
-                    .help("Open multi-layer Spots & RS-FISH Manager (⇧⌘O)")
-                }
-
-                // Row 2: RS-FISH CSV Export + Fiji RS-FISH bridge
-                HStack(spacing: 8) {
-                    Button {
-                        exportActiveSpotsRSFishCSV()
-                    } label: {
-                        Label("Export RS-FISH CSV…", systemImage: "square.and.arrow.up")
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .disabled(model.effectiveSpotiflow == nil)
-                    .help("Export currently filtered spots in Fiji RS-FISH x,y,z,t,c,intensity CSV format")
-
-                    Button {
-                        launchFijiRSFish()
-                    } label: {
-                        Label(rsInstalled ? "Fiji RS-FISH…" : "Fiji RS-FISH (Install Plugin)", systemImage: "arrow.up.forward.app")
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .disabled(model.bundle == nil)
-                    .help(fijiRSFishTip)
-
-                    Spacer(minLength: 4)
-                }
-
-                if let rsError {
-                    HStack(alignment: .top, spacing: 7) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(WorkbenchPalette.amber)
-                            .padding(.top, 1)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(verbatim: rsError)
-                                .font(.system(size: 10))
-                                .foregroundStyle(Darkroom.text)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if !rsInstalled {
-                                HStack(spacing: 6) {
-                                    Button {
-                                        FijiRSFishLauncher.openFijiApp { msg, isErr in
-                                            if isErr {
-                                                self.rsError = msg
-                                                model.errorMessage = msg
-                                            } else {
-                                                self.rsStatus = msg
-                                                model.flashStatus(msg)
-                                            }
-                                        }
-                                    } label: {
-                                        Label("Open Fiji…", systemImage: "arrow.up.forward.app")
-                                    }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                                    Text("Enable Help › Update… › Manage Update Sites › “Radial Symmetry”, or click “Find Spots” above.")
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(Darkroom.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                        }
-                        Spacer(minLength: 4)
-                        Button { self.rsError = nil } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(Darkroom.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Dismiss RS-FISH notice")
-                    }
-                    .padding(7)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(hex: 0x2A1B14)))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(WorkbenchPalette.amber.opacity(0.45)))
-                }
-            }
-            .padding(7)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.24)))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1786,17 +1467,17 @@ struct DIPSRunnerSheet: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 3) {
-                    ForEach(availableSpotWavelengths, id: \.self) { nm in
-                        let on = run.channels.contains(nm)
+                    ForEach(availableSpotChannelOptions, id: \.token) { opt in
+                        let on = run.channels.contains(opt.token)
                         Button {
                             guard session.spotiflowRuns.indices.contains(index) else { return }
                             if on {
-                                session.spotiflowRuns[index].channels.removeAll { $0 == nm }
+                                session.spotiflowRuns[index].channels.removeAll { $0 == opt.token }
                             } else {
-                                session.spotiflowRuns[index].channels.append(nm)
+                                session.spotiflowRuns[index].channels.append(opt.token)
                             }
                         } label: {
-                            Text(verbatim: nm >= 300 ? "\(nm)" : "C\(nm)")
+                            Text(verbatim: opt.label)
                                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                                 .padding(.horizontal, 5).padding(.vertical, 2)
                                 .foregroundStyle(on ? Color.black.opacity(0.88) : Darkroom.secondary)
@@ -1840,7 +1521,7 @@ struct DIPSRunnerSheet: View {
         }
         .padding(.horizontal, 7).padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(run.enabled ? 0.28 : 0.14)))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(run.enabled && run.channels.isEmpty ? Darkroom.amber.opacity(0.7) : Darkroom.hairline))
         .opacity(run.enabled ? 1 : 0.55)
     }
 
@@ -1893,7 +1574,9 @@ struct DIPSRunnerSheet: View {
                 field("--registration", o.stitchRegistration)
                 toggle("--gpu", o.stitchUseGPU)
                 toggle("diagnostics", o.stitchDiagnostics)
-                toggle("trim borders", o.stitchCropBlackBorders)
+                if session.supportsStitchBorderCrop {
+                    toggle("--crop-black-borders", o.stitchCropBlackBorders)
+                }
             }
         case .segment:
             HStack(spacing: 12) {
@@ -1939,46 +1622,51 @@ struct DIPSRunnerSheet: View {
     }
 
     private var executableRow: some View {
-        HStack(spacing: 6) {
-            if session.kind == .spots {
-                Text("python").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
-                TextField(session.spotiflowPython?.path ?? "Path to Python with spotiflow installed",
-                          text: Binding(get: { session.spotiflowPythonOverride }, set: { session.setSpotiflowPythonOverride($0) }))
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11, design: .monospaced))
-                Button("Browse…") { chooseSpotiflowPython() }.buttonStyle(DarkroomButtonStyle(compact: true))
-                Image(systemName: session.spotiflowPython == nil ? "xmark.circle.fill" : "checkmark.circle.fill")
-                    .foregroundStyle(session.spotiflowPython == nil ? Darkroom.clipRed : WorkbenchPalette.emerald)
-                    .help(session.spotiflowPython?.path ?? "spotiflow Python environment not found")
-            } else if session.kind == .cellpose {
-                Text("python").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
-                TextField(session.cellposePython?.path ?? "Path to Python with cellpose installed",
-                          text: Binding(get: { session.cellposePythonOverride }, set: { session.setCellposePythonOverride($0) }))
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11, design: .monospaced))
-                Button("Browse…") { chooseCellposePython() }.buttonStyle(DarkroomButtonStyle(compact: true))
-                Image(systemName: session.cellposePython == nil ? "xmark.circle.fill" : "checkmark.circle.fill")
-                    .foregroundStyle(session.cellposePython == nil ? Darkroom.clipRed : WorkbenchPalette.emerald)
-                    .help(session.cellposePython?.path ?? "cellpose Python environment not found")
-            } else {
-                Text("dips").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
-                TextField(session.executable?.path ?? "Path to dips executable",
-                          text: Binding(get: { session.executableOverride }, set: { session.setExecutableOverride($0) }))
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11, design: .monospaced))
-                Button("Browse…") { chooseExecutable() }.buttonStyle(DarkroomButtonStyle(compact: true))
-                Image(systemName: session.executable == nil ? "xmark.circle.fill" : "checkmark.circle.fill")
-                    .foregroundStyle(session.executable == nil ? Darkroom.clipRed : WorkbenchPalette.emerald)
-                    .help(session.executable?.path ?? "dips not found")
-            }
+        let label: String
+        let resolvedURL: URL?
+        let missingText: String
+        switch session.kind {
+        case .spots:
+            label = "Python (Spotiflow)"
+            resolvedURL = session.spotiflowPython
+            missingText = "Not found — install or configure in Settings › Python & GPU"
+        case .cellpose:
+            label = "Python (Cellpose)"
+            resolvedURL = session.cellposePython
+            missingText = "Not found — install or configure in Settings › Python & GPU"
+        default:
+            label = "DIPS CLI"
+            resolvedURL = session.executable
+            missingText = "Not found — install or configure in Settings › Python & GPU"
+        }
+
+        return HStack(spacing: 8) {
+            Image(systemName: resolvedURL == nil ? "xmark.circle.fill" : "checkmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(resolvedURL == nil ? Darkroom.clipRed : WorkbenchPalette.emerald)
+            Text(verbatim: label)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(Darkroom.secondary)
+                .fixedSize()
+            Text(verbatim: resolvedURL?.path ?? missingText)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(resolvedURL == nil ? Darkroom.amber : Darkroom.tertiary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .help(resolvedURL?.path ?? missingText)
             Button {
                 model.openPreferences(tab: .pythonGPU)
             } label: {
-                Label("Suite…", systemImage: "shippingbox")
+                Label("Configure in Settings…", systemImage: "gearshape")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
-            .help("Open Settings › Python & GPU to manage the unified ~/.fieldglass/env suite (PyTorch MPS, CellposeSAM, Spotiflow, DIPS)")
+            .fixedSize()
+            .help("Open Settings › Python & GPU to manage executable paths and the unified ~/.fieldglass/env suite")
         }
+        .padding(.horizontal, 9).padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.24)))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
         .disabled(session.isRunning)
     }
 
@@ -2031,15 +1719,18 @@ struct DIPSRunnerSheet: View {
                 proxy.scrollTo("console-end", anchor: .bottom)
             }
         }
-        .frame(minHeight: 110, maxHeight: .infinity)
+        .frame(minHeight: 72, maxHeight: .infinity)
     }
 
     private var footer: some View {
-        HStack(spacing: 10) {
+        let spotsRunDisabled = session.kind == .spots && (model.bundle == nil || session.enabledSpotiflowCount == 0 || hasEmptyEnabledSpotiflowRun)
+        return HStack(spacing: 10) {
             statusView
             Spacer()
-            if session.succeeded {
-                if session.kind == .cellpose && session.lastCellposeDidAutoAttach {
+            if session.succeeded && session.lastCompletedKind == session.kind {
+                let cellposeMatchesDataset = (session.kind != .cellpose)
+                    || (session.lastCellposeLoadToken == nil || session.lastCellposeLoadToken == model.loadToken)
+                if session.kind == .cellpose && session.lastCellposeDidAutoAttach && cellposeMatchesDataset {
                     Button {
                         model.showRunnerSheet = false
                         model.openMaskManager()
@@ -2047,7 +1738,7 @@ struct DIPSRunnerSheet: View {
                         Label("Open Masks Manager", systemImage: "circle.hexagongrid")
                     }
                     .buttonStyle(EmeraldPillStyle())
-                } else {
+                } else if cellposeMatchesDataset {
                     Button { loadOutput() } label: {
                         Label(session.kind == .cellpose ? "Attach Mask Overlay Now" : "Load Output in Fieldglass",
                               systemImage: session.kind == .cellpose ? "hexagon.fill" : "arrow.down.doc")
@@ -2084,10 +1775,15 @@ struct DIPSRunnerSheet: View {
                         isMIP: model.bundle?.stackDimensions?.isMIP ?? false,
                         activeROIRect: model.activeRegionContext?.rect,
                         cellposeROIs: model.resolveROIGeometries(for: session.cellposeConfig.roiScope),
-                        spotiflowROIs: model.resolveROIGeometries(for: session.spotiflowROIScope)
+                        spotiflowROIs: model.resolveROIGeometries(for: session.spotiflowROIScope),
+                        loadToken: model.loadToken
                     )
                 } label: { Label(runLabel, systemImage: "play.fill") }
                     .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .disabled(spotsRunDisabled)
+                    .help(hasEmptyEnabledSpotiflowRun && session.kind == .spots
+                          ? "Select at least one channel for each enabled Spotiflow run"
+                          : "Start run (⌘↩)")
                     .keyboardShortcut(.return, modifiers: .command)
             }
         }
@@ -2097,7 +1793,8 @@ struct DIPSRunnerSheet: View {
     private var statusView: some View {
         if let error = session.launchError {
             Text(verbatim: error).font(.system(size: 10.5)).foregroundStyle(Darkroom.clipRed).lineLimit(2)
-        } else if let start = session.startedAt {
+        } else if let start = session.startedAt,
+                  session.isRunning || session.lastCompletedKind == session.kind {
             TimelineView(.periodic(from: .now, by: 0.25)) { ctx in
                 let end = session.finishedAt ?? ctx.date
                 HStack(spacing: 6) {
@@ -2126,141 +1823,75 @@ struct DIPSRunnerSheet: View {
         model.showRunnerSheet = false
         if session.kind == .cellpose, let maskURL = session.lastCellposeOutputMaskURL,
            FileManager.default.fileExists(atPath: maskURL.path) {
+            let expectedToken = session.lastCellposeLoadToken ?? model.loadToken
+            let appModel = model
             model.attachMaskOverlay(
                 from: maskURL,
                 mode: session.lastCellposeOutputMode,
                 layerName: session.lastCellposeLayerName,
                 source: .cellposeSAM,
                 roiScopeLabel: session.lastCellposeScopeLabel,
-                modelLabel: session.cellposeConfig.modelNameOrPath
+                modelLabel: session.lastCellposeModelName ?? session.cellposeConfig.modelNameOrPath,
+                expectedLoadToken: expectedToken,
+                onResult: { [weak appModel] attached in
+                    if attached {
+                        appModel?.runner.lastCellposeDidAutoAttach = true
+                    }
+                }
             )
             return
+        }
+        if session.kind == .spots {
+            let outDir: URL
+            if let captured = session.lastSpotiflowOutputURL {
+                outDir = captured
+            } else if !session.spotiflowOutputPath.trimmingCharacters(in: .whitespaces).isEmpty {
+                outDir = session.spotiflowOutputURL
+            } else if let b = model.bundle {
+                outDir = SpotiflowRunner.defaultSpotsDirectory(for: b, fallbackDirectory: b.sourceDirectory)
+            } else {
+                return
+            }
+            model.loadSpotiflowFromDirectory(outDir)
+            return
+        }
+        // For DIPS CLI steps (Process, Denoise, Stitch, Segment, Stats), re-inspect the experiment on disk
+        // and advance straight to the newly produced stage output (especially when starting from raw .ims tiles!).
+        let probeURL: URL? = {
+            if !session.inputPath.trimmingCharacters(in: .whitespaces).isEmpty {
+                return session.inputURL
+            }
+            return model.bundle?.sourceURLs.first ?? model.bundle?.sourceDirectory
+        }()
+        if let probeURL,
+           let liveOverview = DIPSPipeline.inspectOverview(
+                for: [probeURL],
+                currentMaskURL: model.bundle?.maskURL,
+                currentMaskCellCount: model.bundle?.maskCellCount ?? 0
+           ) {
+            let targetStep: DIPSStepID? = switch session.kind {
+            case .process: .process
+            case .denoise: .denoise
+            case .stitch: .stitch
+            case .segment:
+                // Prefer opening the stitched mosaic (auto-attaches its new _masks/*_mask.tif) if currently on raw .ims
+                (model.bundle?.sourceURLs.first?.pathExtension.lowercased() == "ims"
+                    && liveOverview.steps.first(where: { $0.step == .stitch })?.isPresent == true)
+                    ? .stitch : nil
+            default: nil
+            }
+            if let targetStep,
+               let step = liveOverview.steps.first(where: { $0.step == targetStep }),
+               !step.openURLs.isEmpty {
+                model.reload(urls: step.openURLs)
+                return
+            }
         }
         if let b = model.bundle {
             model.reload(urls: b.sourceURLs.isEmpty ? [b.sourceDirectory] : b.sourceURLs)
         } else if !session.inputPath.isEmpty {
             model.reload(urls: [session.inputURL])
         }
-    }
-
-    private func runInstantRadialSymmetry() {
-        guard model.bundle != nil, !model.isRunningInstantSpots else { return }
-        let sigma = min(max(rsSigma, 0.8), 5.0)
-        let snr = min(max(rsSNR, 1.5), 20.0)
-        rsSigma = sigma
-        rsSNR = snr
-        rsError = nil
-        rsStatus = "Detecting…"
-        model.runInstantRadialSymmetryLayer(scope: session.spotiflowROIScope, sigma: sigma, snr: snr) { summary in
-            rsStatus = summary
-        }
-    }
-
-    private func exportActiveSpotsRSFishCSV() {
-        let spots = model.filteredSpotiflowSpots()
-        guard !spots.isEmpty else {
-            model.flashStatus("No visible spots to export")
-            return
-        }
-        let panel = NSSavePanel()
-        panel.title = "Export Spots as Fiji RS-FISH CSV"
-        let base = model.bundle?.title ?? "Fieldglass"
-        panel.nameFieldStringValue = "\(base)_rsfish_spots.csv"
-        panel.allowedContentTypes = [.commaSeparatedText]
-        guard panel.runModal() == .OK, let dest = panel.url else { return }
-        do {
-            var chMap: [String: Int] = [:]
-            if let chs = model.bundle?.channels {
-                for ch in chs {
-                    chMap[ch.label] = ch.index + 1
-                    if let nm = ch.wavelengthNm {
-                        chMap["\(nm) nm"] = ch.index + 1
-                    }
-                }
-            }
-            try RadialSymmetrySpotCaller.exportRSFishCSV(
-                spots: spots,
-                to: dest,
-                zIndex: model.displayZ,
-                channelIndexByLabel: chMap
-            )
-            let msg = "Exported \(Fmt.grouped(spots.count)) spots -> \(dest.lastPathComponent)"
-            rsStatus = msg
-            model.flashStatus(msg)
-        } catch {
-            model.errorMessage = "RS-FISH CSV export failed: \(error.localizedDescription)"
-        }
-    }
-
-    private func launchFijiRSFish() {
-        guard let b = model.bundle,
-              let firstURL = b.sourceURLs.first ?? b.channels.first?.plane.url else { return }
-        rsError = nil
-        rsInstalled = FijiRSFishLauncher.isRSFishInstalled()
-        let stem = DIPSInspector.tiffStem(of: firstURL)
-        let outCSV = b.sourceDirectory.appendingPathComponent("\(stem)_rsfish_spots.csv")
-
-        // Fiji RS-FISH expects a single-channel image. When the active file is a multi-channel stack,
-        // stage the target channel (sole visible channel, else first selected spot channel) as a lossless 16-bit 2D TIFF.
-        var launchURL = firstURL
-        let uniqueFiles = Set(b.channels.map { $0.plane.url.standardizedFileURL.path })
-        if b.channels.count > 1 && uniqueFiles.count == 1 {
-            let visible = b.channels.filter(\.display.isVisible)
-            let targetCh: LoadedChannel = {
-                if visible.count == 1 { return visible[0] }
-                let configuredNms = Set(session.spotiflowRuns.filter(\.enabled).flatMap(\.channels))
-                if !configuredNms.isEmpty,
-                   let match = visible.first(where: { ch in ch.wavelengthNm.map { configuredNms.contains($0) } ?? false })
-                    ?? b.channels.first(where: { ch in ch.wavelengthNm.map { configuredNms.contains($0) } ?? false }) {
-                    return match
-                }
-                return visible.first(where: { $0.wavelengthNm != 405 })
-                    ?? visible.first
-                    ?? b.channels.first(where: { $0.wavelengthNm != 405 })
-                    ?? b.channels[0]
-            }()
-            let handoffDir = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Caches/Fieldglass/FijiHandoff", isDirectory: true)
-            let safeCh = targetCh.label.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
-            let stagedURL = handoffDir.appendingPathComponent("\(stem)_\(safeCh)_rsfish_input.tif")
-            var single = b
-            var chCopy = targetCh
-            chCopy.display.isVisible = true
-            single.channels = [chCopy]
-            if (try? HeadlessExporter.writeRaw16BitTIFF(bundle: single, to: stagedURL, showRaw: model.showRaw, preserveAllChannels: true)) != nil {
-                launchURL = stagedURL
-            }
-        } else if b.channels.count > 1 {
-            let visible = b.channels.filter(\.display.isVisible)
-            if visible.count == 1 {
-                launchURL = visible[0].plane.url
-            }
-        }
-
-        FijiRSFishLauncher.launch(
-            imageURL: launchURL,
-            outputCSVURL: outCSV,
-            sigma: min(max(rsSigma, 0.8), 5.0),
-            threshold: 0.007
-        ) { msg, isErr in
-            if isErr {
-                rsError = msg
-                model.errorMessage = msg
-            } else {
-                rsStatus = "Fiji RS-FISH running — watching for \(outCSV.lastPathComponent)…"
-                model.watchFijiRSFishOutputCSV(outCSV)
-                model.flashStatus(msg)
-            }
-        }
-    }
-
-    private func chooseCellposePython() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.title = "Choose Python executable with cellpose installed"
-        if panel.runModal() == .OK, let url = panel.url { session.setCellposePythonOverride(url.path) }
     }
 
     private func chooseCustomCellposeModel() {
@@ -2290,24 +1921,6 @@ struct DIPSRunnerSheet: View {
         panel.allowsMultipleSelection = false
         panel.title = "Choose DIPS input"
         if panel.runModal() == .OK, let url = panel.url { session.inputPath = url.path }
-    }
-
-    private func chooseExecutable() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.title = "Choose the dips executable"
-        if panel.runModal() == .OK, let url = panel.url { session.setExecutableOverride(url.path) }
-    }
-
-    private func chooseSpotiflowPython() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.title = "Choose Python executable with spotiflow installed"
-        if panel.runModal() == .OK, let url = panel.url { session.setSpotiflowPythonOverride(url.path) }
     }
 
     private func chooseSpotiflowOutput() {

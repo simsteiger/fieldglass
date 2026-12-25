@@ -24,8 +24,9 @@ struct SpatialWorkbenchView: View {
                     adjudicationTab
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
         .onChange(of: model.selectedPriorityROIID) { _, _ in
@@ -70,9 +71,7 @@ struct SpatialWorkbenchView: View {
                         .truncationMode(.tail)
                 }
             }
-            .frame(minWidth: 120, alignment: .leading)
-
-            Spacer(minLength: 6)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 4) {
                 ForEach(SpatialWorkbenchTab.allCases) { tab in
@@ -402,13 +401,9 @@ struct SpatialWorkbenchView: View {
                             .buttonStyle(DarkroomButtonStyle(compact: true))
 
                             Button {
-                                let lines = model.bigWarpLandmarks.map { lm in
-                                    String(format: "\"%@\",\"%@\",%.4f,%.4f,%.4f,%.4f",
-                                           lm.name, lm.active ? "true" : "false",
-                                           lm.movingX, lm.movingY, lm.fixedX, lm.fixedY)
-                                }
+                                let csv = BigWarpCSV.serialize(model.bigWarpLandmarks)
                                 NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(lines.joined(separator: "\n") + "\n", forType: .string)
+                                NSPasteboard.general.setString(csv, forType: .string)
                                 model.flashStatus("Copied \(model.bigWarpLandmarks.count) BigWarp landmarks (CSV) to clipboard")
                             } label: {
                                 Label("Copy CSV", systemImage: "doc.on.doc")
@@ -1141,10 +1136,15 @@ struct SpatialWorkbenchView: View {
                             Button {
                                 let forensics = model.selectedSpatialCellForensics
                                 let center = selectedROI?.centerPx
+                                let cellIdA: UInt32? = {
+                                    if let f = forensics { return f.cellA > 0 ? f.cellA : nil }
+                                    return model.selectedCellID32.flatMap { $0 > 0 ? $0 : nil }
+                                }()
+                                let cellIdB: UInt32? = forensics.flatMap { $0.cellB > 0 ? $0.cellB : nil }
                                 model.recordSpatialAdjudication(
                                     roiID: selectedROI?.id,
-                                    cellIdA: forensics?.cellA ?? model.selectedCellID32,
-                                    cellIdB: forensics?.cellB,
+                                    cellIdA: cellIdA,
+                                    cellIdB: cellIdB,
                                     xPx: center?.x ?? forensics?.clickX,
                                     yPx: center?.y ?? forensics?.clickY,
                                     verdict: verdict,

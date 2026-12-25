@@ -7,19 +7,88 @@ import FieldglassCore
 
 extension AppModel {
 
-    // MARK: Spot Manager Window
+    // MARK: Unified Spots Workspace Window
 
     var showSpotManager: Bool {
         get { openWorkbenchWindows.contains(.spotManager) }
         set { if newValue { presentSheet(.spotManager) } else { closeSubwindow(.spotManager) } }
     }
 
-    func openSpotManager() {
+    func openSpotManager(tab: SpotsWorkspaceTab? = .layers) {
+        if let tab {
+            activeSpotsTab = tab
+        } else if !showSpotManager {
+            activeSpotsTab = .layers
+        }
         presentSheet(.spotManager)
     }
 
     func toggleSpotManager() {
-        if showSpotManager { closeSubwindow(.spotManager) } else { openSpotManager() }
+        if showSpotManager { closeSubwindow(.spotManager) } else { openSpotManager(tab: .layers) }
+    }
+
+    // MARK: Instant Detection Channel Selection
+
+    func defaultSpotDetectionChannels(for bundle: ChannelBundle) -> Set<Int> {
+        let nonDAPI = bundle.channels.indices.filter { idx in
+            let ch = bundle.channels[idx]
+            let isDAPI = ch.wavelengthNm == 405 || ch.wavelengthNm == 385 || ch.wavelengthNm == 358
+                || ch.label.localizedCaseInsensitiveContains("dapi")
+                || ch.label.localizedCaseInsensitiveContains("hoechst")
+                || ch.label.localizedCaseInsensitiveContains("nuc")
+            return !isDAPI
+        }
+        if bundle.channels.count == 1 || nonDAPI.isEmpty {
+            return Set(bundle.channels.indices)
+        }
+        return Set(nonDAPI)
+    }
+
+    func ensureSpotDetectionChannelsInitialized() {
+        guard let b = bundle else { return }
+        let valid = Set(b.channels.indices)
+        if !spotDetectionChannelsInitialized {
+            spotDetectionChannelIndices = defaultSpotDetectionChannels(for: b)
+            spotDetectionChannelsInitialized = true
+        } else {
+            spotDetectionChannelIndices.formIntersection(valid)
+        }
+    }
+
+    func resolvedSpotDetectionChannelIndices() -> [Int] {
+        guard let b = bundle else { return [] }
+        if !spotDetectionChannelsInitialized {
+            return defaultSpotDetectionChannels(for: b).sorted()
+        }
+        return spotDetectionChannelIndices.filter { b.channels.indices.contains($0) }.sorted()
+    }
+
+    func toggleSpotDetectionChannel(_ index: Int) {
+        ensureSpotDetectionChannelsInitialized()
+        if spotDetectionChannelIndices.contains(index) {
+            spotDetectionChannelIndices.remove(index)
+        } else {
+            spotDetectionChannelIndices.insert(index)
+        }
+    }
+
+    func selectSpotDetectionChannelsVisibleOnly() {
+        guard let b = bundle else { return }
+        spotDetectionChannelsInitialized = true
+        let vis = Set(b.channels.indices.filter { b.channels[$0].display.isVisible })
+        spotDetectionChannelIndices = vis.isEmpty ? defaultSpotDetectionChannels(for: b) : vis
+    }
+
+    func selectSpotDetectionChannelsNonDAPI() {
+        guard let b = bundle else { return }
+        spotDetectionChannelsInitialized = true
+        spotDetectionChannelIndices = defaultSpotDetectionChannels(for: b)
+    }
+
+    func selectSpotDetectionChannelsAll() {
+        guard let b = bundle else { return }
+        spotDetectionChannelsInitialized = true
+        spotDetectionChannelIndices = Set(b.channels.indices)
     }
 
     // MARK: Spot Layer Stack Accessors & Mutations
@@ -103,6 +172,7 @@ extension AppModel {
             spotCompareFilter = .all
             showSpotiflowOverlay = false
             selectedSpotID = nil
+            selectedSpotRunID = nil
             hoveredSpotID = nil
             clearSpotColocHighlight()
         } else if activeSpotiflowRunID == runID || activeSpotiflowRunID == nil {
@@ -112,8 +182,12 @@ extension AppModel {
                 spotCompareFilter = .all
             }
             selectedSpotID = nil
+            selectedSpotRunID = nil
             hoveredSpotID = nil
             clearSpotColocHighlight()
+        } else if selectedSpotRunID == runID {
+            selectedSpotID = nil
+            selectedSpotRunID = nil
         }
 
         spotSpatialIndexCache = nil
@@ -156,24 +230,38 @@ extension AppModel {
 
         let resolvedChannels: [Int] = {
             if let channelIndices {
-                let valid = channelIndices.filter { b.channels.indices.contains($0) }
-                if !valid.isEmpty { return valid }
+                return channelIndices.filter { b.channels.indices.contains($0) }.sorted()
             }
-            let nonDAPI = b.channels.indices.filter { idx in
-                let ch = b.channels[idx]
-                let isDAPI = ch.wavelengthNm == 405 || ch.wavelengthNm == 385 || ch.wavelengthNm == 358
-                    || ch.label.localizedCaseInsensitiveContains("dapi")
-                    || ch.label.localizedCaseInsensitiveContains("hoechst")
-                    || ch.label.localizedCaseInsensitiveContains("nuc")
-                return !isDAPI
-            }
-            return (b.channels.count == 1 || nonDAPI.isEmpty) ? Array(b.channels.indices) : nonDAPI
+            return resolvedSpotDetectionChannelIndices()
         }()
+
+        guard !resolvedChannels.isEmpty else {
+            let msg = "Select at least one channel to find spots"
+            flashStatus(msg)
+            completion?(msg)
+            return
+        }
 
         let rois = resolveROIGeometries(for: scope)
         let scopeLabel = resolveROIsForScope(scope).label
+        if scope != .fullImage && rois.isEmpty {
+            let msg = scope == .activeRegion
+                ? "Draw a crop box (X) or select an ROI first — or switch scope to Full Image"
+                : "No ROIs in ROI Manager — add an ROI or switch scope to Full Image"
+            flashStatus(msg)
+            completion?(msg)
+            return
+        }
+
+        let channelTag: String = {
+            let labels = resolvedChannels.map { b.channels[$0].label }
+            if labels.count == 1 { return labels[0] }
+            if labels.count <= 2 { return labels.joined(separator: "+") }
+            return "\(labels.count) ch"
+        }()
+
         let useRaw = showRaw
-        let maskPlane = activeMaskLayer?.plane ?? b.maskPlane
+        let maskPlane = activeMaskLayer?.effectivePlane() ?? b.maskPlane
         let token = loadToken
         isRunningInstantSpots = true
 
@@ -196,9 +284,19 @@ extension AppModel {
                 self.isRunningInstantSpots = false
                 guard self.loadToken == token else { return }
 
+                guard ds.totalCount > 0 else {
+                    let msg = String(
+                        format: "0 spots on %@ (σ=%.1f, SNR=%.1f) — try lowering SNR to 3.0–3.5",
+                        channelTag, clampedSigma, clampedSNR
+                    )
+                    self.flashStatus(msg)
+                    completion?(msg)
+                    return
+                }
+
                 let baseName = scope == .fullImage
-                    ? String(format: "RS-FISH (σ=%.1f)", clampedSigma)
-                    : String(format: "RS-FISH %@ (σ=%.1f)", scopeLabel, clampedSigma)
+                    ? String(format: "RS-FISH · %@ (σ=%.1f)", channelTag, clampedSigma)
+                    : String(format: "RS-FISH · %@ · %@ (σ=%.1f)", channelTag, scopeLabel, clampedSigma)
                 let existingNames = Set(self.allSpotiflowRuns.map { self.spotLayerDisplayName($0) })
                 var uniqueName = baseName
                 if existingNames.contains(uniqueName) {
@@ -222,6 +320,7 @@ extension AppModel {
                 self.spotChannelThresholds = [:]
                 self.hiddenSpotChannels = []
                 self.selectedSpotID = nil
+                self.selectedSpotRunID = nil
                 self.hoveredSpotID = nil
                 self.clearSpotColocHighlight()
                 self.spotSpatialIndexCache = nil
@@ -229,8 +328,8 @@ extension AppModel {
                 self.showSpotiflowOverlay = true
                 self.requestRedraw()
 
-                let summary = String(format: "%@ spots in %.0f ms", Fmt.grouped(ds.totalCount), elapsedMs)
-                self.flashStatus("Instant RS-FISH: \(summary)")
+                let summary = String(format: "%@ spots on %@ in %.0f ms", Fmt.grouped(ds.totalCount), channelTag, elapsedMs)
+                self.flashStatus("Find Spots: \(summary)")
                 completion?(summary)
             }
         }
@@ -238,15 +337,14 @@ extension AppModel {
 
     // MARK: Export, Clipboard TSV & Spot Navigation
 
-    func exportSpotLayerRSFishCSV(_ runID: String) {
+    func exportSpotLayerRSFishCSV(_ runID: String, spotsOverride: [SpotiflowSpot]? = nil) {
         guard let run = allSpotiflowRuns.first(where: { $0.id == runID }) else {
             flashStatus("Spot layer not found")
             return
         }
-        let filtered = filteredSpots(in: run.dataset, ignoringImageSync: false, applyColocFilter: false)
-        let spots = filtered.isEmpty ? run.dataset.spots : filtered
-        guard !spots.isEmpty else {
-            flashStatus("No spots in “\(spotLayerDisplayName(run))” to export")
+        let spotsToExport = spotsOverride ?? filteredSpots(in: run.dataset, ignoringImageSync: false, applyColocFilter: false)
+        guard !spotsToExport.isEmpty else {
+            flashStatus("No spots passing current filter in “\(spotLayerDisplayName(run))” to export")
             return
         }
         let panel = NSSavePanel()
@@ -260,20 +358,41 @@ extension AppModel {
         panel.allowedContentTypes = [.commaSeparatedText]
         panel.directoryURL = bundle?.sourceDirectory
         guard panel.runModal() == .OK, let dest = panel.url else { return }
+        var chMap: [String: Int] = [:]
+        if let chs = bundle?.channels {
+            for ch in chs {
+                chMap[ch.label] = ch.index + 1
+                if let nm = ch.wavelengthNm {
+                    chMap["\(nm) nm"] = ch.index + 1
+                    chMap["\(nm)nm"] = ch.index + 1
+                    chMap["\(nm)"] = ch.index + 1
+                }
+            }
+            for s in spotsToExport where chMap[s.channelLabel] == nil {
+                if let nm = s.wavelengthNm, let match = chs.first(where: { $0.wavelengthNm == nm }) {
+                    chMap[s.channelLabel] = match.index + 1
+                }
+            }
+        }
         do {
-            try RadialSymmetrySpotCaller.exportRSFishCSV(spots: spots, to: dest, zIndex: displayZ)
-            flashStatus("Exported \(Fmt.grouped(spots.count)) spots -> \(dest.lastPathComponent)")
+            try RadialSymmetrySpotCaller.exportRSFishCSV(
+                spots: spotsToExport,
+                to: dest,
+                zIndex: displayZ,
+                channelIndexByLabel: chMap
+            )
+            flashStatus("Exported \(Fmt.grouped(spotsToExport.count)) spots -> \(dest.lastPathComponent)")
         } catch {
             errorMessage = "RS-FISH CSV export failed: \(error.localizedDescription)"
         }
     }
 
-    func copySpotLayerTSV(_ runID: String) {
+    func copySpotLayerTSV(_ runID: String, spotsOverride: [SpotiflowSpot]? = nil) {
         guard let run = allSpotiflowRuns.first(where: { $0.id == runID }) else {
             flashStatus("Spot layer not found")
             return
         }
-        let spots = filteredSpots(in: run.dataset, ignoringImageSync: false, applyColocFilter: false)
+        let spots = spotsOverride ?? filteredSpots(in: run.dataset, ignoringImageSync: false, applyColocFilter: false)
         guard !spots.isEmpty else {
             flashStatus("No visible spots in “\(spotLayerDisplayName(run))” to copy")
             return
@@ -297,9 +416,10 @@ extension AppModel {
         flashStatus("Copied \(Fmt.grouped(spots.count)) spots (TSV) from “\(spotLayerDisplayName(run))”")
     }
 
-    func zoomToSpot(_ spot: SpotiflowSpot) {
+    func zoomToSpot(_ spot: SpotiflowSpot, runID: String? = nil) {
         if splitGrid { toggleSplitGrid() }
         selectedSpotID = spot.id
+        selectedSpotRunID = runID ?? activeSpotiflowRun?.id
         if !showSpotiflowOverlay { showSpotiflowOverlay = true }
         focus(onImage: CGPoint(x: spot.xPx, y: spot.yPx), atScale: max(scale, 4.0))
         requestRedraw()
@@ -314,7 +434,7 @@ extension AppModel {
     func loadSpotiflowCSV(from urls: [URL], preferredName: String? = nil) {
         guard let b = bundle, !urls.isEmpty else { return }
         let channels = b.channels
-        let maskPlane = activeMaskLayer?.plane ?? b.maskPlane
+        let maskPlane = activeMaskLayer?.effectivePlane() ?? b.maskPlane
         let width = b.width
         let height = b.height
         let token = loadToken
@@ -354,6 +474,7 @@ extension AppModel {
                     self.spotChannelThresholds = [:]
                     self.hiddenSpotChannels = []
                     self.selectedSpotID = nil
+                    self.selectedSpotRunID = nil
                     self.hoveredSpotID = nil
                     self.clearSpotColocHighlight()
                     self.spotSpatialIndexCache = nil
@@ -364,6 +485,183 @@ extension AppModel {
                 } else {
                     self.errorMessage = "Could not parse spot coordinates (expected x_px/y_px, x/y, POSITION_X/Y, or axis-0/1 CSV columns)."
                 }
+            }
+        }
+    }
+
+    /// Ingests Spotiflow runs/CSVs directly from `directory` (including custom Spotiflow output paths)
+    /// without calling destructive `reload(...)` so masks, ROIs, and display adjustments remain intact.
+    func loadSpotiflowFromDirectory(_ directory: URL) {
+        guard let b = bundle else { return }
+        let channels = b.channels
+        let maskPlane = activeMaskLayer?.effectivePlane() ?? b.maskPlane
+        let width = b.width
+        let height = b.height
+        let sourceURLs = b.sourceURLs.isEmpty ? b.channels.map(\.plane.url) : b.sourceURLs
+        let targetDir = directory.standardizedFileURL
+        let token = loadToken
+        flashStatus("Loading Spotiflow output from \(targetDir.lastPathComponent)…")
+
+        Task { [weak self] in
+            let discovered: [SpotiflowRun] = await Task.detached(priority: .userInitiated) {
+                let fm = FileManager.default
+
+                func spotCSVs(in dir: URL) -> [URL] {
+                    guard let entries = try? fm.contentsOfDirectory(
+                        at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+                    ) else { return [] }
+                    return entries.filter { url in
+                        let name = url.lastPathComponent.lowercased()
+                        guard name.hasSuffix(".csv"), !name.hasPrefix("._") else { return false }
+                        guard !name.hasPrefix("summary_"),
+                              !name.contains("mask_stats"),
+                              !name.contains("combined_stats"),
+                              !name.contains("landmarks"),
+                              !name.contains("bigwarp") else { return false }
+                        return true
+                    }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                }
+
+                func readSummaryLabel(in dir: URL) -> String? {
+                    let summaryURL = dir.appendingPathComponent("summary_spots.json")
+                    guard let data = try? Data(contentsOf: summaryURL),
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+                    return (obj["run_label"] as? String) ?? (obj["label"] as? String) ?? (obj["model"] as? String)
+                }
+
+                func scanSpotsDir(_ dir: URL) -> [SpotiflowRun] {
+                    var isDir: ObjCBool = false
+                    guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { return [] }
+                    var runs: [SpotiflowRun] = []
+
+                    let directCSVs = spotCSVs(in: dir)
+                    if !directCSVs.isEmpty,
+                       let ds = SpotiflowReader.load(
+                           csvURLs: directCSVs,
+                           sourceDirectory: dir,
+                           channels: channels,
+                           maskPlane: maskPlane,
+                           width: width,
+                           height: height
+                       ) {
+                        let label = readSummaryLabel(in: dir) ?? ds.modelName ?? dir.lastPathComponent
+                        runs.append(SpotiflowRun(
+                            id: "root:\(dir.path)",
+                            name: label,
+                            modelName: ds.modelName,
+                            directory: dir,
+                            dataset: ds
+                        ))
+                    }
+
+                    if let children = try? fm.contentsOfDirectory(
+                        at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+                    ) {
+                        let subdirs = children.filter {
+                            (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+
+                        for sub in subdirs {
+                            let subCSVs = spotCSVs(in: sub)
+                            guard !subCSVs.isEmpty,
+                                  let ds = SpotiflowReader.load(
+                                      csvURLs: subCSVs,
+                                      sourceDirectory: sub,
+                                      channels: channels,
+                                      maskPlane: maskPlane,
+                                      width: width,
+                                      height: height
+                                  ) else { continue }
+                            let label = readSummaryLabel(in: sub) ?? sub.lastPathComponent
+                            runs.append(SpotiflowRun(
+                                id: sub.path,
+                                name: label,
+                                modelName: ds.modelName ?? sub.lastPathComponent,
+                                directory: sub,
+                                dataset: ds
+                            ))
+                        }
+                    }
+                    return runs
+                }
+
+                var runs = scanSpotsDir(targetDir)
+                if runs.isEmpty {
+                    let nested = targetDir.appendingPathComponent("_spots", isDirectory: true)
+                    runs = scanSpotsDir(nested)
+                }
+                if runs.isEmpty {
+                    runs = SpotiflowReader.discoverRuns(
+                        for: sourceURLs,
+                        channels: channels,
+                        maskPlane: maskPlane,
+                        width: width,
+                        height: height
+                    )
+                }
+                return runs
+            }.value
+
+            await MainActor.run {
+                guard let self, self.loadToken == token else { return }
+                guard !discovered.isEmpty else {
+                    self.flashStatus("No Spotiflow CSVs found in \(targetDir.lastPathComponent)")
+                    return
+                }
+                let bundleRunsByID = Dictionary(
+                    (self.bundle?.spotiflowRuns ?? []).map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                var latestRunID: String?
+                for run in discovered {
+                    if let idx = self.customSpotiflowRuns.firstIndex(where: { $0.id == run.id }) {
+                        self.customSpotiflowRuns[idx] = run
+                        latestRunID = run.id
+                    } else if let existingBundleRun = bundleRunsByID[run.id] {
+                        if existingBundleRun.dataset.totalCount == run.dataset.totalCount {
+                            self.removedSpotLayerIDs.remove(run.id)
+                            self.hiddenSpotLayerIDs.remove(run.id)
+                            latestRunID = run.id
+                        } else {
+                            self.removedSpotLayerIDs.insert(run.id)
+                            let refreshedID = "\(run.id)#\(UUID().uuidString.prefix(6))"
+                            let refreshed = SpotiflowRun(
+                                id: refreshedID,
+                                name: run.name,
+                                modelName: run.modelName,
+                                directory: run.directory,
+                                dataset: run.dataset
+                            )
+                            self.customSpotiflowRuns.append(refreshed)
+                            latestRunID = refreshedID
+                        }
+                    } else {
+                        self.customSpotiflowRuns.append(run)
+                        latestRunID = run.id
+                    }
+                }
+                if let targetID = latestRunID ?? discovered.last?.id,
+                   let activeRun = self.allSpotiflowRuns.first(where: { $0.id == targetID }) {
+                    self.activeSpotiflowRunID = activeRun.id
+                    if self.compareSpotiflowRunID == activeRun.id {
+                        self.compareSpotiflowRunID = nil
+                        self.spotCompareFilter = .all
+                    }
+                    self.spotProbThreshold = activeRun.dataset.defaultThreshold
+                    self.spotChannelThresholds = [:]
+                    self.hiddenSpotChannels = []
+                    self.hiddenSpotLayerIDs.remove(activeRun.id)
+                }
+                self.selectedSpotID = nil
+                self.selectedSpotRunID = nil
+                self.hoveredSpotID = nil
+                self.clearSpotColocHighlight()
+                self.spotSpatialIndexCache = nil
+                self.invalidateSpotCaches()
+                self.showSpotiflowOverlay = true
+                self.requestRedraw()
+                let totalSpots = discovered.reduce(0) { $0 + $1.dataset.totalCount }
+                self.flashStatus("Loaded \(discovered.count) Spotiflow run\(discovered.count == 1 ? "" : "s") (\(Fmt.grouped(totalSpots)) spots)")
             }
         }
     }

@@ -4,11 +4,22 @@ import FieldglassCore
 
 // MARK: - Native Resizable Workbench Subwindows (Replaces Modal Sheets · Full ⌘Q / ⌘W / Multi-Monitor Support)
 
+/// Creates an AppKit-disciplined `NSHostingView` whose size tracks its `NSWindow` 1:1
+/// without pushing SwiftUI intrinsic-size constraints back onto `NSWindow` (which otherwise
+/// causes windows to jump on state changes or clip/shift symmetrically when dragged narrow).
+@MainActor
+func makeResizableHostingView<V: View>(_ rootView: V) -> NSHostingView<V> {
+    let host = NSHostingView(rootView: rootView)
+    host.sizingOptions = []
+    host.translatesAutoresizingMaskIntoConstraints = true
+    host.autoresizingMask = [.width, .height]
+    return host
+}
+
 enum WorkbenchWindowKind: String, CaseIterable, Hashable {
     case runner
     case stitchInspector
     case imsTileGrid
-    case spotiflowInvestigator
     case processInspector
     case zOrtho
     case exportStudio
@@ -25,14 +36,13 @@ enum WorkbenchWindowKind: String, CaseIterable, Hashable {
         case .runner: return "DIPS & AI Pipeline Runner"
         case .stitchInspector: return "Stitch Graph & Pre-Stitch Inspector"
         case .imsTileGrid: return "Raw Imaris (.ims) Pre-Stitch Tile Grid"
-        case .spotiflowInvestigator: return "Spotiflow & RS-FISH Spot Investigator"
         case .processInspector: return "DIPS Process Correction Investigator"
         case .zOrtho: return "3D Orthogonal Z-View"
         case .exportStudio: return "Export & Crop Studio"
         case .spatialCompanion: return "Spatial Companion Workbench"
         case .roiManager: return "ROI Manager & Multi-Channel Measure"
         case .maskManager: return "Masks & Cellpose Manager"
-        case .spotManager: return "Spots & RS-FISH Manager"
+        case .spotManager: return "Spots"
         case .analysisStudio: return "Analysis Studio — Threshold & Colocalization"
         case .shortcuts: return "Keyboard Shortcuts & Gestures"
         case .preferences: return "Fieldglass Settings"
@@ -44,36 +54,34 @@ enum WorkbenchWindowKind: String, CaseIterable, Hashable {
         case .runner: return NSSize(width: 820, height: 700)
         case .stitchInspector: return NSSize(width: 1180, height: 780)
         case .imsTileGrid: return NSSize(width: 1120, height: 760)
-        case .spotiflowInvestigator: return NSSize(width: 1260, height: 820)
         case .processInspector: return NSSize(width: 1180, height: 780)
         case .zOrtho: return NSSize(width: 1180, height: 800)
         case .exportStudio: return NSSize(width: 1140, height: 780)
         case .spatialCompanion: return NSSize(width: 1180, height: 800)
-        case .roiManager: return NSSize(width: 1140, height: 690)
-        case .maskManager: return NSSize(width: 1120, height: 690)
-        case .spotManager: return NSSize(width: 980, height: 620)
+        case .roiManager: return NSSize(width: 1120, height: 680)
+        case .maskManager: return NSSize(width: 1100, height: 680)
+        case .spotManager: return NSSize(width: 1160, height: 720)
         case .analysisStudio: return NSSize(width: 980, height: 720)
-        case .shortcuts: return NSSize(width: 780, height: 620)
-        case .preferences: return NSSize(width: 720, height: 540)
+        case .shortcuts: return NSSize(width: 800, height: 620)
+        case .preferences: return NSSize(width: 740, height: 560)
         }
     }
 
     var minSize: NSSize {
         switch self {
-        case .runner: return NSSize(width: 760, height: 600)
-        case .stitchInspector: return NSSize(width: 940, height: 640)
-        case .imsTileGrid: return NSSize(width: 860, height: 620)
-        case .spotiflowInvestigator: return NSSize(width: 980, height: 660)
-        case .processInspector: return NSSize(width: 940, height: 640)
-        case .zOrtho: return NSSize(width: 920, height: 640)
-        case .exportStudio: return NSSize(width: 960, height: 660)
-        case .spatialCompanion: return NSSize(width: 900, height: 620)
-        case .roiManager: return NSSize(width: 900, height: 540)
-        case .maskManager: return NSSize(width: 880, height: 540)
-        case .spotManager: return NSSize(width: 900, height: 520)
+        case .runner: return NSSize(width: 760, height: 580)
+        case .stitchInspector: return NSSize(width: 940, height: 620)
+        case .imsTileGrid: return NSSize(width: 860, height: 600)
+        case .processInspector: return NSSize(width: 940, height: 620)
+        case .zOrtho: return NSSize(width: 920, height: 620)
+        case .exportStudio: return NSSize(width: 940, height: 640)
+        case .spatialCompanion: return NSSize(width: 880, height: 600)
+        case .roiManager: return NSSize(width: 880, height: 540)
+        case .maskManager: return NSSize(width: 860, height: 520)
+        case .spotManager: return NSSize(width: 860, height: 560)
         case .analysisStudio: return NSSize(width: 860, height: 580)
-        case .shortcuts: return NSSize(width: 620, height: 480)
-        case .preferences: return NSSize(width: 680, height: 500)
+        case .shortcuts: return NSSize(width: 720, height: 500)
+        case .preferences: return NSSize(width: 700, height: 500)
         }
     }
 
@@ -127,15 +135,15 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
 
         if let existing = windows[kind] {
             // Preserve SwiftUI hosting views for reactive windows so Export Studio settings, 3D Z-View
-            // presets, Spatial Workbench state, and Preferences tabs are NEVER wiped on re-open.
-            let preserveHostingView = (kind == .exportStudio || kind == .zOrtho || kind == .spatialCompanion || kind == .preferences || kind == .analysisStudio)
+            // presets, Spatial Workbench state, Spots tab/loupe state, and Preferences tabs are NEVER wiped on re-open.
+            let preserveHostingView = (kind == .exportStudio || kind == .zOrtho || kind == .spatialCompanion || kind == .preferences || kind == .analysisStudio || kind == .spotManager)
             let imsChanged = (kind == .imsTileGrid && model.imsTileGridURLs != lastIMSTileGridURLs)
             let needsFreshContent = !preserveHostingView && (activeRequests[kind] != sheet || imsChanged)
             activeRequests[kind] = sheet
             existing.title = windowTitle(for: sheet, model: model)
             if needsFreshContent {
                 if kind == .imsTileGrid { lastIMSTileGridURLs = model.imsTileGridURLs }
-                existing.contentView = NSHostingView(rootView: makeRootView(for: sheet, model: model))
+                existing.contentView = makeResizableHostingView(makeRootView(for: sheet, model: model))
             }
             if existing.isMiniaturized { existing.deminiaturize(nil) }
             ensureOnScreen(existing, minSize: existing.minSize, defaultSize: kind.defaultSize)
@@ -167,11 +175,14 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
         win.hidesOnDeactivate = false
         win.delegate = self
         if kind == .imsTileGrid { lastIMSTileGridURLs = model.imsTileGridURLs }
-        win.contentView = NSHostingView(rootView: makeRootView(for: sheet, model: model))
+        win.contentView = makeResizableHostingView(makeRootView(for: sheet, model: model))
 
-        let restored = isSecondaryWindow ? false : win.setFrameAutosaveName(kind.autosaveName)
+        let restored = isSecondaryWindow ? false : win.setFrameUsingName(kind.autosaveName)
         if !restored {
             positionWindow(win, relativeTo: model.window, on: screen, cascadeIndex: windows.count)
+        }
+        if !isSecondaryWindow {
+            _ = win.setFrameAutosaveName(kind.autosaveName)
         }
         if isSecondaryWindow {
             cascadeIfOverlappingExistingWindow(win, on: screen)
@@ -290,8 +301,8 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
             StitchInspectorView(model: model)
         case .imsTileGrid:
             IMSTileGridView(model: model, urls: model.imsTileGridURLs)
-        case .spotiflowInvestigator:
-            SpotiflowInvestigatorView(model: model)
+        case .spotManager:
+            SpotManagerView(model: model)
         case .processInspector:
             ProcessInspectorView(model: model)
         case .zOrtho(let req):
@@ -304,8 +315,6 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
             ROIManagerView(model: model)
         case .maskManager:
             MaskManagerView(model: model)
-        case .spotManager:
-            SpotManagerView(model: model)
         case .analysisStudio:
             AnalysisToolsView(model: model)
         case .shortcuts:
@@ -398,14 +407,13 @@ extension ActiveWorkbenchSheet {
         case .runner: return .runner
         case .stitchInspector: return .stitchInspector
         case .imsTileGrid: return .imsTileGrid
-        case .spotiflowInvestigator: return .spotiflowInvestigator
+        case .spotManager: return .spotManager
         case .processInspector: return .processInspector
         case .zOrtho: return .zOrtho
         case .exportStudio: return .exportStudio
         case .spatialCompanion: return .spatialCompanion
         case .roiManager: return .roiManager
         case .maskManager: return .maskManager
-        case .spotManager: return .spotManager
         case .analysisStudio: return .analysisStudio
         case .shortcuts: return .shortcuts
         case .preferences: return .preferences

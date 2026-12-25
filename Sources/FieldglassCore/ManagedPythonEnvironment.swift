@@ -106,10 +106,32 @@ public struct ManagedEnvironmentStatus: Sendable, Equatable {
     }
 }
 
+/// Validation result for an optional DIPS package source (GitHub URL, local repo folder, or wheel).
+public enum DipsSourceValidation: Equatable, Sendable {
+    case empty
+    case validWheel(String)
+    case validRepo(String)
+    case validGitURL(String)
+    case invalid(String)
+
+    public var isValidForInstall: Bool {
+        switch self {
+        case .validWheel, .validRepo, .validGitURL: return true
+        case .empty, .invalid: return false
+        }
+    }
+
+    public var isInvalid: Bool {
+        if case .invalid = self { return true }
+        return false
+    }
+}
+
 /// Errors thrown when preparing or launching a unified environment setup script.
 public enum ManagedPythonEnvironmentError: LocalizedError, Sendable {
     case noBootstrapToolFound
     case failedToPrepareScript(String)
+    case invalidDipsSource(String)
 
     public var errorDescription: String? {
         switch self {
@@ -117,12 +139,15 @@ public enum ManagedPythonEnvironmentError: LocalizedError, Sendable {
             return "Neither 'uv' nor a suitable Python 3 executable was found. Install Homebrew Python 3.11+ or uv (brew install uv) and retry."
         case .failedToPrepareScript(let reason):
             return "Could not prepare environment setup script: \(reason)"
+        case .invalidDipsSource(let reason):
+            return reason
         }
     }
 }
 
 /// Self-contained manager for the shared `~/.fieldglass/env` virtual environment used by Fieldglass and DIPSStudio.
 public enum ManagedPythonEnvironment {
+    public static let defaultGitHubDipsURL = "git+https://github.com/RippeLab/dips.git"
     public static let corePackages: [ManagedPackageSpec] = [
         ManagedPackageSpec(id: "torch", importName: "torch", role: "PyTorch + Apple Silicon MPS", required: true),
         ManagedPackageSpec(id: "torchvision", importName: "torchvision", role: "Vision ops for Cellpose / Spotiflow", required: true),
@@ -226,12 +251,22 @@ public enum ManagedPythonEnvironment {
 
         var latestVersions: [String: String] = [:]
         var checkedPyPI = false
-        if checkPyPIUpdates {
-            let pypiPackages = corePackages.filter { $0.id != "dips" }.map(\.id)
-            latestVersions = await fetchLatestPyPIVersions(for: pypiPackages)
-            checkedPyPI = !latestVersions.isEmpty
-            if latestVersions.isEmpty {
-                let offlineMsg = "PyPI unreachable (offline or timed out) — showing local versions only."
+        if exists && checkPyPIUpdates {
+            let coreSpecs = corePackages.filter(\.required)
+            let requirements = coreSpecs.map(\.pipRequirement)
+            if let proposed = await checkSolverUpgrades(
+                pythonURL: pythonURL,
+                uvURL: findUV(),
+                requirements: requirements
+            ) {
+                latestVersions = resolveSolverLatestVersions(
+                    coreSpecs: coreSpecs,
+                    installedVersions: installedVersions,
+                    proposedUpgrades: proposed
+                )
+                checkedPyPI = true
+            } else {
+                let offlineMsg = "Update check failed (offline or solver error) — showing local versions only."
                 probeNote = probeNote.map { "\($0) \(offlineMsg)" } ?? offlineMsg
             }
         }
@@ -259,10 +294,60 @@ public enum ManagedPythonEnvironment {
         )
     }
 
+    /// Validate a DIPS package source: `git+https://...`, `git+ssh://...`, `https://...`,
+    /// an existing local repository directory (`pyproject.toml` / `setup.py`), or a `.whl` file.
+    public static func validateDipsSourcePath(_ rawPath: String) -> DipsSourceValidation {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return .empty
+        }
+
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("git+https://") || lower.hasPrefix("git+ssh://") || lower.hasPrefix("https://") {
+            let forbidden = CharacterSet.whitespacesAndNewlines
+                .union(.controlCharacters)
+                .union(CharacterSet(charactersIn: "'\"`;|&$<>()"))
+            guard trimmed.rangeOfCharacter(from: forbidden) == nil else {
+                return .invalid("URL contains unsupported spaces or shell characters.")
+            }
+            let isGitSSH = lower.hasPrefix("git+ssh://")
+            let parseCandidate = lower.hasPrefix("git+") ? String(trimmed.dropFirst(4)) : trimmed
+            guard let url = URL(string: parseCandidate),
+                  let scheme = url.scheme?.lowercased(),
+                  (isGitSSH ? scheme == "ssh" : scheme == "https"),
+                  let host = url.host, !host.isEmpty,
+                  url.path.count > 1 else {
+                return .invalid("Enter a valid https://, git+https://, or git+ssh:// package URL.")
+            }
+            return .validGitURL(trimmed)
+        }
+
+        let expanded = NSString(string: trimmed).expandingTildeInPath
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: expanded, isDirectory: &isDir) else {
+            return .invalid("Path does not exist: \(trimmed)")
+        }
+        if isDir.boolValue {
+            let dirURL = URL(fileURLWithPath: expanded, isDirectory: true)
+            let hasPyproject = fm.fileExists(atPath: dirURL.appendingPathComponent("pyproject.toml").path)
+            let hasSetup = fm.fileExists(atPath: dirURL.appendingPathComponent("setup.py").path)
+            if hasPyproject || hasSetup {
+                return .validRepo(expanded)
+            }
+            return .invalid("Folder must contain pyproject.toml or setup.py.")
+        } else if expanded.lowercased().hasSuffix(".whl") {
+            return .validWheel(expanded)
+        } else {
+            return .invalid("Enter a git+https:// URL, a .whl file, or a DIPS repository folder.")
+        }
+    }
+
     /// Create or update `~/.fieldglass/env` strictly inside the isolated virtual environment, streaming live output.
     public static func startInstallOrUpdate(
         rootURL: URL = defaultRootURL,
         upgrade: Bool,
+        installCore: Bool = true,
         dipsSourcePath: String? = nil,
         onOutput: @escaping @Sendable (String) -> Void
     ) throws -> DIPSRunningProcess {
@@ -275,6 +360,17 @@ public enum ManagedPythonEnvironment {
             throw ManagedPythonEnvironmentError.noBootstrapToolFound
         }
 
+        let trimmedDips = dipsSourcePath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let validation = validateDipsSourcePath(trimmedDips)
+        if case .invalid(let reason) = validation {
+            throw ManagedPythonEnvironmentError.invalidDipsSource(reason)
+        }
+        if !installCore && !validation.isValidForInstall {
+            throw ManagedPythonEnvironmentError.invalidDipsSource(
+                "Provide a git+https:// URL, local DIPS repo folder, or .whl file first."
+            )
+        }
+
         let parentDir = rootURL.deletingLastPathComponent()
         do {
             try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
@@ -283,11 +379,15 @@ public enum ManagedPythonEnvironment {
         }
 
         let corePyPI = corePackages.filter(\.required).map(\.pipRequirement)
-        let trimmedDips = dipsSourcePath?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let expandedDips = trimmedDips.isEmpty
-            ? ""
-            : NSString(string: trimmedDips).expandingTildeInPath
+        let resolvedDips: String
+        switch validation {
+        case .validGitURL(let urlStr):
+            resolvedDips = urlStr
+        case .validRepo(let path), .validWheel(let path):
+            resolvedDips = path
+        case .empty, .invalid:
+            resolvedDips = ""
+        }
 
         let script = buildSetupScript(
             rootURL: rootURL,
@@ -295,7 +395,8 @@ public enum ManagedPythonEnvironment {
             bootstrapPython: bootstrapPython,
             corePyPIPackages: corePyPI,
             upgrade: upgrade,
-            dipsSourcePath: expandedDips
+            installCore: installCore,
+            dipsSourcePath: resolvedDips
         )
 
         let scriptURL = FileManager.default.temporaryDirectory
@@ -307,12 +408,17 @@ public enum ManagedPythonEnvironment {
             throw ManagedPythonEnvironmentError.failedToPrepareScript(error.localizedDescription)
         }
 
-        return try DIPSRunner.start(
-            executable: URL(fileURLWithPath: "/bin/bash"),
-            arguments: [scriptURL.path],
-            workingDirectory: parentDir,
-            onOutput: onOutput
-        )
+        do {
+            return try DIPSRunner.start(
+                executable: URL(fileURLWithPath: "/bin/bash"),
+                arguments: [scriptURL.path],
+                workingDirectory: parentDir,
+                onOutput: onOutput
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: scriptURL)
+            throw error
+        }
     }
 
     /// Compare two PEP 440 / dotted version strings numerically. Returns `true` iff `latest > installed`.
@@ -320,6 +426,93 @@ public enum ManagedPythonEnvironment {
         let lhs = ParsedVersion(latest)
         let rhs = ParsedVersion(installed)
         return lhs > rhs
+    }
+
+    /// Normalize a Python distribution name per PEP 503 (lowercase, `_` / `.` runs collapsed to `-`).
+    public static func normalizePackageName(_ name: String) -> String {
+        name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: #"[-_.]+"#, with: "-", options: .regularExpression)
+    }
+
+    /// Parse `uv pip install --upgrade --dry-run` combined stdout+stderr for proposed package installs/upgrades.
+    /// Matches lines of the form ` + package==version` and returns `[normalizedPackageName: version]`.
+    public static func parseUVDryRunUpgrades(_ output: String) -> [String: String] {
+        guard let regex = try? NSRegularExpression(pattern: #"^\s*\+\s+([A-Za-z0-9._-]+)==([^\s]+)"#) else {
+            return [:]
+        }
+        var proposed: [String: String] = [:]
+        let normalized = output
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        for line in normalized.components(separatedBy: "\n") {
+            let nsLine = line as NSString
+            let range = NSRange(location: 0, length: nsLine.length)
+            guard let match = regex.firstMatch(in: line, range: range), match.numberOfRanges >= 3 else {
+                continue
+            }
+            let rawName = nsLine.substring(with: match.range(at: 1))
+            let rawVersion = nsLine.substring(with: match.range(at: 2))
+            if !rawName.isEmpty && !rawVersion.isEmpty {
+                proposed[normalizePackageName(rawName)] = rawVersion
+            }
+        }
+        return proposed
+    }
+
+    /// Parse JSON from `python -m pip install --upgrade --dry-run --quiet --report -` into `[normalizedPackageName: version]`.
+    /// Returns `nil` when `data` is not a valid pip dry-run JSON report.
+    public static func parsePipReportUpgrades(_ data: Data) -> [String: String]? {
+        let decodeReport: (Data) -> PipDryRunReport? = { payload in
+            try? JSONDecoder().decode(PipDryRunReport.self, from: payload)
+        }
+
+        let report: PipDryRunReport
+        if let direct = decodeReport(data) {
+            report = direct
+        } else if let text = String(data: data, encoding: .utf8),
+                  let start = text.firstIndex(of: "{"),
+                  let end = text.lastIndex(of: "}"),
+                  start <= end,
+                  let sliced = decodeReport(Data(text[start...end].utf8)) {
+            report = sliced
+        } else {
+            return nil
+        }
+
+        guard let entries = report.install else { return nil }
+        var proposed: [String: String] = [:]
+        for entry in entries {
+            guard let rawName = entry.metadata?.name,
+                  let rawVersion = entry.metadata?.version,
+                  !rawName.isEmpty,
+                  !rawVersion.isEmpty else {
+                continue
+            }
+            proposed[normalizePackageName(rawName)] = rawVersion
+        }
+        return proposed
+    }
+
+    /// Combine installed venv package versions with solver-proposed upgrades so `latestVersion`
+    /// agrees 100% with `Update All Packages` (zero phantom updates for Python-version-constrained packages).
+    public static func resolveSolverLatestVersions(
+        coreSpecs: [ManagedPackageSpec] = corePackages.filter(\.required),
+        installedVersions: [String: String],
+        proposedUpgrades: [String: String]
+    ) -> [String: String] {
+        var latest: [String: String] = [:]
+        for spec in coreSpecs {
+            guard let installed = installedVersions[spec.id] else { continue }
+            let normKey = normalizePackageName(spec.id)
+            if let proposed = proposedUpgrades[normKey], isNewerVersion(proposed, than: installed) {
+                latest[spec.id] = proposed
+            } else {
+                latest[spec.id] = installed
+            }
+        }
+        return latest
     }
 
     // MARK: - Private Helpers
@@ -336,11 +529,22 @@ public enum ManagedPythonEnvironment {
         let packages: [String: String?]?
     }
 
-    private struct PyPIResponse: Decodable {
-        struct Info: Decodable {
-            let version: String?
+    private struct PipDryRunReport: Decodable {
+        struct InstallEntry: Decodable {
+            struct Metadata: Decodable {
+                let name: String?
+                let version: String?
+            }
+            let metadata: Metadata?
         }
-        let info: Info?
+        let install: [InstallEntry]?
+    }
+
+    private struct SubprocessOutput: Sendable {
+        let exitCode: Int32
+        let stdout: Data
+        let stderr: Data
+        let timedOut: Bool
     }
 
     private static func firstExecutable(from paths: [String]) -> URL? {
@@ -437,52 +641,128 @@ public enum ManagedPythonEnvironment {
         }
     }
 
-    private static func fetchLatestPyPIVersions(for packages: [String]) async -> [String: String] {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 4.0
-        config.timeoutIntervalForResource = 5.0
-        config.waitsForConnectivity = false
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+    private static func runSubprocessWithTimeout(
+        executable: URL,
+        arguments: [String],
+        extraEnvironment: [String: String],
+        timeoutSeconds: Double
+    ) async -> SubprocessOutput? {
+        final class TimeoutState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var didTimeout = false
 
-        return await withTaskGroup(of: (String, String?).self, returning: [String: String].self) { group in
-            for pkg in packages {
-                group.addTask {
-                    guard let escaped = pkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-                          let url = URL(string: "https://pypi.org/pypi/\(escaped)/json") else {
-                        return (pkg, nil)
-                    }
-                    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
-                    req.setValue("application/json", forHTTPHeaderField: "Accept")
-                    do {
-                        let (data, response) = try await session.data(for: req)
-                        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                            return (pkg, nil)
-                        }
-                        let decoded = try JSONDecoder().decode(PyPIResponse.self, from: data)
-                        return (pkg, decoded.info?.version)
-                    } catch {
-                        return (pkg, nil)
-                    }
-                }
+            func markTimedOut() {
+                lock.withLock { didTimeout = true }
             }
 
-            var out: [String: String] = [:]
-            for await (pkg, version) in group {
-                if let version, !version.isEmpty {
-                    out[pkg] = version
-                }
+            var isTimedOut: Bool {
+                lock.withLock { didTimeout }
             }
-            return out
+        }
+
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = executable
+                proc.arguments = arguments
+                var env = ProcessInfo.processInfo.environment
+                for (k, v) in extraEnvironment {
+                    env[k] = v
+                }
+                proc.environment = env
+
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                proc.standardInput = FileHandle.nullDevice
+                proc.standardOutput = stdoutPipe
+                proc.standardError = stderrPipe
+
+                do {
+                    try proc.run()
+                } catch {
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                let timeoutState = TimeoutState()
+                let pid = proc.processIdentifier
+                let timer = DispatchWorkItem {
+                    timeoutState.markTimedOut()
+                    DIPSRunningProcess.terminateProcessTree(rootPID: pid, immediateKillGraceSeconds: 1.0)
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds, execute: timer)
+
+                final class DataBox: @unchecked Sendable {
+                    var data = Data()
+                }
+                let errBox = DataBox()
+                let errGroup = DispatchGroup()
+                errGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    errGroup.leave()
+                }
+
+                let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                timer.cancel()
+                errGroup.wait()
+
+                continuation.resume(returning: SubprocessOutput(
+                    exitCode: proc.terminationStatus,
+                    stdout: outData,
+                    stderr: errBox.data,
+                    timedOut: timeoutState.isTimedOut
+                ))
+            }
         }
     }
 
-    private static func buildSetupScript(
+    private static func checkSolverUpgrades(
+        pythonURL: URL,
+        uvURL: URL?,
+        requirements: [String]
+    ) async -> [String: String]? {
+        if let uvURL {
+            guard let result = await runSubprocessWithTimeout(
+                executable: uvURL,
+                arguments: ["pip", "install", "--python", pythonURL.path, "--upgrade", "--dry-run"] + requirements,
+                extraEnvironment: [
+                    "NO_COLOR": "1",
+                    "FORCE_COLOR": "0",
+                    "CLICOLOR": "0"
+                ],
+                timeoutSeconds: 30.0
+            ), !result.timedOut, result.exitCode == 0 else {
+                return nil
+            }
+            let outText = String(data: result.stdout, encoding: .utf8) ?? ""
+            let errText = String(data: result.stderr, encoding: .utf8) ?? ""
+            return parseUVDryRunUpgrades(outText + "\n" + errText)
+        } else {
+            guard let result = await runSubprocessWithTimeout(
+                executable: pythonURL,
+                arguments: ["-m", "pip", "install", "--upgrade", "--dry-run", "--quiet", "--report", "-"] + requirements,
+                extraEnvironment: [
+                    "NO_COLOR": "1",
+                    "FORCE_COLOR": "0",
+                    "PIP_DISABLE_PIP_VERSION_CHECK": "1"
+                ],
+                timeoutSeconds: 45.0
+            ), !result.timedOut, result.exitCode == 0 else {
+                return nil
+            }
+            return parsePipReportUpgrades(result.stdout)
+        }
+    }
+
+    public static func buildSetupScript(
         rootURL: URL,
         uvURL: URL?,
         bootstrapPython: URL?,
         corePyPIPackages: [String],
         upgrade: Bool,
+        installCore: Bool = true,
         dipsSourcePath: String
     ) -> String {
         let qRoot = shellQuote(rootURL.path)
@@ -491,6 +771,23 @@ public enum ManagedPythonEnvironment {
         let qDipsSrc = shellQuote(dipsSourcePath)
         let upgradeFlag = upgrade ? "--upgrade" : ""
         let pkgArgs = corePyPIPackages.map(shellQuote).joined(separator: " ")
+
+        let coreInstallBlock: String
+        if installCore {
+            coreInstallBlock = """
+            echo "==> Installing\(upgrade ? " / upgrading" : "") core microscopy suite (PyTorch MPS, CellposeSAM, Spotiflow, Scientific I/O)..."
+            if [ -n "$UV_BIN" ] && [ -x "$UV_BIN" ]; then
+                "$UV_BIN" pip install --python "$PYTHON" \(upgradeFlag) \(pkgArgs)
+            else
+                "$PYTHON" -m pip install --upgrade pip
+                "$PYTHON" -m pip install \(upgradeFlag) \(pkgArgs)
+            fi
+            """
+        } else {
+            coreInstallBlock = """
+            echo "==> Skipping core package reinstall (installing DIPS into existing suite)..."
+            """
+        }
 
         return """
         #!/usr/bin/env bash
@@ -501,6 +798,22 @@ public enum ManagedPythonEnvironment {
         ENV_ROOT=\(qRoot)
         ENV_PARENT="$(dirname "$ENV_ROOT")"
         LOCK_DIR="$ENV_PARENT/.env.lock"
+        LOCK_ACQUIRED=0
+        CLEANED_UP=0
+
+        cleanup() {
+            if [ "$CLEANED_UP" -eq 1 ]; then
+                return
+            fi
+            CLEANED_UP=1
+            if [ "$LOCK_ACQUIRED" -eq 1 ]; then
+                rm -f "$LOCK_DIR/pid" 2>/dev/null || true
+                rmdir "$LOCK_DIR" 2>/dev/null || rm -rf "$LOCK_DIR" 2>/dev/null || true
+            fi
+            rm -f "$0" 2>/dev/null || true
+        }
+        trap cleanup EXIT INT TERM
+
         PYTHON="$ENV_ROOT/bin/python"
         DIPS_BIN="$ENV_ROOT/bin/dips"
         UV_BIN=\(qUV)
@@ -535,7 +848,7 @@ public enum ManagedPythonEnvironment {
                 if [ "$stale" -eq 1 ]; then
                     echo "==> Recovering stale environment lock ($LOCK_DIR)..."
                     rm -f "$LOCK_DIR/pid" 2>/dev/null || true
-                    rmdir "$LOCK_DIR" 2>/dev/null || true
+                    rmdir "$LOCK_DIR" 2>/dev/null || rm -rf "$LOCK_DIR" 2>/dev/null || true
                     continue
                 fi
                 if [ "$waited" -ge "$max_wait" ]; then
@@ -548,8 +861,8 @@ public enum ManagedPythonEnvironment {
                 sleep 2
                 waited=$((waited + 2))
             done
-            printf '%s\n' "$$" > "$LOCK_DIR/pid"
-            trap 'rm -f "$LOCK_DIR/pid" 2>/dev/null || true; rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+            LOCK_ACQUIRED=1
+            printf '%s\\n' "$$" > "$LOCK_DIR/pid"
         }
         acquire_env_lock
 
@@ -557,8 +870,8 @@ public enum ManagedPythonEnvironment {
             echo "==> Creating isolated virtual environment..."
             if [ -n "$UV_BIN" ] && [ -x "$UV_BIN" ]; then
                 echo "    Using uv: $UV_BIN"
-                "$UV_BIN" venv --seed --python 3.11 "$ENV_ROOT" \
-                    || "$UV_BIN" venv --seed "$ENV_ROOT" \
+                "$UV_BIN" venv --seed --python 3.11 "$ENV_ROOT" \\
+                    || "$UV_BIN" venv --seed "$ENV_ROOT" \\
                     || "$UV_BIN" venv "$ENV_ROOT"
             elif [ -n "$BOOTSTRAP_PY" ] && [ -x "$BOOTSTRAP_PY" ]; then
                 echo "    Using Python: $BOOTSTRAP_PY"
@@ -571,16 +884,17 @@ public enum ManagedPythonEnvironment {
             echo "==> Reusing existing environment: $PYTHON"
         fi
 
-        echo "==> Installing\(upgrade ? " / upgrading" : "") core microscopy suite (PyTorch MPS, CellposeSAM, Spotiflow, Scientific I/O)..."
-        if [ -n "$UV_BIN" ] && [ -x "$UV_BIN" ]; then
-            "$UV_BIN" pip install --python "$PYTHON" \(upgradeFlag) \(pkgArgs)
-        else
-            "$PYTHON" -m pip install --upgrade pip
-            "$PYTHON" -m pip install \(upgradeFlag) \(pkgArgs)
-        fi
+        \(coreInstallBlock)
 
         if [ -n "$DIPS_SRC" ]; then
-            if [ -f "$DIPS_SRC" ] && [[ "$DIPS_SRC" == *.whl ]]; then
+            if [[ "$DIPS_SRC" == git+https://* ]] || [[ "$DIPS_SRC" == git+ssh://* ]] || [[ "$DIPS_SRC" == https://* ]]; then
+                echo "==> Installing DIPS from URL: $DIPS_SRC"
+                if [ -n "$UV_BIN" ] && [ -x "$UV_BIN" ]; then
+                    "$UV_BIN" pip install --python "$PYTHON" \(upgradeFlag) "$DIPS_SRC"
+                else
+                    "$PYTHON" -m pip install \(upgradeFlag) "$DIPS_SRC"
+                fi
+            elif [ -f "$DIPS_SRC" ] && [[ "$DIPS_SRC" == *.whl ]]; then
                 echo "==> Installing DIPS wheel from: $DIPS_SRC"
                 if [ -n "$UV_BIN" ] && [ -x "$UV_BIN" ]; then
                     "$UV_BIN" pip install --python "$PYTHON" \(upgradeFlag) "$DIPS_SRC"
@@ -590,14 +904,15 @@ public enum ManagedPythonEnvironment {
             elif [ -d "$DIPS_SRC" ] && { [ -f "$DIPS_SRC/pyproject.toml" ] || [ -f "$DIPS_SRC/setup.py" ]; }; then
                 echo "==> Installing editable DIPS package from: $DIPS_SRC"
                 if [ -n "$UV_BIN" ] && [ -x "$UV_BIN" ]; then
-                    "$UV_BIN" pip install --python "$PYTHON" --no-build-isolation -e "$DIPS_SRC" \
+                    "$UV_BIN" pip install --python "$PYTHON" --no-build-isolation -e "$DIPS_SRC" \\
                         || "$UV_BIN" pip install --python "$PYTHON" -e "$DIPS_SRC"
                 else
-                    "$PYTHON" -m pip install --no-build-isolation -e "$DIPS_SRC" \
+                    "$PYTHON" -m pip install --no-build-isolation -e "$DIPS_SRC" \\
                         || "$PYTHON" -m pip install -e "$DIPS_SRC"
                 fi
             else
-                echo "WARNING: Optional DIPS path '$DIPS_SRC' is neither a .whl file nor a folder with pyproject.toml/setup.py — skipping dips."
+                echo "ERROR: DIPS source '$DIPS_SRC' is not a valid git+https:// / git+ssh:// URL, .whl file, or folder with pyproject.toml/setup.py." >&2
+                exit 1
             fi
         fi
 
@@ -625,7 +940,7 @@ public enum ManagedPythonEnvironment {
         if [ -x "$DIPS_BIN" ]; then
             echo "DIPS CLI:  $DIPS_BIN"
         else
-            echo "DIPS CLI:  not installed (optional — configure Local dips Repo to install)"
+            echo "DIPS CLI:  not installed (optional — configure DIPS package source to install)"
         fi
         echo "==> Done."
         """
