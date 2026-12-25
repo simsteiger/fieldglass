@@ -1,10 +1,10 @@
 cask "fieldglass" do
   version "1.3.1"
-  sha256 :no_check
+  sha256 "6cf39fb371c4a24d3952fba072cb8831966de82e9407ea7e36a1aa5f4bc7a7f8"
 
   url "https://github.com/simsteiger/fieldglass/releases/download/v#{version}/Fieldglass-v#{version}-arm64.dmg"
   name "Fieldglass"
-  desc "Native macOS Metal viewer and analysis workstation for 16-bit fluorescence microscopy, Fiji interoperability, and spatial omics"
+  desc "Fluorescence microscopy viewer for Apple silicon Macs"
   homepage "https://github.com/simsteiger/fieldglass"
 
   depends_on macos: ">= :sonoma"
