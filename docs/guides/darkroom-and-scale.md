@@ -12,13 +12,13 @@ Fieldglass provides two workspace densities so routine image screening stays unc
 
 ---
 
-## Folder Image Scrubber & Contrast Lock
+## Folder Image Scrubber, Image Info & Cropout Windows
 
-When opening an image inside a folder, or dropping multiple distinct image files onto Fieldglass, the sidebar displays the **`◀ N / M ▶` Folder Image Scrubber**:
-
-- **Step through images**: Click `◀` / `▶` or press ++opt+left++ / ++opt+right++ (or plain ++left++ / ++right++ in Simple mode).
-- **Searchable jump popover**: Click the `◀ N / M ▶` filename pill to filter and jump directly to any file in the folder or dropped queue.
-- **Contrast Lock (++cmd+k++)**: Lock your current channel display recipe (`B`, `W`, `γ`, LUTs, visibility) so every FOV you step into renders on an identical intensity scale.
+- **Folder Image Scrubber (`◀ N / M ▶`)**: When opening an image inside a folder or dropping multiple distinct image files onto Fieldglass, step through files with ++opt+left++ / ++opt+right++ (or plain ++left++ / ++right++ in Simple mode), or click the `◀ N / M ▶` pill to filter and jump by filename.
+- **Contrast Lock (++cmd+k++)**: Lock your current channel display recipe (`B`, `W`, `γ`, LUTs, visibility) so every FOV renders on an identical intensity scale.
+- **Image Info (++i++)**: Works on every opened image, displaying the full file path, **Copy Path**, **Show in Finder**, image dimensions, physical XY/Z calibration, hyperstack layout, loaded mask counts, and optional DIPS processing metadata.
+- **Cropout Windows (++shift+cmd+n++) & Save Image / Dataset… (++cmd+s++)**: Open any active crop box, managed ROI, or mask cell in its own independent darkroom window (++shift+cmd+n++) with cropped 16-bit channels, translated ROIs/spots, cropped masks, and preserved display settings. Save any full image or cropout via **File › Save Image / Dataset… (++cmd+s++)**.
+- **Black Stitch Borders**: Run **Analyze › Black Stitch Borders › Preview Black Border Trim** or **Trim Black Borders in New Window** to compute the largest zero-free interior rectangle outside boundary-connected black stitch edges. On Z-stacks, evenly spaced focal planes are sampled jointly so dark edges on one slice never clip signal on other Z-planes, while isolated interior dead pixels remain untouched.
 
 ---
 
@@ -26,12 +26,13 @@ When opening an image inside a folder, or dropping multiple distinct image files
 
 The Metal fragment compositor renders up to **12 primary channels (`texture(0..11)`)** and **12 independent partner channels (`texture(13..24)`)** simultaneously, alongside:
 
-- `texture(12)` & `texture(25)`: 32-bit `r32Uint` segmentation label masks (supporting millions of cell IDs without `UInt16` wraparound).
+- `texture(12)` & `texture(25)`: 32-bit `r32Uint` segmentation label masks (supporting `> 65,535` cell IDs without `UInt16` wraparound).
 - `texture(26)`: `r32Float` spatially resolved registration-error heatmap (µm).
 - `texture(27)`: `256 × 24` RGBA8 custom Fiji `.lut` atlas (rows `0..11` primary, `12..23` partner).
+- `texture(29)`: Rasterized ROI threshold mask clipping live GPU thresholding to exact **Oval** and **Polygon** ROI interiors.
 - `buffer(5)`: `ThresholdOverlayUniform` for zero-copy live GPU thresholding.
 
-Toggle **Compact / Detailed Channel Cards (++opt+cmd+l++)** to adapt sidebar density for high-plex stacks (or configure `Auto (≤4 Detailed)` in **Settings (++cmd+comma++)**). When more than 6 channels are loaded, a live channel search filter appears automatically.
+Toggle **Compact / Detailed Channel Cards (++opt+cmd+l++)** to adapt sidebar density for high-plex stacks (or choose `Auto (Focus Active)`, `Always Detailed`, or `Always Compact` in **Settings (++cmd+comma++)**). When more than 6 channels are loaded, a live channel search filter appears automatically.
 
 ![8-channel multiplex NumPy stack rendered simultaneously on Metal GPU with sidebar channel filter and Fiji LUT picker](../assets/multiplex-8ch-metal.png)
 
@@ -61,7 +62,7 @@ See [Apple Silicon Benchmarks](../reference/benchmarks.md) for measured load, up
 ## Pixel-Perfect Zoom, Z-Projections, Undo & Multi-Window Sync
 
 - **Mipmapped Zoom-Out (`< 85%`)**: Compute-generated mipmaps suppress aliasing shimmer on dense nuclei and puncta. Enable **Peak-Preserving Max Mip** in **Settings (++cmd+comma++)** to keep diffraction-limited spots visible when zoomed out.
-- **Integer-Snapped Zoom-In (`≥ 100%` to `3200%`)**: Nearest-texel sampling with an optional 1-device-px **Pixel Grid** (`≥ 800%`) preserves raw PSF geometry.
+- **Integer-Snapped Zoom-In (`≥ 100%` to `3200%`)**: Nearest-texel sampling with an optional 1-device-px **Pixel Grid** (`≥ 800%`) preserves raw PSF geometry. Trackpad pinch, smart-zoom, and scroll zoom act directly on the canvas under the pointer, including background windows.
 - **5-Mode Z-Projection (++p++)**: Project any `.ims` or multi-Z TIFF stack using **Max (MIP)**, **Mean**, **Sum**, **StdDev**, or **Depth Color**.
 - **Undo / Redo (++cmd+z++ / ++shift+cmd+z++)**: Tracks ROI edits and display actions.
 - **Multi-Window & Synchronize All Windows (++cmd+n++ / ++shift+cmd+y++)**: Open independent darkroom windows side-by-side and lock pan, zoom, and Z-slice across all open windows.

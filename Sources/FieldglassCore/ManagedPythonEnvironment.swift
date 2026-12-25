@@ -38,6 +38,8 @@ public struct ManagedPackageStatus: Identifiable, Sendable, Equatable {
     public let spec: ManagedPackageSpec
     public let installedVersion: String?
     public let latestVersion: String?
+    public let isEditable: Bool
+    public let editableSourcePath: String?
 
     public var isInstalled: Bool { installedVersion != nil }
 
@@ -46,10 +48,18 @@ public struct ManagedPackageStatus: Identifiable, Sendable, Equatable {
         return ManagedPythonEnvironment.isNewerVersion(latest, than: installed)
     }
 
-    public init(spec: ManagedPackageSpec, installedVersion: String?, latestVersion: String? = nil) {
+    public init(
+        spec: ManagedPackageSpec,
+        installedVersion: String?,
+        latestVersion: String? = nil,
+        isEditable: Bool = false,
+        editableSourcePath: String? = nil
+    ) {
         self.spec = spec
         self.installedVersion = installedVersion
         self.latestVersion = latestVersion
+        self.isEditable = isEditable
+        self.editableSourcePath = editableSourcePath
     }
 }
 
@@ -160,7 +170,8 @@ public enum ManagedPythonEnvironment {
         ManagedPackageSpec(id: "scikit-image", importName: "skimage", role: "Morphology & Filtering", required: true),
         ManagedPackageSpec(id: "h5py", importName: "h5py", role: "Imaris .ims / HDF5 Reader", required: true, versionConstraint: ">=3,<4"),
         ManagedPackageSpec(id: "pandas", importName: "pandas", role: "Tabular Stats & CSV I/O", required: true, versionConstraint: ">=2,<4"),
-        ManagedPackageSpec(id: "dips", importName: "dips", role: "DIPS Pipeline CLI", required: false)
+        ManagedPackageSpec(id: "dips", importName: "dips", role: "DIPS Pipeline CLI", required: false),
+        ManagedPackageSpec(id: "dips-spatial", importName: "dips_spatial", role: "Spatial Registration & .fgspatial Plugin", required: false)
     ]
 
     public static var defaultRootURL: URL {
@@ -235,6 +246,7 @@ public enum ManagedPythonEnvironment {
         var pythonVersion: String?
         var mpsAvailable = false
         var installedVersions: [String: String] = [:]
+        var editableSources: [String: String?] = [:]
         var probeNote: String?
 
         if exists {
@@ -242,6 +254,7 @@ public enum ManagedPythonEnvironment {
                 pythonVersion = probe.pythonVersion
                 mpsAvailable = probe.mpsAvailable
                 installedVersions = probe.installedVersions
+                editableSources = probe.editableSources
             } else {
                 probeNote = "Environment found at \(rootURL.path), but probing its Python interpreter failed."
             }
@@ -272,10 +285,14 @@ public enum ManagedPythonEnvironment {
         }
 
         let statuses = corePackages.map { spec in
-            ManagedPackageStatus(
+            let isEditable = editableSources.keys.contains(spec.id)
+            let editablePath = isEditable ? (editableSources[spec.id] ?? nil) : nil
+            return ManagedPackageStatus(
                 spec: spec,
                 installedVersion: installedVersions[spec.id],
-                latestVersion: latestVersions[spec.id]
+                latestVersion: latestVersions[spec.id],
+                isEditable: isEditable,
+                editableSourcePath: editablePath
             )
         }
 
@@ -349,6 +366,7 @@ public enum ManagedPythonEnvironment {
         upgrade: Bool,
         installCore: Bool = true,
         dipsSourcePath: String? = nil,
+        dipsSpatialSourcePath: String? = nil,
         onOutput: @escaping @Sendable (String) -> Void
     ) throws -> DIPSRunningProcess {
         let uvURL = findUV()
@@ -365,9 +383,16 @@ public enum ManagedPythonEnvironment {
         if case .invalid(let reason) = validation {
             throw ManagedPythonEnvironmentError.invalidDipsSource(reason)
         }
-        if !installCore && !validation.isValidForInstall {
+
+        let trimmedSpatial = dipsSpatialSourcePath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let spatialValidation = validateDipsSourcePath(trimmedSpatial)
+        if case .invalid(let reason) = spatialValidation {
+            throw ManagedPythonEnvironmentError.invalidDipsSource("dips-spatial source: \(reason)")
+        }
+
+        if !installCore && !validation.isValidForInstall && !spatialValidation.isValidForInstall {
             throw ManagedPythonEnvironmentError.invalidDipsSource(
-                "Provide a git+https:// URL, local DIPS repo folder, or .whl file first."
+                "Provide a git+https:// URL, local repository folder, or .whl file first."
             )
         }
 
@@ -389,6 +414,16 @@ public enum ManagedPythonEnvironment {
             resolvedDips = ""
         }
 
+        let resolvedSpatial: String?
+        switch spatialValidation {
+        case .validGitURL(let urlStr):
+            resolvedSpatial = urlStr
+        case .validRepo(let path), .validWheel(let path):
+            resolvedSpatial = path
+        case .empty, .invalid:
+            resolvedSpatial = nil
+        }
+
         let script = buildSetupScript(
             rootURL: rootURL,
             uvURL: uvURL,
@@ -396,7 +431,8 @@ public enum ManagedPythonEnvironment {
             corePyPIPackages: corePyPI,
             upgrade: upgrade,
             installCore: installCore,
-            dipsSourcePath: resolvedDips
+            dipsSourcePath: resolvedDips,
+            dipsSpatialSourcePath: resolvedSpatial
         )
 
         let scriptURL = FileManager.default.temporaryDirectory
@@ -515,18 +551,76 @@ public enum ManagedPythonEnvironment {
         return latest
     }
 
+    /// Parses a PEP 610 `direct_url.json` payload to detect editable (`pip install -e`) installations
+    /// and resolve their local source path (`file://...`).
+    public static func parseDirectURLJSON(_ data: Data) -> (isEditable: Bool, sourcePath: String?) {
+        struct DirectURLPayload: Decodable {
+            struct DirInfo: Decodable {
+                let editable: Bool?
+            }
+            let url: String?
+            let dir_info: DirInfo?
+        }
+        guard let payload = try? JSONDecoder().decode(DirectURLPayload.self, from: data),
+              payload.dir_info?.editable == true else {
+            return (false, nil)
+        }
+        guard let rawURL = payload.url?.trimmingCharacters(in: .whitespacesAndNewlines), !rawURL.isEmpty else {
+            return (true, nil)
+        }
+        if let parsed = URL(string: rawURL), parsed.isFileURL {
+            return (true, parsed.path)
+        }
+        if rawURL.hasPrefix("file://") {
+            let stripped = String(rawURL.dropFirst("file://".count))
+            return (true, stripped.removingPercentEncoding ?? stripped)
+        }
+        return (true, rawURL)
+    }
+
+    /// Scans a Python `site-packages` directory for a distribution's PEP 610 `*.dist-info/direct_url.json`.
+    public static func detectEditableInstall(
+        packageID: String,
+        sitePackagesURL: URL
+    ) -> (isEditable: Bool, sourcePath: String?) {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: sitePackagesURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return (false, nil)
+        }
+        let targetNorm = normalizePackageName(packageID)
+        for entry in entries where entry.lastPathComponent.hasSuffix(".dist-info") {
+            let stem = String(entry.lastPathComponent.dropLast(".dist-info".count))
+            let distName = stem.split(separator: "-", maxSplits: 1).first.map(String.init) ?? stem
+            guard normalizePackageName(distName) == targetNorm else { continue }
+            let directURLFile = entry.appendingPathComponent("direct_url.json")
+            guard let data = try? Data(contentsOf: directURLFile) else { continue }
+            return parseDirectURLJSON(data)
+        }
+        return (false, nil)
+    }
+
     // MARK: - Private Helpers
 
     private struct LocalProbeResult: Sendable {
         let pythonVersion: String?
         let mpsAvailable: Bool
         let installedVersions: [String: String]
+        let editableSources: [String: String?]
     }
 
     private struct LocalProbePayload: Decodable {
+        struct EditableInfo: Decodable {
+            let editable: Bool?
+            let source_path: String?
+        }
         let python: String?
         let mps: Bool?
         let packages: [String: String?]?
+        let editable: [String: EditableInfo]?
     }
 
     private struct PipDryRunReport: Decodable {
@@ -563,12 +657,27 @@ public enum ManagedPythonEnvironment {
         }
 
         let probeCode = """
-        import importlib.metadata, json, sys
+        import importlib.metadata, json, sys, urllib.parse, urllib.request
         pkgs = json.loads(\(pythonStringLiteral(pkgJSON)))
         versions = {}
+        editable = {}
         for name in pkgs:
             try:
-                versions[name] = importlib.metadata.version(name)
+                dist = importlib.metadata.distribution(name)
+                versions[name] = dist.version
+                raw_du = dist.read_text("direct_url.json")
+                if raw_du:
+                    du = json.loads(raw_du)
+                    dir_info = du.get("dir_info") if isinstance(du, dict) else None
+                    if isinstance(dir_info, dict) and dir_info.get("editable") is True:
+                        raw_url = du.get("url")
+                        src_path = None
+                        if isinstance(raw_url, str) and raw_url.startswith("file://"):
+                            parsed = urllib.parse.urlparse(raw_url)
+                            src_path = urllib.request.url2pathname(parsed.path)
+                        elif isinstance(raw_url, str) and raw_url:
+                            src_path = raw_url
+                        editable[name] = {"editable": True, "source_path": src_path}
             except Exception:
                 versions[name] = None
         mps = False
@@ -580,7 +689,8 @@ public enum ManagedPythonEnvironment {
         print(json.dumps({
             "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
             "mps": mps,
-            "packages": versions
+            "packages": versions,
+            "editable": editable
         }))
         """
 
@@ -632,10 +742,17 @@ public enum ManagedPythonEnvironment {
                         }
                     }
                 }
+                var editableSources: [String: String?] = [:]
+                if let rawEditable = payload.editable {
+                    for (k, info) in rawEditable where info.editable == true {
+                        editableSources[k] = info.source_path
+                    }
+                }
                 continuation.resume(returning: LocalProbeResult(
                     pythonVersion: payload.python,
                     mpsAvailable: payload.mps ?? false,
-                    installedVersions: versions
+                    installedVersions: versions,
+                    editableSources: editableSources
                 ))
             }
         }
@@ -763,12 +880,14 @@ public enum ManagedPythonEnvironment {
         corePyPIPackages: [String],
         upgrade: Bool,
         installCore: Bool = true,
-        dipsSourcePath: String
+        dipsSourcePath: String,
+        dipsSpatialSourcePath: String? = nil
     ) -> String {
         let qRoot = shellQuote(rootURL.path)
         let qUV = uvURL.map { shellQuote($0.path) } ?? "''"
         let qBootstrap = bootstrapPython.map { shellQuote($0.path) } ?? "''"
         let qDipsSrc = shellQuote(dipsSourcePath)
+        let qSpatialSrc = shellQuote(dipsSpatialSourcePath ?? "")
         let upgradeFlag = upgrade ? "--upgrade" : ""
         let pkgArgs = corePyPIPackages.map(shellQuote).joined(separator: " ")
 
@@ -785,7 +904,7 @@ public enum ManagedPythonEnvironment {
             """
         } else {
             coreInstallBlock = """
-            echo "==> Skipping core package reinstall (installing DIPS into existing suite)..."
+            echo "==> Skipping core package reinstall (installing package source into existing suite)..."
             """
         }
 
@@ -819,6 +938,7 @@ public enum ManagedPythonEnvironment {
         UV_BIN=\(qUV)
         BOOTSTRAP_PY=\(qBootstrap)
         DIPS_SRC=\(qDipsSrc)
+        DIPS_SPATIAL_SRC=\(qSpatialSrc)
 
         echo "==> Unified Python Suite target: $ENV_ROOT"
         mkdir -p "$ENV_PARENT"
@@ -835,6 +955,9 @@ public enum ManagedPythonEnvironment {
                     if [ -n "$lock_pid" ] && ! kill -0 "$lock_pid" 2>/dev/null; then
                         stale=1
                     fi
+                fi
+                if [ "$stale" -eq 0 ] && [ -z "$lock_pid" ] && [ "$waited" -ge 5 ]; then
+                    stale=1
                 fi
                 if [ "$stale" -eq 0 ] && [ -d "$LOCK_DIR" ]; then
                     local lock_mtime now_epoch age
@@ -858,8 +981,8 @@ public enum ManagedPythonEnvironment {
                 if [ "$waited" -eq 0 ]; then
                     echo "==> Waiting for another Fieldglass / DIPSStudio installer (PID ${lock_pid:-unknown}) to finish..."
                 fi
-                sleep 2
-                waited=$((waited + 2))
+                sleep 1
+                waited=$((waited + 1))
             done
             LOCK_ACQUIRED=1
             printf '%s\\n' "$$" > "$LOCK_DIR/pid"
@@ -916,6 +1039,36 @@ public enum ManagedPythonEnvironment {
             fi
         fi
 
+        if [ -n "$DIPS_SPATIAL_SRC" ]; then
+            if [[ "$DIPS_SPATIAL_SRC" == git+https://* ]] || [[ "$DIPS_SPATIAL_SRC" == git+ssh://* ]] || [[ "$DIPS_SPATIAL_SRC" == https://* ]]; then
+                echo "==> Installing dips-spatial from URL: $DIPS_SPATIAL_SRC"
+                if [ -n "$UV_BIN" ] && [ -x "$UV_BIN" ]; then
+                    "$UV_BIN" pip install --python "$PYTHON" \(upgradeFlag) "$DIPS_SPATIAL_SRC"
+                else
+                    "$PYTHON" -m pip install \(upgradeFlag) "$DIPS_SPATIAL_SRC"
+                fi
+            elif [ -f "$DIPS_SPATIAL_SRC" ] && [[ "$DIPS_SPATIAL_SRC" == *.whl ]]; then
+                echo "==> Installing dips-spatial wheel from: $DIPS_SPATIAL_SRC"
+                if [ -n "$UV_BIN" ] && [ -x "$UV_BIN" ]; then
+                    "$UV_BIN" pip install --python "$PYTHON" \(upgradeFlag) "$DIPS_SPATIAL_SRC"
+                else
+                    "$PYTHON" -m pip install \(upgradeFlag) "$DIPS_SPATIAL_SRC"
+                fi
+            elif [ -d "$DIPS_SPATIAL_SRC" ] && { [ -f "$DIPS_SPATIAL_SRC/pyproject.toml" ] || [ -f "$DIPS_SPATIAL_SRC/setup.py" ]; }; then
+                echo "==> Installing editable dips-spatial package from: $DIPS_SPATIAL_SRC"
+                if [ -n "$UV_BIN" ] && [ -x "$UV_BIN" ]; then
+                    "$UV_BIN" pip install --python "$PYTHON" --no-build-isolation -e "$DIPS_SPATIAL_SRC" \\
+                        || "$UV_BIN" pip install --python "$PYTHON" -e "$DIPS_SPATIAL_SRC"
+                else
+                    "$PYTHON" -m pip install --no-build-isolation -e "$DIPS_SPATIAL_SRC" \\
+                        || "$PYTHON" -m pip install -e "$DIPS_SPATIAL_SRC"
+                fi
+            else
+                echo "ERROR: dips-spatial source '$DIPS_SPATIAL_SRC' is not a valid git+https:// / git+ssh:// URL, .whl file, or folder with pyproject.toml/setup.py." >&2
+                exit 1
+            fi
+        fi
+
         echo ""
         echo "==> Verification"
         "$PYTHON" - <<'PY'
@@ -931,11 +1084,12 @@ public enum ManagedPythonEnvironment {
             mps = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
         except Exception as exc:
             print(f"torch import warning: {exc}")
-        print(f"Python:    {sys.version.split()[0]} ({sys.executable})")
-        print(f"PyTorch:   {ver('torch')} (MPS available: {mps})")
-        print(f"Cellpose:  {ver('cellpose')}")
-        print(f"Spotiflow: {ver('spotiflow')}")
-        print(f"DIPS pkg:  {ver('dips')}")
+        print(f"Python:       {sys.version.split()[0]} ({sys.executable})")
+        print(f"PyTorch:      {ver('torch')} (MPS available: {mps})")
+        print(f"Cellpose:     {ver('cellpose')}")
+        print(f"Spotiflow:    {ver('spotiflow')}")
+        print(f"DIPS pkg:     {ver('dips')}")
+        print(f"dips-spatial: {ver('dips-spatial')}")
         PY
         if [ -x "$DIPS_BIN" ]; then
             echo "DIPS CLI:  $DIPS_BIN"

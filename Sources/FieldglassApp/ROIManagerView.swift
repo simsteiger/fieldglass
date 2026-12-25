@@ -69,6 +69,9 @@ struct ROIManagerView: View {
     @ViewState private var sortOrder: ROISortOrder = .order
     @ViewState private var showSelectedROIOnly = false
     @ViewState private var channelFilter: Int = 0 // 0 = All, 1 = Primary, 2 = Partner
+    @ViewState private var tableSortSpec: ScientificSortSpec? = nil
+    @ViewState private var selectedTableRowID: String? = nil
+    @ViewState private var showSummaryTable = false
 
     private var visibleROIs: [ImageJROI] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -454,6 +457,38 @@ struct ROIManagerView: View {
                         .foregroundStyle(Darkroom.tertiary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 18)
+                    VStack(spacing: 6) {
+                        Button {
+                            model.setROIDrawTool(.rectangle)
+                            model.window?.makeKeyAndOrderFront(nil)
+                            model.window?.makeFirstResponder(model.canvas)
+                        } label: {
+                            Label("Draw Rectangle", systemImage: "rectangle")
+                                .frame(maxWidth: 186)
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                        .disabled(model.bundle == nil)
+
+                        if model.spotROIRect != nil || model.ruler != nil {
+                            Button {
+                                model.addCurrentSelectionToROIManager()
+                            } label: {
+                                Label("Promote Active Selection", systemImage: "plus")
+                                    .frame(maxWidth: 186)
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                        }
+
+                        Button {
+                            model.presentImportROIPanel()
+                        } label: {
+                            Label("Import .roi / RoiSet…", systemImage: "square.and.arrow.down")
+                                .frame(maxWidth: 186)
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .disabled(model.bundle == nil)
+                    }
+                    .padding(.top, 2)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -470,10 +505,24 @@ struct ROIManagerView: View {
                 if multiCount >= 2 {
                     Divider().overlay(Darkroom.hairline)
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(verbatim: "\(multiCount) SELECTED ROIS · BATCH ACTIONS")
-                            .font(.system(size: 9, weight: .bold, design: .rounded))
-                            .tracking(0.5)
-                            .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
+                        HStack(spacing: 6) {
+                            Text(verbatim: "\(multiCount) SELECTED ROIS · BATCH ACTIONS")
+                                .font(.system(size: 9, weight: .bold, design: .rounded))
+                                .tracking(0.5)
+                                .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if model.hasActiveSegmentationMask {
+                                Button {
+                                    model.openMaskManager()
+                                    model.extractActiveMaskStats(scope: .selectedROIs)
+                                } label: {
+                                    Label("Inspect Masks…", systemImage: "circle.hexagongrid")
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                                .help("Open Masks Manager scoped to these \(multiCount) selected ROIs")
+                            }
+                        }
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)], spacing: 5) {
                             if model.bundle?.isLabelMask != true {
                                 Button {
@@ -494,16 +543,6 @@ struct ROIManagerView: View {
                                 }
                                 .buttonStyle(DarkroomButtonStyle(compact: true))
                             }
-                            if model.hasActiveSegmentationMask {
-                                Button {
-                                    model.openMaskManager()
-                                    model.extractActiveMaskStats(scope: .selectedROIs)
-                                } label: {
-                                    Label("Mask Stats (\(multiCount))", systemImage: "circle.hexagongrid")
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
-                            }
                             Button {
                                 model.deleteSelectedROIs()
                             } label: {
@@ -518,14 +557,23 @@ struct ROIManagerView: View {
                 } else if let selID = model.selectedROIID, let sel = model.managedROIs.first(where: { $0.id == selID }) {
                     Divider().overlay(Darkroom.hairline)
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack {
+                        HStack(spacing: 5) {
                             Text(verbatim: "SELECTED: \(sel.name.uppercased())")
                                 .font(.system(size: 9, weight: .bold, design: .rounded))
                                 .tracking(0.5)
                                 .foregroundStyle(Darkroom.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
-                            Spacer()
+                            Spacer(minLength: 4)
+                            if model.hasActiveSegmentationMask {
+                                Button {
+                                    model.extractMaskStatsForROI(sel.id)
+                                } label: {
+                                    Label("Masks…", systemImage: "circle.hexagongrid")
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                                .help("Open Masks Manager scoped to \(sel.name)")
+                            }
                             if model.canUndo {
                                 Button { model.performUndo() } label: {
                                     Image(systemName: "arrow.uturn.backward").font(.system(size: 9.5))
@@ -580,16 +628,6 @@ struct ROIManagerView: View {
                                 }
                                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                                 .help("Run CellposeSAM strictly inside \(sel.name) (adds new mask layer)")
-                            }
-
-                            if model.hasActiveSegmentationMask {
-                                Button {
-                                    model.extractMaskStatsForROI(sel.id)
-                                } label: {
-                                    Label("Mask Stats", systemImage: "circle.hexagongrid").frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
-                                .help("Extract direct per-object stats for all mask cells inside \(sel.name) without creating ROIs")
                             }
                         }
                     }
@@ -719,16 +757,26 @@ struct ROIManagerView: View {
                 if roiMeas?.cellCount != nil || roiMeas?.spotCount != nil {
                     HStack(spacing: 5) {
                         if let cc = roiMeas?.cellCount {
-                            Text(verbatim: "\(cc) cell\(cc == 1 ? "" : "s")")
+                            Button {
+                                model.extractMaskStatsForROI(roi.id)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(verbatim: "\(cc) cell\(cc == 1 ? "" : "s")")
+                                    Image(systemName: "arrow.up.forward")
+                                        .font(.system(size: 7, weight: .bold))
+                                }
                                 .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .padding(.horizontal, 5).padding(.vertical, 1.5)
                                 .foregroundStyle(WorkbenchPalette.emerald)
                                 .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Open Masks Manager scoped to \(roi.name)")
                         }
                         if let sc = roiMeas?.spotCount {
                             Text(verbatim: "\(sc) spot\(sc == 1 ? "" : "s")")
                                 .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .padding(.horizontal, 5).padding(.vertical, 1.5)
                                 .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
                                 .background(Capsule().fill(Color(red: 0.14, green: 0.92, blue: 1.0).opacity(0.14)))
                         }
@@ -814,7 +862,7 @@ struct ROIManagerView: View {
                 }
             }
             if model.hasActiveSegmentationMask {
-                Button("Extract Mask Stats in ROI") {
+                Button("Inspect Masks in ROI…") {
                     model.extractMaskStatsForROI(roi.id)
                 }
             }
@@ -904,37 +952,380 @@ struct ROIManagerView: View {
         }
     }
 
-    private func copyDisplayedMeasurementsTSV(_ measurements: [ROIMeasurementResult], isFiltered: Bool) {
-        guard !measurements.isEmpty else {
+    private struct ROIMeasurementTableEntry {
+        let rowID: String
+        let result: ROIMeasurementResult
+        let channel: ChannelROIMeasurement
+        let isFlagged: Bool
+        let isVisible: Bool
+    }
+
+    private func shortROITypeName(_ type: ImageJROI.ShapeType) -> String {
+        switch type {
+        case .rect: return "Rect"
+        case .oval: return "Oval"
+        case .polygon: return "Poly"
+        case .freehand: return "Free"
+        case .traced: return "Trace"
+        case .line: return "Line"
+        case .polyline: return "PLine"
+        case .freeline: return "FLine"
+        case .angle: return "Angle"
+        case .point: return "Pts"
+        case .noRoi: return "Empty"
+        }
+    }
+
+    private func displayChannelName(for ch: ChannelROIMeasurement) -> String {
+        guard ch.isPartner else { return ch.channelLabel }
+        let trimmed = ch.channelLabel.trimmingCharacters(in: .whitespaces)
+        if trimmed.lowercased().hasPrefix("partner:") {
+            let stripped = String(trimmed.dropFirst("partner:".count)).trimmingCharacters(in: .whitespaces)
+            return stripped.isEmpty ? ch.channelLabel : stripped
+        }
+        return ch.channelLabel
+    }
+
+    private func buildMeasurementTableModel(
+        from measurements: [ROIMeasurementResult]
+    ) -> (
+        columns: [ScientificTableColumn],
+        rows: [ScientificTableRow],
+        entryByRowID: [String: ROIMeasurementTableEntry]
+    ) {
+        let roiByID = Dictionary(uniqueKeysWithValues: model.managedROIs.map { ($0.id, $0) })
+        let hasCalibratedArea = measurements.contains { $0.areaUm2 != nil }
+        let hasCells = measurements.contains { $0.cellCount != nil } || model.hasActiveSegmentationMask
+        let spotsLoaded = (model.effectiveSpotiflow != nil)
+            || measurements.contains { $0.spotCount != nil || $0.channels.contains { $0.spotCount != nil } }
+
+        var columns: [ScientificTableColumn] = [
+            ScientificTableColumn(id: "roi", title: "ROI", width: .flexible(min: 88, ideal: 112, max: 168), alignment: .leading),
+            ScientificTableColumn(id: "type", title: "Type", width: .fixed(60), alignment: .leading),
+            ScientificTableColumn(id: "channel", title: "Channel", width: .flexible(min: 96, ideal: 122, max: 180), alignment: .leading),
+            ScientificTableColumn(
+                id: "area",
+                title: hasCalibratedArea ? "Area (µm²)" : "Area (px)",
+                width: .fixed(82),
+                alignment: .trailing
+            ),
+            ScientificTableColumn(id: "mean", title: "Mean", width: .fixed(64), alignment: .trailing),
+            ScientificTableColumn(id: "median", title: "Median", width: .fixed(58), alignment: .trailing),
+            ScientificTableColumn(id: "sd", title: "SD", width: .fixed(58), alignment: .trailing),
+            ScientificTableColumn(id: "min", title: "Min", width: .fixed(52), alignment: .trailing),
+            ScientificTableColumn(id: "max", title: "Max", width: .fixed(54), alignment: .trailing),
+            ScientificTableColumn(id: "intDen", title: "IntDen", width: .fixed(84), alignment: .trailing),
+        ]
+        if hasCells {
+            columns.append(ScientificTableColumn(
+                id: "cells",
+                title: "Cells",
+                width: .fixed(50),
+                alignment: .trailing,
+                help: "Unique segmented mask cells intersecting this ROI"
+            ))
+        }
+        columns.append(ScientificTableColumn(
+            id: "chSpots",
+            title: "Ch Spots",
+            width: .fixed(66),
+            alignment: .trailing,
+            help: "Per-channel spots inside this ROI (ROI total exported as ROI_Total_Spots)"
+        ))
+        columns.append(ScientificTableColumn(
+            id: "flag",
+            title: "Flag",
+            width: .fixed(56),
+            alignment: .center,
+            help: "ROI curation flag status"
+        ))
+
+        let selectedROIIDs = model.effectiveSelectedROIIDs
+        var rows: [ScientificTableRow] = []
+        var entryByRowID: [String: ROIMeasurementTableEntry] = [:]
+
+        for res in measurements {
+            let managed = roiByID[res.roiID]
+            let isFlagged = managed?.isFlagged ?? false
+            let isVisible = managed?.isVisible ?? true
+            let isSelROI = selectedROIIDs.contains(res.roiID)
+            let areaText: String = {
+                if hasCalibratedArea {
+                    if let a = res.areaUm2 { return String(format: "%.2f", a) }
+                    return "\(Fmt.grouped(res.pixelCount)) px"
+                }
+                return Fmt.grouped(res.pixelCount)
+            }()
+            let areaSort = res.areaUm2 ?? Double(res.pixelCount)
+            let isSingleChannel = res.channels.count == 1
+
+            for ch in res.channels {
+                let rowID = "\(res.roiID.uuidString)::\(ch.id)"
+                let dotColor = channelDotColor(for: ch)
+
+                // CRITICAL [P0 4.1]: Display strictly per-channel `ch.spotCount`, NEVER repeat ROI-total `res.spotCount` across channels!
+                let chSpotsCell: ScientificCellContent = {
+                    if let n = ch.spotCount {
+                        let secondary: String? = (isSingleChannel && res.spotCount != nil && res.spotCount != n)
+                            ? "(\(res.spotCount!))"
+                            : nil
+                        return ScientificCellContent(
+                            "\(n)",
+                            secondaryText: secondary,
+                            textColor: n > 0 ? Color(red: 0.14, green: 0.92, blue: 1.0) : Darkroom.secondary,
+                            isMonospaced: true,
+                            sortNumber: Double(n)
+                        )
+                    }
+                    if spotsLoaded && !ch.isPartner {
+                        return ScientificCellContent(
+                            "0",
+                            textColor: Darkroom.tertiary,
+                            isMonospaced: true,
+                            sortNumber: 0
+                        )
+                    }
+                    return .dash
+                }()
+
+                let cellsCell: ScientificCellContent = {
+                    if let cc = res.cellCount {
+                        return ScientificCellContent(
+                            "\(cc)",
+                            textColor: cc > 0 ? WorkbenchPalette.emerald : Darkroom.tertiary,
+                            isMonospaced: true,
+                            sortNumber: Double(cc)
+                        )
+                    }
+                    return .dash
+                }()
+
+                let flagCell: ScientificCellContent = isFlagged
+                    ? ScientificCellContent(
+                        "",
+                        badge: ScientificCellBadge("Flag", color: Darkroom.amber),
+                        sortNumber: 1,
+                        sortText: "Flagged"
+                    )
+                    : ScientificCellContent(
+                        "—",
+                        textColor: Darkroom.tertiary,
+                        sortNumber: 0,
+                        sortText: ""
+                    )
+
+                let partnerCyan = Color(red: 0.14, green: 0.92, blue: 1.0)
+                let channelDisplayText = displayChannelName(for: ch)
+
+                var cells: [String: ScientificCellContent] = [
+                    "roi": ScientificCellContent(
+                        res.roiName,
+                        textColor: isSelROI ? WorkbenchPalette.emerald : Darkroom.text,
+                        isBold: isSelROI
+                    ),
+                    "type": ScientificCellContent(
+                        shortROITypeName(res.roiType),
+                        textColor: Darkroom.secondary,
+                        sortText: res.roiType.displayName,
+                        help: res.roiType.displayName
+                    ),
+                    "channel": ScientificCellContent(
+                        channelDisplayText,
+                        dotColor: dotColor,
+                        leadingBadge: ch.isPartner ? ScientificCellBadge("P", color: partnerCyan) : nil,
+                        textColor: ch.isPartner ? partnerCyan : Darkroom.text,
+                        sortText: ch.channelLabel,
+                        help: ch.channelLabel
+                    ),
+                    "area": ScientificCellContent(
+                        areaText,
+                        textColor: Darkroom.secondary,
+                        isMonospaced: true,
+                        sortNumber: areaSort
+                    ),
+                    "mean": ScientificCellContent(
+                        String(format: "%.1f", ch.mean),
+                        textColor: Darkroom.text,
+                        isMonospaced: true,
+                        sortNumber: ch.mean
+                    ),
+                    "median": ScientificCellContent(
+                        String(format: "%.0f", ch.median),
+                        textColor: Darkroom.secondary,
+                        isMonospaced: true,
+                        sortNumber: ch.median
+                    ),
+                    "sd": ScientificCellContent(
+                        String(format: "%.1f", ch.stdDev),
+                        textColor: Darkroom.secondary,
+                        isMonospaced: true,
+                        sortNumber: ch.stdDev
+                    ),
+                    "min": ScientificCellContent(
+                        "\(ch.minValue)",
+                        textColor: Darkroom.secondary,
+                        isMonospaced: true,
+                        sortNumber: Double(ch.minValue)
+                    ),
+                    "max": ScientificCellContent(
+                        "\(ch.maxValue)",
+                        textColor: Darkroom.secondary,
+                        isMonospaced: true,
+                        sortNumber: Double(ch.maxValue)
+                    ),
+                    "intDen": ScientificCellContent(
+                        Fmt.grouped(Int(ch.intDen.rounded())),
+                        textColor: Darkroom.secondary,
+                        isMonospaced: true,
+                        sortNumber: ch.intDen
+                    ),
+                    "chSpots": chSpotsCell,
+                    "flag": flagCell,
+                ]
+                if hasCells {
+                    cells["cells"] = cellsCell
+                }
+
+                let entry = ROIMeasurementTableEntry(
+                    rowID: rowID,
+                    result: res,
+                    channel: ch,
+                    isFlagged: isFlagged,
+                    isVisible: isVisible
+                )
+                entryByRowID[rowID] = entry
+                rows.append(ScientificTableRow(
+                    id: rowID,
+                    cells: cells,
+                    isFlagged: isFlagged,
+                    isDimmed: !isVisible,
+                    rowTint: isSelROI ? Color.white.opacity(0.035) : nil
+                ))
+            }
+        }
+        return (columns, rows, entryByRowID)
+    }
+
+    private func formatSortedROIMeasurementRows(
+        _ entries: [ROIMeasurementTableEntry],
+        delimiter: String
+    ) -> String {
+        func escape(_ value: String) -> String {
+            if delimiter == "," {
+                if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
+                    return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
+                }
+                return value
+            }
+            return value
+                .replacingOccurrences(of: delimiter, with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+        }
+        let includeCells = entries.contains { $0.result.cellCount != nil }
+        let includeSpots = entries.contains { $0.result.spotCount != nil || $0.channel.spotCount != nil }
+        let includeFlag = entries.contains { $0.isFlagged }
+
+        var headerCols = [
+            "ROI", "Type", "Channel", "Pixels", "Area_um2", "Perim_px", "Perim_um",
+            "Centroid_X", "Centroid_Y", "Mean", "StdDev", "Median", "Min", "Max", "IntDen", "RawIntDen",
+        ]
+        if includeCells { headerCols.append("Mask_Cells") }
+        if includeSpots {
+            headerCols.append("Channel_Spots")
+            headerCols.append("ROI_Total_Spots")
+        }
+        if includeFlag { headerCols.append("Flagged") }
+
+        var lines = [headerCols.joined(separator: delimiter)]
+        lines.reserveCapacity(entries.count + 1)
+        for entry in entries {
+            let r = entry.result
+            let ch = entry.channel
+            let areaStr = r.areaUm2.map { String(format: "%.4f", $0) } ?? ""
+            let perimUmStr = r.perimeterUm.map { String(format: "%.4f", $0) } ?? ""
+            var cols = [
+                escape(r.roiName),
+                escape(r.roiType.displayName),
+                escape(ch.channelLabel),
+                String(r.pixelCount),
+                areaStr,
+                String(format: "%.2f", r.perimeterPx),
+                perimUmStr,
+                String(format: "%.2f", r.centroidX),
+                String(format: "%.2f", r.centroidY),
+                String(format: "%.3f", ch.mean),
+                String(format: "%.3f", ch.stdDev),
+                String(format: "%.1f", ch.median),
+                String(ch.minValue),
+                String(ch.maxValue),
+                String(format: "%.2f", ch.intDen),
+                String(format: "%.0f", ch.rawIntDen),
+            ]
+            if includeCells { cols.append(r.cellCount.map(String.init) ?? "") }
+            if includeSpots {
+                cols.append(ch.spotCount.map(String.init) ?? "")
+                cols.append(r.spotCount.map(String.init) ?? "")
+            }
+            if includeFlag { cols.append(entry.isFlagged ? "1" : "0") }
+            lines.append(cols.joined(separator: delimiter))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func copyDisplayedEntriesTSV(_ entries: [ROIMeasurementTableEntry], roiCount: Int, isFiltered: Bool) {
+        guard !entries.isEmpty else {
             model.flashStatus("No visible ROI measurements to copy")
             return
         }
-        let tsv = ROIMeasurementEngine.formatTable(measurements, delimiter: "\t")
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(tsv, forType: .string)
-        let prefix = isFiltered ? "Copied \(measurements.count) filtered" : "Copied \(measurements.count)"
-        model.flashStatus("\(prefix) ROI measurement\(measurements.count == 1 ? "" : "s") (TSV)")
+        let tsv = formatSortedROIMeasurementRows(entries, delimiter: "\t")
+        ScientificDataTableExporter.copyToPasteboard(tsv)
+        let prefix = isFiltered ? "Copied \(roiCount) filtered" : "Copied \(roiCount)"
+        model.flashStatus("\(prefix) ROI measurement\(roiCount == 1 ? "" : "s") (\(entries.count) rows, TSV)")
     }
 
-    private func exportMeasurementsCSV(_ measurements: [ROIMeasurementResult], isFiltered: Bool) {
+    private func exportDisplayedEntriesCSV(_ entries: [ROIMeasurementTableEntry], roiCount: Int, isFiltered: Bool) {
+        guard !entries.isEmpty else {
+            model.flashStatus("No ROI measurements to export")
+            return
+        }
+        let stem = model.bundle?.title ?? "Fieldglass"
+        let csv = formatSortedROIMeasurementRows(entries, delimiter: ",")
+        ScientificDataTableExporter.presentSavePanel(
+            text: csv,
+            suggestedFilename: isFiltered ? "\(stem)_filtered_measurements.csv" : "\(stem)_measurements.csv",
+            title: isFiltered ? "Export Filtered ROI Measurements (CSV)" : "Export ROI Measurements (CSV)",
+            contentType: .commaSeparatedText,
+            directoryURL: model.bundle?.sourceDirectory,
+            onSaved: { dest in
+                model.flashStatus("Exported \(roiCount) ROI measurement\(roiCount == 1 ? "" : "s") (\(entries.count) rows) to \(dest.lastPathComponent)")
+            },
+            onError: { err in
+                model.errorMessage = "CSV export failed: \(err)"
+            }
+        )
+    }
+
+    private func exportAllMeasurementsCSV(_ measurements: [ROIMeasurementResult]) {
         guard !measurements.isEmpty else {
             model.flashStatus("No ROI measurements to export")
             return
         }
-        let panel = NSSavePanel()
-        panel.title = isFiltered ? "Export Filtered ROI Measurements (CSV)" : "Export ROI Measurements (CSV)"
         let stem = model.bundle?.title ?? "Fieldglass"
-        panel.nameFieldStringValue = isFiltered ? "\(stem)_filtered_measurements.csv" : "\(stem)_measurements.csv"
-        panel.allowedContentTypes = [.commaSeparatedText]
-        guard panel.runModal() == .OK, let dest = panel.url else { return }
         let csv = ROIMeasurementEngine.formatTable(measurements, delimiter: ",")
-        do {
-            try csv.write(to: dest, atomically: true, encoding: .utf8)
-            model.flashStatus("Exported \(measurements.count) ROI measurement\(measurements.count == 1 ? "" : "s") to \(dest.lastPathComponent)")
-        } catch {
-            model.errorMessage = "CSV export failed: \(error.localizedDescription)"
-        }
+        ScientificDataTableExporter.presentSavePanel(
+            text: csv,
+            suggestedFilename: "\(stem)_measurements.csv",
+            title: "Export All ROI Measurements (CSV)",
+            contentType: .commaSeparatedText,
+            directoryURL: model.bundle?.sourceDirectory,
+            onSaved: { dest in
+                model.flashStatus("Exported \(measurements.count) ROI measurement\(measurements.count == 1 ? "" : "s") to \(dest.lastPathComponent)")
+            },
+            onError: { err in
+                model.errorMessage = "CSV export failed: \(err)"
+            }
+        )
     }
 
     private var measurementTablePane: some View {
@@ -942,12 +1333,38 @@ struct ROIManagerView: View {
         let totalCount = model.roiMeasurements.count
         let hasPartner = hasPartnerMeasurements
         let isFiltered = rows.count < totalCount || effectiveChannelFilter != 0
-        let hasCells = rows.contains { $0.cellCount != nil }
-        let hasSpots = rows.contains { $0.spotCount != nil }
         let totalAreaUm2: Double? = {
             let areas = rows.compactMap(\.areaUm2)
             return areas.isEmpty ? nil : areas.reduce(0, +)
         }()
+
+        let tableModel = buildMeasurementTableModel(from: rows)
+        let sortedTableRows = ScientificDataTableSorter.sort(tableModel.rows, by: tableSortSpec)
+        let sortedEntries = sortedTableRows.compactMap { tableModel.entryByRowID[$0.id] }
+        let activeSelectedRowID: String? = {
+            if let explicit = selectedTableRowID, tableModel.entryByRowID[explicit] != nil {
+                return explicit
+            }
+            if let selROI = model.selectedROIID {
+                return sortedTableRows.first(where: { tableModel.entryByRowID[$0.id]?.result.roiID == selROI })?.id
+            }
+            return nil
+        }()
+
+        var availableChannels: [String] = []
+        var seenCh = Set<String>()
+        for r in rows {
+            for ch in r.channels where seenCh.insert(ch.channelLabel).inserted {
+                availableChannels.append(ch.channelLabel)
+            }
+        }
+        let flaggedROIIDs = Set(model.managedROIs.filter(\.isFlagged).map(\.id))
+        let summaryResult = SummaryTableEngine.summarizeROIs(
+            rows,
+            config: model.sharedSummaryConfig,
+            flaggedROIIDs: flaggedROIIDs
+        )
+        let stem = model.bundle?.title ?? "Fieldglass"
 
         return VStack(spacing: 0) {
             HStack(spacing: 6) {
@@ -979,30 +1396,30 @@ struct ROIManagerView: View {
                 .help("Recompute measurements now")
 
                 Button {
-                    copyDisplayedMeasurementsTSV(rows, isFiltered: isFiltered)
+                    copyDisplayedEntriesTSV(sortedEntries, roiCount: rows.count, isFiltered: isFiltered)
                 } label: {
                     Label(isFiltered ? "Copy Filtered TSV" : "Copy TSV", systemImage: "doc.on.doc")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                .disabled(rows.isEmpty)
+                .disabled(sortedEntries.isEmpty)
                 .help(isFiltered
-                      ? "Copy the \(rows.count) filtered ROI measurement row\(rows.count == 1 ? "" : "s") shown below as TSV"
-                      : "Copy all ROI measurements shown below as TSV")
+                      ? "Copy the \(sortedEntries.count) filtered & sorted ROI rows shown below as TSV"
+                      : "Copy all ROI measurements shown below in current sort order as TSV")
 
                 Button {
-                    exportMeasurementsCSV(rows, isFiltered: isFiltered)
+                    exportDisplayedEntriesCSV(sortedEntries, roiCount: rows.count, isFiltered: isFiltered)
                 } label: {
                     Label(isFiltered ? "Filtered CSV…" : "CSV…", systemImage: "tablecells")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
-                .disabled(rows.isEmpty)
+                .disabled(sortedEntries.isEmpty)
                 .help(isFiltered
-                      ? "Export the \(rows.count) filtered ROI measurement row\(rows.count == 1 ? "" : "s") as CSV"
-                      : "Export ROI measurements as CSV")
+                      ? "Export the \(sortedEntries.count) filtered & sorted ROI rows as CSV"
+                      : "Export ROI measurements in current sort order as CSV")
 
                 if isFiltered && totalCount > 0 {
                     Button("All CSV…") {
-                        exportMeasurementsCSV(model.roiMeasurements, isFiltered: false)
+                        exportAllMeasurementsCSV(model.roiMeasurements)
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .help("Export all \(totalCount) unfiltered ROI measurements as CSV")
@@ -1037,36 +1454,94 @@ struct ROIManagerView: View {
                 .background(Darkroom.sidebar.opacity(0.6))
             }
 
+            if model.isDepthColorProjectionActive {
+                Divider().overlay(Darkroom.hairline)
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Darkroom.amber)
+                    Text("Depth-Color Z-projection is visual-only — switch to Max Intensity (MIP) to measure fluorescence intensities.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Darkroom.text)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("Switch to Max (MIP)") {
+                        model.setZProjectionMode(.max)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .fixedSize()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Darkroom.amber.opacity(0.11))
+            }
+
+            if !rows.isEmpty {
+                Divider().overlay(Darkroom.hairline)
+                ScientificSummaryBar(
+                    summary: summaryResult,
+                    config: Binding(
+                        get: { model.sharedSummaryConfig },
+                        set: { model.sharedSummaryConfig = $0 }
+                    ),
+                    availableGroupings: [.byChannel, .overall, .byROI, .byFlagStatus],
+                    availableChannels: availableChannels,
+                    showCategoryToggles: true,
+                    showSummaryTable: $showSummaryTable,
+                    suggestedCSVFilename: "\(stem)_roi_summary.csv",
+                    exportDirectoryURL: model.bundle?.sourceDirectory,
+                    onFeedback: { model.flashStatus($0) }
+                )
+            }
+
             Divider().overlay(Darkroom.hairline)
 
-            if rows.isEmpty {
-                VStack(spacing: 8) {
-                    Text(isFiltered && totalCount > 0
-                         ? "No ROI measurements match the active filter."
-                         : "Measurements update as you draw, move, resize, or import ROIs.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Darkroom.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 28)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if showSummaryTable && !rows.isEmpty {
+                ScientificSummaryTableView(result: summaryResult)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                GeometryReader { tableGeo in
-                    ScrollView([.vertical, .horizontal]) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            tableHeader(hasCells: hasCells, hasSpots: hasSpots)
-                            Divider().overlay(Darkroom.hairline)
-                            ForEach(rows) { res in
-                                ForEach(res.channels) { ch in
-                                    measurementRow(res, ch, hasCells: hasCells, hasSpots: hasSpots)
-                                    Divider().overlay(Darkroom.hairline.opacity(0.42))
+                ScientificDataTable(
+                    columns: tableModel.columns,
+                    rows: tableModel.rows,
+                    sortSpec: $tableSortSpec,
+                    selectedRowID: activeSelectedRowID,
+                    onSelectRow: { row in
+                        selectedTableRowID = row.id
+                        if let entry = tableModel.entryByRowID[row.id] {
+                            model.selectROI(entry.result.roiID, inOrderedList: visibleROIs)
+                        }
+                    },
+                    onDoubleClickRow: { row in
+                        if let entry = tableModel.entryByRowID[row.id] {
+                            model.zoomToManagedROI(entry.result.roiID)
+                        }
+                    },
+                    emptyTitle: (isFiltered && totalCount > 0)
+                        ? "No ROI measurements match the active filter"
+                        : "No ROI measurements yet",
+                    emptySubtitle: (isFiltered && totalCount > 0)
+                        ? "Broaden your search, shape, or curation filter to view measurements."
+                        : "Measurements update as you draw, move, resize, or import ROIs.",
+                    rowContextMenu: { row in
+                        if let entry = tableModel.entryByRowID[row.id] {
+                            let roiID = entry.result.roiID
+                            let roiName = entry.result.roiName
+                            Button("Zoom to \(roiName)") { model.zoomToManagedROI(roiID) }
+                            Button(entry.isFlagged ? "Unflag \(roiName)" : "Flag \(roiName)") {
+                                model.toggleFlagManagedROI(roiID)
+                            }
+                            if model.hasActiveSegmentationMask {
+                                Button("Inspect Masks in \(roiName)…") {
+                                    model.extractMaskStatsForROI(roiID)
                                 }
                             }
+                            Divider()
+                            Button("Delete \(roiName)", role: .destructive) {
+                                model.removeManagedROI(roiID)
+                            }
                         }
-                        .frame(minWidth: max(680, tableGeo.size.width), alignment: .leading)
-                        .padding(.bottom, 12)
                     }
-                }
+                )
             }
         }
     }
@@ -1078,70 +1553,5 @@ struct ROIManagerView: View {
             return match.display.tint.color
         }
         return Darkroom.secondary
-    }
-
-    private func tableHeader(hasCells: Bool, hasSpots: Bool) -> some View {
-        HStack(spacing: 8) {
-            Text("ROI").frame(minWidth: 88, maxWidth: 120, alignment: .leading)
-            Text("Channel").frame(minWidth: 112, maxWidth: 150, alignment: .leading)
-            Text("Area").frame(width: 78, alignment: .trailing)
-            Text("Mean").frame(width: 66, alignment: .trailing)
-            Text("StdDev").frame(width: 64, alignment: .trailing)
-            Text("Median").frame(width: 58, alignment: .trailing)
-            Text("Min–Max").frame(width: 92, alignment: .trailing)
-            Text("IntDen").frame(width: 92, alignment: .trailing)
-            if hasCells { Text("Cells").frame(width: 48, alignment: .trailing) }
-            if hasSpots { Text("Spots").frame(width: 52, alignment: .trailing) }
-            Spacer(minLength: 0)
-        }
-        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-        .foregroundStyle(Darkroom.secondary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color.white.opacity(0.03))
-    }
-
-    private func measurementRow(_ res: ROIMeasurementResult, _ ch: ChannelROIMeasurement, hasCells: Bool, hasSpots: Bool) -> some View {
-        let areaLabel = res.areaUm2.map { String(format: "%.2f µm²", $0) } ?? "\(Fmt.grouped(res.pixelCount)) px"
-        let isSel = model.effectiveSelectedROIIDs.contains(res.roiID)
-        return HStack(spacing: 8) {
-            Text(verbatim: res.roiName)
-                .foregroundStyle(isSel ? WorkbenchPalette.emerald : Darkroom.text)
-                .fontWeight(isSel ? .semibold : .regular)
-                .lineLimit(1)
-                .frame(minWidth: 88, maxWidth: 120, alignment: .leading)
-            HStack(spacing: 5) {
-                Circle().fill(channelDotColor(for: ch)).frame(width: 6, height: 6)
-                Text(verbatim: ch.channelLabel)
-                    .foregroundStyle(ch.isPartner ? Color(red: 0.14, green: 0.92, blue: 1.0) : Darkroom.text)
-                    .lineLimit(1)
-            }
-            .frame(minWidth: 112, maxWidth: 150, alignment: .leading)
-            Text(verbatim: areaLabel).frame(width: 78, alignment: .trailing)
-            Text(verbatim: String(format: "%.1f", ch.mean))
-                .foregroundStyle(Darkroom.text)
-                .frame(width: 66, alignment: .trailing)
-            Text(verbatim: String(format: "%.1f", ch.stdDev)).frame(width: 64, alignment: .trailing)
-            Text(verbatim: String(format: "%.0f", ch.median)).frame(width: 58, alignment: .trailing)
-            Text(verbatim: "\(ch.minValue)–\(ch.maxValue)").frame(width: 92, alignment: .trailing)
-            Text(verbatim: Fmt.grouped(Int(ch.intDen.rounded()))).frame(width: 92, alignment: .trailing)
-            if hasCells {
-                Text(verbatim: res.cellCount.map(String.init) ?? "—")
-                    .foregroundStyle(WorkbenchPalette.emerald)
-                    .frame(width: 48, alignment: .trailing)
-            }
-            if hasSpots {
-                Text(verbatim: res.spotCount.map(String.init) ?? "—")
-                    .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
-                    .frame(width: 52, alignment: .trailing)
-            }
-            Spacer(minLength: 0)
-        }
-        .font(.system(size: 11, design: .monospaced))
-        .monospacedDigit()
-        .foregroundStyle(Darkroom.secondary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 5)
-        .background(isSel ? Color.white.opacity(0.04) : Color.clear)
     }
 }

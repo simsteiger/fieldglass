@@ -56,12 +56,15 @@ public enum SpotiflowReader {
         let localCandidateDirs: [URL] = [
             dir.appendingPathComponent("_spots", isDirectory: true),
             dir.appendingPathComponent("spots", isDirectory: true),
+            dir.appendingPathComponent("_detect", isDirectory: true),
             dir
         ]
         let ancestorCandidateDirs: [URL] = [
             parent.appendingPathComponent("_spots", isDirectory: true),
             parent.appendingPathComponent("spots", isDirectory: true),
-            grandParent.appendingPathComponent("_spots", isDirectory: true)
+            parent.appendingPathComponent("_detect", isDirectory: true),
+            grandParent.appendingPathComponent("_spots", isDirectory: true),
+            grandParent.appendingPathComponent("_detect", isDirectory: true)
         ]
 
         func dedupeDirs(_ urls: [URL]) -> [URL] {
@@ -69,7 +72,7 @@ public enum SpotiflowReader {
             return urls.filter { seen.insert($0.standardizedFileURL.path).inserted }
         }
 
-        func matchingCSVs(in searchDir: URL, dedicated: Bool) -> [URL] {
+        func matchingCSVs(in searchDir: URL, dedicated: Bool, isDetectDir: Bool = false) -> [URL] {
             guard let entries = try? fm.contentsOfDirectory(at: searchDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
                 return []
             }
@@ -81,26 +84,37 @@ public enum SpotiflowReader {
                       !name.contains("combined_stats"),
                       !name.contains("landmarks"),
                       !name.contains("bigwarp") else { return false }
-                let isSpotFile = isRecognizedSpotFilename(name) || dedicated
+                let isSpotFile: Bool
+                if isDetectDir {
+                    isSpotFile = name.hasSuffix("_spots.csv")
+                        || name.hasSuffix("_puncta.csv")
+                        || name == "spots.csv"
+                        || name == "puncta.csv"
+                        || isRecognizedSpotFilename(name)
+                } else {
+                    isSpotFile = isRecognizedSpotFilename(name) || dedicated
+                }
                 guard isSpotFile else { return false }
-                return matchesImage(csvName: name, stem: baseStem, fov: fov, inDedicatedSpotsDir: dedicated)
+                return matchesImage(csvName: name, stem: baseStem, fov: fov, inDedicatedSpotsDir: dedicated || isDetectDir)
             }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         }
 
         func collectRuns(from searchDir: URL) -> [SpotiflowRun] {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: searchDir.path, isDirectory: &isDir), isDir.boolValue else { return [] }
-            let isDedicated = searchDir.lastPathComponent.lowercased() == "_spots" || searchDir.lastPathComponent.lowercased() == "spots"
+            let lowerDirName = searchDir.lastPathComponent.lowercased()
+            let isDetectDir = lowerDirName == "_detect"
+            let isDedicated = lowerDirName == "_spots" || lowerDirName == "spots"
             var runs: [SpotiflowRun] = []
 
-            // 1. Direct CSVs in searchDir — split by tool family (e.g. Spotiflow vs RS-FISH vs TrackMate)
-            // when multiple distinct spot-caller formats coexist in the same directory so A/B comparison stays clean.
-            let directCSVs = matchingCSVs(in: searchDir, dedicated: isDedicated)
+            // 1. Direct CSVs in searchDir — split by tool family (e.g. Spotiflow vs RS-FISH vs TrackMate
+            // vs chromasuite L3 Spots / L2 Puncta) when multiple distinct spot-caller formats coexist.
+            let directCSVs = matchingCSVs(in: searchDir, dedicated: isDedicated, isDetectDir: isDetectDir)
             if !directCSVs.isEmpty {
                 var groupedByFamily: [(family: String, urls: [URL])] = []
                 var familyIndex: [String: Int] = [:]
                 for csvURL in directCSVs {
-                    let fam = spotFileFamily(csvURL.lastPathComponent)
+                    let fam = spotFileFamily(csvURL.lastPathComponent, inDetectDir: isDetectDir)
                     if let idx = familyIndex[fam] {
                         groupedByFamily[idx].urls.append(csvURL)
                     } else {
@@ -112,13 +126,20 @@ public enum SpotiflowReader {
                     guard let ds = load(csvURLs: group.urls, sourceDirectory: searchDir, channels: channels, maskPlane: maskPlane, width: width, height: height) else {
                         continue
                     }
-                    let isPrimaryFamily = groupedByFamily.count == 1 || group.family == "default"
+                    let isPrimaryFamily = !isDetectDir && (groupedByFamily.count == 1 || group.family == "default")
                     let runID = isPrimaryFamily ? "root:\(searchDir.path)" : "root:\(searchDir.path):\(group.family)"
                     let runName: String = {
+                        if group.family == "chromasuite · L3 Spots" || group.family == "chromasuite · L2 Puncta" {
+                            return group.family
+                        }
                         if let m = ds.modelName, !m.isEmpty { return m }
                         return group.family == "default" ? "default" : group.family
                     }()
-                    runs.append(SpotiflowRun(id: runID, name: runName, modelName: ds.modelName ?? (group.family == "default" ? nil : group.family), directory: searchDir, dataset: ds))
+                    let modelLabel: String? = {
+                        if group.family.hasPrefix("chromasuite") { return "chromasuite" }
+                        return ds.modelName ?? (group.family == "default" ? nil : group.family)
+                    }()
+                    runs.append(SpotiflowRun(id: runID, name: runName, modelName: modelLabel, directory: searchDir, dataset: ds))
                 }
             }
 
@@ -376,7 +397,7 @@ public enum SpotiflowReader {
                 let ix = min(max(Int(row.x.rounded()), 0), max(0, width - 1))
                 let iy = min(max(Int(row.y.rounded()), 0), max(0, height - 1))
                 let rawCell = maskPlane?.sample(x: ix, y: iy)
-                let cellID: UInt16? = (rawCell ?? 0) > 0 ? rawCell : nil
+                let cellID: UInt16? = (rawCell ?? 0) > 0 ? rawCell : row.cellID
                 let peak: UInt16? = {
                     if let intensity = row.intensity, intensity.isFinite, intensity > 0 {
                         if intensity >= 1.0 {
@@ -959,11 +980,13 @@ public enum SpotiflowReader {
         let y: Double
         let z: Double?
         var prob: Double
+        let qValue: Double?
         let intensity: Double?
         let qualityScore: Double?
         let wavelengthNm: Int?
         let channelIndex: Int?
         let channelRaw: String?
+        let cellID: UInt16?
     }
 
     private struct ParsedCSV {
@@ -1047,23 +1070,31 @@ public enum SpotiflowReader {
         guard let xIdx = xCol, let yIdx = yCol else { return nil }
 
         let pCol = header.firstIndex { ["confidence", "prob", "probability", "score", "p"].contains($0) }
-        let qualityCol = header.firstIndex { ["quality", "snr", "snr_ch1"].contains($0) }
+        let qValCol = header.firstIndex { ["q_value", "qvalue", "fdr", "bh_q", "padj", "p_adj"].contains($0) }
+        let qualityCol = header.firstIndex { ["quality", "snr", "snr_ch1", "local_snr", "peak_snr"].contains($0) }
         let intensityCol = header.firstIndex {
             [
                 "intensity", "peak_intensity", "peak_uint16", "integrated_intensity",
+                "bg_subtracted_intensity", "net_intensity", "mean_intensity",
                 "max_intensity_ch1", "mean_intensity_ch1", "total_intensity_ch1",
                 "amplitude", "amp", "flux"
             ].contains($0)
         }
         let nmCol = header.firstIndex { ["wavelength_nm", "wavelength", "nm"].contains($0) }
         let chCol = header.firstIndex { ["channel", "channel_label", "ch", "c", "channel_index", "channel_idx"].contains($0) }
+        let cellCol = header.firstIndex { ["cell_id", "cellid", "label", "label_id", "object_id", "compartment_id"].contains($0) }
 
         let isTrackMateHeader = header.contains("position_x") && header.contains("position_y")
         let isRSFishHeader = header.contains("x") && header.contains("y") && header.contains("intensity")
             && (header.contains("c") || header.contains("t"))
+        let isChromaSuiteHeader = (qValCol != nil || header.contains("snr"))
+            && (header.contains("x_px") || header.contains("x"))
+            && (header.contains("y_px") || header.contains("y"))
+            && !isTrackMateHeader && !isRSFishHeader
         let detectedSourceName: String? = {
             if isTrackMateHeader { return "TrackMate" }
             if isRSFishHeader { return "RS-FISH" }
+            if isChromaSuiteHeader { return "chromasuite" }
             return nil
         }()
 
@@ -1107,6 +1138,10 @@ public enum SpotiflowReader {
                 guard c < fields.count, let v = Double(fields[c]), v.isFinite else { return nil }
                 return v
             }
+            let qVal: Double? = qValCol.flatMap { c in
+                guard c < fields.count, let v = Double(fields[c]), v.isFinite, v >= 0, v <= 1 else { return nil }
+                return v
+            }
             let intensityVal: Double? = intensityCol.flatMap { c in
                 guard c < fields.count, let v = Double(fields[c]), v.isFinite else { return nil }
                 return v
@@ -1115,7 +1150,21 @@ public enum SpotiflowReader {
                 guard c < fields.count, let v = Double(fields[c]), v.isFinite else { return nil }
                 return v
             }
-            let prob = min(1.0, max(0.0, rawP ?? 1.0))
+            let rowCellID: UInt16? = cellCol.flatMap { c in
+                guard c < fields.count else { return nil }
+                let s = fields[c].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !s.isEmpty else { return nil }
+                if let n = Int(s), n > 0, n <= Int(UInt16.max) { return UInt16(n) }
+                if let d = Double(s), d.isFinite, d >= 1, d <= Double(UInt16.max), abs(d - d.rounded()) < 1e-6 {
+                    return UInt16(d.rounded())
+                }
+                return nil
+            }
+            let prob: Double = {
+                if let rawP { return min(1.0, max(0.0, rawP)) }
+                if let qVal { return min(1.0, max(0.0, 1.0 - qVal)) }
+                return 1.0
+            }()
 
             let rawChStr: String? = chCol.flatMap { c in
                 guard c < fields.count else { return nil }
@@ -1142,11 +1191,17 @@ public enum SpotiflowReader {
                     }
                 }
                 if rowNm == nil {
-                    // Integer channel index (e.g. RS-FISH `c` column: 0-based or 1-based, or float like `1.0`)
+                    // Integer channel index (e.g. RS-FISH `c` column: 0-based or 1-based, or `ch0` / `C1`)
                     let parsedIdx: Int? = Int(rawChStr) ?? Double(rawChStr).flatMap { d in
                         guard d.isFinite, abs(d - d.rounded()) < 1e-6 else { return nil }
                         return Int(d.rounded())
-                    }
+                    } ?? {
+                        let lower = rawChStr.lowercased()
+                        if let m = lower.wholeMatch(of: /(?:ch|channel|c)[_\-\s]*(\d+)/) {
+                            return Int(m.output.1)
+                        }
+                        return nil
+                    }()
                     if let idx = parsedIdx, idx >= 0, idx < 64 {
                         rowChannelIndex = idx
                         distinctChannelIndices.insert(idx)
@@ -1160,18 +1215,21 @@ public enum SpotiflowReader {
                 y: y,
                 z: z,
                 prob: prob,
+                qValue: qVal,
                 intensity: intensityVal,
                 qualityScore: qualityVal,
                 wavelengthNm: rowNm,
                 channelIndex: rowChannelIndex,
-                channelRaw: rawChStr
+                channelRaw: rawChStr,
+                cellID: rowCellID
             ))
         }
 
-        // When CSV has no explicit probability column (RS-FISH `intensity`, TrackMate `QUALITY`,
-        // Big-FISH/AirLocalize `intensity`), normalize scores per channel into `probability ∈ [0.5, 1.0]`
-        // so Fieldglass's probability threshold slider behaves smoothly & monotonically.
-        if pCol == nil, !rows.isEmpty {
+        // When CSV has no explicit probability or q_value/fdr column (RS-FISH `intensity`, TrackMate `QUALITY`,
+        // chromasuite `snr`-only, Big-FISH/AirLocalize `intensity`), normalize scores per channel into
+        // `probability ∈ [0.5, 1.0]` so Fieldglass's probability threshold slider behaves smoothly & monotonically.
+        let hasQValues = qValCol != nil && rows.contains { $0.qValue != nil }
+        if pCol == nil, !hasQValues, !rows.isEmpty {
             let useQuality = qualityCol != nil && rows.contains { $0.qualityScore != nil }
             let useIntensity = !useQuality && intensityCol != nil && rows.contains { $0.intensity != nil }
             if useQuality || useIntensity {
@@ -1235,6 +1293,9 @@ public enum SpotiflowReader {
         lowerName.contains("_spots")
             || lowerName.hasPrefix("spots_")
             || lowerName == "spots.csv"
+            || lowerName.contains("_puncta")
+            || lowerName.hasPrefix("puncta_")
+            || lowerName == "puncta.csv"
             || lowerName.contains("spotiflow")
             || lowerName.contains("_rsfish")
             || lowerName.hasPrefix("rsfish_")
@@ -1251,8 +1312,14 @@ public enum SpotiflowReader {
             || lowerName.contains("airlocalize")
     }
 
-    private static func spotFileFamily(_ fileName: String) -> String {
+    private static func spotFileFamily(_ fileName: String, inDetectDir: Bool = false) -> String {
         let lower = fileName.lowercased()
+        if lower.contains("_puncta") || lower.hasPrefix("puncta_") || lower == "puncta.csv" {
+            return "chromasuite · L2 Puncta"
+        }
+        if inDetectDir && (lower.contains("_spots") || lower.hasPrefix("spots_") || lower == "spots.csv") {
+            return "chromasuite · L3 Spots"
+        }
         if lower.contains("rsfish") || lower.contains("rs-fish") || lower.contains("rs_fish") {
             return "RS-FISH"
         }
@@ -1335,5 +1402,229 @@ public enum SpotiflowReader {
             return fieldToken(in: csvName) == nil
         }
         return false
+    }
+
+    // MARK: - chroma-suite v2 `_detect/` Companion QC Metadata Reader
+
+    /// Lightweight metadata & companion table inventory read from `chroma-suite v2`'s `_detect/` folder.
+    public struct DetectCompanionQC: Sendable, Equatable {
+        public let detectDirectory: URL
+        public let paramsJSONURL: URL?
+        /// Indicates whether in-sample PSF calibration succeeded (`psf_in_sample` boolean or non-empty dict).
+        public let psfInSample: Bool?
+        /// Flattened numeric metrics extracted when `psf_in_sample` is a JSON object (e.g. `sigma_px`, `fwhm_px`).
+        public let psfInSampleMetrics: [String: Double]
+        public let psfWarnings: [String]
+        public let qcInvalid: Bool
+        public let cellRimPx: Double?
+        public let cellsCSVURL: URL?
+        public let compartmentsCSVURL: URL?
+        public let denseRegionsCSVURL: URL?
+        public let colocCSVURL: URL?
+
+        public var hasCompanionTables: Bool {
+            cellsCSVURL != nil || compartmentsCSVURL != nil || denseRegionsCSVURL != nil || colocCSVURL != nil
+        }
+
+        public var hasWarningsOrInvalidQC: Bool {
+            qcInvalid || !psfWarnings.isEmpty
+        }
+
+        public init(
+            detectDirectory: URL,
+            paramsJSONURL: URL? = nil,
+            psfInSample: Bool? = nil,
+            psfInSampleMetrics: [String: Double] = [:],
+            psfWarnings: [String] = [],
+            qcInvalid: Bool = false,
+            cellRimPx: Double? = nil,
+            cellsCSVURL: URL? = nil,
+            compartmentsCSVURL: URL? = nil,
+            denseRegionsCSVURL: URL? = nil,
+            colocCSVURL: URL? = nil
+        ) {
+            self.detectDirectory = detectDirectory
+            self.paramsJSONURL = paramsJSONURL
+            self.psfInSample = psfInSample
+            self.psfInSampleMetrics = psfInSampleMetrics
+            self.psfWarnings = psfWarnings
+            self.qcInvalid = qcInvalid
+            self.cellRimPx = cellRimPx
+            self.cellsCSVURL = cellsCSVURL
+            self.compartmentsCSVURL = compartmentsCSVURL
+            self.denseRegionsCSVURL = denseRegionsCSVURL
+            self.colocCSVURL = colocCSVURL
+        }
+    }
+
+    /// Discovers sibling/ancestor `_detect/<stem>_detect_params.json` QC metadata (`psf_in_sample`,
+    /// `psf_warnings`, `qc_invalid`, `cell_rim_px`) and companion `_cells.csv`, `_compartments.csv`,
+    /// `_dense_regions.csv`, and `_coloc.csv` files written by `chroma-suite v2`.
+    public static func discoverDetectQC(near imageURL: URL) -> DetectCompanionQC? {
+        let fm = FileManager.default
+        let dir = imageURL.deletingLastPathComponent()
+        let parent = dir.deletingLastPathComponent()
+        let grandParent = parent.deletingLastPathComponent()
+
+        var rawCandidates: [URL] = []
+        if dir.lastPathComponent.lowercased() == "_detect" {
+            rawCandidates.append(dir)
+        }
+        rawCandidates.append(dir.appendingPathComponent("_detect", isDirectory: true))
+        rawCandidates.append(parent.appendingPathComponent("_detect", isDirectory: true))
+        rawCandidates.append(grandParent.appendingPathComponent("_detect", isDirectory: true))
+
+        var seenDirs = Set<String>()
+        let candidateDirs = rawCandidates.filter { seenDirs.insert($0.standardizedFileURL.path).inserted }
+
+        let rawStem = DIPSInspector.tiffStem(of: imageURL)
+        let rawStemLower = rawStem.lowercased()
+        let baseStem = cleanStem(rawStem)
+        let fov = fieldToken(in: rawStem)
+
+        func pickMatchingFile(in entries: [URL], suffix: String, bareName: String) -> URL? {
+            let candidates = entries.filter { url in
+                let lower = url.lastPathComponent.lowercased()
+                guard !lower.hasPrefix("._") else { return false }
+                return lower == bareName || lower.hasSuffix(suffix)
+            }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            guard !candidates.isEmpty else { return nil }
+
+            let exactRaw = "\(rawStemLower)\(suffix)"
+            if let match = candidates.first(where: { $0.lastPathComponent.lowercased() == exactRaw }) {
+                return match
+            }
+            if !baseStem.isEmpty {
+                let exactClean = "\(baseStem)\(suffix)"
+                if let match = candidates.first(where: { $0.lastPathComponent.lowercased() == exactClean }) {
+                    return match
+                }
+            }
+            if let match = candidates.first(where: {
+                let lower = $0.lastPathComponent.lowercased()
+                return lower != bareName && matchesImage(csvName: lower, stem: baseStem, fov: fov, inDedicatedSpotsDir: true)
+            }) {
+                return match
+            }
+            return candidates.first(where: { $0.lastPathComponent.lowercased() == bareName })
+        }
+
+        func extractNumericMetrics(from dict: [String: Any], prefix: String = "") -> [String: Double] {
+            var out: [String: Double] = [:]
+            for (k, v) in dict {
+                let key = prefix.isEmpty ? k : "\(prefix).\(k)"
+                if let num = v as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+                    let d = num.doubleValue
+                    if d.isFinite { out[key] = d }
+                } else if let nested = v as? [String: Any] {
+                    for (nk, nv) in extractNumericMetrics(from: nested, prefix: key) {
+                        out[nk] = nv
+                    }
+                }
+            }
+            return out
+        }
+
+        func parseBool(_ value: Any?) -> Bool? {
+            if let b = value as? Bool { return b }
+            if let num = value as? NSNumber {
+                if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                    return num.boolValue
+                }
+                return num.doubleValue != 0
+            }
+            if let s = value as? String {
+                switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "true", "yes", "1": return true
+                case "false", "no", "0": return false
+                default: return nil
+                }
+            }
+            return nil
+        }
+
+        func parseDouble(_ value: Any?) -> Double? {
+            if let d = value as? Double, d.isFinite { return d }
+            if let i = value as? Int { return Double(i) }
+            if let num = value as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+                let d = num.doubleValue
+                return d.isFinite ? d : nil
+            }
+            if let s = value as? String, let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)), d.isFinite {
+                return d
+            }
+            return nil
+        }
+
+        for detectDir in candidateDirs {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: detectDir.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            guard let entries = try? fm.contentsOfDirectory(at: detectDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+                continue
+            }
+
+            let paramsURL = pickMatchingFile(in: entries, suffix: "_detect_params.json", bareName: "detect_params.json")
+            let cellsURL = pickMatchingFile(in: entries, suffix: "_cells.csv", bareName: "cells.csv")
+            let compartmentsURL = pickMatchingFile(in: entries, suffix: "_compartments.csv", bareName: "compartments.csv")
+            let denseRegionsURL = pickMatchingFile(in: entries, suffix: "_dense_regions.csv", bareName: "dense_regions.csv")
+            let colocURL = pickMatchingFile(in: entries, suffix: "_coloc.csv", bareName: "coloc.csv")
+
+            guard paramsURL != nil || cellsURL != nil || compartmentsURL != nil || denseRegionsURL != nil || colocURL != nil else {
+                continue
+            }
+
+            var psfInSample: Bool? = nil
+            var psfMetrics: [String: Double] = [:]
+            var psfWarnings: [String] = []
+            var qcInvalid = false
+            var cellRimPx: Double? = nil
+
+            if let paramsURL,
+               let data = try? Data(contentsOf: paramsURL),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let rawPSF = json["psf_in_sample"], !(rawPSF is NSNull) {
+                    if let dict = rawPSF as? [String: Any] {
+                        psfMetrics = extractNumericMetrics(from: dict)
+                        psfInSample = !dict.isEmpty
+                    } else if let b = parseBool(rawPSF) {
+                        psfInSample = b
+                    } else if let d = parseDouble(rawPSF) {
+                        psfMetrics["value"] = d
+                        psfInSample = d > 0
+                    }
+                }
+                if let warnArr = json["psf_warnings"] as? [Any] {
+                    psfWarnings = warnArr.compactMap { item -> String? in
+                        if let s = item as? String {
+                            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return t.isEmpty ? nil : t
+                        }
+                        return nil
+                    }
+                } else if let singleWarn = json["psf_warnings"] as? String {
+                    let t = singleWarn.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty { psfWarnings = [t] }
+                }
+                if let inv = parseBool(json["qc_invalid"]) {
+                    qcInvalid = inv
+                }
+                cellRimPx = parseDouble(json["cell_rim_px"])
+            }
+
+            return DetectCompanionQC(
+                detectDirectory: detectDir,
+                paramsJSONURL: paramsURL,
+                psfInSample: psfInSample,
+                psfInSampleMetrics: psfMetrics,
+                psfWarnings: psfWarnings,
+                qcInvalid: qcInvalid,
+                cellRimPx: cellRimPx,
+                cellsCSVURL: cellsURL,
+                compartmentsCSVURL: compartmentsURL,
+                denseRegionsCSVURL: denseRegionsURL,
+                colocCSVURL: colocURL
+            )
+        }
+        return nil
     }
 }

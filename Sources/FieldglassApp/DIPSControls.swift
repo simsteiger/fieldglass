@@ -139,20 +139,6 @@ struct DIPSInfoButton: View {
         return nil
     }
 
-    private var primaryURL: URL {
-        if let spatialURL = model.spatialBundle?.bundleURL { return spatialURL }
-        if bundle.sourceURLs.count == 1, let only = bundle.sourceURLs.first { return only }
-        return bundle.sourceDirectory
-    }
-
-    private var revealURLs: [URL] {
-        if let spatialURL = model.spatialBundle?.bundleURL { return [spatialURL] }
-        let existing = bundle.sourceURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
-        if !existing.isEmpty { return existing }
-        if FileManager.default.fileExists(atPath: bundle.sourceDirectory.path) { return [bundle.sourceDirectory] }
-        return []
-    }
-
     var body: some View {
         let isPresented = Binding(get: { model.showProvenancePopover }, set: { model.showProvenancePopover = $0 })
         HStack(spacing: 4) {
@@ -163,7 +149,9 @@ struct DIPSInfoButton: View {
             }
             .buttonStyle(.plain)
             .help("Image Info (I)")
-            .popover(isPresented: isPresented, arrowEdge: .bottom) { popover }
+            .popover(isPresented: isPresented, arrowEdge: .bottom) {
+                DIPSInfoPopoverView(model: model, bundle: bundle, info: info)
+            }
             if let level = qcLevel {
                 Button { model.showProvenancePopover.toggle() } label: {
                     Text(verbatim: level == "fail" ? "QC FAIL" : "QC WARN")
@@ -176,6 +164,26 @@ struct DIPSInfoButton: View {
                 .help(info?.denoiseQCDetail ?? "Denoise QC: \(info?.denoiseQCSeverity ?? "") — click for details")
             }
         }
+    }
+}
+
+struct DIPSInfoPopoverView: View {
+    let model: AppModel
+    let bundle: ChannelBundle
+    let info: DIPSMetadataSummary?
+
+    private var primaryURL: URL {
+        if let spatialURL = model.spatialBundle?.bundleURL { return spatialURL }
+        if bundle.sourceURLs.count == 1, let only = bundle.sourceURLs.first { return only }
+        return bundle.sourceDirectory
+    }
+
+    private var revealURLs: [URL] {
+        if let spatialURL = model.spatialBundle?.bundleURL { return [spatialURL] }
+        let existing = bundle.sourceURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
+        if !existing.isEmpty { return existing }
+        if FileManager.default.fileExists(atPath: bundle.sourceDirectory.path) { return [bundle.sourceDirectory] }
+        return []
     }
 
     private var rows: [(String, String)] {
@@ -207,7 +215,7 @@ struct DIPSInfoButton: View {
         return out
     }
 
-    private var popover: some View {
+    var body: some View {
         let canReveal = !revealURLs.isEmpty
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {

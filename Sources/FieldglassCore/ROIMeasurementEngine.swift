@@ -18,6 +18,8 @@ public struct ChannelROIMeasurement: Identifiable, Sendable, Equatable {
     public let intDen: Double
     /// Raw Integrated Density: exact sum of all raw uint16 pixel counts inside the ROI, matching ImageJ `RawIntDen`.
     public let rawIntDen: Double
+    /// Passing spot detections falling inside this ROI and belonging specifically to this channel (`nil` when no spots loaded).
+    public let spotCount: Int?
 
     public init(
         channelIndex: Int,
@@ -30,7 +32,8 @@ public struct ChannelROIMeasurement: Identifiable, Sendable, Equatable {
         minValue: UInt16,
         maxValue: UInt16,
         intDen: Double,
-        rawIntDen: Double
+        rawIntDen: Double,
+        spotCount: Int? = nil
     ) {
         self.channelIndex = channelIndex
         self.channelLabel = channelLabel
@@ -43,6 +46,7 @@ public struct ChannelROIMeasurement: Identifiable, Sendable, Equatable {
         self.maxValue = maxValue
         self.intDen = intDen
         self.rawIntDen = rawIntDen
+        self.spotCount = spotCount
     }
 }
 
@@ -65,6 +69,8 @@ public struct ROIMeasurementResult: Identifiable, Sendable, Equatable {
     /// Passing Spotiflow spot detections falling inside this ROI (when Spotiflow is loaded).
     public let spotCount: Int?
     public let channels: [ChannelROIMeasurement]
+    /// Non-destructive QC flag mirrored from the source `ImageJROI.isFlagged`.
+    public let isFlagged: Bool
 
     public init(
         id: UUID = UUID(),
@@ -79,7 +85,8 @@ public struct ROIMeasurementResult: Identifiable, Sendable, Equatable {
         centroidY: Double,
         cellCount: Int? = nil,
         spotCount: Int? = nil,
-        channels: [ChannelROIMeasurement]
+        channels: [ChannelROIMeasurement],
+        isFlagged: Bool = false
     ) {
         self.id = id
         self.roiID = roiID
@@ -94,6 +101,7 @@ public struct ROIMeasurementResult: Identifiable, Sendable, Equatable {
         self.cellCount = cellCount
         self.spotCount = spotCount
         self.channels = channels
+        self.isFlagged = isFlagged
     }
 }
 
@@ -321,6 +329,15 @@ public enum ROIMeasurementEngine {
         let pxAreaUm2: Double? = (pxX != nil && pxY != nil) ? (pxX! * pxY!) : nil
         let effectiveMask16: TIFFPlane? = maskPlane ?? (bundle.isLabelMask ? bundle.channels.first?.plane : bundle.maskPlane)
 
+        let hasValidPartner: Bool = {
+            guard let partner else { return false }
+            return partner.width == bundle.width && partner.height == bundle.height
+        }()
+        let hasPartnerTaggedSpots: Bool = spots?.contains(where: {
+            $0.channelLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("partner:")
+        }) ?? false
+        let primaryChannelCount = bundle.channels.count
+
         return rois.map { roi in
             let indices = samplePixelIndices(for: roi, width: bundle.width, height: bundle.height)
             let count = indices.count
@@ -363,33 +380,75 @@ public enum ROIMeasurementEngine {
                 cellCount = seen.count
             }
 
-            let spotCount: Int? = spots.map { list in
-                var n = 0
+            let roiSpots: [SpotiflowSpot]? = spots.map { list in
+                var matched: [SpotiflowSpot] = []
                 let bb = roi.bounds.insetBy(dx: -2, dy: -2)
                 for s in list {
                     let pt = CGPoint(x: s.xPx, y: s.yPx)
                     if bb.contains(pt), contains(point: pt, in: roi) {
-                        n += 1
+                        matched.append(s)
                     }
                 }
-                return n
+                return matched
             }
+            let spotCount: Int? = roiSpots?.count
 
             var chResults: [ChannelROIMeasurement] = []
             for ch in bundle.channels {
                 let plane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
+                let chSpotCount: Int? = roiSpots.map { inside in
+                    inside.reduce(into: 0) { acc, s in
+                        if hasValidPartner && s.channelLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("partner:") {
+                            return
+                        }
+                        if SpotiflowSpot.spot(
+                            s,
+                            matchesChannelIndex: ch.index,
+                            label: ch.label,
+                            wavelengthNm: ch.wavelengthNm,
+                            totalChannelCount: primaryChannelCount
+                        ) {
+                            acc += 1
+                        }
+                    }
+                }
                 chResults.append(measurePlane(
                     plane.pixels, indices: indices,
                     channelIndex: ch.index, label: ch.label, isPartner: false,
-                    areaForIntDen: areaForIntDen
+                    areaForIntDen: areaForIntDen,
+                    spotCount: chSpotCount
                 ))
             }
-            if let partner, partner.width == bundle.width, partner.height == bundle.height {
+            if hasValidPartner, let partner {
+                let partnerChannelCount = partner.channels.count
                 for ch in partner.channels {
+                    let partnerSpotCount: Int?
+                    if hasPartnerTaggedSpots, let inside = roiSpots {
+                        let matched = inside.reduce(into: 0) { acc, s in
+                            let isPartnerSpot = s.channelLabel
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                                .lowercased()
+                                .hasPrefix("partner:")
+                            guard isPartnerSpot else { return }
+                            if SpotiflowSpot.spot(
+                                s,
+                                matchesChannelIndex: ch.index,
+                                label: ch.label,
+                                wavelengthNm: ch.wavelengthNm,
+                                totalChannelCount: partnerChannelCount
+                            ) {
+                                acc += 1
+                            }
+                        }
+                        partnerSpotCount = matched
+                    } else {
+                        partnerSpotCount = nil
+                    }
                     chResults.append(measurePlane(
                         ch.plane.pixels, indices: indices,
                         channelIndex: ch.index, label: "Partner: \(ch.label)", isPartner: true,
-                        areaForIntDen: areaForIntDen
+                        areaForIntDen: areaForIntDen,
+                        spotCount: partnerSpotCount
                     ))
                 }
             }
@@ -399,7 +458,8 @@ public enum ROIMeasurementEngine {
                 perimeterPx: perimPx, perimeterUm: perimUm,
                 centroidX: cx, centroidY: cy,
                 cellCount: cellCount, spotCount: spotCount,
-                channels: chResults
+                channels: chResults,
+                isFlagged: roi.isFlagged
             )
         }
     }
@@ -410,14 +470,16 @@ public enum ROIMeasurementEngine {
         channelIndex: Int,
         label: String,
         isPartner: Bool,
-        areaForIntDen: Double
+        areaForIntDen: Double,
+        spotCount: Int? = nil
     ) -> ChannelROIMeasurement {
         let n = indices.count
         guard n > 0 else {
             return ChannelROIMeasurement(
                 channelIndex: channelIndex, channelLabel: label, isPartner: isPartner,
                 pixelCount: 0, mean: 0, stdDev: 0, median: 0,
-                minValue: 0, maxValue: 0, intDen: 0, rawIntDen: 0
+                minValue: 0, maxValue: 0, intDen: 0, rawIntDen: 0,
+                spotCount: spotCount
             )
         }
         var sum = 0.0
@@ -441,7 +503,8 @@ public enum ROIMeasurementEngine {
             return ChannelROIMeasurement(
                 channelIndex: channelIndex, channelLabel: label, isPartner: isPartner,
                 pixelCount: 0, mean: 0, stdDev: 0, median: 0,
-                minValue: 0, maxValue: 0, intDen: 0, rawIntDen: 0
+                minValue: 0, maxValue: 0, intDen: 0, rawIntDen: 0,
+                spotCount: spotCount
             )
         }
         let mean = sum / Double(actualN)
@@ -466,29 +529,44 @@ public enum ROIMeasurementEngine {
             minValue: lo,
             maxValue: hi,
             intDen: areaForIntDen * mean,
-            rawIntDen: sum
+            rawIntDen: sum,
+            spotCount: spotCount
         )
     }
 
     /// Formats measurement results as TSV (clipboard paste into Excel / Prism / R) or CSV.
     public static func formatTable(_ results: [ROIMeasurementResult], delimiter: String = "\t") -> String {
+        func escape(_ value: String) -> String {
+            if delimiter == "," {
+                if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
+                    return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
+                }
+                return value
+            }
+            return value.replacingOccurrences(of: delimiter, with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+        }
         let includeCells = results.contains { $0.cellCount != nil }
-        let includeSpots = results.contains { $0.spotCount != nil }
+        let includeSpots = results.contains { $0.spotCount != nil || $0.channels.contains { $0.spotCount != nil } }
         var headerCols = [
             "ROI", "Type", "Channel", "Pixels", "Area_um2", "Perim_px", "Perim_um",
             "Centroid_X", "Centroid_Y", "Mean", "StdDev", "Median", "Min", "Max", "IntDen", "RawIntDen",
         ]
         if includeCells { headerCols.append("Mask_Cells") }
-        if includeSpots { headerCols.append("Spots") }
+        if includeSpots {
+            headerCols.append("Channel_Spots")
+            headerCols.append("ROI_Total_Spots")
+        }
         var lines = [headerCols.joined(separator: delimiter)]
         for r in results {
             let areaStr = r.areaUm2.map { String(format: "%.4f", $0) } ?? ""
             let perimUmStr = r.perimeterUm.map { String(format: "%.4f", $0) } ?? ""
             for ch in r.channels {
                 var cols = [
-                    r.roiName.replacingOccurrences(of: delimiter, with: " "),
-                    r.roiType.displayName,
-                    ch.channelLabel.replacingOccurrences(of: delimiter, with: " "),
+                    escape(r.roiName),
+                    escape(r.roiType.displayName),
+                    escape(ch.channelLabel),
                     String(r.pixelCount),
                     areaStr,
                     String(format: "%.2f", r.perimeterPx),
@@ -504,7 +582,10 @@ public enum ROIMeasurementEngine {
                     String(format: "%.0f", ch.rawIntDen),
                 ]
                 if includeCells { cols.append(r.cellCount.map(String.init) ?? "") }
-                if includeSpots { cols.append(r.spotCount.map(String.init) ?? "") }
+                if includeSpots {
+                    cols.append(ch.spotCount.map(String.init) ?? "")
+                    cols.append(r.spotCount.map(String.init) ?? "")
+                }
                 lines.append(cols.joined(separator: delimiter))
             }
         }

@@ -148,6 +148,16 @@ struct StitchInspectorView: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Close inspector and zoom to F\(seam.tileA) ↔ F\(seam.tileB) at 200%")
             }
+            Button {
+                model.toggleSubwindowFloating(.stitchInspector)
+            } label: {
+                let isPinned = model.isSubwindowFloating(.stitchInspector)
+                Image(systemName: isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 10.5))
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSubwindowFloating(.stitchInspector)))
+            .help(model.isSubwindowFloating(.stitchInspector) ? "Unpin Stitch Inspector" : "Pin Stitch Inspector above canvas")
+
             Button("Done") { model.closeSubwindow(.stitchInspector) }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                 .keyboardShortcut(.cancelAction)

@@ -18,7 +18,7 @@ require iconutil
 require codesign
 require otool
 require lipo
-APP_VERSION="${FIELDGLASS_VERSION:-1.3.1}"
+APP_VERSION="${FIELDGLASS_VERSION:-1.4.0}"
 BUILD_VERSION="$(date +%Y%m%d%H%M%S)"
 has_relocatable_hdf5() {
   local dir="$1"

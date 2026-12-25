@@ -145,6 +145,15 @@ struct ZOrthoViewerView: View {
             if case .line(_, _, let w) = nextReq { activeLineWidth = max(1, w) }
             loadRequest(preserveViewSettings: true)
         }
+        .onChange(of: model.zOrthoStepSignal) { _, _ in
+            guard let vol = volume, vol.sizeZ > 1 else { return }
+            let nextZ = min(max(0, crossZ + model.zOrthoStepDelta), vol.sizeZ - 1)
+            if nextZ != crossZ || orthoMIP {
+                crossZ = nextZ
+                orthoMIP = false
+                rerenderOrtho(vol)
+            }
+        }
     }
 
     private var loadingSubtitle: String {

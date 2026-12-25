@@ -30,6 +30,8 @@ enum PreferencesTab: String, CaseIterable, Identifiable {
 struct PreferencesView: View {
     let model: AppModel
     @ViewState private var copiedMCPConfig = false
+    @ViewState private var cliRefreshToken = 0
+    @ViewState private var cliInstallError: String? = nil
     private var suite: ManagedSuiteController { model.pythonSuite }
 
     private var activeTab: PreferencesTab {
@@ -268,7 +270,7 @@ struct PreferencesView: View {
                 HStack(spacing: 12) {
                     floatingToggle("ROI Manager", kind: .roiManager)
                     floatingToggle("Masks Manager", kind: .maskManager)
-                    floatingToggle("Spots Manager", kind: .spotManager)
+                    floatingToggle("Spots", kind: .spotManager)
                     floatingToggle("Analysis Studio", kind: .analysisStudio)
                     Spacer()
                 }
@@ -686,8 +688,16 @@ struct PreferencesView: View {
         }()
 
         let displayedPackages: [ManagedPackageStatus] = {
-            if let st { return st.packages }
-            return ManagedPythonEnvironment.corePackages.map {
+            let coreSpecs = ManagedPythonEnvironment.corePackages
+            if let st {
+                var list = st.packages
+                let existingIDs = Set(list.map(\.spec.id))
+                for spec in coreSpecs where !existingIDs.contains(spec.id) {
+                    list.append(ManagedPackageStatus(spec: spec, installedVersion: nil, latestVersion: nil))
+                }
+                return list
+            }
+            return coreSpecs.map {
                 ManagedPackageStatus(spec: $0, installedVersion: nil, latestVersion: nil)
             }
         }()
@@ -747,6 +757,17 @@ struct PreferencesView: View {
                             .foregroundStyle(Darkroom.text)
                             .lineLimit(1)
                             .truncationMode(.tail)
+                        if pkg.isEditable {
+                            Text("editable (local)")
+                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color(red: 0.30, green: 0.79, blue: 0.94))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color(red: 0.30, green: 0.79, blue: 0.94).opacity(0.14)))
+                                .overlay(Capsule().strokeBorder(Color(red: 0.30, green: 0.79, blue: 0.94).opacity(0.32)))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                         Spacer(minLength: 4)
                         if let installed = pkg.installedVersion {
                             if pkg.hasUpdate, let latest = pkg.latestVersion {
@@ -781,7 +802,7 @@ struct PreferencesView: View {
                     .padding(.vertical, 4.5)
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.24)))
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(pkg.hasUpdate ? Darkroom.amber.opacity(0.35) : Darkroom.hairline))
-                    .help("\(pkg.spec.id) — \(pkg.spec.role)")
+                    .help(pkg.editableSourcePath.map { "\(pkg.spec.id) — \(pkg.spec.role) (editable: \($0))" } ?? "\(pkg.spec.id) — \(pkg.spec.role)")
                 }
             }
 
@@ -1161,9 +1182,29 @@ struct PreferencesView: View {
         return panel.runModal() == .OK ? panel.url?.path : nil
     }
 
+    private func installCLIBinary() {
+        let fm = FileManager.default
+        let exe = Bundle.main.executableURL?.path
+            ?? Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/Fieldglass").path
+        let targetDir = fm.fileExists(atPath: "/opt/homebrew/bin") ? "/opt/homebrew/bin" : "/usr/local/bin"
+        let linkPath = "\(targetDir)/fieldglass"
+        do {
+            if fm.fileExists(atPath: linkPath) {
+                try fm.removeItem(atPath: linkPath)
+            }
+            try fm.createSymbolicLink(atPath: linkPath, withDestinationPath: exe)
+            cliInstallError = nil
+            cliRefreshToken &+= 1
+            model.flashStatus("Installed `fieldglass` CLI tool at \(linkPath)")
+        } catch {
+            cliInstallError = "Could not link \(linkPath): \(error.localizedDescription) — run: ln -sf '\(exe)' '\(linkPath)'"
+        }
+    }
+
     // MARK: - Tab 5: AI / MCP & CLI
 
     private var aiMCPAndCLITab: some View {
+        let _ = cliRefreshToken
         let cliPath: String? = [
             "/opt/homebrew/bin/fieldglass",
             "/usr/local/bin/fieldglass",
@@ -1178,7 +1219,7 @@ struct PreferencesView: View {
                         Text("CLI Binary Status")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text(verbatim: cliPath ?? "Not symlinked in /opt/homebrew/bin/fieldglass or /usr/local/bin/fieldglass (install via Fieldglass › Install “fieldglass” CLI Tool…)")
+                        Text(verbatim: cliPath ?? "Not symlinked in /opt/homebrew/bin/fieldglass or /usr/local/bin/fieldglass")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(cliPath != nil ? Darkroom.secondary : Darkroom.amber)
                             .textSelection(.enabled)
@@ -1188,6 +1229,20 @@ struct PreferencesView: View {
                         cliPath != nil ? "Installed" : "Not Linked",
                         color: cliPath != nil ? WorkbenchPalette.emerald : Darkroom.amber
                     )
+                    Button {
+                        installCLIBinary()
+                    } label: {
+                        Label(cliPath != nil ? "Re-link CLI" : "Install CLI Tool", systemImage: "link.badge.plus")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: cliPath == nil))
+                    .help("Create a symlink for `fieldglass` in /opt/homebrew/bin or /usr/local/bin")
+                }
+                if let cliInstallError {
+                    Text(verbatim: cliInstallError)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Darkroom.clipRed)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

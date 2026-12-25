@@ -89,12 +89,16 @@ When applied to a new FOV (**++opt+cmd+r++** or `--recipe`), channels match by `
 
 ---
 
-## `fieldglass://` URL Scheme
+## `fieldglass://` & `dipsstudio://` URL Schemes
 
-Integrate Fieldglass into notebooks, web portals, or automation scripts:
+Integrate Fieldglass into notebooks, web portals, DIPS Studio, or automation scripts:
 
 ```text
 fieldglass://open?path=/absolute/path/to/image.ims
+fieldglass://open?path=/absolute/path/to/Fused_multichannel.tif&seams=1
+fieldglass://open-stack?path=/absolute/path/to/sample_405nm.tif
 fieldglass://quickview?path=/absolute/path/to/stack.ome.tif
 fieldglass://fiji?path=/absolute/path/to/image.tif
 ```
+
+When paired with **DIPS Studio**, **DIPS › Open Dataset in DIPS Studio…** hands off the active directory and stage via `dipsstudio://open?path=...&stage=...&source=fieldglass`, while completed pipeline outputs open back into Fieldglass via `fieldglass://open`.

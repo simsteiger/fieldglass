@@ -1,6 +1,6 @@
 # Supported Formats & Multimodal Workspaces
 
-Fieldglass reads native fluorescence microscopy stacks, scientific arrays, spatial omics bundles, and Fiji sidecar files directly from disk.
+Fieldglass reads native fluorescence microscopy stacks, scientific arrays, spatial omics bundles, and Fiji sidecar files directly from disk, and saves calibrated lossless 16-bit datasets and self-contained `.fgproject` packages.
 
 ## Format Matrix
 
@@ -21,9 +21,21 @@ Fieldglass reads native fluorescence microscopy stacks, scientific arrays, spati
 
 ---
 
+## Save Image / Dataset… (++cmd+s++) & Cropout Windows (++shift+cmd+n++)
+
+Open any active crop box, managed ROI, or mask cell in its own independent darkroom window via **File › Open Active Region in New Window (++shift+cmd+n++)**, or save either the active workspace or an active crop region via **File › Save Image / Dataset… (++cmd+s++)** (or **File › Save Active Region as Dataset…**).
+
+The save dialog supports three lossless formats that re-open cleanly in both Fieldglass and Fiji:
+
+1. **16-bit Multi-Channel TIFF (`.tif`)**: Writes a lossless calibrated ImageJ 16-bit TIFF preserving all channels, with an optional checkbox to save companion sidecars beside the file (`<stem>.fieldglass.json` display recipe, `<stem>.fieldglass_rois.zip`, `_fieldglass_masks/<stem>_fg_<layer>_mask.tif`, and spot layers).
+2. **Fieldglass Project (`.fgproject`)**: Writes a single portable `com.apple.package` bundle embedding the 16-bit calibrated image together with all masks, ROIs, spots, and display settings.
+3. **Split Per-Channel 16-bit TIFFs (Folder)**: Creates a directory containing one calibrated 16-bit TIFF per channel (ready for DIPS, Cellpose, or Fiji), plus optional companion masks, `RoiSet.zip`, spots, and display recipe.
+
+---
+
 ## Self-Contained `.fgproject` Workspace Packages
 
-Save an entire interactive session via **File › Save Multimodal Workspace (.fgproject)…** (++ctrl+cmd+s++) and reopen it via double-click in Finder, drag-and-drop, or **File › Open Multimodal Workspace (.fgproject)…** (++ctrl+cmd+o++).
+Save an entire interactive session via **File › Save Project…** (++ctrl+cmd+s++) and reopen it via double-click in Finder, drag-and-drop, or **File › Open Project…** (++ctrl+cmd+o++).
 
 A `.fgproject` package is a macOS `com.apple.package` directory bundle containing:
 
@@ -57,4 +69,4 @@ For reproducible contrast across FOVs or scripted figure export without bundling
 
 ## Unified `~/.fieldglass/env` Python Suite (Optional)
 
-All core format readers (`.ims`, OME-TIFF, BigTIFF, OME-Zarr, `.npy`, `.nrrd`, `.fgspatial`, `.fgproject`) are implemented natively in Swift/C with no Python dependency. When running optional deep-learning tools (Cellpose/CellposeSAM or Spotiflow batch inference), Fieldglass uses a single managed virtual environment at `~/.fieldglass/env` (configured in **Settings (++cmd+comma++) → Python & GPU**), shared automatically with DIPSStudio.
+All core format readers (`.ims`, OME-TIFF, BigTIFF, OME-Zarr, `.npy`, `.nrrd`, `.fgspatial`, `.fgproject`) are implemented natively in Swift/C with no Python dependency. When running optional deep-learning tools (Cellpose 4.3 / CellposeSAM or Spotiflow batch inference), Fieldglass manages a single virtual environment at `~/.fieldglass/env` (configured in **Settings (++cmd+comma++) → Python & GPU**) with solver-accurate `uv`/`pip` dry-run update checks and optional `git+https://` DIPS installation, shared automatically with DIPS Studio.

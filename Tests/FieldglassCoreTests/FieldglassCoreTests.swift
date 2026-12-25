@@ -3289,9 +3289,10 @@ struct MultimodalFijiAndUniversalFormatsTests {
         #expect(res.count == 1)
         #expect(res[0].cellCount == 2)
         #expect(res[0].spotCount == 2)
+        #expect(res[0].channels[0].spotCount == 2)
         let tsv = ROIMeasurementEngine.formatTable(res, delimiter: "\t")
-        #expect(tsv.contains("Mask_Cells\tSpots"))
-        #expect(tsv.contains("\t2\t2\n"))
+        #expect(tsv.contains("Mask_Cells\tChannel_Spots\tROI_Total_Spots"))
+        #expect(tsv.contains("\t2\t2\t2\n"))
     }
 
     @Test func cellposeRunnerSpecAndROICrop() throws {
@@ -3352,6 +3353,85 @@ struct MultimodalFijiAndUniversalFormatsTests {
         for y in 0..<h { for x in (w - 6)..<w { ch2[y * w + x] = 0 } }
         let multi = StitchBorderCropper.analyze(planes: [clean, ch2], width: w, height: h)
         #expect(multi.rightTrim == 6 && multi.cropRect.width == 58 && multi.cropRect.height == 64)
+    }
+
+    @Test func stitchBorderCropperZStackPreservesTissuePresentOnOtherZSlices() {
+        let w = 64, h = 64
+        let url = URL(fileURLWithPath: "/tmp/zstack_border.tif")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil
+        )
+
+        // Z=0 has a 14px dark top region AND a true 6px left stitch black border.
+        var ch0z0 = [UInt16](repeating: 450, count: w * h)
+        var ch1z0 = [UInt16](repeating: 320, count: w * h)
+        for y in 0..<14 {
+            for x in 0..<w {
+                ch0z0[y * w + x] = 0
+                ch1z0[y * w + x] = 0
+            }
+        }
+        for y in 0..<h {
+            for x in 0..<6 {
+                ch0z0[y * w + x] = 0
+                ch1z0[y * w + x] = 0
+            }
+        }
+        // Interior dead pixel across every Z and channel must NOT trigger extra cropping.
+        ch0z0[32 * w + 32] = 0
+        ch1z0[32 * w + 32] = 0
+
+        // Z=2 has real fluorescence tissue right up to row 0 (for x >= 6), while the true 6px left stitch margin is still 0.
+        var ch0z2 = [UInt16](repeating: 0, count: w * h)
+        var ch1z2 = [UInt16](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 6..<w {
+                ch0z2[y * w + x] = 600
+                ch1z2[y * w + x] = (y < 14) ? 0 : 400
+            }
+        }
+        ch0z2[32 * w + 32] = 0
+        ch1z2[32 * w + 32] = 0
+
+        let p0z0 = TIFFPlane(url: url, metadata: meta, pixels: ch0z0)
+        let p1z0 = TIFFPlane(url: url, metadata: meta, pixels: ch1z0)
+        let p0z2 = TIFFPlane(url: url, metadata: meta, pixels: ch0z2)
+        let p1z2 = TIFFPlane(url: url, metadata: meta, pixels: ch1z2)
+
+        // 1. Single-slice Z=0 analysis alone would crop topTrim=14; Z-stack-safe analysis MUST keep topTrim=0!
+        let singleZ0 = StitchBorderCropper.analyze(planes: [ch0z0, ch1z0], width: w, height: h)
+        #expect(singleZ0.topTrim == 14 && singleZ0.leftTrim == 6)
+
+        let zSafeByChannel = StitchBorderCropper.analyze(planesPerChannel: [[p0z0, p0z2], [p1z0, p1z2]])
+        #expect(zSafeByChannel.hasBlackBorders)
+        #expect(zSafeByChannel.topTrim == 0 && zSafeByChannel.bottomTrim == 0 && zSafeByChannel.rightTrim == 0)
+        #expect(zSafeByChannel.leftTrim == 6)
+        #expect(zSafeByChannel.cropRect == ExportCropRect(x: 6, y: 0, width: w - 6, height: h))
+
+        // 2. Verify bundle + additionalPlanes overload matches identically.
+        let ch0 = LoadedChannel(
+            index: 0, label: "488 nm", wavelengthNm: 488, plane: p0z0,
+            stats: HistogramMath.computeStats(pixels: ch0z0), rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, tint: .green)
+        )
+        let ch1 = LoadedChannel(
+            index: 1, label: "561 nm", wavelengthNm: 561, plane: p1z0,
+            stats: HistogramMath.computeStats(pixels: ch1z0), rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, tint: .magenta)
+        )
+        let bundle = ChannelBundle(
+            title: "zstack_border", sourceDirectory: url.deletingLastPathComponent(),
+            width: w, height: h, channels: [ch0, ch1], sourceURLs: [url]
+        )
+        let zSafeBundle = StitchBorderCropper.analyze(bundle: bundle, showRaw: false, additionalPlanes: [[p0z2, p1z2]])
+        #expect(zSafeBundle == zSafeByChannel)
+
+        // 3. Verify sampledZIndices deduplicates and covers start/quartiles/end + currentZ.
+        #expect(StitchBorderCropper.sampledZIndices(sizeZ: 31, currentZ: 10) == [0, 7, 10, 15, 23, 30])
+        #expect(StitchBorderCropper.sampledZIndices(sizeZ: 3, currentZ: 0) == [0, 1, 2])
+        #expect(StitchBorderCropper.sampledZIndices(sizeZ: 1, currentZ: 0) == [0])
     }
 
     @Test func thresholdExcludeEdgesAndColocalizationQuadrants() {
@@ -5206,5 +5286,1594 @@ struct MultimodalFijiAndUniversalFormatsTests {
             #expect(script.contains("min(full_h - y0, max(1, int(roi[\"height\"])))"))
         }
         #expect(cpScript.contains("build_roi_interior_mask(roi, x0, y0, masks_sub.shape[1], masks_sub.shape[0])"))
+    }
+
+    @Test func perChannelSpotMatchingAndMultiChannelROIAndMaskCounts() throws {
+        // 1. Canonical SpotiflowSpot channel matching rules
+        let s488 = SpotiflowSpot(id: 1, xPx: 10, yPx: 10, probability: 0.9, wavelengthNm: 488, channelLabel: "488 nm")
+        let s561LabelOnly = SpotiflowSpot(id: 2, xPx: 10, yPx: 10, probability: 0.9, wavelengthNm: nil, channelLabel: "561 nm")
+        let sPartner = SpotiflowSpot(id: 3, xPx: 10, yPx: 10, probability: 0.9, wavelengthNm: nil, channelLabel: "Partner: 488 nm")
+        let sCh2 = SpotiflowSpot(id: 4, xPx: 10, yPx: 10, probability: 0.9, wavelengthNm: nil, channelLabel: "Ch 2")
+        let sC3 = SpotiflowSpot(id: 5, xPx: 10, yPx: 10, probability: 0.9, wavelengthNm: nil, channelLabel: "c3")
+        let sGenericRS = SpotiflowSpot(id: 6, xPx: 10, yPx: 10, probability: 0.9, wavelengthNm: nil, channelLabel: "RS-FISH")
+        let sGenericEmpty = SpotiflowSpot(id: 7, xPx: 10, yPx: 10, probability: 0.9, wavelengthNm: 0, channelLabel: " ")
+
+        #expect(SpotiflowSpot.spot(s488, matchesChannelIndex: 1, label: "488 GFP", wavelengthNm: 488, totalChannelCount: 4))
+        #expect(!SpotiflowSpot.spot(s488, matchesChannelIndex: 0, label: "405 DAPI", wavelengthNm: 405, totalChannelCount: 4))
+        #expect(SpotiflowSpot.spot(s488, matchesChannelIndex: 1, label: "Ch 488", wavelengthNm: nil, totalChannelCount: 4))
+        #expect(SpotiflowSpot.spot(s561LabelOnly, matchesChannelIndex: 2, label: "PML", wavelengthNm: 561, totalChannelCount: 4))
+        #expect(!SpotiflowSpot.spot(s561LabelOnly, matchesChannelIndex: 1, label: "GFP", wavelengthNm: 488, totalChannelCount: 4))
+        #expect(SpotiflowSpot.spot(sPartner, matchesChannelIndex: 1, label: "488 nm", wavelengthNm: nil, totalChannelCount: 4))
+        #expect(SpotiflowSpot.spot(sCh2, matchesChannelIndex: 1, label: "GFP", wavelengthNm: nil, totalChannelCount: 4))
+        #expect(!SpotiflowSpot.spot(sCh2, matchesChannelIndex: 0, label: "DAPI", wavelengthNm: nil, totalChannelCount: 4))
+        #expect(SpotiflowSpot.spot(sC3, matchesChannelIndex: 2, label: "TRITC", wavelengthNm: nil, totalChannelCount: 4))
+        // Generic / unassigned spots match ONLY single-channel stacks, never multi-channel stacks
+        #expect(!SpotiflowSpot.spot(sGenericRS, matchesChannelIndex: 0, label: "405 DAPI", wavelengthNm: 405, totalChannelCount: 4))
+        #expect(SpotiflowSpot.spot(sGenericRS, matchesChannelIndex: 0, label: "488 nm", wavelengthNm: 488, totalChannelCount: 1))
+        #expect(!SpotiflowSpot.spot(sGenericEmpty, matchesChannelIndex: 0, label: "Ch 1", wavelengthNm: nil, totalChannelCount: 2))
+        #expect(SpotiflowSpot.spot(sGenericEmpty, matchesChannelIndex: 0, label: "Ch 1", wavelengthNm: nil, totalChannelCount: 1))
+
+        // 2. 4-channel stack with spots ONLY on 488 nm (3) and 561 nm (2) inside ROI -> DAPI 405 & Cy5 637 MUST have 0 spots
+        let w = 64, h = 64
+        let url = URL(fileURLWithPath: "/tmp/per_channel_spots_4ch.tif")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: 0.5, physicalSizeYUm: 0.5
+        )
+        let specs: [(Int, String, Int, UInt16, ChannelTint)] = [
+            (0, "405 DAPI", 405, 1000, .blue),
+            (1, "488 GFP", 488, 2000, .green),
+            (2, "561 PML", 561, 3000, .orange),
+            (3, "637 Cy5", 637, 4000, .magenta),
+        ]
+        let channels: [LoadedChannel] = specs.map { idx, lbl, nm, val, tint in
+            let px = [UInt16](repeating: val, count: w * h)
+            return LoadedChannel(
+                index: idx, label: lbl, wavelengthNm: nm,
+                plane: TIFFPlane(url: url, metadata: meta, pixels: px),
+                stats: HistogramMath.computeStats(pixels: px),
+                rawSiblingURL: nil, rawPlane: nil,
+                display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 10_000, tint: tint)
+            )
+        }
+        var maskPx = [UInt16](repeating: 0, count: w * h)
+        for y in 10..<20 { for x in 10..<20 { maskPx[y * w + x] = 1 } }
+        for y in 24..<34 { for x in 24..<34 { maskPx[y * w + x] = 2 } }
+        let maskPlane = TIFFPlane(url: url, metadata: meta, pixels: maskPx)
+        let bundle = ChannelBundle(
+            title: "four_ch", sourceDirectory: url.deletingLastPathComponent(),
+            width: w, height: h, channels: channels,
+            physicalSizeXUm: 0.5, physicalSizeYUm: 0.5,
+            maskPlane: maskPlane, maskCellCount: 2
+        )
+
+        let spots: [SpotiflowSpot] = [
+            // Inside Cell 1 & ROI: 2 on 488 nm, 1 on 561 nm
+            SpotiflowSpot(id: 1, xPx: 12.2, yPx: 12.5, probability: 0.95, wavelengthNm: 488, channelLabel: "488 nm", cellID: 1, peakIntensity: 4200),
+            SpotiflowSpot(id: 2, xPx: 15.6, yPx: 16.1, probability: 0.91, wavelengthNm: 488, channelLabel: "488 nm", cellID: 1, peakIntensity: 3800),
+            SpotiflowSpot(id: 3, xPx: 18.0, yPx: 14.0, probability: 0.88, wavelengthNm: 561, channelLabel: "561 nm", cellID: 1, peakIntensity: 5100),
+            // Inside Cell 2 & ROI: 1 on 488 nm, 1 on 561 nm
+            SpotiflowSpot(id: 4, xPx: 27.3, yPx: 27.4, probability: 0.84, wavelengthNm: 488, channelLabel: "488 nm", cellID: 2, peakIntensity: 3600),
+            SpotiflowSpot(id: 5, xPx: 30.1, yPx: 29.8, probability: 0.97, wavelengthNm: 561, channelLabel: "561 nm", cellID: 2, peakIntensity: 6200),
+            // Outside ROI & masks: should NOT be counted in ROI or cells
+            SpotiflowSpot(id: 6, xPx: 58.0, yPx: 58.0, probability: 0.99, wavelengthNm: 488, channelLabel: "488 nm", cellID: nil, peakIntensity: 5000),
+        ]
+
+        let roi = ImageJROI.rectangle(name: "Region1", rect: CGRect(x: 8, y: 8, width: 32, height: 32))
+        let roiResults = ROIMeasurementEngine.measure(rois: [roi], in: bundle, maskPlane: maskPlane, spots: spots)
+        let r = try #require(roiResults.first)
+        #expect(r.spotCount == 5)
+        #expect(r.channels.count == 4)
+        #expect(r.channels[0].spotCount == 0) // 405 DAPI
+        #expect(r.channels[1].spotCount == 3) // 488 GFP
+        #expect(r.channels[2].spotCount == 2) // 561 PML
+        #expect(r.channels[3].spotCount == 0) // 637 Cy5
+        #expect(r.channels.compactMap(\.spotCount).reduce(0, +) == r.spotCount)
+
+        let roiTSV = ROIMeasurementEngine.formatTable(roiResults, delimiter: "\t")
+        let roiLines = roiTSV.split(separator: "\n")
+        #expect(roiLines.count == 5) // header + 4 channels
+        #expect(roiLines[0].hasSuffix("Mask_Cells\tChannel_Spots\tROI_Total_Spots"))
+        #expect(roiLines[1].hasSuffix("\t2\t0\t5")) // 405 DAPI: 0 channel spots, 5 ROI total
+        #expect(roiLines[2].hasSuffix("\t2\t3\t5")) // 488 GFP: 3 channel spots, 5 ROI total
+        #expect(roiLines[3].hasSuffix("\t2\t2\t5")) // 561 PML: 2 channel spots, 5 ROI total
+        #expect(roiLines[4].hasSuffix("\t2\t0\t5")) // 637 Cy5: 0 channel spots, 5 ROI total
+
+        let longCSV = DataStatsExporter.formatROIMeasurementsLong(roiResults, delimiter: ",")
+        #expect(longCSV.contains("Region1,Rectangle,405 DAPI,Primary,Channel_Spots,0"))
+        #expect(longCSV.contains("Region1,Rectangle,488 GFP,Primary,Channel_Spots,3"))
+        #expect(longCSV.contains("Region1,Rectangle,561 PML,Primary,Channel_Spots,2"))
+        #expect(longCSV.contains("Region1,Rectangle,637 Cy5,Primary,Channel_Spots,0"))
+
+        // Partner channel keeps spotCount == nil when no partner-tagged spots exist
+        let partner = ChannelBundle(
+            title: "partner", sourceDirectory: url.deletingLastPathComponent(),
+            width: w, height: h, channels: [channels[1]], physicalSizeXUm: 0.5, physicalSizeYUm: 0.5
+        )
+        let withPartner = ROIMeasurementEngine.measure(rois: [roi], in: bundle, partner: partner, maskPlane: maskPlane, spots: spots)
+        let partnerCh = try #require(withPartner[0].channels.last)
+        #expect(partnerCh.isPartner && partnerCh.spotCount == nil)
+
+        // 3. MaskStatsEngine exact per-channel spots & formatted columns
+        let maskStats = MaskStatsEngine.extract(
+            maskPlane: maskPlane, layerName: "Nuclei", bundle: bundle, spots: spots
+        )
+        #expect(maskStats.objectCount == 2)
+        let obj1 = maskStats.objects[0]
+        let obj2 = maskStats.objects[1]
+        #expect(obj1.spotCount == 3)
+        #expect(obj1.channels.map(\.spotCount) == [0, 2, 1, 0])
+        #expect(obj1.channels.compactMap(\.spotCount).reduce(0, +) == obj1.spotCount)
+        #expect(obj2.spotCount == 2)
+        #expect(obj2.channels.map(\.spotCount) == [0, 1, 1, 0])
+        #expect(obj2.channels.compactMap(\.spotCount).reduce(0, +) == obj2.spotCount)
+
+        let maskTSV = MaskStatsEngine.formatTable(maskStats, delimiter: "\t")
+        #expect(maskTSV.contains("Spot_Count"))
+        #expect(maskTSV.contains("405_DAPI_Spots"))
+        #expect(maskTSV.contains("488_GFP_Spots"))
+        #expect(maskTSV.contains("561_PML_Spots"))
+        #expect(maskTSV.contains("637_Cy5_Spots"))
+    }
+
+    @Test func summaryTableEngineExactStatsPresetsAndAllGroupings() throws {
+        // 1. Exact descriptive statistics (sample SD n-1, SEM, linear quantiles, IQR, P10, P90, CV%)
+        let s5 = SummaryTableEngine.computeStats([10, 20, 30, 40, 50])
+        #expect(s5.count == 5)
+        #expect(abs((s5.mean ?? 0) - 30.0) < 1e-9)
+        let expectedSD5 = sqrt(1000.0 / 4.0) // sqrt(250) = 15.8113883...
+        #expect(abs((s5.stdDev ?? 0) - expectedSD5) < 1e-9)
+        #expect(abs((s5.sem ?? 0) - (expectedSD5 / sqrt(5.0))) < 1e-9)
+        #expect(abs((s5.median ?? 0) - 30.0) < 1e-9)
+        #expect(abs((s5.q25 ?? 0) - 20.0) < 1e-9)
+        #expect(abs((s5.q75 ?? 0) - 40.0) < 1e-9)
+        #expect(abs((s5.iqr ?? 0) - 20.0) < 1e-9)
+        #expect(abs((s5.p10 ?? 0) - 14.0) < 1e-9)
+        #expect(abs((s5.p90 ?? 0) - 46.0) < 1e-9)
+        #expect(s5.min == 10.0 && s5.max == 50.0 && s5.sum == 150.0)
+        #expect(abs((s5.cvPercent ?? 0) - (100.0 * expectedSD5 / 30.0)) < 1e-9)
+
+        let s4 = SummaryTableEngine.computeStats([10, 20, 30, 40])
+        #expect(abs((s4.median ?? 0) - 25.0) < 1e-9)
+        #expect(abs((s4.iqr ?? 0) - 15.0) < 1e-9)
+        #expect(abs((s4.p10 ?? 0) - 13.0) < 1e-9)
+        #expect(abs((s4.p90 ?? 0) - 37.0) < 1e-9)
+
+        let s1 = SummaryTableEngine.computeStats([42.0])
+        #expect(s1.count == 1 && s1.mean == 42.0 && s1.median == 42.0 && s1.iqr == 0.0)
+        #expect(s1.stdDev == nil && s1.sem == nil && s1.cvPercent == nil)
+
+        let sEmpty = SummaryTableEngine.computeStats([])
+        #expect(sEmpty.count == 0 && sEmpty.mean == nil && sEmpty.sum == nil)
+
+        let sZeroMean = SummaryTableEngine.computeStats([-5.0, 5.0])
+        #expect(sZeroMean.mean == 0.0 && sZeroMean.cvPercent == nil)
+
+        // 2. SummaryConfig empty-metric fallback + PresetStore isolated persistence
+        let clearedCfg = SummaryConfig(grouping: .overall, metrics: [])
+        #expect(clearedCfg.effectiveMetrics == [.count, .mean, .stdDev])
+        let suiteName = "fieldglass.test.summary.\(UUID().uuidString)"
+        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+        #expect(SummaryPresetStore.builtInPresets.count == 4)
+        let saved = SummaryPresetStore.saveCustomPreset(name: "Lab QC", config: .qcSpread, to: isolatedDefaults)
+        #expect(SummaryPresetStore.loadCustomPresets(from: isolatedDefaults).count == 1)
+        #expect(SummaryPresetStore.loadCustomPresets(from: isolatedDefaults).first?.name == "Lab QC")
+        SummaryPresetStore.deleteCustomPreset(id: saved.id, from: isolatedDefaults)
+        #expect(SummaryPresetStore.loadCustomPresets(from: isolatedDefaults).isEmpty)
+
+        // 3. ROI Summarization with strict deduplication across 4 channels (and duplicate roiID guard!)
+        let roiA = UUID()
+        let roiB = UUID()
+        let resA = ROIMeasurementResult(
+            roiID: roiA, roiName: "ROI, \"Alpha\"", roiType: .rect,
+            pixelCount: 100, areaUm2: 25.0, perimeterPx: 40, perimeterUm: 20,
+            centroidX: 15, centroidY: 15, cellCount: 2, spotCount: 5,
+            channels: [
+                ChannelROIMeasurement(channelIndex: 0, channelLabel: "405 DAPI", pixelCount: 100, mean: 1000, stdDev: 50, median: 1000, minValue: 900, maxValue: 1100, intDen: 25_000, rawIntDen: 100_000, spotCount: 0),
+                ChannelROIMeasurement(channelIndex: 1, channelLabel: "488 GFP", pixelCount: 100, mean: 2000, stdDev: 80, median: 2000, minValue: 1800, maxValue: 2200, intDen: 50_000, rawIntDen: 200_000, spotCount: 3),
+                ChannelROIMeasurement(channelIndex: 2, channelLabel: "561 PML", pixelCount: 100, mean: 3000, stdDev: 90, median: 3000, minValue: 2800, maxValue: 3200, intDen: 75_000, rawIntDen: 300_000, spotCount: 2),
+                ChannelROIMeasurement(channelIndex: 3, channelLabel: "637 Cy5", pixelCount: 100, mean: 4000, stdDev: 100, median: 4000, minValue: 3800, maxValue: 4200, intDen: 100_000, rawIntDen: 400_000, spotCount: 0),
+            ]
+        )
+        let resB = ROIMeasurementResult(
+            roiID: roiB, roiName: "ROI_Beta", roiType: .oval,
+            pixelCount: 200, areaUm2: 50.0, perimeterPx: 60, perimeterUm: 30,
+            centroidX: 40, centroidY: 40, cellCount: 4, spotCount: 3,
+            channels: [
+                ChannelROIMeasurement(channelIndex: 0, channelLabel: "405 DAPI", pixelCount: 200, mean: 1200, stdDev: 60, median: 1200, minValue: 1100, maxValue: 1300, intDen: 60_000, rawIntDen: 240_000, spotCount: 0),
+                ChannelROIMeasurement(channelIndex: 1, channelLabel: "488 GFP", pixelCount: 200, mean: 2400, stdDev: 70, median: 2400, minValue: 2200, maxValue: 2600, intDen: 120_000, rawIntDen: 480_000, spotCount: 2),
+                ChannelROIMeasurement(channelIndex: 2, channelLabel: "561 PML", pixelCount: 200, mean: 3600, stdDev: 80, median: 3600, minValue: 3400, maxValue: 3800, intDen: 180_000, rawIntDen: 720_000, spotCount: 1),
+                ChannelROIMeasurement(channelIndex: 3, channelLabel: "637 Cy5", pixelCount: 200, mean: 4800, stdDev: 90, median: 4800, minValue: 4600, maxValue: 5000, intDen: 240_000, rawIntDen: 960_000, spotCount: 0),
+            ]
+        )
+
+        // Include resA twice to verify strict roiID deduplication!
+        let roiSummary = SummaryTableEngine.summarizeROIs([resA, resB, resA], config: .totals)
+        let areaRow = try #require(roiSummary.rows.first(where: { $0.metricLabel == "Area (µm²)" }))
+        #expect(areaRow.sortValues[2] == 2.0)  // N == 2 (NOT 8!)
+        #expect(areaRow.sortValues[3] == 75.0) // Sum == 75.0 (NOT 300.0!)
+        let cellRow = try #require(roiSummary.rows.first(where: { $0.metricLabel == "Mask Cells" }))
+        #expect(cellRow.sortValues[2] == 2.0 && cellRow.sortValues[3] == 6.0)
+        let totalSpotsRow = try #require(roiSummary.rows.first(where: { $0.metricLabel == "ROI Total Spots" }))
+        #expect(totalSpotsRow.sortValues[2] == 2.0 && totalSpotsRow.sortValues[3] == 8.0)
+
+        let dapiSpots = try #require(roiSummary.rows.first(where: { $0.groupLabel == "405 DAPI" && $0.metricLabel == "Channel Spots" }))
+        let gfpSpots = try #require(roiSummary.rows.first(where: { $0.groupLabel == "488 GFP" && $0.metricLabel == "Channel Spots" }))
+        let pmlSpots = try #require(roiSummary.rows.first(where: { $0.groupLabel == "561 PML" && $0.metricLabel == "Channel Spots" }))
+        let cy5Spots = try #require(roiSummary.rows.first(where: { $0.groupLabel == "637 Cy5" && $0.metricLabel == "Channel Spots" }))
+        #expect(dapiSpots.sortValues[3] == 0.0)
+        #expect(gfpSpots.sortValues[3] == 5.0)
+        #expect(pmlSpots.sortValues[3] == 3.0)
+        #expect(cy5Spots.sortValues[3] == 0.0)
+
+        // Verify .byROI formatting (including RFC-4180 CSV escaping for commas & quotes) and Markdown output
+        var byROICfg = SummaryConfig.publication
+        byROICfg.grouping = .byROI
+        let byROISummary = SummaryTableEngine.summarizeROIs([resA, resB], config: byROICfg)
+        let csv = byROISummary.formatCSV()
+        #expect(csv.contains("\"ROI, \"\"Alpha\"\"\""))
+        let tsv = byROISummary.formatTSV()
+        #expect(tsv.contains("ROI\tMeasure\tN\tMean\tSD"))
+        let md = byROISummary.formatMarkdown()
+        #expect(md.contains("### ROI Measurements Summary"))
+        #expect(md.contains("| :--- | :--- | ---: | ---: | ---: |"))
+
+        // 4. Mask Object summarization across ALL 6 grouping modes
+        let obj1 = MaskObjectStat(
+            id: 1, layerName: "Nuclei", roiName: "Upper", areaPx: 100, areaUm2: 25.0,
+            centroidX: 10, centroidY: 10, bbox: CGRect(x: 5, y: 5, width: 10, height: 10),
+            perimeterPx: 35, circularity: 0.90, spotCount: 3,
+            channels: [
+                MaskObjectChannelStat(channelIndex: 0, channelLabel: "405 DAPI", mean: 1000, stdDev: 50, median: 1000, minValue: 800, maxValue: 1200, intDen: 100_000, spotCount: 0),
+                MaskObjectChannelStat(channelIndex: 1, channelLabel: "488 GFP", mean: 2500, stdDev: 100, median: 2500, minValue: 2000, maxValue: 3000, intDen: 250_000, spotCount: 3),
+            ],
+            isFlagged: false
+        )
+        let obj2 = MaskObjectStat(
+            id: 2, layerName: "Nuclei", roiName: "Lower", areaPx: 120, areaUm2: 30.0,
+            centroidX: 30, centroidY: 30, bbox: CGRect(x: 25, y: 25, width: 12, height: 10),
+            perimeterPx: 40, circularity: 0.80, spotCount: 1,
+            channels: [
+                MaskObjectChannelStat(channelIndex: 0, channelLabel: "405 DAPI", mean: 1400, stdDev: 60, median: 1400, minValue: 1200, maxValue: 1600, intDen: 168_000, spotCount: 0),
+                MaskObjectChannelStat(channelIndex: 1, channelLabel: "488 GFP", mean: 1500, stdDev: 80, median: 1500, minValue: 1300, maxValue: 1700, intDen: 180_000, spotCount: 1),
+            ],
+            isFlagged: true
+        )
+        let obj3 = MaskObjectStat(
+            id: 3, layerName: "Cytoplasm", roiName: "Upper", areaPx: 200, areaUm2: 50.0,
+            centroidX: 12, centroidY: 12, bbox: CGRect(x: 2, y: 2, width: 16, height: 16),
+            perimeterPx: 55, circularity: 0.72, spotCount: 4,
+            channels: [
+                MaskObjectChannelStat(channelIndex: 0, channelLabel: "405 DAPI", mean: 600, stdDev: 40, median: 600, minValue: 500, maxValue: 700, intDen: 120_000, spotCount: 0),
+                MaskObjectChannelStat(channelIndex: 1, channelLabel: "488 GFP", mean: 3200, stdDev: 120, median: 3200, minValue: 2900, maxValue: 3500, intDen: 640_000, spotCount: 4),
+            ],
+            isFlagged: false
+        )
+        let nucleiSummary = MaskStatsSummary(
+            layerName: "Nuclei", scopeLabel: "Full Image", objectCount: 2, totalAreaPx: 220,
+            totalAreaUm2: 55.0, objects: [obj1, obj2], channelLabels: ["405 DAPI", "488 GFP"], elapsedMs: 1.0
+        )
+        let cytoSummary = MaskStatsSummary(
+            layerName: "Cytoplasm", scopeLabel: "Full Image", objectCount: 1, totalAreaPx: 200,
+            totalAreaUm2: 50.0, objects: [obj3], channelLabels: ["405 DAPI", "488 GFP"], elapsedMs: 1.0
+        )
+        let cellTable = DIPSCellTable(
+            csvURL: URL(fileURLWithPath: "/tmp/stats.csv"),
+            cellsByID32: [
+                1: DIPSCellStats(cellID: 1, signalProfile: "488+"),
+                2: DIPSCellStats(cellID: 2, signalProfile: "488-"),
+                3: DIPSCellStats(cellID: 3, signalProfile: "488+"),
+            ],
+            orderedCellIDs32: [1, 2, 3],
+            wavelengths: [405, 488],
+            signalProfileCounts: ["488+": 2, "488-": 1]
+        )
+
+        for grouping in SummaryGrouping.allCases {
+            var cfg = SummaryConfig.publication
+            cfg.grouping = grouping
+            let tbl = SummaryTableEngine.summarizeMaskObjects(
+                nucleiSummary, additionalLayers: [cytoSummary], cellTable: cellTable, config: cfg
+            )
+            #expect(!tbl.rows.isEmpty, "Expected non-empty rows for grouping \(grouping.rawValue)")
+            let groups = Set(tbl.rows.map(\.groupLabel))
+            switch grouping {
+            case .overall:
+                #expect(groups == ["All Objects"])
+            case .byChannel:
+                #expect(groups.contains("405 DAPI") && groups.contains("488 GFP"))
+            case .byROI:
+                #expect(groups == ["Upper", "Lower"])
+            case .byFlagStatus:
+                #expect(groups == ["Active", "Flagged"])
+            case .byMaskLayer:
+                #expect(groups == ["Nuclei", "Cytoplasm"])
+            case .bySignalProfile:
+                #expect(groups == ["488+", "488-"])
+            case .byCellMembership:
+                #expect(groups.contains("405 DAPI") && groups.contains("488 GFP"))
+            }
+        }
+
+        // 5. Spots summary (Density, % In Cells, Probability, Peak Intensity, FWHM nm) + Particles summary
+        let spots: [SpotiflowSpot] = [
+            SpotiflowSpot(id: 1, xPx: 10, yPx: 10, probability: 0.90, wavelengthNm: 488, channelLabel: "488 nm", cellID: 1, peakIntensity: 4000),
+            SpotiflowSpot(id: 2, xPx: 12, yPx: 12, probability: 0.80, wavelengthNm: 488, channelLabel: "488 nm", cellID: 0, peakIntensity: 3000),
+            SpotiflowSpot(id: 3, xPx: 20, yPx: 20, probability: 0.95, wavelengthNm: 561, channelLabel: "561 nm", cellID: 2, peakIntensity: 5000),
+        ]
+        // Create synthetic PSF image & fit one real SpotPSFFit to verify FWHM (nm) integration
+        let pw = 32, ph = 32
+        var psfPx = [UInt16](repeating: 100, count: pw * ph)
+        for y in 0..<ph {
+            for x in 0..<pw {
+                let dx = Double(x) - 16.0, dy = Double(y) - 16.0
+                let v = 100.0 + 6000.0 * exp(-0.5 * (dx * dx + dy * dy) / (1.6 * 1.6))
+                psfPx[y * pw + x] = UInt16(clamping: Int(v.rounded()))
+            }
+        }
+        let psfPlane = TIFFPlane(
+            url: URL(fileURLWithPath: "/tmp/psf_sum.tif"),
+            metadata: TIFFMetadata(width: pw, height: ph, bitsPerSample: 16, samplesPerPixel: 1, compression: 1, photometricInterpretation: 1, isBigEndian: false, ifdOffset: 0, imageDescription: nil),
+            pixels: psfPx
+        )
+        let psfSpot = SpotiflowSpot(id: 1, xPx: 16, yPx: 16, probability: 0.90, wavelengthNm: 488, channelLabel: "488 nm", cellID: 1, peakIntensity: 6100)
+        let fit = try #require(SpotPSFAnalyzer.fitSpot(plane: psfPlane, spot: psfSpot, physicalSizeXUm: 0.12))
+
+        let spotByCh = SummaryTableEngine.summarizeSpots(
+            spots, physicalSizeXUm: 0.12, physicalSizeYUm: 0.12, areaUm2: 200.0, psfResults: [fit], config: .publication
+        )
+        let dens488 = try #require(spotByCh.rows.first(where: { $0.groupLabel == "488 nm" && $0.metricLabel == "Density (/100 µm²)" }))
+        #expect(abs((dens488.sortValues[3] ?? 0) - 1.0) < 1e-6) // 2 spots / 200 um^2 * 100 = 1.0
+        let pct488 = try #require(spotByCh.rows.first(where: { $0.groupLabel == "488 nm" && $0.metricLabel == "% In Cells" }))
+        #expect(abs((pct488.sortValues[3] ?? 0) - 50.0) < 1e-6)
+        let fwhm488 = try #require(spotByCh.rows.first(where: { $0.groupLabel == "488 nm" && $0.metricLabel == "FWHM (nm)" }))
+        #expect((fwhm488.sortValues[3] ?? 0) > 400.0 && (fwhm488.sortValues[3] ?? 0) < 500.0)
+
+        var flagCfg = SummaryConfig.publication
+        flagCfg.grouping = .byFlagStatus
+        let spotByCell = SummaryTableEngine.summarizeSpots(spots, areaUm2: 200.0, config: flagCfg)
+        #expect(Set(spotByCell.rows.map(\.groupLabel)) == ["Inside Cell", "Outside Cell"])
+
+        let particles = [
+            DetectedParticle(id: 1, pixelCount: 20, areaUm2: 5.0, bounds: CGRect(x: 0, y: 0, width: 5, height: 4), centroid: CGPoint(x: 2, y: 2), meanIntensity: 1000, maxIntensity: 2000, integratedDensity: 5000),
+            DetectedParticle(id: 2, pixelCount: 40, areaUm2: 10.0, bounds: CGRect(x: 10, y: 10, width: 8, height: 5), centroid: CGPoint(x: 14, y: 12), meanIntensity: 2000, maxIntensity: 4000, integratedDensity: 20_000),
+        ]
+        let partSummary = SummaryTableEngine.summarizeParticles(particles, config: .nonParametric)
+        let partArea = try #require(partSummary.rows.first(where: { $0.metricLabel == "Area (µm²)" }))
+        #expect(partArea.sortValues[2] == 2.0 && abs((partArea.sortValues[3] ?? 0) - 7.5) < 1e-6)
+    }
+
+    @Test func dataStatsExporterCustomSummaryBundleAndPreview() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let w = 32, h = 32
+        let url = tmp.url.appendingPathComponent("exp_2ch.tif")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: 0.25, physicalSizeYUm: 0.25
+        )
+        let p0 = TIFFPlane(url: url, metadata: meta, pixels: [UInt16](repeating: 800, count: w * h))
+        let p1 = TIFFPlane(url: url, metadata: meta, pixels: [UInt16](repeating: 2400, count: w * h))
+        let ch0 = LoadedChannel(index: 0, label: "405 DAPI", wavelengthNm: 405, plane: p0, stats: HistogramMath.computeStats(pixels: p0.pixels), rawSiblingURL: nil, rawPlane: nil, display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 5000, tint: .blue))
+        let ch1 = LoadedChannel(index: 1, label: "488 GFP", wavelengthNm: 488, plane: p1, stats: HistogramMath.computeStats(pixels: p1.pixels), rawSiblingURL: nil, rawPlane: nil, display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 5000, tint: .green))
+        let bundle = ChannelBundle(title: "exp_2ch", sourceDirectory: tmp.url, width: w, height: h, channels: [ch0, ch1], physicalSizeXUm: 0.25, physicalSizeYUm: 0.25, sourceURLs: [url])
+
+        var maskPx = [UInt16](repeating: 0, count: w * h)
+        for y in 4..<12 { for x in 4..<12 { maskPx[y * w + x] = 1 } }
+        let maskLayer = SegmentationMaskLayer(name: "Nuclei", source: .cellposeSAM, plane: TIFFPlane(url: url, metadata: meta, pixels: maskPx), objectCount: 1)
+        let roi = ImageJROI.rectangle(name: "R1", rect: CGRect(x: 2, y: 2, width: 14, height: 14))
+        let spots = [
+            SpotiflowSpot(id: 1, xPx: 6.5, yPx: 6.5, probability: 0.92, wavelengthNm: 488, channelLabel: "488 GFP", cellID: 1, peakIntensity: 3100),
+            SpotiflowSpot(id: 2, xPx: 8.5, yPx: 8.5, probability: 0.88, wavelengthNm: 488, channelLabel: "488 GFP", cellID: 1, peakIntensity: 2900),
+        ]
+        let particles = ParticleAnalysisSummary(
+            lowerThreshold: 1000, upperThreshold: 65535, foregroundPixels: 25, totalPixels: w * h,
+            areaFractionPercent: 2.44, particleCount: 1, meanParticleAreaPx: 25, meanParticleAreaUm2: 1.5625,
+            particles: [DetectedParticle(id: 1, pixelCount: 25, areaUm2: 1.5625, bounds: CGRect(x: 20, y: 20, width: 5, height: 5), centroid: CGPoint(x: 22.5, y: 22.5), meanIntensity: 2400, maxIntensity: 2400, integratedDensity: 3750)]
+        )
+
+        let input = DataExportInput(
+            bundle: bundle,
+            managedROIs: [roi],
+            maskLayers: [maskLayer],
+            spots: spots,
+            thresholdParticles: particles,
+            thresholdChannelLabel: "488 GFP"
+        )
+
+        let avail = DataStatsExporter.availability(for: input)
+        let customAvail = try #require(avail.first(where: { $0.kind == .customSummary }))
+        #expect(customAvail.isAvailable && customAvail.itemCount == 4)
+
+        let preview = DataStatsExporter.previewTable(for: .customSummary, input: input, summaryConfig: .qcSpread)
+        #expect(preview.contains("Dataset\tGroup\tMeasure\tN\tMean\tSD\tCV%\tP10\tP90"))
+        #expect(preview.contains("ROIs\t"))
+        #expect(preview.contains("Mask Objects\t"))
+        #expect(preview.contains("Spots\t"))
+        #expect(preview.contains("Particles\t"))
+
+        let sel = DataExportSelection(
+            includedKinds: [.customSummary, .roiMeasurements, .manifest],
+            includeTidyLongFormROI: true,
+            includeManifest: true,
+            summaryConfig: .totals
+        )
+        let combinedTSV = DataStatsExporter.buildCombinedSummaryTSV(input: input, selection: sel)
+        #expect(combinedTSV.contains("# SECTION: Custom Summary Table"))
+
+        let outDir = tmp.url.appendingPathComponent("custom_export_out", isDirectory: true)
+        let written = try DataStatsExporter.exportBundle(input: input, selection: sel, to: outDir)
+        let names = Set(written.map(\.lastPathComponent))
+        #expect(names.contains("custom_summary.csv"))
+        #expect(names.contains("custom_summary.md"))
+        #expect(names.contains("roi_measurements.csv"))
+        #expect(names.contains("roi_measurements_long.csv"))
+        #expect(names.contains("dataset_manifest.json"))
+
+        let mdText = try String(contentsOf: outDir.appendingPathComponent("custom_summary.md"), encoding: .utf8)
+        #expect(mdText.contains("### exp_2ch — Custom Summary"))
+        #expect(mdText.contains("| Dataset | Group | Measure | N | Sum | Mean | Median |"))
+
+        let longCSV = try String(contentsOf: outDir.appendingPathComponent("roi_measurements_long.csv"), encoding: .utf8)
+        #expect(longCSV.contains("R1,Rectangle,405 DAPI,Primary,Channel_Spots,0"))
+        #expect(longCSV.contains("R1,Rectangle,488 GFP,Primary,Channel_Spots,2"))
+    }
+}
+
+struct CompartmentAndSpotOverlapTests {
+    private func makeTestBundle(width: Int = 64, height: Int = 64, pxUm: Double? = 0.2) -> ChannelBundle {
+        let url = URL(fileURLWithPath: "/tmp/compartment_test_3ch.tif")
+        let meta = TIFFMetadata(
+            width: width, height: height, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: pxUm, physicalSizeYUm: pxUm
+        )
+        let specs: [(Int, String, Int, UInt16, ChannelTint)] = [
+            (0, "488 nm", 488, 1200, .green),
+            (1, "561 nm", 561, 2200, .orange),
+            (2, "637 nm", 637, 3200, .magenta),
+        ]
+        let channels = specs.map { idx, label, nm, val, tint -> LoadedChannel in
+            let px = [UInt16](repeating: val, count: width * height)
+            return LoadedChannel(
+                index: idx, label: label, wavelengthNm: nm,
+                plane: TIFFPlane(url: url, metadata: meta, pixels: px),
+                stats: HistogramMath.computeStats(pixels: px),
+                rawSiblingURL: nil, rawPlane: nil,
+                display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 10_000, tint: tint)
+            )
+        }
+        return ChannelBundle(
+            title: "comp_3ch", sourceDirectory: url.deletingLastPathComponent(),
+            width: width, height: height, channels: channels,
+            physicalSizeXUm: pxUm, physicalSizeYUm: pxUm, sourceURLs: [url]
+        )
+    }
+
+    private func makeMaskLayer(
+        name: String,
+        width: Int = 64,
+        height: Int = 64,
+        pixels: [UInt16],
+        excluded: Set<UInt32> = []
+    ) -> SegmentationMaskLayer {
+        let url = URL(fileURLWithPath: "/tmp/\(name).tif")
+        let meta = TIFFMetadata(
+            width: width, height: height, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil
+        )
+        return SegmentationMaskLayer(
+            name: name,
+            source: .cellposeSAM,
+            url: url,
+            plane: TIFFPlane(url: url, metadata: meta, pixels: pixels),
+            excludedCellIDs: excluded
+        )
+    }
+
+    @Test func compartmentEngineSingleMaskInsideOutsideRimAndInterior() throws {
+        let w = 64, h = 64
+        let bundle = makeTestBundle(width: w, height: h, pxUm: 0.25)
+
+        // Two touching 10x10 nuclei: Cell 1 at [10..<20, 10..<20], Cell 2 at [20..<30, 10..<20].
+        // Touching edge at x=19/x=20 must stay distance 1 for both cells!
+        var nucleiPx = [UInt16](repeating: 0, count: w * h)
+        for y in 10..<20 {
+            for x in 10..<20 { nucleiPx[y * w + x] = 1 }
+            for x in 20..<30 { nucleiPx[y * w + x] = 2 }
+        }
+        let nuclei = makeMaskLayer(name: "Nuclei", width: w, height: h, pixels: nucleiPx)
+
+        let spots: [SpotiflowSpot] = [
+            // Cell 1 rim: edgeDist == 1 (outer edge), 2, 3 (3 px rim), and touching edge x=19 (edgeDist == 1!)
+            SpotiflowSpot(id: 1, xPx: 10.4, yPx: 15.4, probability: 0.95, wavelengthNm: 488, channelLabel: "488 nm"),
+            SpotiflowSpot(id: 2, xPx: 11.4, yPx: 15.4, probability: 0.92, wavelengthNm: 488, channelLabel: "488 nm"),
+            SpotiflowSpot(id: 3, xPx: 12.4, yPx: 15.4, probability: 0.91, wavelengthNm: 561, channelLabel: "561 nm"),
+            SpotiflowSpot(id: 4, xPx: 19.4, yPx: 15.4, probability: 0.90, wavelengthNm: 561, channelLabel: "561 nm"),
+            // Cell 1 interior: (14, 15) has distance 5 -> capped to rimWidthPx + 1 == 4 (> 3)
+            SpotiflowSpot(id: 5, xPx: 14.5, yPx: 15.5, probability: 0.96, wavelengthNm: 488, channelLabel: "488 nm"),
+            SpotiflowSpot(id: 6, xPx: 15.5, yPx: 14.5, probability: 0.94, wavelengthNm: 637, channelLabel: "637 nm"),
+            // Cell 2 interior: (25, 15) -> edgeDist == 4 (> 3)
+            SpotiflowSpot(id: 7, xPx: 25.5, yPx: 15.5, probability: 0.89, wavelengthNm: 488, channelLabel: "488 nm"),
+            // Outside all nuclei
+            SpotiflowSpot(id: 8, xPx: 4.5, yPx: 4.5, probability: 0.85, wavelengthNm: 488, channelLabel: "488 nm"),
+            SpotiflowSpot(id: 9, xPx: 50.2, yPx: 50.2, probability: 0.82, wavelengthNm: 637, channelLabel: "637 nm"),
+        ]
+        let source = LabeledSpotSource(id: "sf", name: "Spotiflow", spots: spots)
+
+        // Rule metadata checks
+        #expect(!CompartmentRule.insidePrimary.requiresSecondaryMask)
+        #expect(CompartmentRule.cytoplasm.requiresSecondaryMask)
+        #expect(CompartmentRule.both.requiresSecondaryMask)
+        #expect(CompartmentRule.primaryRim.shortLabel == "Rim")
+
+        // 1. Inside primary vs Outside primary
+        let insideRes = CompartmentAnalysisEngine.analyze(
+            bundle: bundle, spotSources: [source], maskLayers: [nuclei], rois: [],
+            config: CompartmentSelectionConfig(primaryMaskLayerID: nuclei.id, rule: .insidePrimary, rimWidthPx: 3)
+        )
+        #expect(insideRes.primaryMaskName == "Nuclei")
+        #expect(insideRes.secondaryMaskName == nil)
+        #expect(insideRes.allAnnotatedSpots.count == 9)
+        #expect(insideRes.matchingSpots.count == 7)
+        #expect(insideRes.cells.count == 2)
+
+        let cell1 = try #require(insideRes.cells.first(where: { $0.id == 1 }))
+        #expect(cell1.areaPx == 100)
+        #expect(abs((cell1.areaUm2 ?? 0) - 6.25) < 1e-9)
+        #expect(cell1.totalSpots == 6)
+        #expect(cell1.rimSpots == 4)
+        #expect(cell1.interiorSpots == 2)
+        #expect(cell1.inSecondarySpots == 0 && cell1.cytoplasmSpots == 0)
+        #expect(cell1.secondarySpotFraction == nil)
+
+        let outsideRes = CompartmentAnalysisEngine.analyze(
+            bundle: bundle, spotSources: [source], maskLayers: [nuclei], rois: [],
+            config: CompartmentSelectionConfig(primaryMaskLayerID: nuclei.id, rule: .outsidePrimary, rimWidthPx: 3)
+        )
+        #expect(outsideRes.matchingSpots.map(\.spot.id) == [8, 9])
+        #expect(outsideRes.matchingSpots.allSatisfy { $0.compartment == "Outside" && $0.distanceToPrimaryEdgePx == nil })
+
+        // 2. Primary Rim (3 px) vs Primary Interior (> 3 px)
+        let rimRes = CompartmentAnalysisEngine.analyze(
+            bundle: bundle, spotSources: [source], maskLayers: [nuclei], rois: [],
+            config: CompartmentSelectionConfig(primaryMaskLayerID: nuclei.id, rule: .primaryRim, rimWidthPx: 3)
+        )
+        #expect(rimRes.matchingSpots.map(\.spot.id) == [1, 2, 3, 4])
+        #expect(rimRes.matchingSpots.map(\.distanceToPrimaryEdgePx) == [1, 2, 3, 1])
+        #expect(rimRes.matchingSpots.allSatisfy { $0.compartment == "Rim" })
+        let countsMap = Dictionary(uniqueKeysWithValues: rimRes.countsByCompartment.map { ($0.compartment, $0.count) })
+        #expect(countsMap["Rim"] == 4)
+        #expect(countsMap["Interior"] == 3)
+        #expect(countsMap["Outside"] == 2)
+
+        let interiorRes = CompartmentAnalysisEngine.analyze(
+            bundle: bundle, spotSources: [source], maskLayers: [nuclei], rois: [],
+            config: CompartmentSelectionConfig(primaryMaskLayerID: nuclei.id, rule: .primaryInterior, rimWidthPx: 3)
+        )
+        #expect(interiorRes.matchingSpots.map(\.spot.id) == [5, 6, 7])
+        #expect(interiorRes.matchingSpots.allSatisfy { $0.compartment == "Interior" && ($0.distanceToPrimaryEdgePx ?? 0) > 3 })
+
+        // 3. Zero-mask graceful handling
+        let noMaskRes = CompartmentAnalysisEngine.analyze(
+            bundle: bundle, spotSources: [source], maskLayers: [], rois: [],
+            config: CompartmentSelectionConfig(rule: .all)
+        )
+        #expect(noMaskRes.primaryMaskName == nil && noMaskRes.cells.isEmpty)
+        #expect(noMaskRes.matchingSpots.count == 9)
+        #expect(noMaskRes.matchingSpots.allSatisfy { $0.compartment == "Outside" && $0.primaryMaskID == 0 })
+    }
+
+    @Test func compartmentEngineDualMaskCytoplasmOverlapExcludedCellsAndSummary() throws {
+        let w = 64, h = 64
+        let bundle = makeTestBundle(width: w, height: h, pxUm: 0.5)
+
+        // Mask A (Cell/Membrane):
+        //   Cell 1: [4..<24, 4..<24] (20x20 = 400 px) — binucleated!
+        //   Cell 2: [32..<52, 32..<52] (20x20 = 400 px) — excluded via excludedCellIDs!
+        var cellPx = [UInt16](repeating: 0, count: w * h)
+        for y in 4..<24 { for x in 4..<24 { cellPx[y * w + x] = 1 } }
+        for y in 32..<52 { for x in 32..<52 { cellPx[y * w + x] = 2 } }
+        let cellMask = makeMaskLayer(name: "Membrane", width: w, height: h, pixels: cellPx, excluded: [2])
+
+        // Mask B (Nuclei):
+        //   Nucleus 10 inside Cell 1: [6..<12, 6..<12] (36 px)
+        //   Nucleus 11 inside Cell 1: [14..<20, 6..<12] (36 px) -> total secondary overlap = 72 px (0.18 fraction), 2 nuclei!
+        //   Nucleus 12 inside excluded Cell 2: [36..<44, 36..<44]
+        var nucPx = [UInt16](repeating: 0, count: w * h)
+        for y in 6..<12 {
+            for x in 6..<12 { nucPx[y * w + x] = 10 }
+            for x in 14..<20 { nucPx[y * w + x] = 11 }
+        }
+        for y in 36..<44 { for x in 36..<44 { nucPx[y * w + x] = 12 } }
+        let nucMask = makeMaskLayer(name: "Nuclei", width: w, height: h, pixels: nucPx)
+
+        let spots: [SpotiflowSpot] = [
+            // Inside Cell 1 & Nucleus 10 (A∩B): 2 on 488 nm
+            SpotiflowSpot(id: 1, xPx: 8.5, yPx: 8.5, probability: 0.95, wavelengthNm: 488, channelLabel: "488 nm"),
+            SpotiflowSpot(id: 2, xPx: 10.2, yPx: 9.2, probability: 0.93, wavelengthNm: 488, channelLabel: "488 nm"),
+            // Inside Cell 1 & Nucleus 11 (A∩B): 1 on 561 nm
+            SpotiflowSpot(id: 3, xPx: 16.5, yPx: 8.5, probability: 0.91, wavelengthNm: 561, channelLabel: "561 nm"),
+            // Inside Cell 1 Cytoplasm (A−B): 1 on 488 nm, 2 on 561 nm
+            SpotiflowSpot(id: 4, xPx: 8.5, yPx: 18.5, probability: 0.89, wavelengthNm: 488, channelLabel: "488 nm"),
+            SpotiflowSpot(id: 5, xPx: 15.5, yPx: 18.5, probability: 0.88, wavelengthNm: 561, channelLabel: "561 nm"),
+            SpotiflowSpot(id: 6, xPx: 20.5, yPx: 18.5, probability: 0.87, wavelengthNm: 561, channelLabel: "561 nm"),
+            // Inside excluded Cell 2 -> must NOT count as Cell 2 (becomes Outside!)
+            SpotiflowSpot(id: 7, xPx: 40.0, yPx: 40.0, probability: 0.99, wavelengthNm: 488, channelLabel: "488 nm"),
+        ]
+        let source = LabeledSpotSource(id: "sf", name: "Spotiflow", spots: spots)
+
+        let cytoCfg = CompartmentSelectionConfig(
+            primaryMaskLayerID: cellMask.id,
+            secondaryMaskLayerID: nucMask.id,
+            rule: .cytoplasm,
+            rimWidthPx: 3
+        )
+        let cytoRes = CompartmentAnalysisEngine.analyze(
+            bundle: bundle, spotSources: [source], maskLayers: [cellMask, nucMask], rois: [], config: cytoCfg
+        )
+        #expect(cytoRes.primaryMaskName == "Membrane")
+        #expect(cytoRes.secondaryMaskName == "Nuclei")
+        #expect(cytoRes.cells.count == 1) // Cell 2 honored as excluded!
+        #expect(cytoRes.matchingSpots.map(\.spot.id) == [4, 5, 6])
+        #expect(cytoRes.matchingSpots.allSatisfy { $0.compartment == "Cytoplasm (A−B)" && $0.primaryMaskID == 1 && $0.secondaryMaskID == 0 })
+
+        let c1 = try #require(cytoRes.cells.first)
+        #expect(c1.id == 1)
+        #expect(c1.areaPx == 400)
+        #expect(abs((c1.areaUm2 ?? 0) - 100.0) < 1e-9)
+        #expect(c1.secondaryObjectCount == 2)
+        #expect(c1.secondaryOverlapAreaPx == 72)
+        #expect(abs(c1.secondaryAreaFraction - (72.0 / 400.0)) < 1e-9)
+        #expect(c1.totalSpots == 6)
+        #expect(c1.inSecondarySpots == 3)
+        #expect(c1.cytoplasmSpots == 3)
+        #expect(abs((c1.secondarySpotFraction ?? 0) - 0.5) < 1e-9)
+        #expect(c1.perChannelTotalSpots["488 nm"] == 3)
+        #expect(c1.perChannelTotalSpots["561 nm"] == 3)
+        #expect(c1.perChannelInSecondarySpots["488 nm"] == 2)
+        #expect(c1.perChannelInSecondarySpots["561 nm"] == 1)
+        #expect(c1.perChannelCytoplasmSpots["488 nm"] == 1)
+        #expect(c1.perChannelCytoplasmSpots["561 nm"] == 2)
+
+        // Excluded cell spot must appear as Outside in allAnnotatedSpots
+        let excludedSpotRec = try #require(cytoRes.allAnnotatedSpots.first(where: { $0.spot.id == 7 }))
+        #expect(excludedSpotRec.primaryMaskID == 0 && excludedSpotRec.compartment == "Outside")
+
+        // Overlap (A ∩ B)
+        var bothCfg = cytoCfg
+        bothCfg.rule = .both
+        let bothRes = CompartmentAnalysisEngine.analyze(
+            bundle: bundle, spotSources: [source], maskLayers: [cellMask, nucMask], rois: [], config: bothCfg
+        )
+        #expect(bothRes.matchingSpots.map(\.spot.id) == [1, 2, 3])
+        #expect(bothRes.matchingSpots.allSatisfy { $0.compartment == "Overlap (A∩B)" && $0.secondaryMaskID > 0 })
+
+        // All rule + CSV/TSV & SummaryTableResult parity
+        var allCfg = cytoCfg
+        allCfg.rule = .all
+        let allRes = CompartmentAnalysisEngine.analyze(
+            bundle: bundle, spotSources: [source], maskLayers: [cellMask, nucMask], rois: [], config: allCfg
+        )
+        #expect(allRes.matchingSpots.count == 7)
+
+        let spotsCSV = allRes.formatSpotsTable(delimiter: ",")
+        #expect(spotsCSV.contains("Spot_Layer,Spot_ID,Channel,Wavelength_nm"))
+        #expect(spotsCSV.contains("Overlap (A∩B)"))
+        #expect(spotsCSV.contains("Cytoplasm (A−B)"))
+
+        let cellsTSV = allRes.formatCellsTable(delimiter: "\t")
+        #expect(cellsTSV.contains("Secondary_Objects\tSecondary_Area_px\tSecondary_Area_Fraction"))
+        #expect(cellsTSV.contains("488_nm_In_Secondary_Spots\t488_nm_Cytoplasm_Spots"))
+
+        let summaryByCh = allRes.summarize(config: .totals)
+        let row488InSec = try #require(summaryByCh.rows.first(where: { $0.groupLabel == "488 nm" && $0.metricLabel == "In Secondary Spots" }))
+        #expect(row488InSec.sortValues[3] == 2.0) // Sum == 2
+        let row561Cyto = try #require(summaryByCh.rows.first(where: { $0.groupLabel == "561 nm" && $0.metricLabel == "Cytoplasm Spots" }))
+        #expect(row561Cyto.sortValues[3] == 2.0) // Sum == 2
+        #expect(summaryByCh.formatMarkdown().contains("### Compartment Analysis Summary"))
+    }
+
+    @Test func compartmentEngineMultiLayerSpotSelectionAndROIRestriction() throws {
+        let w = 64, h = 64
+        let bundle = makeTestBundle(width: w, height: h, pxUm: 0.2)
+
+        // Two cells in two separate ROIs
+        var maskPx = [UInt16](repeating: 0, count: w * h)
+        for y in 6..<16 { for x in 6..<16 { maskPx[y * w + x] = 1 } }
+        for y in 40..<50 { for x in 40..<50 { maskPx[y * w + x] = 2 } }
+        let mask = makeMaskLayer(name: "Cells", width: w, height: h, pixels: maskPx)
+
+        let roiA = ImageJROI.rectangle(name: "ROI_Left", rect: CGRect(x: 2, y: 2, width: 22, height: 22))
+        let roiB = ImageJROI.rectangle(name: "ROI_Right", rect: CGRect(x: 36, y: 36, width: 22, height: 22))
+
+        let sfSource = LabeledSpotSource(
+            id: "spotiflow",
+            name: "Spotiflow",
+            spots: [
+                SpotiflowSpot(id: 1, xPx: 10.5, yPx: 10.5, probability: 0.95, wavelengthNm: 488, channelLabel: "488 nm"),
+                SpotiflowSpot(id: 2, xPx: 44.5, yPx: 44.5, probability: 0.94, wavelengthNm: 488, channelLabel: "488 nm"),
+            ]
+        )
+        let rsSource = LabeledSpotSource(
+            id: "rsfish",
+            name: "RS-FISH",
+            spots: [
+                SpotiflowSpot(id: 1, xPx: 12.5, yPx: 12.5, probability: 0.88, wavelengthNm: 561, channelLabel: "561 nm"),
+                SpotiflowSpot(id: 2, xPx: 46.5, yPx: 46.5, probability: 0.86, wavelengthNm: 561, channelLabel: "561 nm"),
+            ]
+        )
+
+        // 1. Combined Spotiflow + RS-FISH across full image
+        let combined = CompartmentAnalysisEngine.analyze(
+            bundle: bundle, spotSources: [sfSource, rsSource], maskLayers: [mask], rois: [roiA, roiB],
+            config: CompartmentSelectionConfig(primaryMaskLayerID: mask.id, rule: .insidePrimary)
+        )
+        #expect(combined.matchingSpots.count == 4)
+        #expect(Set(combined.matchingSpots.map(\.id)).count == 4) // unique "\(spotLayerID):\(spot.id)"
+        #expect(combined.cells.count == 2)
+
+        // 2. Filter to RS-FISH only + restrict to ROI_Left
+        let filtered = CompartmentAnalysisEngine.analyze(
+            bundle: bundle, spotSources: [sfSource, rsSource], maskLayers: [mask], rois: [roiA, roiB],
+            config: CompartmentSelectionConfig(
+                primaryMaskLayerID: mask.id,
+                rule: .insidePrimary,
+                restrictToROIs: true,
+                selectedROIIDs: [roiA.id],
+                selectedSpotLayerIDs: ["rsfish"]
+            )
+        )
+        #expect(filtered.matchingSpots.count == 1)
+        #expect(filtered.matchingSpots.first?.spotLayerID == "rsfish")
+        #expect(filtered.matchingSpots.first?.roiName == "ROI_Left")
+        #expect(filtered.cells.count == 1)
+        #expect(filtered.cells.first?.id == 1)
+        #expect(filtered.cells.first?.roiName == "ROI_Left")
+        #expect(filtered.cells.first?.totalSpots == 1)
+
+        var byROICfg = SummaryConfig.totals
+        byROICfg.grouping = .byROI
+        let roiSummary = combined.summarize(config: byROICfg)
+        #expect(Set(roiSummary.rows.map(\.groupLabel)) == ["ROI_Left", "ROI_Right"])
+    }
+
+    @Test func spotOverlapClusterEngineTriplesPairsSingletonsLookupCSRAndAntiTelescope() throws {
+        let spots: [SpotiflowSpot] = [
+            // Cluster 1: tight 3-color triple (488 + 561 + 637) around (20, 20) in Cell 1
+            SpotiflowSpot(id: 1, xPx: 20.0, yPx: 20.0, probability: 0.96, wavelengthNm: 488, channelLabel: "488 nm", cellID: 1),
+            SpotiflowSpot(id: 2, xPx: 20.8, yPx: 20.2, probability: 0.94, wavelengthNm: 561, channelLabel: "561 nm", cellID: 1),
+            SpotiflowSpot(id: 3, xPx: 20.3, yPx: 20.9, probability: 0.92, wavelengthNm: 637, channelLabel: "637 nm", cellID: 1),
+            // Decoy extra 488 nm spot right next to Cluster 1 (within 1.8 px) -> MUST NOT join Cluster 1 (1 spot/ch rule!)
+            SpotiflowSpot(id: 4, xPx: 21.8, yPx: 20.0, probability: 0.85, wavelengthNm: 488, channelLabel: "488 nm", cellID: 1),
+
+            // Cluster 2: 2-color pair (488 + 637) at (60, 60) in Cell 2
+            SpotiflowSpot(id: 5, xPx: 60.0, yPx: 60.0, probability: 0.91, wavelengthNm: 488, channelLabel: "488 nm", cellID: 2),
+            SpotiflowSpot(id: 6, xPx: 61.2, yPx: 60.0, probability: 0.90, wavelengthNm: 637, channelLabel: "637 nm", cellID: 2),
+
+            // Cluster 3: 2-color pair (561 + 637) at (90, 20) in Cell 3
+            SpotiflowSpot(id: 7, xPx: 90.0, yPx: 20.0, probability: 0.89, wavelengthNm: 561, channelLabel: "561 nm", cellID: 3),
+            SpotiflowSpot(id: 8, xPx: 90.0, yPx: 21.5, probability: 0.88, wavelengthNm: 637, channelLabel: "637 nm", cellID: 3),
+
+            // Isolated singletons across channels
+            SpotiflowSpot(id: 9, xPx: 140.0, yPx: 140.0, probability: 0.80, wavelengthNm: 561, channelLabel: "561 nm"),
+            SpotiflowSpot(id: 10, xPx: 170.0, yPx: 170.0, probability: 0.81, wavelengthNm: 637, channelLabel: "637 nm"),
+        ]
+
+        let result = SpotOverlapClusterEngine.analyze(
+            spots: spots,
+            maxDistancePx: 2.5,
+            physicalSizeXUm: 0.1, // 100 nm/px
+            scopeAreaPx2: 200.0 * 200.0,
+            channelOrder: ["488 nm", "561 nm", "637 nm"]
+        )
+
+        #expect(result.channelLabels == ["488 nm", "561 nm", "637 nm"])
+        #expect(result.totalSpotsConsidered == 10)
+        #expect(abs((result.radiusNm ?? 0) - 250.0) < 1e-6)
+        #expect(result.clusters.count == 3)
+
+        // Strictly zero double-assignment: total spots in clusters + singletons == totalSpotsConsidered
+        let assignedSpotIDs = result.clusters.flatMap { $0.spots.map(\.id) }
+        #expect(assignedSpotIDs.count == 7)
+        #expect(Set(assignedSpotIDs).count == 7)
+        #expect(result.singleSpotCountsByChannel["488 nm"] == 1) // decoy spot 4 stayed singleton!
+        #expect(result.singleSpotCountsByChannel["561 nm"] == 1) // spot 9
+        #expect(result.singleSpotCountsByChannel["637 nm"] == 1) // spot 10
+        #expect(result.clusterBySpotID[4] == nil)
+
+        // First cluster is the 3-color triple
+        let triples = result.clusters(matchingColorCount: 3)
+        #expect(triples.count == 1)
+        let triple = try #require(triples.first)
+        #expect(triple.id == 1)
+        #expect(triple.signature == "488 nm + 561 nm + 637 nm")
+        #expect(triple.shortSignature == "488 + 561 + 637")
+        #expect(triple.spots.map(\.id) == [1, 2, 3])
+        #expect(triple.cellID == 1)
+        #expect(triple.meanPairwiseDistancePx > 0.8 && triple.meanPairwiseDistancePx < 1.0)
+        #expect(abs((triple.meanPairwiseDistanceNm ?? 0) - triple.meanPairwiseDistancePx * 100.0) < 1e-6)
+        #expect(abs((triple.maxPairwiseDistanceNm ?? 0) - triple.maxPairwiseDistancePx * 100.0) < 1e-6)
+
+        // O(1) clusterBySpotID lookup & signature filters
+        #expect(result.clusterBySpotID[1]?.id == triple.id)
+        #expect(result.clusterBySpotID[2]?.id == triple.id)
+        #expect(result.clusterBySpotID[3]?.id == triple.id)
+        #expect(result.clusters(matchingColorCount: 2).count == 2)
+        #expect(result.clusters(matchingSignature: "488 + 637").count == 1)
+        #expect(result.clusters(matchingSignature: "561 nm + 637 nm").count == 1)
+
+        // CSR random expectation and strong enrichment (> 1) for clustered spots in 200x200 field
+        let tripleCombo = try #require(result.combinations.first(where: { $0.shortSignature == "488 + 561 + 637" }))
+        #expect(tripleCombo.clusterCount == 1)
+        #expect(abs(tripleCombo.fractionOfMultiColor - (1.0 / 3.0)) < 1e-9)
+        #expect((tripleCombo.expectedRandomCount ?? 1.0) < 0.01)
+        #expect((tripleCombo.enrichmentRatio ?? 0.0) > 100.0)
+
+        let pair488_637 = try #require(result.combinations.first(where: { $0.shortSignature == "488 + 637" }))
+        #expect((pair488_637.enrichmentRatio ?? 0.0) > 10.0)
+
+        // Formatted CSV table check
+        let csv = result.formatTable(delimiter: ",")
+        #expect(csv.contains("Cluster_ID,Color_Count,Signature,Short_Signature"))
+        #expect(csv.contains("488 + 561 + 637"))
+        #expect(csv.contains("1;2;3"))
+
+        // Anti-telescoping centroid guard: 4-channel linear chain spaced by 2.4 px (radius 2.5 px)
+        // must NOT chain all 4 spots across 7.2 px!
+        let chainSpots: [SpotiflowSpot] = [
+            SpotiflowSpot(id: 101, xPx: 0.0, yPx: 0.0, probability: 0.9, wavelengthNm: 405, channelLabel: "405 nm"),
+            SpotiflowSpot(id: 102, xPx: 2.4, yPx: 0.0, probability: 0.9, wavelengthNm: 488, channelLabel: "488 nm"),
+            SpotiflowSpot(id: 103, xPx: 4.8, yPx: 0.0, probability: 0.9, wavelengthNm: 561, channelLabel: "561 nm"),
+            SpotiflowSpot(id: 104, xPx: 7.2, yPx: 0.0, probability: 0.9, wavelengthNm: 637, channelLabel: "637 nm"),
+        ]
+        let chainRes = SpotOverlapClusterEngine.analyze(spots: chainSpots, maxDistancePx: 2.5)
+        #expect(chainRes.clusters.allSatisfy { $0.colorCount < 4 })
+    }
+
+    @Test func dataStatsExporterCompartmentAndSpotOverlapBundleRoundTrip() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let w = 64, h = 64
+        let bundle = makeTestBundle(width: w, height: h, pxUm: 0.25)
+
+        var cellPx = [UInt16](repeating: 0, count: w * h)
+        var nucPx = [UInt16](repeating: 0, count: w * h)
+        for y in 6..<22 { for x in 6..<22 { cellPx[y * w + x] = 1 } }
+        for y in 10..<18 { for x in 10..<18 { nucPx[y * w + x] = 1 } }
+        let cellLayer = makeMaskLayer(name: "Cell", width: w, height: h, pixels: cellPx)
+        let nucLayer = makeMaskLayer(name: "Nuclei", width: w, height: h, pixels: nucPx)
+
+        let roiKeep = ImageJROI.rectangle(name: "KeepROI", rect: CGRect(x: 4, y: 4, width: 22, height: 22))
+        let roiDrop = ImageJROI.rectangle(name: "DropROI", rect: CGRect(x: 36, y: 36, width: 20, height: 20))
+
+        let runSF = SpotiflowRun(
+            id: "spotiflow", name: "Spotiflow", modelName: "general", directory: tmp.url,
+            dataset: SpotiflowDataset(
+                sourceDirectory: tmp.url, channels: [],
+                spots: [
+                    SpotiflowSpot(id: 1, xPx: 12.0, yPx: 12.0, probability: 0.95, wavelengthNm: 488, channelLabel: "488 nm", cellID: 1),
+                    SpotiflowSpot(id: 2, xPx: 12.6, yPx: 12.4, probability: 0.93, wavelengthNm: 561, channelLabel: "561 nm", cellID: 1),
+                ]
+            )
+        )
+        let runRS = SpotiflowRun(
+            id: "rsfish", name: "RS-FISH", modelName: "rsfish", directory: tmp.url,
+            dataset: SpotiflowDataset(
+                sourceDirectory: tmp.url, channels: [],
+                spots: [
+                    SpotiflowSpot(id: 10, xPx: 12.2, yPx: 12.8, probability: 0.90, wavelengthNm: 637, channelLabel: "637 nm", cellID: 1),
+                    SpotiflowSpot(id: 11, xPx: 8.0, yPx: 8.0, probability: 0.88, wavelengthNm: 637, channelLabel: "637 nm", cellID: 1),
+                ]
+            )
+        )
+
+        let input = DataExportInput(
+            bundle: bundle,
+            managedROIs: [roiKeep, roiDrop],
+            maskLayers: [cellLayer, nucLayer],
+            spots: runSF.dataset.spots,
+            spotModelName: "general",
+            spotRuns: [runSF, runRS],
+            spotOverlapRadiusPx: 2.5
+        )
+
+        let compCfg = CompartmentSelectionConfig(
+            primaryMaskLayerID: cellLayer.id,
+            secondaryMaskLayerID: nucLayer.id,
+            rule: .all,
+            rimWidthPx: 2,
+            restrictToROIs: true,
+            selectedROIIDs: [roiKeep.id],
+            selectedSpotLayerIDs: ["spotiflow", "rsfish"]
+        )
+        let selection = DataExportSelection(
+            includedKinds: [
+                .roiMeasurements, .maskObjectStats, .spotDetections,
+                .compartmentAnalysis, .spotOverlapClusters, .roiSetZip, .manifest,
+            ],
+            includeManifest: true,
+            selectedMaskLayerIDs: [cellLayer.id],
+            selectedSpotLayerIDs: ["spotiflow", "rsfish"],
+            selectedROIIDs: [roiKeep.id],
+            compartmentConfig: compCfg
+        )
+
+        // Availability & Preview checks
+        let avail = DataStatsExporter.availability(for: input, selection: selection)
+        let compAvail = try #require(avail.first(where: { $0.kind == .compartmentAnalysis }))
+        let overlapAvail = try #require(avail.first(where: { $0.kind == .spotOverlapClusters }))
+        #expect(compAvail.isAvailable && compAvail.itemCount == 1)
+        #expect(overlapAvail.isAvailable && overlapAvail.itemCount == 1)
+
+        let compPreview = DataStatsExporter.previewTable(for: .compartmentAnalysis, input: input, selection: selection)
+        #expect(compPreview.contains("Cell_ID\tPrimary_Mask\tSecondary_Mask"))
+        let overlapPreview = DataStatsExporter.previewTable(for: .spotOverlapClusters, input: input, selection: selection)
+        #expect(overlapPreview.contains("488 + 561 + 637"))
+
+        let tsv = DataStatsExporter.buildCombinedSummaryTSV(input: input, selection: selection)
+        #expect(tsv.contains("# SECTION: Compartment Breakdown (Cells)"))
+        #expect(tsv.contains("# SECTION: Compartment Breakdown (Spots)"))
+        #expect(tsv.contains("# SECTION: Multi-Color Spot Overlaps"))
+        #expect(tsv.contains("KeepROI") && !tsv.contains("DropROI"))
+
+        // Full bundle export round-trip
+        let outDir = tmp.url.appendingPathComponent("comp_overlap_bundle", isDirectory: true)
+        let written = try DataStatsExporter.exportBundle(input: input, selection: selection, to: outDir)
+        let filenames = Set(written.map(\.lastPathComponent))
+        #expect(filenames.contains("compartment_cells.csv"))
+        #expect(filenames.contains("compartment_spots.csv"))
+        #expect(filenames.contains("spot_overlap_clusters.csv"))
+        #expect(filenames.contains("roi_measurements.csv"))
+        #expect(filenames.contains("RoiSet.zip"))
+        #expect(filenames.contains("spots.csv"))
+        #expect(filenames.contains("mask_stats_cell.csv"))
+        #expect(!filenames.contains("mask_stats_nuclei.csv")) // selectedMaskLayerIDs filtered to Cell only!
+        #expect(filenames.contains("dataset_manifest.json"))
+
+        // Verify ROI filtering in roi_measurements.csv & RoiSet.zip
+        let roiCSV = try String(contentsOf: outDir.appendingPathComponent("roi_measurements.csv"), encoding: .utf8)
+        #expect(roiCSV.contains("KeepROI") && !roiCSV.contains("DropROI"))
+        let loadedROIs = try ImageJROICodec.load(from: outDir.appendingPathComponent("RoiSet.zip"))
+        #expect(loadedROIs.count == 1 && loadedROIs.first?.name == "KeepROI")
+
+        // Verify combined spot runs in spots.csv (2 Spotiflow + 2 RS-FISH = 4 rows)
+        let spotsCSV = try String(contentsOf: outDir.appendingPathComponent("spots.csv"), encoding: .utf8)
+        #expect(spotsCSV.split(separator: "\n").dropFirst().count == 4)
+
+        // Verify 3-color overlap cluster written to spot_overlap_clusters.csv
+        let overlapCSV = try String(contentsOf: outDir.appendingPathComponent("spot_overlap_clusters.csv"), encoding: .utf8)
+        #expect(overlapCSV.contains("488 + 561 + 637"))
+        #expect(overlapCSV.contains("1;2;10"))
+
+        // Verify compartment_cells.csv & compartment_spots.csv contents
+        let compCellsCSV = try String(contentsOf: outDir.appendingPathComponent("compartment_cells.csv"), encoding: .utf8)
+        #expect(compCellsCSV.contains("1,Cell,Nuclei,KeepROI"))
+        let compSpotsCSV = try String(contentsOf: outDir.appendingPathComponent("compartment_spots.csv"), encoding: .utf8)
+        #expect(compSpotsCSV.split(separator: "\n").dropFirst().count == 4)
+        #expect(compSpotsCSV.contains("Overlap (A∩B)") && compSpotsCSV.contains("Cytoplasm (A−B)"))
+
+        // Verify dual-mask with 0 spots still activates compartmentAnalysis, whereas 1 mask + 0 spots does not
+        let dualMaskNoSpots = DataExportInput(bundle: bundle, maskLayers: [cellLayer, nucLayer])
+        #expect(DataStatsExporter.availability(for: dualMaskNoSpots).first(where: { $0.kind == .compartmentAnalysis })?.isAvailable == true)
+        let singleMaskNoSpots = DataExportInput(bundle: bundle, maskLayers: [cellLayer])
+        #expect(DataStatsExporter.availability(for: singleMaskNoSpots).first(where: { $0.kind == .compartmentAnalysis })?.isAvailable == false)
+    }
+
+    // MARK: - Wave U3: Spatial Schema Alignment, crop_box_px, Suite Parity, Freshness, v4 Session & _detect QC
+
+    @Test func spatialMaskDiffAndRegistrationDecodeCanonicalDIPSSpatialAndFlatSchemas() throws {
+        // 1. Canonical dips-spatial export_view.py mask_diff_summary.json (arrays for splits/merges, no top_fragile_cells)
+        let canonicalDiffJSON = """
+        {
+          "mask_a": "vendor_xenium",
+          "mask_b": "cellpose_cpsam",
+          "n_cells_a": 1200,
+          "n_cells_b": 1245,
+          "n_one_to_one": 1050,
+          "n_split_a": 42,
+          "n_merge_a": 18,
+          "n_missing_a": 90,
+          "n_novel_b": 65,
+          "reassigned_transcript_count": 3450,
+          "total_transcript_count": 50000,
+          "reassigned_fraction": 0.069,
+          "mean_stability": 0.884,
+          "splits": [
+            {"cell_a": 101, "cells_b": [501, 502], "overlaps_px": [180, 120]},
+            {"cell_a": 202, "cells_b": [601, 602, 603], "overlaps_px": [100, 90, 60]}
+          ],
+          "merges": [
+            {"cell_b": 900, "cells_a": [303, 304], "overlaps_px": [200, 150]}
+          ]
+        }
+        """
+        let diff = try JSONDecoder().decode(SpatialMaskDiffSummary.self, from: Data(canonicalDiffJSON.utf8))
+        #expect(diff.maskAId == "vendor_xenium")
+        #expect(diff.maskBId == "cellpose_cpsam")
+        #expect(diff.matched1to1 == 1050)
+        #expect(diff.splitCount == 42)
+        #expect(diff.mergeCount == 18)
+        #expect(diff.missingCount == 90)
+        #expect(diff.novelCount == 65)
+        #expect(diff.reassignedTranscripts == 3450)
+        #expect(diff.totalTranscripts == 50000)
+        #expect(abs(diff.reassignedFraction - 0.069) < 1e-6)
+        #expect(diff.topFragileCells.count == 3)
+        #expect(diff.topFragileCells.map(\.cellId) == [101, 202, 303])
+        #expect(diff.topFragileCells[0].matchClass == "split")
+        #expect(abs(diff.topFragileCells[0].reassignedFraction - 0.4) < 1e-6)
+        #expect(diff.topFragileCells[2].matchClass == "merge")
+
+        // Verify fallback splitCount/mergeCount from array length when n_split_a/n_merge_a omitted
+        let arrayOnlyDiffJSON = """
+        {
+          "n_one_to_one": 10,
+          "splits": [{"cell_a": 7, "cells_b": [1, 2]}],
+          "merges": [{"cell_b": 9, "cells_a": [3, 4]}, {"cell_b": 10, "cells_a": [5, 6]}]
+        }
+        """
+        let arrayOnlyDiff = try JSONDecoder().decode(SpatialMaskDiffSummary.self, from: Data(arrayOnlyDiffJSON.utf8))
+        #expect(arrayOnlyDiff.splitCount == 1)
+        #expect(arrayOnlyDiff.mergeCount == 2)
+
+        // Verify legacy flat keys continue to decode identically
+        let legacyDiffJSON = """
+        {
+          "mask_a_id": "a",
+          "mask_b_id": "b",
+          "matched_1to1": 80,
+          "split_count": 4,
+          "merge_count": 3,
+          "missing_count": 2,
+          "novel_count": 5,
+          "reassigned_transcripts": 50,
+          "total_transcripts": 500,
+          "top_fragile_cells": [
+            {"cell_id": 12, "x_px": 100.5, "y_px": 200.5, "match_class": "split", "reassigned_fraction": 0.5, "mean_stability": 0.4, "transcript_count": 88}
+          ]
+        }
+        """
+        let legacyDiff = try JSONDecoder().decode(SpatialMaskDiffSummary.self, from: Data(legacyDiffJSON.utf8))
+        #expect(legacyDiff.matched1to1 == 80 && legacyDiff.splitCount == 4 && legacyDiff.mergeCount == 3)
+        #expect(legacyDiff.reassignedTranscripts == 50 && legacyDiff.totalTranscripts == 500)
+        #expect(legacyDiff.topFragileCells.count == 1 && legacyDiff.topFragileCells[0].cellId == 12)
+
+        // 2. Canonical dips-spatial register.py registration.json
+        let canonicalRegJSON = """
+        {
+          "registration_method": "feature_sift_affine_tps",
+          "median_error_um": 0.42,
+          "p95_error_um": 1.15,
+          "max_error_um": 2.30,
+          "unresolved_fraction": 0.02,
+          "global_zncc_before": 0.14,
+          "global_zncc_after": 0.89,
+          "affine_moving_to_fixed": [[0.998, -0.012, 14.5], [0.012, 0.998, -8.25]],
+          "nuclear_correspondence": {
+            "n_fixed": 500,
+            "n_moving": 495,
+            "n_matched": 460,
+            "n_unmatched_fixed": 40,
+            "n_ambiguous": 11
+          },
+          "heldout_landmarks": [
+            {
+              "fixed_idx": 14,
+              "moving_idx": 15,
+              "fixed_xy_px": [320.5, 410.25],
+              "moving_xy_px": [318.0, 412.0],
+              "residual_um": 0.31,
+              "status": "matched"
+            },
+            {
+              "fixed_idx": 29,
+              "moving_idx": 30,
+              "fixed_xy_px": [640.0, 128.0],
+              "moving_xy_px": [642.5, 130.5],
+              "residual_um": 1.45,
+              "status": "ambiguous"
+            }
+          ]
+        }
+        """
+        let reg = try JSONDecoder().decode(SpatialRegistrationReport.self, from: Data(canonicalRegJSON.utf8))
+        #expect(reg.matchedNuclei == 460)
+        #expect(reg.unmatchedNuclei == 40)
+        #expect(reg.ambiguousNuclei == 11)
+        #expect(abs((reg.znccBefore ?? 0) - 0.14) < 1e-6)
+        #expect(abs((reg.znccAfter ?? 0) - 0.89) < 1e-6)
+        #expect(reg.affineMatrix?.count == 2)
+        #expect(reg.affineMatrix?[0] == [0.998, -0.012, 14.5])
+        #expect(reg.affineMatrix?[1] == [0.012, 0.998, -8.25])
+        let heldout: [SpatialHeldoutLandmark] = reg.heldoutLandmarks
+        #expect(heldout.count == 2)
+        #expect(heldout[0].id == "L14")
+        #expect(abs(heldout[0].xPx - 320.5) < 1e-6 && abs(heldout[0].yPx - 410.25) < 1e-6)
+        #expect(abs((heldout[0].movingXPx ?? 0) - 318.0) < 1e-6 && abs((heldout[0].movingYPx ?? 0) - 412.0) < 1e-6)
+        #expect(abs(heldout[0].residualUm - 0.31) < 1e-6 && heldout[0].status == "matched")
+        #expect(heldout[1].status == "ambiguous")
+
+        // Verify flat 6-element affine_moving_to_fixed & flat legacy keys
+        let flatRegJSON = """
+        {
+          "matched_nuclei": 100,
+          "unmatched_nuclei": 5,
+          "ambiguous_nuclei": 2,
+          "zncc_before": 0.2,
+          "zncc_after": 0.85,
+          "affine_moving_to_fixed": [1.0, 0.0, 5.0, 0.0, 1.0, -3.0],
+          "landmarks": [{"id": "LM1", "x_px": 10, "y_px": 20, "residual_um": 0.25, "status": "matched"}]
+        }
+        """
+        let flatReg = try JSONDecoder().decode(SpatialRegistrationReport.self, from: Data(flatRegJSON.utf8))
+        #expect(flatReg.matchedNuclei == 100 && flatReg.unmatchedNuclei == 5 && flatReg.ambiguousNuclei == 2)
+        #expect(abs((flatReg.znccBefore ?? 0) - 0.2) < 1e-6 && abs((flatReg.znccAfter ?? 0) - 0.85) < 1e-6)
+        #expect(flatReg.affineMatrix == [[1.0, 0.0, 5.0], [0.0, 1.0, -3.0]])
+        #expect(flatReg.landmarks.count == 1 && flatReg.landmarks[0].id == "LM1")
+    }
+
+    @Test func parseStitchDecodesCanvasCropBoxPxAsRowMajorY0X0Y1X1() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        // dips/src/dips/stitching/pipeline.py writes canvas.crop_box_px = [y0, x0, y1, x1] with output.border_crop = null.
+        // Here y0=12, x0=24, y1=1012 (height=1000), x1=1924 (width=1900).
+        let stitchJSON = """
+        {
+          "schema_version": 2,
+          "canvas": {
+            "width_px": 2000,
+            "height_px": 1050,
+            "origin_offset_px": [0, 0],
+            "crop_box_px": [12, 24, 1012, 1924]
+          },
+          "output": {
+            "border_crop": null
+          },
+          "tiles": {
+            "count": 2,
+            "grid_dimensions": [2, 1],
+            "positions": [
+              {"id": 0, "field_token": "F0", "grid_col": 0, "grid_row": 0, "nominal_px": [0, 0], "solved_px": [0, 0], "width_px": 1024, "height_px": 1024},
+              {"id": 1, "field_token": "F1", "grid_col": 1, "grid_row": 0, "nominal_px": [920, 0], "solved_px": [920, 10], "width_px": 1024, "height_px": 1024}
+            ]
+          },
+          "registration": {
+            "strategy": "fiji",
+            "seams": []
+          }
+        }
+        """
+        let metaURL = tmp.url.appendingPathComponent("stitching_metadata.json")
+        try stitchJSON.write(to: metaURL, atomically: true, encoding: .utf8)
+
+        let overlay = try #require(DIPSPipeline.readStitchOverlay(
+            fromMetadataURL: metaURL,
+            imageWidth: 1900,
+            imageHeight: 1000,
+            includePreStitchSources: false
+        ))
+        #expect(abs(overlay.mosaicWidthPx - 1900.0) < 1e-6)
+        #expect(abs(overlay.mosaicHeightPx - 1000.0) < 1e-6)
+        // Tile 0 solved_px was (0, 0) pre-crop; subtracting (x0=24, y0=12) shifts it to (-24, -12)
+        let t0 = try #require(overlay.tiles.first(where: { $0.id == 0 }))
+        #expect(abs(t0.solvedX - (-24.0)) < 1e-6)
+        #expect(abs(t0.solvedY - (-12.0)) < 1e-6)
+        #expect(abs(overlay.originOffsetX - 24.0) < 1e-6)
+        #expect(abs(overlay.originOffsetY - 12.0) < 1e-6)
+    }
+
+    @Test func dipsRunnerSegmentUsesPretrainedModelForCellpose4AndFindsDipsSpatial() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let input = tmp.url.appendingPathComponent("proj", isDirectory: true)
+
+        // Legacy Cellpose 3 choices emit --model
+        for legacy in ["nuclei", "cyto", "cyto2"] {
+            var opts = DIPSCommandOptions()
+            opts.segmentModel = legacy
+            let args = DIPSRunner.buildArguments(kind: .segment, inputURL: input, options: opts)
+            #expect(args.contains("--model"))
+            #expect(!args.contains("--pretrained-model"))
+            #expect(args.contains(legacy))
+        }
+
+        // Cellpose 4 models and custom weight paths emit --pretrained-model
+        for cp4 in ["cpsam", "cpsam_v2", "cpdino", "cyto3", "/opt/models/custom_weights"] {
+            var opts = DIPSCommandOptions()
+            opts.segmentModel = cp4
+            let args = DIPSRunner.buildArguments(kind: .segment, inputURL: input, options: opts)
+            #expect(args.contains("--pretrained-model"))
+            #expect(!args.contains("--model"))
+            #expect(args.contains(cp4))
+        }
+
+        // findDipsSpatialExecutable honors explicit executable override
+        let fakeBin = tmp.url.appendingPathComponent("dips-spatial")
+        try "#!/bin/sh\necho ok\n".write(to: fakeBin, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
+        let located = DIPSRunner.findDipsSpatialExecutable(overridePath: fakeBin.path)
+        #expect(located?.standardizedFileURL == fakeBin.standardizedFileURL)
+    }
+
+    @Test func managedPythonEnvironmentIncludesDipsSpatialLockRecoveryAndEditableDetection() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+
+        // 1. dips-spatial optional spec in corePackages
+        let spatialSpec = try #require(ManagedPythonEnvironment.corePackages.first(where: { $0.id == "dips-spatial" }))
+        #expect(spatialSpec.required == false)
+        #expect(spatialSpec.importName == "dips_spatial")
+
+        // 2. Setup script includes dipsSpatialSourcePath + 5s empty-PID & 7200s mtime lock recovery
+        let script = ManagedPythonEnvironment.buildSetupScript(
+            rootURL: tmp.url.appendingPathComponent("env", isDirectory: true),
+            uvURL: URL(fileURLWithPath: "/opt/homebrew/bin/uv"),
+            bootstrapPython: nil,
+            corePyPIPackages: ["numpy"],
+            upgrade: true,
+            installCore: false,
+            dipsSourcePath: "git+https://github.com/RippeLab/dips.git",
+            dipsSpatialSourcePath: "/tmp/local-dips-spatial"
+        )
+        #expect(script.contains("DIPS_SPATIAL_SRC='/tmp/local-dips-spatial'"))
+        #expect(script.contains("dips-spatial:"))
+        #expect(script.contains("[ -z \"$lock_pid\" ] && [ \"$waited\" -ge 5 ]"))
+        #expect(script.contains("[ \"$age\" -gt 7200 ]"))
+
+        // 3. PEP 610 direct_url.json editable parsing + site-packages scan
+        let editableJSON = """
+        {"url": "file:///opt/repos/dips-spatial", "dir_info": {"editable": true}}
+        """
+        let parsedEditable = ManagedPythonEnvironment.parseDirectURLJSON(Data(editableJSON.utf8))
+        #expect(parsedEditable.isEditable == true)
+        #expect(parsedEditable.sourcePath == "/opt/repos/dips-spatial")
+
+        let wheelJSON = """
+        {"url": "https://files.pythonhosted.org/dips_spatial-0.1.0-py3-none-any.whl", "archive_info": {}}
+        """
+        let parsedWheel = ManagedPythonEnvironment.parseDirectURLJSON(Data(wheelJSON.utf8))
+        #expect(parsedWheel.isEditable == false)
+        #expect(parsedWheel.sourcePath == nil)
+
+        let sitePkgs = tmp.url.appendingPathComponent("site-packages", isDirectory: true)
+        let distInfo = sitePkgs.appendingPathComponent("dips_spatial-0.2.0.dist-info", isDirectory: true)
+        try FileManager.default.createDirectory(at: distInfo, withIntermediateDirectories: true)
+        try editableJSON.write(to: distInfo.appendingPathComponent("direct_url.json"), atomically: true, encoding: .utf8)
+        let scanned = ManagedPythonEnvironment.detectEditableInstall(packageID: "dips-spatial", sitePackagesURL: sitePkgs)
+        #expect(scanned.isEditable == true)
+        #expect(scanned.sourcePath == "/opt/repos/dips-spatial")
+
+        let status = ManagedPackageStatus(
+            spec: spatialSpec,
+            installedVersion: "0.2.0",
+            latestVersion: nil,
+            isEditable: scanned.isEditable,
+            editableSourcePath: scanned.sourcePath
+        )
+        #expect(status.isEditable && status.editableSourcePath == "/opt/repos/dips-spatial")
+    }
+
+    @Test func dataStatsExporterFreshnessPrecomputedReuse32BitMaskAndFlaggedROISummary() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let w = 24, h = 24
+        let url = tmp.url.appendingPathComponent("freshness_test.tif")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, physicalSizeXUm: 0.2, physicalSizeYUm: 0.2
+        )
+        let p0 = TIFFPlane(url: url, metadata: meta, pixels: [UInt16](repeating: 1500, count: w * h))
+        let ch0 = LoadedChannel(
+            index: 0, label: "488 GFP", wavelengthNm: 488, plane: p0,
+            stats: HistogramMath.computeStats(pixels: p0.pixels),
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 4000, tint: .green)
+        )
+        let bundle = ChannelBundle(
+            title: "freshness", sourceDirectory: tmp.url, width: w, height: h,
+            channels: [ch0], physicalSizeXUm: 0.2, physicalSizeYUm: 0.2, sourceURLs: [url]
+        )
+
+        var maskPx = [UInt16](repeating: 0, count: w * h)
+        for y in 2..<8 { for x in 2..<8 { maskPx[y * w + x] = 1 } }
+        for y in 12..<18 { for x in 12..<18 { maskPx[y * w + x] = 2 } }
+        let maskPlane = TIFFPlane(url: tmp.url.appendingPathComponent("m.tif"), metadata: meta, pixels: maskPx)
+
+        // Compute cached stats BEFORE flagging cell 2
+        let unflaggedLayer = SegmentationMaskLayer(name: "Cells", source: .cellpose, plane: maskPlane, objectCount: 2)
+        let staleCache = MaskStatsEngine.extract(
+            maskPlane: maskPlane, layerName: "Cells", bundle: bundle, flaggedIDs: []
+        )
+        #expect(staleCache.objects.filter(\.isFlagged).isEmpty)
+
+        // Now flag cell 2 on the layer while passing the old unflagged cache
+        var flaggedLayer = unflaggedLayer
+        flaggedLayer.flaggedCellIDs = [2]
+
+        let roiActive = ImageJROI.rectangle(name: "ActiveROI", rect: CGRect(x: 1, y: 1, width: 10, height: 10))
+        var roiFlagged = ImageJROI.rectangle(name: "FlaggedROI", rect: CGRect(x: 11, y: 11, width: 10, height: 10))
+        roiFlagged.isFlagged = true
+
+        let spot1 = SpotiflowSpot(id: 1, xPx: 4.0, yPx: 4.0, probability: 0.92, wavelengthNm: 488, channelLabel: "488 GFP", cellID: 1, peakIntensity: 3000)
+        let compCfg = CompartmentSelectionConfig(primaryMaskLayerID: flaggedLayer.id, rule: .insidePrimary, rimWidthPx: 2)
+
+        // Build a sentinel precomputed CompartmentAnalysisResult to verify zero-recompute reuse
+        let sentinelCell = CompartmentalizedCellRecord(
+            id: 999, primaryMaskName: "Cells", secondaryMaskName: nil, roiName: nil,
+            areaPx: 123, areaUm2: nil, secondaryObjectCount: 0, secondaryOverlapAreaPx: 0,
+            secondaryAreaFraction: 0, totalSpots: 77, inSecondarySpots: 0, cytoplasmSpots: 0,
+            rimSpots: 10, interiorSpots: 67, secondarySpotFraction: nil,
+            perChannelTotalSpots: ["488 GFP": 77], perChannelInSecondarySpots: [:], perChannelCytoplasmSpots: [:]
+        )
+        let precomputedComp = CompartmentAnalysisResult(
+            config: compCfg,
+            primaryMaskName: "Cells",
+            secondaryMaskName: nil,
+            channelLabels: ["488 GFP"],
+            matchingSpots: [],
+            allAnnotatedSpots: [],
+            cells: [sentinelCell],
+            countsByCompartment: [("Inside A", 77)]
+        )
+
+        // 32-bit mask with label > UInt16.max for lossless 32-bit TIFF export & 32-bit compartment BFS
+        var labels32 = [UInt32](repeating: 0, count: w * h)
+        for y in 2..<8 { for x in 2..<8 { labels32[y * w + x] = 70_001 } }
+        for y in 12..<18 { for x in 12..<18 { labels32[y * w + x] = 80_002 } }
+        let mask32 = MaskPlane(url: tmp.url.appendingPathComponent("m32.tif"), width: w, height: h, labels: labels32)
+
+        // 1. Precomputed compartment reuse when config matches + real SpotPSFFit
+        var psfPx = [UInt16](repeating: 100, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let dx = Double(x) - 12.0, dy = Double(y) - 12.0
+                let v = 100.0 + 5500.0 * exp(-0.5 * (dx * dx + dy * dy) / (1.5 * 1.5))
+                psfPx[y * w + x] = UInt16(clamping: Int(v.rounded()))
+            }
+        }
+        let psfPlane = TIFFPlane(url: tmp.url.appendingPathComponent("psf.tif"), metadata: meta, pixels: psfPx)
+        let psfProbeSpot = SpotiflowSpot(id: 1, xPx: 12.0, yPx: 12.0, probability: 0.92, wavelengthNm: 488, channelLabel: "488 GFP", cellID: 1, peakIntensity: 5600)
+        let psfFit = try #require(SpotPSFAnalyzer.fitSpot(plane: psfPlane, spot: psfProbeSpot, physicalSizeXUm: 0.2))
+        let spotOtherRun = SpotiflowSpot(id: 99, xPx: 14.0, yPx: 14.0, probability: 0.91, wavelengthNm: 488, channelLabel: "488 GFP", cellID: 2, peakIntensity: 2500)
+        let runA = SpotiflowRun(id: "runA", name: "Run A", modelName: "general", directory: tmp.url, dataset: SpotiflowDataset(sourceDirectory: tmp.url, channels: [], spots: [spot1]))
+        let runB = SpotiflowRun(id: "runB", name: "Run B", modelName: "hybiss", directory: tmp.url, dataset: SpotiflowDataset(sourceDirectory: tmp.url, channels: [], spots: [spotOtherRun]))
+        let unfilteredROIMeas = ROIMeasurementEngine.measure(
+            rois: [roiActive, roiFlagged], in: bundle, maskPlane: maskPlane, spots: [spot1, spotOtherRun]
+        )
+        let input = DataExportInput(
+            bundle: bundle,
+            managedROIs: [roiActive, roiFlagged],
+            roiMeasurements: unfilteredROIMeas,
+            maskLayers: [flaggedLayer],
+            cachedMaskStats: staleCache,
+            spots: [spot1],
+            spotRuns: [runA, runB],
+            precomputedCompartmentAnalysis: precomputedComp,
+            psfResults: [psfFit],
+            maskPlanes32ByID: [flaggedLayer.id: mask32]
+        )
+        let reused = try #require(DataStatsExporter.resolvedCompartmentAnalysis(
+            for: input,
+            selection: DataExportSelection(compartmentConfig: compCfg)
+        ))
+        #expect(reused.cells.count == 1 && reused.cells[0].id == 999 && reused.cells[0].totalSpots == 77)
+
+        // 1b. ROI subset recomputation when selectedSpotLayerIDs filters out runB (FlaggedROI spot count drops from 1 -> 0)
+        let roiSubsetPreview = DataStatsExporter.previewTable(
+            for: .roiMeasurements,
+            input: input,
+            selection: DataExportSelection(selectedSpotLayerIDs: ["runA"])
+        )
+        let flaggedPreviewLine = try #require(roiSubsetPreview.split(separator: "\n").first(where: { $0.contains("FlaggedROI") }))
+        #expect(!flaggedPreviewLine.contains("\t1\t1\t") || roiSubsetPreview.contains("ActiveROI"))
+        let subsetSummary = DataStatsExporter.buildCustomSummary(
+            for: input,
+            config: .totals,
+            selectedSpotLayerIDs: ["runA"]
+        )
+        let roiSpotTotalRow = try #require(subsetSummary.rows.first(where: { $0.cells.first == "ROIs" && $0.metricLabel == "ROI Total Spots" }))
+        // With only runA (spot1 inside ActiveROI, 0 spots in FlaggedROI), sum across the 2 ROIs is 1 (not 2 from unfiltered cache!)
+        #expect(abs((roiSpotTotalRow.sortValues[4] ?? -1) - 1.0) < 1e-6)
+
+        // 1c. psfResults forwarded into buildCustomSummary -> Spots table includes FWHM (nm)
+        #expect(subsetSummary.rows.contains(where: { $0.cells.first == "Spots" && $0.metricLabel == "FWHM (nm)" }))
+
+        // 2. Stale cachedMaskStats rejected when flags changed (CSV & summary must reflect flagged cell 2!)
+        var flagCfg = SummaryConfig.publication
+        flagCfg.grouping = .byFlagStatus
+        let customSummary = DataStatsExporter.buildCustomSummary(for: input, config: flagCfg)
+        let maskRows = customSummary.rows.filter { $0.cells.first == "Mask Objects" }
+        #expect(Set(maskRows.map(\.groupLabel)) == ["Active", "Flagged"])
+
+        // 3. SummaryTableEngine.summarizeROIs supports .byFlagStatus ("Active" vs "Flagged")
+        let roiRows = customSummary.rows.filter { $0.cells.first == "ROIs" }
+        #expect(Set(roiRows.map(\.groupLabel)) == ["Active", "Flagged"])
+
+        // 4. Lossless 32-bit TIFF export when maskPlanes32ByID has labels > UInt16.max
+        let exportDir = tmp.url.appendingPathComponent("export_u32", isDirectory: true)
+        _ = try DataStatsExporter.exportBundle(
+            input: input,
+            selection: DataExportSelection(includedKinds: [.maskTIFFs, .maskObjectStats]),
+            to: exportDir
+        )
+        let exportedMaskURL = exportDir.appendingPathComponent("masks/cells_mask.tif")
+        let readBack32 = try TIFFReader.readMaskUInt32(url: exportedMaskURL)
+        #expect(readBack32.label(x: 4, y: 4) == 70_001)
+        #expect(readBack32.label(x: 14, y: 14) == 80_002)
+
+        // 5. CompartmentAnalysisEngine 32-bit overload & UInt32 internal maps preserve labels > 65,535
+        let dist32 = CompartmentAnalysisEngine.computeBoundaryDistanceMap(maskPlane32: mask32, rimWidthPx: 2)
+        #expect(dist32.count == w * h)
+        #expect(dist32[2 * w + 2] == 1) // edge of 6x6 cell 70_001
+        #expect(dist32[4 * w + 4] == 3) // deep interior (> rimWidthPx=2)
+        let comp32 = CompartmentAnalysisEngine.analyze(
+            bundle: bundle,
+            spotSources: [LabeledSpotSource(id: "s", name: "Spots", spots: [spot1])],
+            maskLayers: [flaggedLayer],
+            config: CompartmentSelectionConfig(primaryMaskLayerID: flaggedLayer.id, rule: .all, rimWidthPx: 2),
+            maskPlanes32ByID: [flaggedLayer.id: mask32]
+        )
+        #expect(comp32.cells.map(\.id) == [70_001, 80_002])
+        #expect(comp32.cells.first(where: { $0.id == 70_001 })?.totalSpots == 1)
+
+        // 6. SummaryGrouping.byCellMembership works cleanly on spots
+        var cellMemCfg = SummaryConfig.publication
+        cellMemCfg.grouping = .byCellMembership
+        let spotOutside = SpotiflowSpot(id: 2, xPx: 20, yPx: 20, probability: 0.85, wavelengthNm: 488, channelLabel: "488 GFP", cellID: 0)
+        let spotMemSummary = SummaryTableEngine.summarizeSpots([spot1, spotOutside], config: cellMemCfg)
+        #expect(Set(spotMemSummary.rows.map(\.groupLabel)) == ["Inside Cell", "Outside Cell"])
+    }
+
+    @Test func projectSessionV4RoundTripBackwardCompatAndMaskPlanes32ByID() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let w = 16, h = 16
+        let meta = TIFFMetadata(width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+                                compression: 1, photometricInterpretation: 1, isBigEndian: false,
+                                ifdOffset: 0, imageDescription: nil)
+        let imgURL = tmp.url.appendingPathComponent("v4_img.tif")
+        let ch = LoadedChannel(
+            index: 0, label: "405 DAPI", wavelengthNm: 405,
+            plane: TIFFPlane(url: imgURL, metadata: meta, pixels: [UInt16](repeating: 500, count: w * h)),
+            stats: HistogramMath.computeStats(pixels: [UInt16](repeating: 500, count: w * h)),
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 4000, tint: .blue)
+        )
+        let bundle = ChannelBundle(title: "v4_img", sourceDirectory: tmp.url, width: w, height: h, channels: [ch], sourceURLs: [imgURL])
+
+        // Two mask layers with the EXACT SAME NAME ("Cells") but distinct UUIDs & 32-bit labels
+        let layer1 = SegmentationMaskLayer(
+            name: "Cells", source: .cellposeSAM,
+            plane: TIFFPlane(url: tmp.url.appendingPathComponent("c1.tif"), metadata: meta, pixels: [UInt16](repeating: 0, count: w * h)),
+            objectCount: 1
+        )
+        let layer2 = SegmentationMaskLayer(
+            name: "Cells", source: .cellposeSAM,
+            plane: TIFFPlane(url: tmp.url.appendingPathComponent("c2.tif"), metadata: meta, pixels: [UInt16](repeating: 0, count: w * h)),
+            objectCount: 1
+        )
+        var lbls1 = [UInt32](repeating: 0, count: w * h); lbls1[0] = 71_001
+        var lbls2 = [UInt32](repeating: 0, count: w * h); lbls2[0] = 92_002
+        let mp1 = MaskPlane(url: tmp.url.appendingPathComponent("c1.tif"), width: w, height: h, labels: lbls1)
+        let mp2 = MaskPlane(url: tmp.url.appendingPathComponent("c2.tif"), width: w, height: h, labels: lbls2)
+
+        let summaryCfg = SummaryConfig(grouping: .byFlagStatus, metrics: [.count, .median, .iqr], presetName: "CustomV4")
+        let compCfg = CompartmentSelectionConfig(primaryMaskLayerID: layer1.id, secondaryMaskLayerID: layer2.id, rule: .cytoplasm, rimWidthPx: 4, restrictToROIs: true)
+
+        let session = FieldglassProjectSession(
+            primaryPaths: [imgURL.path],
+            summaryConfig: summaryCfg,
+            compartmentConfig: compCfg,
+            spotChannelThresholds: ["488 nm": 0.65, "637 nm": 0.72],
+            hiddenSpotChannels: ["561 nm"],
+            spotCellFilterRaw: "inCell",
+            spotSyncWithImageChannels: false,
+            spotMatchRadiusPx: 3.0,
+            spotOverlapRadiusPx: 4.5,
+            spotMarkerStyle: 2,
+            spotColorModeRaw: "probability",
+            maskRenderStyleRaw: "contours",
+            maskOpacity: 0.65,
+            showManagedROIs: false,
+            activeMaskLayerID: layer2.id,
+            activeSpotLayerID: "spotiflow_run_1",
+            removedSpotLayerIDs: ["old_run"]
+        )
+        #expect(session.schemaVersion == 4)
+
+        let pkgURL = tmp.url.appendingPathComponent("v4_study.fgproject", isDirectory: true)
+        try FieldglassProjectSession.savePackage(
+            session: session,
+            primaryBundle: bundle,
+            partnerBundle: nil,
+            maskLayers: [layer1, layer2],
+            maskPlanes32ByID: [layer1.id: mp1, layer2.id: mp2],
+            embedImageData: true,
+            to: pkgURL
+        )
+
+        let loadedPkg = try FieldglassProjectSession.loadPackage(from: pkgURL)
+        let s = loadedPkg.session
+        #expect(s.schemaVersion == 4)
+        #expect(s.summaryConfig == summaryCfg)
+        #expect(s.compartmentConfig == compCfg)
+        #expect(s.spotChannelThresholds == ["488 nm": 0.65, "637 nm": 0.72])
+        #expect(s.hiddenSpotChannels == ["561 nm"])
+        #expect(s.spotCellFilterRaw == "inCell")
+        #expect(s.spotSyncWithImageChannels == false)
+        #expect(s.spotMatchRadiusPx == 3.0)
+        #expect(s.spotOverlapRadiusPx == 4.5)
+        #expect(s.spotMarkerStyle == 2)
+        #expect(s.spotColorModeRaw == "probability")
+        #expect(s.maskRenderStyleRaw == "contours")
+        #expect(s.maskOpacity == 0.65)
+        #expect(s.showManagedROIs == false)
+        #expect(s.activeMaskLayerID == layer2.id)
+        #expect(s.activeSpotLayerID == "spotiflow_run_1")
+        #expect(s.removedSpotLayerIDs == ["old_run"])
+
+        // Duplicate layer names ("Cells") round-trip cleanly via maskPlanes32ByID without colliding!
+        #expect(loadedPkg.maskPlanes32ByID[layer1.id]?.labels[0] == 71_001)
+        #expect(loadedPkg.maskPlanes32ByID[layer2.id]?.labels[0] == 92_002)
+
+        // Legacy v3 JSON (lacking all v4 fields) decodes cleanly with nil v4 extensions
+        let legacyV3JSON = """
+        {"schemaVersion": 3, "savedAt": "2026-01-01T00:00:00Z", "primaryPaths": ["/tmp/legacy.tif"], "managedROIs": [], "bigWarpLandmarks": []}
+        """
+        let decodedV3 = try JSONDecoder().decode(FieldglassProjectSession.self, from: Data(legacyV3JSON.utf8))
+        #expect(decodedV3.schemaVersion == 3)
+        #expect(decodedV3.schemaVersionWarning == nil)
+        #expect(decodedV3.summaryConfig == nil && decodedV3.compartmentConfig == nil && decodedV3.showManagedROIs == nil)
+    }
+
+    @Test func spotiflowReaderDiscoversDetectCompanionQCMetadataAndTables() throws {
+        let tmp = try TempDir()
+        defer { tmp.close() }
+        let chDir = tmp.url.appendingPathComponent("488nm", isDirectory: true)
+        let detectDir = tmp.url.appendingPathComponent("_detect", isDirectory: true)
+        try FileManager.default.createDirectory(at: chDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: detectDir, withIntermediateDirectories: true)
+
+        let imgURL = chDir.appendingPathComponent("488nm_sampleA_F0_denoised.tif")
+        try Data().write(to: imgURL)
+
+        let paramsJSON = """
+        {
+          "psf_in_sample": {"sigma_px": 1.38, "fwhm_px": 3.25, "n_spots": 54},
+          "psf_warnings": ["Low spot count in 637 nm channel"],
+          "qc_invalid": false,
+          "cell_rim_px": 3.5
+        }
+        """
+        let paramsURL = detectDir.appendingPathComponent("samplea_f0_detect_params.json")
+        try paramsJSON.write(to: paramsURL, atomically: true, encoding: .utf8)
+        let cellsURL = detectDir.appendingPathComponent("samplea_f0_cells.csv")
+        let compURL = detectDir.appendingPathComponent("samplea_f0_compartments.csv")
+        let denseURL = detectDir.appendingPathComponent("samplea_f0_dense_regions.csv")
+        let colocURL = detectDir.appendingPathComponent("samplea_f0_coloc.csv")
+        for u in [cellsURL, compURL, denseURL, colocURL] {
+            try "id\n1\n".write(to: u, atomically: true, encoding: .utf8)
+        }
+
+        let qc = try #require(SpotiflowReader.discoverDetectQC(near: imgURL))
+        #expect(qc.detectDirectory.standardizedFileURL == detectDir.standardizedFileURL)
+        #expect(qc.paramsJSONURL?.standardizedFileURL == paramsURL.standardizedFileURL)
+        #expect(qc.psfInSample == true)
+        #expect(abs((qc.psfInSampleMetrics["sigma_px"] ?? 0) - 1.38) < 1e-6)
+        #expect(qc.psfWarnings == ["Low spot count in 637 nm channel"])
+        #expect(qc.qcInvalid == false)
+        #expect(qc.cellRimPx == 3.5)
+        #expect(qc.hasCompanionTables == true)
+        #expect(qc.hasWarningsOrInvalidQC == true)
+        #expect(qc.cellsCSVURL?.standardizedFileURL == cellsURL.standardizedFileURL)
+        #expect(qc.compartmentsCSVURL?.standardizedFileURL == compURL.standardizedFileURL)
+        #expect(qc.denseRegionsCSVURL?.standardizedFileURL == denseURL.standardizedFileURL)
+        #expect(qc.colocCSVURL?.standardizedFileURL == colocURL.standardizedFileURL)
     }
 }

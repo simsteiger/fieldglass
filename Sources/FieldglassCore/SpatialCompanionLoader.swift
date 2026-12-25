@@ -235,6 +235,7 @@ public struct SpatialManifest: Codable, Sendable, Equatable {
     public let priorityROIsPath: String?
     public let adjudicationsPath: String?
     public let spatialdataZarr: String?
+    public let stitchingMetadataPath: String?
 
     enum CodingKeys: String, CodingKey {
         case schema
@@ -264,6 +265,7 @@ public struct SpatialManifest: Codable, Sendable, Equatable {
         case priorityROIsPath = "priority_rois_path"
         case adjudicationsPath = "adjudications_path"
         case spatialdataZarr = "spatialdata_zarr"
+        case stitchingMetadataPath = "stitching_metadata_path"
     }
 
     public init(
@@ -293,7 +295,8 @@ public struct SpatialManifest: Codable, Sendable, Equatable {
         pointCount: Int = 0,
         priorityROIsPath: String? = nil,
         adjudicationsPath: String? = nil,
-        spatialdataZarr: String? = nil
+        spatialdataZarr: String? = nil,
+        stitchingMetadataPath: String? = nil
     ) {
         self.schema = schema
         self.studyName = studyName
@@ -322,6 +325,7 @@ public struct SpatialManifest: Codable, Sendable, Equatable {
         self.priorityROIsPath = priorityROIsPath
         self.adjudicationsPath = adjudicationsPath
         self.spatialdataZarr = spatialdataZarr
+        self.stitchingMetadataPath = stitchingMetadataPath
     }
 
     public init(from decoder: Decoder) throws {
@@ -353,6 +357,7 @@ public struct SpatialManifest: Codable, Sendable, Equatable {
         priorityROIsPath = try? c.decode(String.self, forKey: .priorityROIsPath)
         adjudicationsPath = try? c.decode(String.self, forKey: .adjudicationsPath)
         spatialdataZarr = try? c.decode(String.self, forKey: .spatialdataZarr)
+        stitchingMetadataPath = try? c.decode(String.self, forKey: .stitchingMetadataPath)
     }
 }
 
@@ -413,10 +418,14 @@ public struct SpatialGeneDescriptor: Identifiable, Codable, Sendable, Equatable 
     }
 }
 
+public typealias SpatialHeldoutLandmark = SpatialRegistrationLandmark
+
 public struct SpatialRegistrationLandmark: Identifiable, Codable, Sendable, Equatable {
     public let id: String
     public let xPx: Double
     public let yPx: Double
+    public let movingXPx: Double?
+    public let movingYPx: Double?
     public let residualUm: Double
     public let status: String
 
@@ -424,14 +433,29 @@ public struct SpatialRegistrationLandmark: Identifiable, Codable, Sendable, Equa
         case id
         case xPx = "x_px"
         case yPx = "y_px"
+        case fixedXYPx = "fixed_xy_px"
+        case movingXPx = "moving_x_px"
+        case movingYPx = "moving_y_px"
+        case movingXYPx = "moving_xy_px"
+        case fixedIdx = "fixed_idx"
         case residualUm = "residual_um"
         case status
     }
 
-    public init(id: String, xPx: Double, yPx: Double, residualUm: Double, status: String = "matched") {
+    public init(
+        id: String,
+        xPx: Double,
+        yPx: Double,
+        residualUm: Double,
+        status: String = "matched",
+        movingXPx: Double? = nil,
+        movingYPx: Double? = nil
+    ) {
         self.id = id
         self.xPx = xPx
         self.yPx = yPx
+        self.movingXPx = movingXPx
+        self.movingYPx = movingYPx
         self.residualUm = residualUm
         self.status = status
     }
@@ -442,13 +466,36 @@ public struct SpatialRegistrationLandmark: Identifiable, Codable, Sendable, Equa
             id = sid
         } else if let iid = try? c.decode(Int.self, forKey: .id) {
             id = "L\(iid)"
+        } else if let fid = try? c.decode(Int.self, forKey: .fixedIdx) {
+            id = "L\(fid)"
         } else {
             id = UUID().uuidString
         }
-        xPx = (try? c.decode(Double.self, forKey: .xPx)) ?? 0
-        yPx = (try? c.decode(Double.self, forKey: .yPx)) ?? 0
+        let fixedXY = try? c.decode([Double].self, forKey: .fixedXYPx)
+        let movingXY = try? c.decode([Double].self, forKey: .movingXYPx)
+        xPx = (try? c.decode(Double.self, forKey: .xPx))
+            ?? ((fixedXY?.count ?? 0) >= 1 ? fixedXY?[0] : nil)
+            ?? 0
+        yPx = (try? c.decode(Double.self, forKey: .yPx))
+            ?? ((fixedXY?.count ?? 0) >= 2 ? fixedXY?[1] : nil)
+            ?? 0
+        movingXPx = (try? c.decode(Double.self, forKey: .movingXPx))
+            ?? ((movingXY?.count ?? 0) >= 1 ? movingXY?[0] : nil)
+        movingYPx = (try? c.decode(Double.self, forKey: .movingYPx))
+            ?? ((movingXY?.count ?? 0) >= 2 ? movingXY?[1] : nil)
         residualUm = (try? c.decode(Double.self, forKey: .residualUm)) ?? 0
         status = (try? c.decode(String.self, forKey: .status)) ?? "matched"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(xPx, forKey: .xPx)
+        try c.encode(yPx, forKey: .yPx)
+        try c.encodeIfPresent(movingXPx, forKey: .movingXPx)
+        try c.encodeIfPresent(movingYPx, forKey: .movingYPx)
+        try c.encode(residualUm, forKey: .residualUm)
+        try c.encode(status, forKey: .status)
     }
 }
 
@@ -608,9 +655,33 @@ public struct SpatialRegistrationReport: Codable, Sendable, Equatable {
     public let zAlignment: SpatialZAlignment?
     public var manualNudge: SpatialManualNudge?
     public let landmarks: [SpatialRegistrationLandmark]
+    public let znccBefore: Double?
+    public let znccAfter: Double?
 
     public var effectiveMethod: String? {
         registrationMethod ?? method
+    }
+
+    public var heldoutLandmarks: [SpatialHeldoutLandmark] {
+        landmarks
+    }
+
+    public var affineMatrixFlat: [Double]? {
+        affineMatrix?.flatMap { $0 }
+    }
+
+    private struct NuclearCorrespondencePayload: Decodable {
+        let nMatched: Int?
+        let nUnmatchedFixed: Int?
+        let nUnmatched: Int?
+        let nAmbiguous: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case nMatched = "n_matched"
+            case nUnmatchedFixed = "n_unmatched_fixed"
+            case nUnmatched = "n_unmatched"
+            case nAmbiguous = "n_ambiguous"
+        }
     }
 
     enum CodingKeys: String, CodingKey {
@@ -626,8 +697,10 @@ public struct SpatialRegistrationReport: Codable, Sendable, Equatable {
         case matchedNuclei = "matched_nuclei"
         case unmatchedNuclei = "unmatched_nuclei"
         case ambiguousNuclei = "ambiguous_nuclei"
+        case nuclearCorrespondence = "nuclear_correspondence"
         case unresolvedFraction = "unresolved_fraction"
         case affineMatrix = "affine_matrix"
+        case affineMovingToFixed = "affine_moving_to_fixed"
         case detectedRotationDeg = "detected_rotation_deg"
         case detectedFlipX = "detected_flip_x"
         case detectedFlipY = "detected_flip_y"
@@ -637,6 +710,11 @@ public struct SpatialRegistrationReport: Codable, Sendable, Equatable {
         case zAlignment = "z_alignment"
         case manualNudge = "manual_nudge"
         case landmarks
+        case heldoutLandmarks = "heldout_landmarks"
+        case znccBefore = "zncc_before"
+        case znccAfter = "zncc_after"
+        case globalZnccBefore = "global_zncc_before"
+        case globalZnccAfter = "global_zncc_after"
     }
 
     public init(
@@ -662,7 +740,9 @@ public struct SpatialRegistrationReport: Codable, Sendable, Equatable {
         bigwarpLandmarksPath: String? = nil,
         zAlignment: SpatialZAlignment? = nil,
         manualNudge: SpatialManualNudge? = nil,
-        landmarks: [SpatialRegistrationLandmark] = []
+        landmarks: [SpatialRegistrationLandmark] = [],
+        znccBefore: Double? = nil,
+        znccAfter: Double? = nil
     ) {
         self.method = method
         self.registrationMethod = registrationMethod
@@ -687,6 +767,26 @@ public struct SpatialRegistrationReport: Codable, Sendable, Equatable {
         self.zAlignment = zAlignment
         self.manualNudge = manualNudge
         self.landmarks = landmarks
+        self.znccBefore = znccBefore
+        self.znccAfter = znccAfter
+    }
+
+    private static func decodeAffineMatrix(
+        from container: KeyedDecodingContainer<CodingKeys>,
+        forKey key: CodingKeys
+    ) -> [[Double]]? {
+        if let nested = try? container.decode([[Double]].self, forKey: key), !nested.isEmpty {
+            return nested
+        }
+        if let flat = try? container.decode([Double].self, forKey: key) {
+            if flat.count == 6 {
+                return [Array(flat[0..<3]), Array(flat[3..<6])]
+            }
+            if flat.count == 9 {
+                return [Array(flat[0..<3]), Array(flat[3..<6]), Array(flat[6..<9])]
+            }
+        }
+        return nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -700,11 +800,15 @@ public struct SpatialRegistrationReport: Codable, Sendable, Equatable {
         medianErrorUm = try? c.decode(Double.self, forKey: .medianErrorUm)
         p95ErrorUm = try? c.decode(Double.self, forKey: .p95ErrorUm)
         maxErrorUm = try? c.decode(Double.self, forKey: .maxErrorUm)
-        matchedNuclei = try? c.decode(Int.self, forKey: .matchedNuclei)
-        unmatchedNuclei = try? c.decode(Int.self, forKey: .unmatchedNuclei)
-        ambiguousNuclei = try? c.decode(Int.self, forKey: .ambiguousNuclei)
+        let nuclear = try? c.decode(NuclearCorrespondencePayload.self, forKey: .nuclearCorrespondence)
+        matchedNuclei = (try? c.decode(Int.self, forKey: .matchedNuclei)) ?? nuclear?.nMatched
+        unmatchedNuclei = (try? c.decode(Int.self, forKey: .unmatchedNuclei))
+            ?? nuclear?.nUnmatchedFixed
+            ?? nuclear?.nUnmatched
+        ambiguousNuclei = (try? c.decode(Int.self, forKey: .ambiguousNuclei)) ?? nuclear?.nAmbiguous
         unresolvedFraction = try? c.decode(Double.self, forKey: .unresolvedFraction)
-        affineMatrix = try? c.decode([[Double]].self, forKey: .affineMatrix)
+        affineMatrix = Self.decodeAffineMatrix(from: c, forKey: .affineMatrix)
+            ?? Self.decodeAffineMatrix(from: c, forKey: .affineMovingToFixed)
         detectedRotationDeg = try? c.decode(Double.self, forKey: .detectedRotationDeg)
         detectedFlipX = try? c.decode(Bool.self, forKey: .detectedFlipX)
         detectedFlipY = try? c.decode(Bool.self, forKey: .detectedFlipY)
@@ -713,7 +817,42 @@ public struct SpatialRegistrationReport: Codable, Sendable, Equatable {
         bigwarpLandmarksPath = try? c.decode(String.self, forKey: .bigwarpLandmarksPath)
         zAlignment = try? c.decode(SpatialZAlignment.self, forKey: .zAlignment)
         manualNudge = try? c.decode(SpatialManualNudge.self, forKey: .manualNudge)
-        landmarks = (try? c.decode([SpatialRegistrationLandmark].self, forKey: .landmarks)) ?? []
+        let flatLandmarks = (try? c.decode([SpatialRegistrationLandmark].self, forKey: .landmarks)) ?? []
+        let heldout = (try? c.decode([SpatialRegistrationLandmark].self, forKey: .heldoutLandmarks)) ?? []
+        landmarks = !flatLandmarks.isEmpty ? flatLandmarks : heldout
+        znccBefore = (try? c.decode(Double.self, forKey: .znccBefore))
+            ?? (try? c.decode(Double.self, forKey: .globalZnccBefore))
+        znccAfter = (try? c.decode(Double.self, forKey: .znccAfter))
+            ?? (try? c.decode(Double.self, forKey: .globalZnccAfter))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(method, forKey: .method)
+        try c.encodeIfPresent(registrationMethod, forKey: .registrationMethod)
+        try c.encodeIfPresent(transformModel, forKey: .transformModel)
+        try c.encodeIfPresent(errorMapPath, forKey: .errorMapPath)
+        try c.encodeIfPresent(errorMapWidth, forKey: .errorMapWidth)
+        try c.encodeIfPresent(errorMapHeight, forKey: .errorMapHeight)
+        try c.encodeIfPresent(medianErrorUm, forKey: .medianErrorUm)
+        try c.encodeIfPresent(p95ErrorUm, forKey: .p95ErrorUm)
+        try c.encodeIfPresent(maxErrorUm, forKey: .maxErrorUm)
+        try c.encodeIfPresent(matchedNuclei, forKey: .matchedNuclei)
+        try c.encodeIfPresent(unmatchedNuclei, forKey: .unmatchedNuclei)
+        try c.encodeIfPresent(ambiguousNuclei, forKey: .ambiguousNuclei)
+        try c.encodeIfPresent(unresolvedFraction, forKey: .unresolvedFraction)
+        try c.encodeIfPresent(affineMatrix, forKey: .affineMatrix)
+        try c.encodeIfPresent(detectedRotationDeg, forKey: .detectedRotationDeg)
+        try c.encodeIfPresent(detectedFlipX, forKey: .detectedFlipX)
+        try c.encodeIfPresent(detectedFlipY, forKey: .detectedFlipY)
+        try c.encodeIfPresent(detectedScaleRatio, forKey: .detectedScaleRatio)
+        try c.encodeIfPresent(wholeSlideBboxPx, forKey: .wholeSlideBboxPx)
+        try c.encodeIfPresent(bigwarpLandmarksPath, forKey: .bigwarpLandmarksPath)
+        try c.encodeIfPresent(zAlignment, forKey: .zAlignment)
+        try c.encodeIfPresent(manualNudge, forKey: .manualNudge)
+        try c.encode(landmarks, forKey: .landmarks)
+        try c.encodeIfPresent(znccBefore, forKey: .znccBefore)
+        try c.encodeIfPresent(znccAfter, forKey: .znccAfter)
     }
 }
 
@@ -850,23 +989,74 @@ public struct SpatialMaskDiffSummary: Codable, Sendable, Equatable {
     public let topFragileCells: [SpatialFragileCell]
     public let perGeneDeltas: [SpatialGeneDelta]
 
+    private struct RawSplitEntry: Decodable {
+        let cellA: UInt32?
+        let cellsB: [UInt32]?
+        let overlapsPx: [Int]?
+        let xPx: Double?
+        let yPx: Double?
+        let reassignedFraction: Double?
+        let meanStability: Double?
+        let transcriptCount: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case cellA = "cell_a"
+            case cellsB = "cells_b"
+            case overlapsPx = "overlaps_px"
+            case xPx = "x_px"
+            case yPx = "y_px"
+            case reassignedFraction = "reassigned_fraction"
+            case meanStability = "mean_stability"
+            case transcriptCount = "transcript_count"
+        }
+    }
+
+    private struct RawMergeEntry: Decodable {
+        let cellB: UInt32?
+        let cellsA: [UInt32]?
+        let overlapsPx: [Int]?
+        let xPx: Double?
+        let yPx: Double?
+        let reassignedFraction: Double?
+        let meanStability: Double?
+        let transcriptCount: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case cellB = "cell_b"
+            case cellsA = "cells_a"
+            case overlapsPx = "overlaps_px"
+            case xPx = "x_px"
+            case yPx = "y_px"
+            case reassignedFraction = "reassigned_fraction"
+            case meanStability = "mean_stability"
+            case transcriptCount = "transcript_count"
+        }
+    }
+
     enum CodingKeys: String, CodingKey {
         case maskAId = "mask_a_id"
         case maskAAlt = "mask_a"
         case maskBId = "mask_b_id"
         case maskBAlt = "mask_b"
         case totalTranscripts = "total_transcripts"
+        case totalTranscriptCount = "total_transcript_count"
         case reassignedTranscripts = "reassigned_transcripts"
+        case reassignedTranscriptCount = "reassigned_transcript_count"
         case reassignedFraction = "reassigned_fraction"
         case matched1to1 = "matched_1to1"
         case oneToOne = "one_to_one"
+        case nOneToOne = "n_one_to_one"
         case splitCount = "split_count"
+        case nSplitA = "n_split_a"
         case splits
         case mergeCount = "merge_count"
+        case nMergeA = "n_merge_a"
         case merges
         case missingCount = "missing_count"
+        case nMissingA = "n_missing_a"
         case missing
         case novelCount = "novel_count"
+        case nNovelB = "n_novel_b"
         case novel
         case meanStability = "mean_stability"
         case medianStability = "median_stability"
@@ -910,18 +1100,87 @@ public struct SpatialMaskDiffSummary: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         maskAId = (try? c.decode(String.self, forKey: .maskAId)) ?? (try? c.decode(String.self, forKey: .maskAAlt))
         maskBId = (try? c.decode(String.self, forKey: .maskBId)) ?? (try? c.decode(String.self, forKey: .maskBAlt))
-        totalTranscripts = (try? c.decode(Int.self, forKey: .totalTranscripts)) ?? 0
-        reassignedTranscripts = (try? c.decode(Int.self, forKey: .reassignedTranscripts)) ?? 0
+        totalTranscripts = (try? c.decode(Int.self, forKey: .totalTranscripts))
+            ?? (try? c.decode(Int.self, forKey: .totalTranscriptCount))
+            ?? 0
+        reassignedTranscripts = (try? c.decode(Int.self, forKey: .reassignedTranscripts))
+            ?? (try? c.decode(Int.self, forKey: .reassignedTranscriptCount))
+            ?? 0
         reassignedFraction = (try? c.decode(Double.self, forKey: .reassignedFraction))
             ?? (totalTranscripts > 0 ? Double(reassignedTranscripts) / Double(totalTranscripts) : 0)
-        matched1to1 = (try? c.decode(Int.self, forKey: .matched1to1)) ?? (try? c.decode(Int.self, forKey: .oneToOne)) ?? 0
-        splitCount = (try? c.decode(Int.self, forKey: .splitCount)) ?? (try? c.decode(Int.self, forKey: .splits)) ?? 0
-        mergeCount = (try? c.decode(Int.self, forKey: .mergeCount)) ?? (try? c.decode(Int.self, forKey: .merges)) ?? 0
-        missingCount = (try? c.decode(Int.self, forKey: .missingCount)) ?? (try? c.decode(Int.self, forKey: .missing)) ?? 0
-        novelCount = (try? c.decode(Int.self, forKey: .novelCount)) ?? (try? c.decode(Int.self, forKey: .novel)) ?? 0
+        matched1to1 = (try? c.decode(Int.self, forKey: .matched1to1))
+            ?? (try? c.decode(Int.self, forKey: .oneToOne))
+            ?? (try? c.decode(Int.self, forKey: .nOneToOne))
+            ?? 0
+
+        let rawSplitEntries = try? c.decode([RawSplitEntry].self, forKey: .splits)
+        let rawMergeEntries = try? c.decode([RawMergeEntry].self, forKey: .merges)
+
+        splitCount = (try? c.decode(Int.self, forKey: .splitCount))
+            ?? (try? c.decode(Int.self, forKey: .nSplitA))
+            ?? (try? c.decode(Int.self, forKey: .splits))
+            ?? rawSplitEntries?.count
+            ?? 0
+        mergeCount = (try? c.decode(Int.self, forKey: .mergeCount))
+            ?? (try? c.decode(Int.self, forKey: .nMergeA))
+            ?? (try? c.decode(Int.self, forKey: .merges))
+            ?? rawMergeEntries?.count
+            ?? 0
+        missingCount = (try? c.decode(Int.self, forKey: .missingCount))
+            ?? (try? c.decode(Int.self, forKey: .nMissingA))
+            ?? (try? c.decode(Int.self, forKey: .missing))
+            ?? 0
+        novelCount = (try? c.decode(Int.self, forKey: .novelCount))
+            ?? (try? c.decode(Int.self, forKey: .nNovelB))
+            ?? (try? c.decode(Int.self, forKey: .novel))
+            ?? 0
         meanStability = try? c.decode(Double.self, forKey: .meanStability)
         medianStability = try? c.decode(Double.self, forKey: .medianStability)
-        topFragileCells = (try? c.decode([SpatialFragileCell].self, forKey: .topFragileCells)) ?? []
+
+        if c.contains(.topFragileCells),
+           let explicitFragile = try? c.decode([SpatialFragileCell].self, forKey: .topFragileCells) {
+            topFragileCells = explicitFragile
+        } else {
+            var synthesized: [SpatialFragileCell] = []
+            var seenIDs = Set<UInt32>()
+            let fallbackStab = meanStability ?? 0.5
+            func overlapReassignedFrac(_ overlaps: [Int]?) -> Double {
+                guard let overlaps, overlaps.count >= 2 else { return 0 }
+                let total = overlaps.reduce(0, +)
+                let primary = overlaps.max() ?? 0
+                return total > 0 ? Double(total - primary) / Double(total) : 0
+            }
+            if let splits = rawSplitEntries {
+                for entry in splits {
+                    guard let cid = entry.cellA, cid > 0, seenIDs.insert(cid).inserted else { continue }
+                    synthesized.append(SpatialFragileCell(
+                        cellId: cid,
+                        xPx: entry.xPx ?? 0,
+                        yPx: entry.yPx ?? 0,
+                        matchClass: "split",
+                        reassignedFraction: entry.reassignedFraction ?? overlapReassignedFrac(entry.overlapsPx),
+                        meanStability: entry.meanStability ?? fallbackStab,
+                        transcriptCount: entry.transcriptCount ?? 0
+                    ))
+                }
+            }
+            if let merges = rawMergeEntries {
+                for entry in merges {
+                    guard let cid = entry.cellsA?.first ?? entry.cellB, cid > 0, seenIDs.insert(cid).inserted else { continue }
+                    synthesized.append(SpatialFragileCell(
+                        cellId: cid,
+                        xPx: entry.xPx ?? 0,
+                        yPx: entry.yPx ?? 0,
+                        matchClass: "merge",
+                        reassignedFraction: entry.reassignedFraction ?? overlapReassignedFrac(entry.overlapsPx),
+                        meanStability: entry.meanStability ?? fallbackStab,
+                        transcriptCount: entry.transcriptCount ?? 0
+                    ))
+                }
+            }
+            topFragileCells = synthesized
+        }
+
         perGeneDeltas = (try? c.decode([SpatialGeneDelta].self, forKey: .perGeneDeltas)) ?? []
     }
 
@@ -947,7 +1206,7 @@ public struct SpatialMaskDiffSummary: Codable, Sendable, Equatable {
 public struct SpatialPriorityROI: Identifiable, Codable, Sendable, Equatable {
     public let id: String
     public let rank: Int
-    /// Bounding box in image pixels: `[x_min, y_min, x_max, y_max]` (or `[x, y, w, h]` if `x_max <= x_min`).
+    /// Bounding box in image pixels: `[x, y, width, height]` per frozen `fieldglass-spatial/v1` schema.
     public let bboxPx: [Double]
     public let bboxUm: [Double]?
     public let uScore: Double
@@ -978,11 +1237,7 @@ public struct SpatialPriorityROI: Identifiable, Codable, Sendable, Equatable {
 
     public var rectPx: (x: Double, y: Double, width: Double, height: Double) {
         guard bboxPx.count >= 4 else { return (0, 0, 0, 0) }
-        let x0 = bboxPx[0], y0 = bboxPx[1], c = bboxPx[2], d = bboxPx[3]
-        if c > x0 && d > y0 {
-            return (x0, y0, c - x0, d - y0)
-        }
-        return (x0, y0, max(0, c), max(0, d))
+        return (bboxPx[0], bboxPx[1], max(0, bboxPx[2]), max(0, bboxPx[3]))
     }
 
     public var centerPx: (x: Double, y: Double) {
@@ -1092,11 +1347,13 @@ public struct SpatialAdjudicationRecord: Identifiable, Codable, Sendable, Equata
     enum CodingKeys: String, CodingKey {
         case id, timestamp
         case roiId = "roi_id"
+        case cellA = "cell_a"
+        case cellB = "cell_b"
         case cellIdA = "cell_id_a"
         case cellIdB = "cell_id_b"
         case xPx = "x_px"
         case yPx = "y_px"
-        case verdict, note, reviewer
+        case verdict, note, reviewer, source
     }
 
     public init(
@@ -1127,14 +1384,37 @@ public struct SpatialAdjudicationRecord: Identifiable, Codable, Sendable, Equata
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
         timestamp = (try? c.decode(String.self, forKey: .timestamp)) ?? ""
-        roiId = try? c.decode(String.self, forKey: .roiId)
-        cellIdA = try? c.decode(UInt32.self, forKey: .cellIdA)
-        cellIdB = try? c.decode(UInt32.self, forKey: .cellIdB)
-        xPx = try? c.decode(Double.self, forKey: .xPx)
-        yPx = try? c.decode(Double.self, forKey: .yPx)
+        roiId = try? c.decodeIfPresent(String.self, forKey: .roiId)
+        cellIdA = (try? c.decodeIfPresent(UInt32.self, forKey: .cellA))
+            ?? (try? c.decodeIfPresent(UInt32.self, forKey: .cellIdA))
+        cellIdB = (try? c.decodeIfPresent(UInt32.self, forKey: .cellB))
+            ?? (try? c.decodeIfPresent(UInt32.self, forKey: .cellIdB))
+        xPx = try? c.decodeIfPresent(Double.self, forKey: .xPx)
+        yPx = try? c.decodeIfPresent(Double.self, forKey: .yPx)
         verdict = try c.decode(SpatialAdjudicationVerdict.self, forKey: .verdict)
-        note = try? c.decode(String.self, forKey: .note)
-        reviewer = try? c.decode(String.self, forKey: .reviewer)
+        note = try? c.decodeIfPresent(String.self, forKey: .note)
+        let decodedReviewer = try? c.decodeIfPresent(String.self, forKey: .reviewer)
+        reviewer = (decodedReviewer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? decodedReviewer
+            : "scientist"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(timestamp, forKey: .timestamp)
+        try c.encodeIfPresent(roiId, forKey: .roiId)
+        try c.encodeIfPresent(cellIdA, forKey: .cellA)
+        try c.encodeIfPresent(cellIdB, forKey: .cellB)
+        try c.encodeIfPresent(xPx, forKey: .xPx)
+        try c.encodeIfPresent(yPx, forKey: .yPx)
+        try c.encode(verdict, forKey: .verdict)
+        try c.encode(note ?? "", forKey: .note)
+        let effectiveReviewer = (reviewer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? reviewer!
+            : "scientist"
+        try c.encode(effectiveReviewer, forKey: .reviewer)
+        try c.encode("fieldglass", forKey: .source)
     }
 }
 
@@ -1159,6 +1439,7 @@ public struct SpatialBundle: Sendable {
     public let priorityROIs: [SpatialPriorityROI]
     public let adjudicationsURL: URL
     public var adjudications: [SpatialAdjudicationRecord]
+    public let stitchingMetadataURL: URL?
 
     public var geneByID: [UInt16: SpatialGeneDescriptor] {
         Dictionary(uniqueKeysWithValues: genes.map { ($0.id, $0) })
@@ -1184,7 +1465,8 @@ public struct SpatialBundle: Sendable {
         adjudications: [SpatialAdjudicationRecord],
         registrationURL: URL? = nil,
         bigWarpLandmarksURL: URL? = nil,
-        bigWarpLandmarks: [BigWarpLandmark] = []
+        bigWarpLandmarks: [BigWarpLandmark] = [],
+        stitchingMetadataURL: URL? = nil
     ) {
         self.bundleURL = bundleURL
         self.manifest = manifest
@@ -1206,6 +1488,7 @@ public struct SpatialBundle: Sendable {
         self.priorityROIs = priorityROIs
         self.adjudicationsURL = adjudicationsURL
         self.adjudications = adjudications
+        self.stitchingMetadataURL = stitchingMetadataURL
     }
 }
 
@@ -1333,6 +1616,7 @@ public enum SpatialCompanionLoader {
         let adjURL = resolveRelative(manifest.adjudicationsPath ?? "adjudications.jsonl", in: bundleURL)
             ?? bundleURL.appendingPathComponent("adjudications.jsonl")
         let adjudications = (try? loadAdjudications(from: adjURL)) ?? []
+        let stitchURL = manifest.stitchingMetadataPath.flatMap { resolveRelative($0, in: bundleURL) }
 
         return SpatialBundle(
             bundleURL: bundleURL,
@@ -1354,7 +1638,8 @@ public enum SpatialCompanionLoader {
             adjudications: adjudications,
             registrationURL: regURL,
             bigWarpLandmarksURL: bwURL,
-            bigWarpLandmarks: bigWarpLandmarks
+            bigWarpLandmarks: bigWarpLandmarks,
+            stitchingMetadataURL: stitchURL
         )
     }
 
@@ -1728,11 +2013,11 @@ public enum SpatialCompanionLoader {
             let cyUm: Double
             let wUm: Double
             let hUm: Double
-            if let um = roi.bboxUm, um.count >= 4, um[2] > um[0], um[3] > um[1] {
-                cxUm = (um[0] + um[2]) * 0.5
-                cyUm = (um[1] + um[3]) * 0.5
-                wUm = um[2] - um[0]
-                hUm = um[3] - um[1]
+            if let um = roi.bboxUm, um.count >= 4 {
+                wUm = max(0, um[2])
+                hUm = max(0, um[3])
+                cxUm = um[0] + wUm * 0.5
+                cyUm = um[1] + hUm * 0.5
             } else {
                 cxUm = cx * pixelSizeUm
                 cyUm = cy * pixelSizeUm

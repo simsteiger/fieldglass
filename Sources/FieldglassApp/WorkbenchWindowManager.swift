@@ -149,6 +149,9 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
             ensureOnScreen(existing, minSize: existing.minSize, defaultSize: kind.defaultSize)
             NSApp.activate()
             existing.makeKeyAndOrderFront(nil)
+            if kind != .preferences && kind != .runner && existing.firstResponder is NSTextView {
+                existing.makeFirstResponder(nil)
+            }
             model.openWorkbenchWindows.insert(kind)
             return
         }
@@ -196,6 +199,16 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
 
         NSApp.activate()
         win.makeKeyAndOrderFront(nil)
+        if kind != .preferences && kind != .runner {
+            if win.firstResponder is NSTextView {
+                win.makeFirstResponder(nil)
+            }
+            DispatchQueue.main.async { [weak win] in
+                if win?.firstResponder is NSTextView {
+                    win?.makeFirstResponder(nil)
+                }
+            }
+        }
     }
 
     func close(_ kind: WorkbenchWindowKind) {
@@ -308,7 +321,7 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
         case .zOrtho(let req):
             ZOrthoViewerView(model: model, request: req)
         case .exportStudio(let scope):
-            ExportStudioView(model: model, initialScope: scope)
+            ExportStudioView(model: model, initialScope: scope, initialMode: model.pendingExportInitialMode ?? .imageFigure)
         case .spatialCompanion:
             SpatialWorkbenchView(model: model)
         case .roiManager:

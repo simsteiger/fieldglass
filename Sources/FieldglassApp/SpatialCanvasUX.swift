@@ -488,7 +488,9 @@ struct SpatialCellInspectorCard: View {
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .monospacedDigit()
                                 .foregroundStyle(g.countA != g.countB ? Darkroom.amber : Darkroom.secondary)
-                                .frame(width: 58, alignment: .trailing)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .frame(minWidth: 72, alignment: .trailing)
                         }
                     }
                 }

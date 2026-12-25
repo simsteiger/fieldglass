@@ -35,7 +35,7 @@ Copy the ready-to-use JSON from **Fieldglass › Copy MCP Server Config…** or 
 | `render_preview` | Exports composite, Split-Channel Grid, or Signed Residual PNG (with optional crop, MIP, scale bar, masks, seams, recipe) and returns an **inline base64 PNG image** so vision models can see the microscopy data directly |
 | `measure_rois` | Exact raw 16-bit multi-channel quantification (`Area µm²`, `Mean`, `StdDev`, `Median`, `Min`, `Max`, `IntDen`, `RawIntDen`) from inline ROIs or `.roi` / `RoiSet.zip` |
 | `threshold_and_particles` | Runs Otsu, Triangle, Yen, Li, Moments, or manual thresholding + 8-connected particle counting (optionally ROI-scoped & exporting detected particles to Fiji `RoiSet.zip`) |
-| `colocalization` | Computes Pearson's $r$, $r_{>thr}$, Manders' $M_1/M_2$, Li's ICQ, and Costes auto-thresholds across channels or cross-modality against a partner image |
+| `colocalization` | Computes Pearson's $r$, $r_{>thr}$, Costes thresholded Manders' $tM_1/tM_2$, Li's ICQ, and Costes auto-thresholds across channels or cross-modality against a partner image |
 | `inspect_stitch_seams` | Audits DIPS `stitching_metadata.json` (`coords-v2` / Huber IRLS) tile layout, mean/max residuals, and worst seams |
 | `inspect_spotiflow` | Summarizes Spotiflow detections per channel, passing threshold counts, and run list |
 | `inspect_spatial_bundle` | Audits `.fgspatial` cross-modality bundles (registration residuals, Z-alignment, dual-mask split/merge diff, top fragile cells, top reassigned genes, priority ROIs) |

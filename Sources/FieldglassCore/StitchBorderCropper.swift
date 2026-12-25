@@ -40,6 +40,22 @@ public struct BorderCropAnalysis: Sendable, Equatable {
 /// pass that trims every edge until the first complete signal-containing row and column while maximizing preserved area.
 public enum StitchBorderCropper {
 
+    /// Returns sorted, unique, evenly-spaced Z indices across `[0, sizeZ/4, sizeZ/2, 3*sizeZ/4, sizeZ-1]`
+    /// plus `currentZ` so Z-stack border detection never clips tissue present on other focal planes.
+    public static func sampledZIndices(sizeZ: Int, currentZ: Int) -> [Int] {
+        guard sizeZ > 1 else { return sizeZ == 1 ? [0] : [] }
+        let clampedCurrent = min(max(0, currentZ), sizeZ - 1)
+        let candidates = [
+            0,
+            sizeZ / 4,
+            sizeZ / 2,
+            (3 * sizeZ) / 4,
+            sizeZ - 1,
+            clampedCurrent,
+        ]
+        return Array(Set(candidates.map { min(max(0, $0), sizeZ - 1) })).sorted()
+    }
+
     /// Analyzes all channels in `bundle` jointly so the returned crop removes black border wedges in EVERY channel.
     public static func analyze(bundle: ChannelBundle, showRaw: Bool = false) -> BorderCropAnalysis {
         let planes = bundle.channels.map { ch -> [UInt16] in
@@ -49,14 +65,57 @@ public enum StitchBorderCropper {
         return analyze(planes: planes, width: bundle.width, height: bundle.height)
     }
 
+    /// Z-stack-safe overload: analyzes `bundle` together with additional sampled Z-planes (`additionalPlanes[z][ch]`).
+    /// When `additionalPlanes` is non-empty, a pixel is treated as empty ONLY if it is zero across ALL channels AND
+    /// ALL provided Z-planes, preventing dark out-of-focus edges on one Z slice from clipping tissue on other Z slices.
+    public static func analyze(
+        bundle: ChannelBundle,
+        showRaw: Bool = false,
+        additionalPlanes: [[TIFFPlane]]
+    ) -> BorderCropAnalysis {
+        guard !additionalPlanes.isEmpty else {
+            return analyze(bundle: bundle, showRaw: showRaw)
+        }
+        let width = bundle.width
+        let height = bundle.height
+        let expectedCount = width * height
+        var allPlanes: [[UInt16]] = bundle.channels.compactMap { ch in
+            let p = (showRaw ? ch.rawPlane : nil) ?? ch.plane
+            return p.pixels.count == expectedCount ? p.pixels : nil
+        }
+        for slicePlanes in additionalPlanes {
+            for plane in slicePlanes where plane.width == width && plane.height == height && plane.pixels.count == expectedCount {
+                allPlanes.append(plane.pixels)
+            }
+        }
+        return analyzeAllEmpty(planes: allPlanes, width: width, height: height)
+    }
+
+    /// Z-stack-safe overload over `planesPerChannel[channel][zSlice]`.
+    /// A pixel is treated as empty ONLY if it is zero across ALL channels AND ALL provided Z-planes.
+    public static func analyze(planesPerChannel: [[TIFFPlane]]) -> BorderCropAnalysis {
+        let flat = planesPerChannel.flatMap { $0 }
+        guard let first = flat.first else {
+            return BorderCropAnalysis(
+                originalWidth: 0, originalHeight: 0,
+                cropRect: ExportCropRect(x: 0, y: 0, width: 0, height: 0),
+                topTrim: 0, bottomTrim: 0, leftTrim: 0, rightTrim: 0
+            )
+        }
+        let width = first.width
+        let height = first.height
+        let expectedCount = width * height
+        let validPixels = flat.compactMap { plane -> [UInt16]? in
+            guard plane.width == width, plane.height == height, plane.pixels.count == expectedCount else { return nil }
+            return plane.pixels
+        }
+        return analyzeAllEmpty(planes: validPixels, width: width, height: height)
+    }
+
     /// Analyzes one or more equal-dimension `width × height` uint16 planes jointly.
+    /// For single-Z 2D multi-channel images, marks pixels that are 0 in ANY channel (catching CA-warp & stitch wedges).
     public static func analyze(planes: [[UInt16]], width: Int, height: Int) -> BorderCropAnalysis {
-        let full = BorderCropAnalysis(
-            originalWidth: width,
-            originalHeight: height,
-            cropRect: ExportCropRect(x: 0, y: 0, width: max(0, width), height: max(0, height)),
-            topTrim: 0, bottomTrim: 0, leftTrim: 0, rightTrim: 0
-        )
+        let full = fullAnalysis(width: width, height: height)
         let n = width * height
         guard width > 0, height > 0, !planes.isEmpty else { return full }
         for p in planes where p.count != n { return full }
@@ -74,6 +133,50 @@ public enum StitchBorderCropper {
                 }
             }
         }
+
+        return solveMaxInteriorRectangle(isZero: isZero, width: width, height: height, full: full)
+    }
+
+    /// Analyzes planes across channels and Z-slices jointly: a pixel is empty ONLY if it is 0 in ALL provided planes.
+    public static func analyzeAllEmpty(planes: [[UInt16]], width: Int, height: Int) -> BorderCropAnalysis {
+        let full = fullAnalysis(width: width, height: height)
+        let n = width * height
+        guard width > 0, height > 0, !planes.isEmpty else { return full }
+        for p in planes where p.count != n { return full }
+
+        // A pixel remains empty (`1`) strictly if every channel on every sampled Z plane is 0.
+        var isZero = [UInt8](repeating: 1, count: n)
+        isZero.withUnsafeMutableBufferPointer { zBuf in
+            let zPtr = zBuf.baseAddress!
+            for plane in planes {
+                plane.withUnsafeBufferPointer { pBuf in
+                    let pPtr = pBuf.baseAddress!
+                    for i in 0..<n {
+                        if pPtr[i] != 0 { zPtr[i] = 0 }
+                    }
+                }
+            }
+        }
+
+        return solveMaxInteriorRectangle(isZero: isZero, width: width, height: height, full: full)
+    }
+
+    private static func fullAnalysis(width: Int, height: Int) -> BorderCropAnalysis {
+        BorderCropAnalysis(
+            originalWidth: width,
+            originalHeight: height,
+            cropRect: ExportCropRect(x: 0, y: 0, width: max(0, width), height: max(0, height)),
+            topTrim: 0, bottomTrim: 0, leftTrim: 0, rightTrim: 0
+        )
+    }
+
+    private static func solveMaxInteriorRectangle(
+        isZero: [UInt8],
+        width: Int,
+        height: Int,
+        full: BorderCropAnalysis
+    ) -> BorderCropAnalysis {
+        let n = width * height
 
         // Fast path: check if ANY outer-edge pixel is zero before allocating BFS queues.
         var anyEdgeZero = false

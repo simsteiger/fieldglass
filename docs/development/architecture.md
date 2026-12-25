@@ -9,13 +9,13 @@ flowchart TB
     subgraph Core["FieldglassCore (Zero AppKit / SwiftUI Imports)"]
         C1["Codecs: TIFFReader · IMSReader · OMEZarrReader · UniversalFormatReaders"]
         C2["Fiji Interop: ImageJROI (.roi / RoiSet.zip) · FijiLUT (.lut)"]
-        C3["Math & Analysis: HistogramMath · ROIMeasurementEngine · ThresholdEngine · ColocalizationEngine · ZProjectionEngine"]
+        C3["Math & Analysis: HistogramMath · ROIMeasurementEngine · ThresholdEngine · ColocalizationEngine · SpotPSFAnalyzer · StitchBorderCropper · ZProjectionEngine"]
         C4["DIPS & Spatial: DIPSInspector · DIPSPipeline · SpotiflowReader · SpatialCompanionLoader · BigWarpLandmarks"]
         C5["Export & Sessions: HeadlessExporter · ExportStudioEngine · DisplayRecipe · ProjectSession"]
     end
 
     subgraph App["FieldglassApp (AppKit + SwiftUI + MetalKit)"]
-        A1["AppModel + Extensions (+Workbench, +Spatial, +Fiji, +Analysis)"]
+        A1["AppModel + Extensions (+Workbench, +Spatial, +Fiji, +Analysis, +Masks, +Spots, +Undo)"]
         A2["MetalCompositorView (Runtime MSL · 12+12ch r16Uint · LUT Atlas · GPU Threshold · Instanced Points)"]
         A3["FijiLiveBridge · FinderBridge · WindowSyncManager · WorkbenchWindowManager"]
         A4["Darkroom Views & Native Resizable NSWindow Subwindows"]
@@ -42,6 +42,7 @@ flowchart TB
 | `texture(25)` | Label Mask B | `r32Uint` | Competing Spatial Mask B for Dual-Mask Diff |
 | `texture(26)` | Registration Error Map | `r32Float` | Spatially varying registration error (µm) |
 | `texture(27)` | Custom Fiji `.lut` Atlas | `rgba8Unorm` (`256 × 24`) | Rows `0..11` primary, `12..23` partner (`lutMode == 6`) |
+| `texture(29)` | ROI Threshold Mask | `r8Unorm` | Rasterized interior mask clipping live GPU thresholding to Oval and Polygon ROIs |
 | `buffer(0)` | Frame Uniforms | `float4[6]` | Viewport, scale, image dimensions, compare state |
 | `buffer(1)` | Primary Channel Uniforms | `ChannelUniform[12]` (48 B) | Black, White, γ, visibility, tint, `lutMode` |
 | `buffer(2)` | Signal-Profile Cell Filter | `uint32[2048]` (8 KB) | 65,536-bit matching-cell bitmask |

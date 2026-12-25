@@ -116,12 +116,32 @@ final class WindowSyncManager {
         isBroadcasting = true
         defer { isBroadcasting = false }
         prune()
+        let sourceSize = source.bundle.map { ($0.width, $0.height) }
         for entry in entries {
-            guard let target = entry.model, target !== source, target.bundle != nil else { continue }
+            guard let target = entry.model, target !== source, let tb = target.bundle else { continue }
+            if imageCoord != nil, let (sw, sh) = sourceSize {
+                let tw = tb.width
+                let th = tb.height
+                if abs(sw - tw) > max(4, sw / 20) || abs(sh - th) > max(4, sh / 20) {
+                    if target.remoteSyncedCursor != nil {
+                        target.remoteSyncedCursor = nil
+                        target.requestRedraw()
+                    }
+                    continue
+                }
+            }
             if target.remoteSyncedCursor != imageCoord {
                 target.remoteSyncedCursor = imageCoord
                 target.requestRedraw()
             }
+        }
+    }
+
+    func broadcastRecentItemsReload(from source: AppModel? = nil) {
+        prune()
+        for entry in entries {
+            guard let target = entry.model, target !== source else { continue }
+            target.reloadRecentItemsFromStore()
         }
     }
 

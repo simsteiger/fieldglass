@@ -125,8 +125,80 @@ extension AppModel {
         }
     }
 
-    /// Scans the active image's directory and `_masks/` sibling for additional same-dimension `*_mask.tif`, `*_masks.tif`,
-    /// or `*_cp_masks.tif` files (e.g. CellposeSAM, Cyto3, multi-ROI masks, or saved Fieldglass mask layers) off `@MainActor`.
+    /// Strips trailing wavelength/channel suffixes (e.g. `_405nm`, `_ch0`, `_C1`, `_dapi`) for cross-folder `_detect/` stem matching.
+    private nonisolated static func cleanMaskStem(_ stem: String) -> String {
+        var s = stem.lowercased()
+        let patterns = [
+            #"[_\-.](?:ch|c)?\d{3,4}nm$"#,
+            #"[_\-.](?:ch|c)\d+$"#,
+            #"[_\-.](?:dapi|hoechst|fitc|gfp|cy3|cy5|tritc|txred|af\d{3})$"#,
+        ]
+        for pat in patterns {
+            if let r = s.range(of: pat, options: .regularExpression) {
+                let trimmed = String(s[..<r.lowerBound])
+                if !trimmed.isEmpty { s = trimmed }
+            }
+        }
+        return s
+    }
+
+    /// Formats friendly layer names for `chromasuite detect` `_labels_*.tif` masks (e.g. `"Compartments (405nm)"`, `"Dense Regions"`).
+    private nonisolated static func friendlyDetectMaskLabel(baseName: String, fallbackIndex: Int) -> String {
+        let lower = baseName.lowercased()
+        let suffixRaw: String = {
+            if let r = lower.range(of: "_labels_") {
+                return String(baseName[r.upperBound...])
+            }
+            if let r = lower.range(of: "_labels") {
+                return String(baseName[r.upperBound...])
+            }
+            return baseName
+        }()
+        let cleaned = suffixRaw.trimmingCharacters(in: CharacterSet(charactersIn: "_- "))
+        let cleanLower = cleaned.lowercased()
+
+        let nmToken: String? = {
+            if let r = cleanLower.range(of: #"\b\d{3,4}nm\b"#, options: .regularExpression) {
+                return String(cleanLower[r])
+            }
+            if let r = cleanLower.range(of: #"(?:^|[_\-])(\d{3,4})nm(?:$|[_\-])"#, options: .regularExpression) {
+                let matched = String(cleanLower[r]).trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
+                return matched
+            }
+            return nil
+        }()
+
+        if cleanLower.contains("dense") {
+            return nmToken.map { "Dense Regions (\($0))" } ?? "Dense Regions"
+        }
+        if cleanLower.contains("compartment") || cleanLower.contains("nuclei") || cleanLower.contains("cell") || cleanLower.hasPrefix("l1") {
+            return nmToken.map { "Compartments (\($0))" } ?? "Compartments"
+        }
+        if cleanLower.contains("puncta") || cleanLower.hasPrefix("l2") {
+            return nmToken.map { "Puncta Regions (\($0))" } ?? "Puncta Regions"
+        }
+        if let nm = nmToken, cleanLower == nm || cleanLower == "ch_\(nm)" || cleanLower == "ch\(nm)" {
+            return "Compartments (\(nm))"
+        }
+        if cleaned.isEmpty {
+            return "Detect Mask \(fallbackIndex + 1)"
+        }
+        let words = cleaned
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .split(separator: " ")
+            .map { tok -> String in
+                let s = String(tok)
+                if s.lowercased().hasSuffix("nm") && s.dropLast(2).allSatisfy(\.isNumber) {
+                    return s.lowercased()
+                }
+                return s.prefix(1).uppercased() + s.dropFirst().lowercased()
+            }
+        return words.joined(separator: " ")
+    }
+
+    /// Scans the active image's directory, `_masks/`, and sibling `_detect/` for additional same-dimension
+    /// `*_mask.tif`, `*_masks.tif`, `*_cp_masks.tif`, and `chromasuite detect` `<stem>_labels_*.tif` masks off `@MainActor`.
     func discoverAdditionalMaskLayers() {
         guard let b = bundle, !b.isLabelMask else { return }
         let token = loadToken
@@ -135,47 +207,60 @@ extension AppModel {
         let dir = b.sourceDirectory
         let firstURL = b.sourceURLs.first ?? b.channels.first?.plane.url ?? dir
         let stem = DIPSInspector.tiffStem(of: firstURL).lowercased()
+        let cleanStem = Self.cleanMaskStem(stem)
         let alreadyLoaded = Set(maskLayers.compactMap { $0.url?.standardizedFileURL.path })
 
         Task { [weak self] in
             let discovered = await Task.detached(priority: .utility) { () -> [SegmentationMaskLayer] in
                 let fm = FileManager.default
+                let parentDir = dir.deletingLastPathComponent()
+                let grandParentDir = parentDir.deletingLastPathComponent()
                 var searchDirs = [
                     dir,
                     dir.appendingPathComponent("_fieldglass_masks", isDirectory: true),
-                    dir.deletingLastPathComponent().appendingPathComponent("_fieldglass_masks", isDirectory: true),
+                    parentDir.appendingPathComponent("_fieldglass_masks", isDirectory: true),
                     dir.appendingPathComponent("_masks", isDirectory: true),
-                    dir.deletingLastPathComponent().appendingPathComponent("_masks", isDirectory: true),
+                    parentDir.appendingPathComponent("_masks", isDirectory: true),
+                    dir.appendingPathComponent("_detect", isDirectory: true),
+                    parentDir.appendingPathComponent("_detect", isDirectory: true),
+                    grandParentDir.appendingPathComponent("_detect", isDirectory: true),
                 ]
                 var seenDirs = Set<String>()
                 searchDirs = searchDirs.filter { seenDirs.insert($0.standardizedFileURL.path).inserted }
 
                 guard !stem.isEmpty else { return [] }
-                var candidateURLs: [URL] = []
+                let matchStems = cleanStem != stem && !cleanStem.isEmpty ? [stem, cleanStem] : [stem]
+                var candidateURLs: [(url: URL, isDetectLabels: Bool)] = []
+                var seenFiles = Set<String>()
                 for sd in searchDirs {
+                    let isDetectDir = sd.lastPathComponent.lowercased() == "_detect"
                     guard let entries = try? fm.contentsOfDirectory(at: sd, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else { continue }
                     for url in entries {
                         let lower = url.lastPathComponent.lowercased()
                         guard (lower.hasSuffix(".tif") || lower.hasSuffix(".tiff")), !lower.hasPrefix("._") else { continue }
                         let isMaskName = lower.contains("_mask") || lower.contains("_cp_masks") || lower.contains("_seg_mask")
-                        guard isMaskName else { continue }
+                        let isDetectLabels = isDetectDir && (lower.contains("_labels_") || lower.hasSuffix("_labels.tif") || lower.hasSuffix("_labels.tiff"))
+                        guard isMaskName || isDetectLabels else { continue }
                         let baseLower = url.deletingPathExtension().lastPathComponent.lowercased()
-                        let matchesStem = baseLower == stem
-                            || baseLower.hasPrefix(stem + "_")
-                            || baseLower.hasPrefix(stem + "-")
-                            || baseLower.hasPrefix(stem + ".")
+                        let matchesStem = matchStems.contains { s in
+                            baseLower == s
+                                || baseLower.hasPrefix(s + "_")
+                                || baseLower.hasPrefix(s + "-")
+                                || baseLower.hasPrefix(s + ".")
+                        }
                         guard matchesStem else { continue }
                         let std = url.standardizedFileURL.path
-                        guard !alreadyLoaded.contains(std) else { continue }
+                        guard !alreadyLoaded.contains(std), seenFiles.insert(std).inserted else { continue }
                         // Skip huge (>80 MB) remote masks in automatic scan to keep load instant
                         let fsz = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                         if fsz > 80_000_000 { continue }
-                        candidateURLs.append(url)
+                        candidateURLs.append((url, isDetectLabels))
                     }
                 }
-                candidateURLs.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                candidateURLs.sort { $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending }
                 var found: [SegmentationMaskLayer] = []
-                for (i, url) in candidateURLs.prefix(12).enumerated() {
+                for (i, item) in candidateURLs.prefix(16).enumerated() {
+                    let url = item.url
                     let decoded: (plane: TIFFPlane, count: Int)? = {
                         if let mask32 = try? TIFFReader.readMaskUInt32(url: url),
                            mask32.width == width, mask32.height == height {
@@ -193,18 +278,24 @@ extension AppModel {
                     }()
                     guard let (plane, count) = decoded else { continue }
                     let base = url.deletingPathExtension().lastPathComponent
-                    var label = base
-                    if label.lowercased().hasPrefix(stem + "_") {
-                        label = String(label.dropFirst(stem.count + 1))
+                    let label: String
+                    if item.isDetectLabels {
+                        label = Self.friendlyDetectMaskLabel(baseName: base, fallbackIndex: i)
+                    } else {
+                        var raw = base
+                        for s in matchStems where raw.lowercased().hasPrefix(s + "_") {
+                            raw = String(raw.dropFirst(s.count + 1))
+                            break
+                        }
+                        if raw.lowercased().hasPrefix("fg_") {
+                            raw = String(raw.dropFirst(3))
+                        }
+                        raw = raw
+                            .replacingOccurrences(of: "_cp_masks", with: "")
+                            .replacingOccurrences(of: "_mask", with: "")
+                            .trimmingCharacters(in: CharacterSet(charactersIn: "_- "))
+                        label = raw.isEmpty ? "Mask \(i + 1)" : raw
                     }
-                    if label.lowercased().hasPrefix("fg_") {
-                        label = String(label.dropFirst(3))
-                    }
-                    label = label
-                        .replacingOccurrences(of: "_cp_masks", with: "")
-                        .replacingOccurrences(of: "_mask", with: "")
-                        .trimmingCharacters(in: CharacterSet(charactersIn: "_- "))
-                    if label.isEmpty { label = "Mask \(i + 1)" }
                     let src: MaskLayerSource = base.localizedCaseInsensitiveContains("cpsam") ? .cellposeSAM
                         : (base.localizedCaseInsensitiveContains("cyto") || base.localizedCaseInsensitiveContains("nuclei") ? .cellpose
                         : (base.localizedCaseInsensitiveContains("thresh") ? .threshold : .imported))
@@ -215,7 +306,8 @@ extension AppModel {
                         plane: plane,
                         objectCount: count,
                         isVisible: false,
-                        colorARGB: SegmentationMaskLayer.defaultPaletteARGB[(i + 1) % SegmentationMaskLayer.defaultPaletteARGB.count]
+                        colorARGB: SegmentationMaskLayer.defaultPaletteARGB[(i + 1) % SegmentationMaskLayer.defaultPaletteARGB.count],
+                        modelLabel: item.isDetectLabels ? "chromasuite" : nil
                     ))
                 }
                 return found
@@ -230,10 +322,41 @@ extension AppModel {
                     self.maskLayers.append(layer)
                     added += 1
                 }
-                // Never auto-activate discovered secondary mask layers over the bundle's own mask.
+                // Never auto-activate discovered secondary mask layers over an existing primary mask,
+                // EXCEPT when `bundle.maskPlane == nil` and `_detect/` (`chromasuite`) discovers a
+                // Compartments (or first `_detect/`) mask layer so the user sees it immediately.
                 if added > 0 {
+                    var autoActivatedLabel: String? = nil
+                    if self.bundle?.maskPlane == nil, self.spatialMaskA == nil {
+                        let preferredIdx = self.maskLayers.firstIndex(where: {
+                            $0.modelLabel == "chromasuite" && $0.name.localizedCaseInsensitiveContains("compartment")
+                        }) ?? self.maskLayers.firstIndex(where: { $0.modelLabel == "chromasuite" })
+                        if let idx = preferredIdx {
+                            self.maskLayers[idx].isVisible = true
+                            let layer = self.maskLayers[idx]
+                            self.activeMaskLayerID = layer.id
+                            self.attachMaskPlane(
+                                layer.effectivePlane(),
+                                url: layer.url,
+                                cellCount: layer.activeObjectCount,
+                                sourceLayerID: layer.id,
+                                forceShowMasks: true
+                            )
+                            self.rebindSpotCellIDsToActiveMask()
+                            autoActivatedLabel = layer.name
+                        }
+                    }
+                    self.resolveWorkspaceModeIfAuto(allowDowngrade: false)
                     self.bumpMaskLayerVersion()
-                    self.flashStatus("Discovered \(added) additional mask layer\(added == 1 ? "" : "s")")
+                    if self.cachedCompartmentAnalysis != nil || self.openWorkbenchWindows.contains(.exportStudio) {
+                        self.refreshCompartmentAnalysis()
+                    }
+                    self.requestRedraw()
+                    if let activeLabel = autoActivatedLabel {
+                        self.flashStatus("Discovered \(added) mask layer\(added == 1 ? "" : "s") · active: \(activeLabel)")
+                    } else {
+                        self.flashStatus("Discovered \(added) additional mask layer\(added == 1 ? "" : "s")")
+                    }
                 }
             }
         }
@@ -271,6 +394,7 @@ extension AppModel {
                     return
                 }
                 if let merged = SegmentationMaskLayer.merge(base: basePlane, incoming: plane) {
+                    recordUndo("Merge into “\(maskLayers[idx].name)”")
                     maskLayers[idx].plane = merged.plane
                     maskLayers[idx].objectCount = merged.objectCount
                     maskLayers[idx].excludedCellIDs.removeAll()
@@ -286,8 +410,10 @@ extension AppModel {
                         sourceLayerID: activeID,
                         forceShowMasks: true
                     )
+                    rebindSpotCellIDsToActiveMask()
                     lastMaskStats = nil
                     if showMaskManager { extractActiveMaskStats() }
+                    if cachedCompartmentAnalysis != nil || openWorkbenchWindows.contains(.exportStudio) { refreshCompartmentAnalysis() }
                     scheduleAutoSaveSidecarIfEnabled()
                     bumpDisplayRevision()
                     flashStatus("Merged into “\(maskLayers[idx].name)” (\(Fmt.grouped(merged.objectCount)) objects total)")
@@ -323,6 +449,7 @@ extension AppModel {
                 roiScopeLabel: roiScopeLabel,
                 modelLabel: modelLabel
             )
+            recordUndo("Add Mask Layer")
             maskLayers.append(layer)
             activeMaskLayerID = layer.id
             if url == nil { dirtyMaskLayerIDs.insert(layer.id) }
@@ -333,14 +460,17 @@ extension AppModel {
                 sourceLayerID: layer.id,
                 forceShowMasks: true
             )
+            rebindSpotCellIDsToActiveMask()
             lastMaskStats = nil
             if showMaskManager { extractActiveMaskStats() }
+            if cachedCompartmentAnalysis != nil || openWorkbenchWindows.contains(.exportStudio) { refreshCompartmentAnalysis() }
             scheduleAutoSaveSidecarIfEnabled()
             bumpDisplayRevision()
             flashStatus("Added mask layer “\(layer.name)” (\(Fmt.grouped(count)) object\(count == 1 ? "" : "s"))")
         case .replaceActive:
             if let activeID = activeMaskLayer?.id,
                let idx = maskLayers.firstIndex(where: { $0.id == activeID }) {
+                recordUndo("Replace Mask Layer")
                 maskLayers[idx].plane = plane
                 maskLayers[idx].objectCount = count
                 maskLayers[idx].url = url
@@ -358,8 +488,10 @@ extension AppModel {
                     sourceLayerID: activeID,
                     forceShowMasks: true
                 )
+                rebindSpotCellIDsToActiveMask()
                 lastMaskStats = nil
                 if showMaskManager { extractActiveMaskStats() }
+                if cachedCompartmentAnalysis != nil || openWorkbenchWindows.contains(.exportStudio) { refreshCompartmentAnalysis() }
                 scheduleAutoSaveSidecarIfEnabled()
                 bumpDisplayRevision()
                 flashStatus("Replaced “\(maskLayers[idx].name)” (\(Fmt.grouped(count)) object\(count == 1 ? "" : "s"))")
@@ -377,7 +509,7 @@ extension AppModel {
             maskLayers[idx].isVisible = true
         }
         let layer = maskLayers[idx]
-        selectedCellID = nil
+        setSelectedCell(id32: nil)
         lastMaskStats = nil
         let eff = layer.effectivePlane()
         attachMaskPlane(
@@ -387,6 +519,8 @@ extension AppModel {
             sourceLayerID: layer.id,
             forceShowMasks: false
         )
+        rebindSpotCellIDsToActiveMask()
+        if cachedCompartmentAnalysis != nil || openWorkbenchWindows.contains(.exportStudio) { refreshCompartmentAnalysis() }
         bumpDisplayRevision()
         requestRedraw()
     }
@@ -419,7 +553,9 @@ extension AppModel {
             sourceLayerID: layer.id,
             forceShowMasks: showMasks
         )
+        rebindSpotCellIDsToActiveMask()
         if lastMaskStats != nil || showMaskManager { extractActiveMaskStats() }
+        if cachedCompartmentAnalysis != nil || openWorkbenchWindows.contains(.exportStudio) { refreshCompartmentAnalysis() }
         scheduleAutoSaveSidecarIfEnabled()
         bumpDisplayRevision()
         requestRedraw()
@@ -429,8 +565,10 @@ extension AppModel {
         syncMaskLayersFromBundle()
         guard let activeID = activeMaskLayer?.id,
               let idx = maskLayers.firstIndex(where: { $0.id == activeID }) else { return }
+        let wasFlagged = maskLayers[idx].flaggedCellIDs.contains(cellID)
+        recordUndo(wasFlagged ? "Unflag Cell #\(cellID)" : "Flag Cell #\(cellID)")
         let nowFlagged: Bool
-        if maskLayers[idx].flaggedCellIDs.contains(cellID) {
+        if wasFlagged {
             maskLayers[idx].flaggedCellIDs.remove(cellID)
             nowFlagged = false
         } else {
@@ -457,6 +595,8 @@ extension AppModel {
                 channelLabels: stats.channelLabels, elapsedMs: stats.elapsedMs
             )
         }
+        bumpMaskLayerVersion()
+        scheduleAutoSaveSidecarIfEnabled()
         flashStatus(nowFlagged ? "Flagged Cell #\(cellID)" : "Unflagged Cell #\(cellID)")
     }
 
@@ -464,15 +604,17 @@ extension AppModel {
         syncMaskLayersFromBundle()
         guard let activeID = activeMaskLayer?.id,
               let idx = maskLayers.firstIndex(where: { $0.id == activeID }) else { return }
+        let wasExcluded = maskLayers[idx].excludedCellIDs.contains(cellID)
+        recordUndo(wasExcluded ? "Restore Cell #\(cellID)" : "Hide Cell #\(cellID)")
         let nowExcluded: Bool
-        if maskLayers[idx].excludedCellIDs.contains(cellID) {
+        if wasExcluded {
             maskLayers[idx].excludedCellIDs.remove(cellID)
             nowExcluded = false
         } else {
             maskLayers[idx].excludedCellIDs.insert(cellID)
             nowExcluded = true
-            if selectedCellID.map(UInt32.init) == cellID {
-                selectedCellID = nil
+            if selectedCellID32 == cellID || selectedCellID.map(UInt32.init) == cellID {
+                setSelectedCell(id32: nil)
             }
         }
         dirtyMaskLayerIDs.insert(maskLayers[idx].id)
@@ -491,10 +633,11 @@ extension AppModel {
             flashStatus("No visible flagged cells in active mask")
             return
         }
+        recordUndo("Hide \(toHide.count) Flagged Cell\(toHide.count == 1 ? "" : "s")")
         maskLayers[idx].excludedCellIDs.formUnion(toHide)
         dirtyMaskLayerIDs.insert(maskLayers[idx].id)
-        if let sel = selectedCellID, toHide.contains(UInt32(sel)) {
-            selectedCellID = nil
+        if let sel32 = selectedCellID32 ?? selectedCellID.map(UInt32.init), toHide.contains(sel32) {
+            setSelectedCell(id32: nil)
         }
         refreshActiveMaskOverlayAfterCuration(layerIndex: idx)
         flashStatus("Hidden \(toHide.count) flagged cell\(toHide.count == 1 ? "" : "s")")
@@ -506,6 +649,7 @@ extension AppModel {
               let idx = maskLayers.firstIndex(where: { $0.id == activeID }) else { return }
         let count = maskLayers[idx].excludedCellIDs.count
         guard count > 0 else { return }
+        recordUndo("Restore \(count) Hidden Cell\(count == 1 ? "" : "s")")
         maskLayers[idx].excludedCellIDs.removeAll()
         dirtyMaskLayerIDs.insert(maskLayers[idx].id)
         refreshActiveMaskOverlayAfterCuration(layerIndex: idx)
@@ -528,17 +672,18 @@ extension AppModel {
             }
         }
         guard erasedPx > 0 else { return }
+        recordUndo("Erase Cell #\(cellID)")
         let updatedPlane = TIFFPlane(url: maskLayers[idx].plane.url, metadata: maskLayers[idx].plane.metadata, pixels: pixels)
         maskLayers[idx].plane = updatedPlane
         maskLayers[idx].excludedCellIDs.remove(cellID)
         maskLayers[idx].flaggedCellIDs.remove(cellID)
         maskLayers[idx].objectCount = DIPSInspector.countUniqueLabels(in: pixels)
         dirtyMaskLayerIDs.insert(maskLayers[idx].id)
-        if selectedCellID.map(UInt32.init) == cellID {
-            selectedCellID = nil
+        if selectedCellID32 == cellID || selectedCellID.map(UInt32.init) == cellID {
+            setSelectedCell(id32: nil)
         }
         refreshActiveMaskOverlayAfterCuration(layerIndex: idx)
-        flashStatus("Erased Cell #\(cellID) (\(Fmt.grouped(erasedPx)) px) from “\(maskLayers[idx].name)”")
+        flashStatus("Erased Cell #\(cellID) (\(Fmt.grouped(erasedPx)) px) from “\(maskLayers[idx].name)” (⌘Z to undo)")
     }
 
     func bakeCleanMaskLayer() {
@@ -564,6 +709,7 @@ extension AppModel {
 
     func toggleMaskLayerVisibility(_ id: UUID) {
         guard let idx = maskLayers.firstIndex(where: { $0.id == id }) else { return }
+        recordUndo(maskLayers[idx].isVisible ? "Hide Mask Layer" : "Show Mask Layer")
         maskLayers[idx].isVisible.toggle()
         let anyVisible = maskLayers.contains(where: \.isVisible)
         if maskLayers[idx].isVisible {
@@ -591,6 +737,8 @@ extension AppModel {
     func renameMaskLayer(_ id: UUID, to newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let idx = maskLayers.firstIndex(where: { $0.id == id }) else { return }
+        guard maskLayers[idx].name != trimmed else { return }
+        recordUndo("Rename Mask Layer")
         maskLayers[idx].name = trimmed
         if activeMaskLayer?.id == id, let stats = lastMaskStats {
             let renamedObjects = stats.objects.map { obj in
@@ -622,16 +770,19 @@ extension AppModel {
             )
         }
         bumpMaskLayerVersion()
+        scheduleAutoSaveSidecarIfEnabled()
         bumpDisplayRevision()
     }
 
     func setMaskLayerColor(_ id: UUID, argb: UInt32) {
         guard let idx = maskLayers.firstIndex(where: { $0.id == id }) else { return }
+        recordUndo("Change Mask Layer Color")
         maskLayers[idx].colorARGB = argb
         customColoredMaskLayerIDs.insert(id)
         if !maskLayers[idx].isVisible { maskLayers[idx].isVisible = true }
         if !showMasks { showMasks = true }
         bumpMaskLayerVersion()
+        scheduleAutoSaveSidecarIfEnabled()
         bumpDisplayRevision()
         requestRedraw()
     }
@@ -641,8 +792,11 @@ extension AppModel {
             flashStatus("Cannot remove the primary mask from a standalone label mask file")
             return
         }
+        guard maskLayers.contains(where: { $0.id == id }) else { return }
+        recordUndo("Remove Mask Layer")
         let wasActive = (activeMaskLayer?.id == id)
         maskLayers.removeAll { $0.id == id }
+        maskPlanes32ByID.removeValue(forKey: id)
         customColoredMaskLayerIDs.remove(id)
         dirtyMaskLayerIDs.remove(id)
         if maskLayers.isEmpty {
@@ -655,6 +809,7 @@ extension AppModel {
         } else {
             bumpMaskLayerVersion()
         }
+        if cachedCompartmentAnalysis != nil || openWorkbenchWindows.contains(.exportStudio) { refreshCompartmentAnalysis() }
         scheduleAutoSaveSidecarIfEnabled()
         bumpDisplayRevision()
         requestRedraw()
@@ -681,6 +836,7 @@ extension AppModel {
             flashStatus("Could not merge mask layers (dimension mismatch)")
             return
         }
+        recordUndo("Merge Mask Layer")
         maskLayers[activeIdx].plane = merged.plane
         maskLayers[activeIdx].objectCount = merged.objectCount
         maskLayers[activeIdx].excludedCellIDs.removeAll()
@@ -695,8 +851,10 @@ extension AppModel {
             sourceLayerID: activeID,
             forceShowMasks: showMasks
         )
+        rebindSpotCellIDsToActiveMask()
         lastMaskStats = nil
         if showMaskManager { extractActiveMaskStats() }
+        if cachedCompartmentAnalysis != nil || openWorkbenchWindows.contains(.exportStudio) { refreshCompartmentAnalysis() }
         scheduleAutoSaveSidecarIfEnabled()
         bumpDisplayRevision()
         flashStatus("Merged “\(incoming.name)” into “\(maskLayers[activeIdx].name)” (\(Fmt.grouped(merged.objectCount)) objects total)")
@@ -923,6 +1081,11 @@ extension AppModel {
 
     func extractActiveMaskStats(scope: ROIRunScope? = nil) {
         guard let b = bundle else { return }
+        if isDepthColorProjectionActive {
+            warnDepthColorQuantificationBlocked()
+            lastMaskStats = nil
+            return
+        }
         syncMaskLayersFromBundle()
         let activeScope = scope ?? maskStatsScope
         maskStatsScope = activeScope
@@ -937,7 +1100,7 @@ extension AppModel {
         let flaggedIDs = layer?.flaggedCellIDs ?? []
         let resolved = resolveROIsForScope(activeScope)
         let rawFlag = showRaw
-        let spots = effectiveSpotiflow != nil ? filteredSpotiflowSpots() : nil
+        let spots = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : nil
         let token = loadToken
         maskStatsRequestToken += 1
         let reqToken = maskStatsRequestToken
@@ -1022,9 +1185,7 @@ extension AppModel {
     }
 
     func zoomToMaskObject(_ obj: MaskObjectStat) {
-        if obj.id <= UInt32(UInt16.max) {
-            selectedCellID = UInt16(obj.id)
-        }
+        setSelectedCell(id32: obj.id)
         let pad = max(24.0, max(obj.bbox.width, obj.bbox.height) * 0.9)
         let targetW = max(48.0, obj.bbox.width + pad * 2)
         let targetH = max(48.0, obj.bbox.height + pad * 2)
@@ -1069,6 +1230,12 @@ extension AppModel {
 
     func saveSidecarROIsAndMasksNow(silent: Bool = false) {
         guard let b = bundle else { return }
+        if isUnsavedCropWorkspace {
+            if !silent {
+                presentSaveDatasetPanel()
+            }
+            return
+        }
         let rois = effectiveExportROIs()
         let roiURL = sidecarROIArchiveURL(for: b)
         var savedParts: [String] = []

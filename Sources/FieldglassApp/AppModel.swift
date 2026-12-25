@@ -36,7 +36,7 @@ struct ViewStateSnapshot {
 }
 
 /// Distance ruler endpoints in continuous image-pixel coordinates (snapped to pixel centres).
-struct RulerLine: Equatable {
+struct RulerLine: Equatable, Sendable {
     var start: CGPoint
     var end: CGPoint
 }
@@ -150,6 +150,14 @@ enum SpotsWorkspaceTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Spot layer metadata preserved across cropped workspace windows (`⇧⌘N`).
+struct CroppedSpotRunMetadata: Sendable, Equatable {
+    let runID: String
+    let displayName: String
+    let isVisible: Bool
+    let colorARGB: UInt32
+}
+
 /// Parent display & overlay state carried cleanly into a cropped workspace window (`⇧⌘N`).
 struct CroppedWorkspaceDisplayState: Sendable {
     var workspaceMode: WorkspaceComplexityMode = .advanced
@@ -166,6 +174,11 @@ struct CroppedWorkspaceDisplayState: Sendable {
     var showScaleBar: Bool = true
     var showClipOverlay: Bool = false
     var showPixelGrid: Bool = false
+    var spotRunMetadata: [CroppedSpotRunMetadata] = []
+    var activeSpotRunID: String? = nil
+    var spotChannelThresholds: [String: Double] = [:]
+    var spotSyncWithImageChannels: Bool = true
+    var hiddenSpotChannels: Set<String> = []
 }
 
 enum WorkspaceComplexityMode: String, CaseIterable, Identifiable, Sendable {
@@ -188,11 +201,31 @@ enum SidebarInspectorTab: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+typealias DetectCompanionQC = SpotiflowReader.DetectCompanionQC
+
 struct PendingProjectRestore {
     let session: FieldglassProjectSession
     let projectURL: URL
     let restoredMasks: [SegmentationMaskLayer]
     let restoredSpots: [(run: SpotiflowRun, record: SavedSpotLayerRecord, csvURL: URL)]
+    let restoredMaskPlanes32ByID: [UUID: MaskPlane]
+    let warnings: [String]
+
+    init(
+        session: FieldglassProjectSession,
+        projectURL: URL,
+        restoredMasks: [SegmentationMaskLayer],
+        restoredSpots: [(run: SpotiflowRun, record: SavedSpotLayerRecord, csvURL: URL)],
+        restoredMaskPlanes32ByID: [UUID: MaskPlane] = [:],
+        warnings: [String] = []
+    ) {
+        self.session = session
+        self.projectURL = projectURL
+        self.restoredMasks = restoredMasks
+        self.restoredSpots = restoredSpots
+        self.restoredMaskPlanes32ByID = restoredMaskPlanes32ByID
+        self.warnings = warnings
+    }
 }
 
 @MainActor
@@ -321,6 +354,12 @@ final class AppModel {
     private(set) var isFolderStepLoading = false
     /// When set by `--seams` or `fieldglass://open?...&seams=1`, enables stitch seams once overlay loads.
     var pendingOpenWithSeams = false
+    /// Pending `fieldglass://open?...` actions applied immediately after primary image installation.
+    var pendingSchemeDiffURL: URL? = nil
+    var pendingSchemeRecipeURL: URL? = nil
+    var pendingSchemePanel: String? = nil
+    /// Routes app-wide singleton windows (Settings & Shortcuts) to the primary window manager.
+    @ObservationIgnored var onOpenGlobalSingletonWindow: ((ActiveWorkbenchSheet, PreferencesTab?) -> Void)? = nil
     /// Live load progress & bottleneck diagnosis shown in `LoadingOverlay` while opening files or computing MIPs.
     struct LoadingState: Equatable {
         var title: String
@@ -524,7 +563,12 @@ final class AppModel {
     var arbitraryPartnerLabel: String?
     var selectedPriorityROIID: String?
     var activeSpatialTab: SpatialWorkbenchTab = .registration
-    var partnerNudge: SpatialManualNudge = .identity
+    var partnerNudge: SpatialManualNudge = .identity {
+        willSet {
+            guard !isApplyingUndoRedo, !isSuppressingImplicitUndo, bundle != nil, newValue != partnerNudge else { return }
+            recordCoalescedUndo("Adjust Partner Alignment", window: 0.6)
+        }
+    }
     var bigWarpLandmarks: [BigWarpLandmark] = []
     var isPlacingLandmark = false
     /// BigWarp landmark overlay on the main canvas — OFF by default for an unobstructed darkroom view.
@@ -553,7 +597,12 @@ final class AppModel {
     var hasActiveSheet: Bool { !openWorkbenchWindows.isEmpty }
 
     func presentSheet(_ sheet: ActiveWorkbenchSheet) {
-        openWorkbenchWindows.insert(sheet.windowKind)
+        let kind = sheet.windowKind
+        if (kind == .preferences || kind == .shortcuts), let openGlobal = onOpenGlobalSingletonWindow {
+            openGlobal(sheet, kind == .preferences ? activePreferencesTab : nil)
+            return
+        }
+        openWorkbenchWindows.insert(kind)
         windowManager?.open(sheet, model: self)
     }
 
@@ -618,24 +667,80 @@ final class AppModel {
             }
         }
     }
-    var customSpotiflowRuns: [SpotiflowRun] = []
+    var customSpotiflowRuns: [SpotiflowRun] = [] {
+        willSet {
+            guard !isApplyingUndoRedo, !isSuppressingImplicitUndo, bundle != nil, newValue != customSpotiflowRuns else { return }
+            let name = newValue.count < customSpotiflowRuns.count ? "Remove Spot Layer" : "Add Spot Layer"
+            recordImplicitSpotLayerUndo(name)
+        }
+    }
     var activeSpotiflowRunID: String?
     var compareSpotiflowRunID: String?
-    var spotLayerColors: [String: UInt32] = [:]
-    var spotLayerCustomNames: [String: String] = [:]
-    var hiddenSpotLayerIDs: Set<String> = []
-    var removedSpotLayerIDs: Set<String> = []
+    var spotLayerColors: [String: UInt32] = [:] {
+        willSet {
+            guard !isApplyingUndoRedo, !isSuppressingImplicitUndo, bundle != nil, newValue != spotLayerColors else { return }
+            recordImplicitSpotLayerUndo("Change Spot Layer Color")
+        }
+    }
+    var spotLayerCustomNames: [String: String] = [:] {
+        willSet {
+            guard !isApplyingUndoRedo, !isSuppressingImplicitUndo, bundle != nil, newValue != spotLayerCustomNames else { return }
+            recordImplicitSpotLayerUndo("Rename Spot Layer")
+        }
+    }
+    var hiddenSpotLayerIDs: Set<String> = [] {
+        willSet {
+            guard !isApplyingUndoRedo, !isSuppressingImplicitUndo, bundle != nil, newValue != hiddenSpotLayerIDs else { return }
+            let name = newValue.count > hiddenSpotLayerIDs.count ? "Hide Spot Layer" : "Show Spot Layer"
+            recordImplicitSpotLayerUndo(name)
+        }
+    }
+    var removedSpotLayerIDs: Set<String> = [] {
+        willSet {
+            guard !isApplyingUndoRedo, !isSuppressingImplicitUndo, bundle != nil, newValue != removedSpotLayerIDs else { return }
+            let name = newValue.count < removedSpotLayerIDs.count ? "Restore Spot Layers" : "Remove Spot Layer"
+            recordImplicitSpotLayerUndo(name)
+        }
+    }
     /// Spot marker glyph style on the main canvas: `0 = Rings`, `1 = Dots`, `2 = Crosshairs`.
     var spotMarkerStyle: Int = 0
     var isRunningInstantSpots: Bool = false
     @ObservationIgnored var fijiRSFishWatchTask: Task<Void, Never>?
+    @ObservationIgnored var fijiRSFishWatchCleanup: (() -> Void)?
+    @ObservationIgnored var fijiRSFishWatchToken: Int = 0
     var spotCompareFilter: SpotCompareFilter = .all
     var spotMatchRadiusPx: Double = 2.0
+    var spotOverlapRadiusPx: Double = 2.5
+    var sharedSummaryConfig: SummaryConfig = .publication
+    var compartmentConfig: CompartmentSelectionConfig = CompartmentSelectionConfig()
+    var cachedCompartmentAnalysis: CompartmentAnalysisResult? = nil
+    var isComputingCompartmentAnalysis: Bool = false
+    var activeCompartmentFilter: CompartmentRule? = nil
+    var cachedInlineSpotPSFResults: [SpotPSFResult] = []
+    var detectCompanionQC: DetectCompanionQC? = nil
+    var spotOverlapClusterStepSignal: Int = 0
+    var spotOverlapClusterStepDelta: Int = 0
+    var activeSpotInvestigatorListTabIsOverlap: Bool = false
+    var zOrthoStepSignal: Int = 0
+    var zOrthoStepDelta: Int = 0
+    @ObservationIgnored var compartmentAnalysisToken: Int = 0
+    @ObservationIgnored var compartmentAnalysisTask: Task<Void, Never>?
+    @ObservationIgnored var spotReactiveSyncTask: Task<Void, Never>?
+    var maskPlanes32ByID: [UUID: MaskPlane] = [:]
+    var stagedCropCacheDirectory: URL? = nil
     var spotProbThreshold: Double = 0.5
+    /// Tracks whether the user explicitly adjusted the spot threshold on the active dataset so async enrichment never clobbers it.
+    var userModifiedSpotThreshold: Bool = false
     /// Optional per-channel probability threshold overrides keyed by Spotiflow channel label (e.g. "488 nm": 0.65).
     /// Channels not present here inherit `spotProbThreshold`.
     var spotChannelThresholds: [String: Double] = [:]
-    var spotCellFilter: SpotCellFilter = .all
+    var spotCellFilter: SpotCellFilter = .all {
+        didSet {
+            guard oldValue != spotCellFilter, !isApplyingUndoRedo, bundle != nil else { return }
+            invalidateSpotCaches()
+            scheduleReactiveSpotStatsSync()
+        }
+    }
     var spotColorMode: SpotColorMode = .channel
     var hiddenSpotChannels: Set<String> = []
     /// When true, Spotiflow spot channel visibility automatically mirrors the image's visible/soloed channels.
@@ -703,6 +808,25 @@ final class AppModel {
     var undoStack: [FieldglassUndoSnapshot] = []
     var redoStack: [FieldglassUndoSnapshot] = []
     @ObservationIgnored var isApplyingUndoRedo = false
+    @ObservationIgnored var isSuppressingImplicitUndo = false
+    @ObservationIgnored private var lastImplicitSpotUndoAt: CFAbsoluteTime = 0
+
+    @discardableResult
+    func withImplicitUndoSuppressed<T>(_ body: () -> T) -> T {
+        let prev = isSuppressingImplicitUndo
+        isSuppressingImplicitUndo = true
+        defer { isSuppressingImplicitUndo = prev }
+        return body()
+    }
+
+    private func recordImplicitSpotLayerUndo(_ actionName: String) {
+        let now = CFAbsoluteTimeGetCurrent()
+        // Coalesce multi-property mutations belonging to one synchronous spot-layer edit
+        // (e.g. removeSpotLayer clearing customSpotiflowRuns + hiddenSpotLayerIDs + colors/names).
+        guard now - lastImplicitSpotUndoAt >= 0.02 else { return }
+        lastImplicitSpotUndoAt = now
+        recordUndo(actionName)
+    }
 
     /// Modular Sidebar, Inspector Tab & Channel Density Preferences (persisted in UserDefaults).
     var activeInspectorTab: SidebarInspectorTab = .channels
@@ -741,7 +865,17 @@ final class AppModel {
     }
 
     func toggleCompactChannelCards() {
-        setCompactChannelCards(compactChannelCardsOverride == true ? false : true)
+        switch compactChannelCardsOverride {
+        case nil:
+            setCompactChannelCards(true)
+            flashStatus("Channel cards: Compact")
+        case true?:
+            setCompactChannelCards(false)
+            flashStatus("Channel cards: Detailed")
+        case false?:
+            setCompactChannelCards(nil)
+            flashStatus("Channel cards: Auto Focus")
+        }
     }
 
     func setSidebarWidth(_ width: CGFloat, persist: Bool = true) {
@@ -785,10 +919,198 @@ final class AppModel {
         set { if newValue { presentSheet(.preferences) } else { closeSubwindow(.preferences) } }
     }
 
-    func openShortcuts() { presentSheet(.shortcuts) }
+    func openShortcuts() {
+        if let openGlobal = onOpenGlobalSingletonWindow {
+            openGlobal(.shortcuts, nil)
+            return
+        }
+        presentSheet(.shortcuts)
+    }
+
     func openPreferences(tab: PreferencesTab? = nil) {
         if let tab { activePreferencesTab = tab }
+        if let openGlobal = onOpenGlobalSingletonWindow {
+            openGlobal(.preferences, tab)
+            return
+        }
         presentSheet(.preferences)
+    }
+
+    /// Resolves lossless 32-bit `MaskPlane` objects keyed by `SegmentationMaskLayer.id` (including active Spatial Masks A/B).
+    func resolvedMaskPlanes32ByID() -> [UUID: MaskPlane] {
+        var result = maskPlanes32ByID
+        for layer in maskLayers {
+            if result[layer.id] != nil { continue }
+            if let mA = spatialMaskA, mA.width == layer.plane.width, mA.height == layer.plane.height {
+                let urlMatch = (layer.url != nil && layer.url?.standardizedFileURL == mA.url.standardizedFileURL)
+                let nameMatch = (layer.name == "Spatial Mask A" || (layer.id == activeMaskLayerID && spatialMaskAId != nil))
+                if urlMatch || nameMatch {
+                    result[layer.id] = mA
+                    continue
+                }
+            }
+            if let mB = spatialMaskB, mB.width == layer.plane.width, mB.height == layer.plane.height {
+                let urlMatch = (layer.url != nil && layer.url?.standardizedFileURL == mB.url.standardizedFileURL)
+                let nameMatch = (layer.name == "Spatial Mask B")
+                if urlMatch || nameMatch {
+                    result[layer.id] = mB
+                }
+            }
+        }
+        return result
+    }
+
+    static func maskRenderStyleRawString(_ style: Int) -> String {
+        switch style {
+        case 1: return "outlines"
+        case 2: return "solid"
+        default: return "outlineFill"
+        }
+    }
+
+    static func parseMaskRenderStyle(_ raw: String) -> Int? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "0", "outlinefill", "outline+fill", "outline_fill", "both":
+            return 0
+        case "1", "outlines", "outline", "contours", "contour":
+            return 1
+        case "2", "solid", "fill":
+            return 2
+        default:
+            return nil
+        }
+    }
+
+    /// Asynchronously computes spatial compartment & multi-layer spot/mask combination analysis off `@MainActor`.
+    func refreshCompartmentAnalysis(config overrideConfig: CompartmentSelectionConfig? = nil) {
+        guard let b = bundle else {
+            compartmentAnalysisTask?.cancel()
+            compartmentAnalysisTask = nil
+            isComputingCompartmentAnalysis = false
+            cachedCompartmentAnalysis = nil
+            return
+        }
+        if isDepthColorProjectionActive {
+            compartmentAnalysisTask?.cancel()
+            compartmentAnalysisTask = nil
+            isComputingCompartmentAnalysis = false
+            cachedCompartmentAnalysis = nil
+            return
+        }
+        syncMaskLayersFromBundle()
+        let layers = maskLayers
+        var effectiveCfg = overrideConfig ?? compartmentConfig
+        if let overrideConfig {
+            compartmentConfig = overrideConfig
+        }
+        if effectiveCfg.primaryMaskLayerID == nil
+            || !layers.contains(where: { $0.id == effectiveCfg.primaryMaskLayerID }) {
+            effectiveCfg.primaryMaskLayerID = activeMaskLayer?.id ?? layers.first?.id
+        }
+        if let secID = effectiveCfg.secondaryMaskLayerID {
+            if secID == effectiveCfg.primaryMaskLayerID || !layers.contains(where: { $0.id == secID }) {
+                effectiveCfg.secondaryMaskLayerID = nil
+            }
+        }
+        if effectiveCfg.secondaryMaskLayerID == nil, layers.count >= 2 {
+            effectiveCfg.secondaryMaskLayerID = layers.first(where: { $0.id != effectiveCfg.primaryMaskLayerID })?.id
+        }
+
+        let frozenConfig = effectiveCfg
+        let spotSources: [LabeledSpotSource] = allSpotiflowRuns.map { run in
+            LabeledSpotSource(
+                id: run.id,
+                name: spotLayerDisplayName(run),
+                spots: filteredSpots(in: run.dataset, ignoringImageSync: false, applyColocFilter: false)
+            )
+        }
+        let rois = effectiveExportROIs().filter(\.isVisible)
+        let planes32 = resolvedMaskPlanes32ByID()
+        let token = loadToken
+        let pxGen = imagePixelGeneration
+        compartmentAnalysisToken += 1
+        let reqToken = compartmentAnalysisToken
+        compartmentAnalysisTask?.cancel()
+        isComputingCompartmentAnalysis = true
+
+        compartmentAnalysisTask = Task { [weak self] in
+            let workTask = Task.detached(priority: .userInitiated) {
+                CompartmentAnalysisEngine.analyze(
+                    bundle: b,
+                    spotSources: spotSources,
+                    maskLayers: layers,
+                    rois: rois,
+                    config: frozenConfig,
+                    maskPlanes32ByID: planes32
+                )
+            }
+            let result = await withTaskCancellationHandler {
+                await workTask.value
+            } onCancel: {
+                workTask.cancel()
+            }
+            await MainActor.run {
+                guard let self, !Task.isCancelled,
+                      self.loadToken == token,
+                      self.imagePixelGeneration == pxGen,
+                      self.compartmentAnalysisToken == reqToken else { return }
+                self.cachedCompartmentAnalysis = result
+                self.isComputingCompartmentAnalysis = false
+                self.compartmentAnalysisTask = nil
+            }
+        }
+    }
+
+    /// Opens Export Studio directly to `.dataStats` (`Measurements`) and triggers spatial compartment analysis.
+    func openSpatialCompartments() {
+        guard bundle != nil else { return }
+        presentExportPanel(mode: .dataStats)
+        refreshCompartmentAnalysis()
+    }
+
+    /// Removes any temporary staged cropout directory under `~/Library/Caches/Fieldglass/CroppedWorkspaces/`.
+    func cleanupStagedCropCacheDirectory() {
+        guard let dir = stagedCropCacheDirectory else { return }
+        stagedCropCacheDirectory = nil
+        let stdPath = dir.standardizedFileURL.path
+        guard stdPath.contains("/Library/Caches/Fieldglass/CroppedWorkspaces/") else { return }
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    /// Applies any pending `fieldglass://open?...` actions (`recipe`, `diff`, `panel`) once primary data is ready.
+    func applyPendingSchemeActions() {
+        if let recipeURL = pendingSchemeRecipeURL {
+            pendingSchemeRecipeURL = nil
+            if FileManager.default.fileExists(atPath: recipeURL.path),
+               let recipe = try? DisplayRecipe.load(from: recipeURL) {
+                applyDisplayRecipe(recipe)
+            }
+        }
+        if let diffURL = pendingSchemeDiffURL {
+            pendingSchemeDiffURL = nil
+            if bundle?.isLabelMask != true, FileManager.default.fileExists(atPath: diffURL.path) {
+                loadExternalPartnerImage(url: diffURL, defaultMode: .difference)
+            }
+        }
+        if let panel = pendingSchemePanel {
+            pendingSchemePanel = nil
+            openNamedWorkbenchPanel(panel)
+        }
+    }
+
+    func openNamedWorkbenchPanel(_ rawPanel: String) {
+        switch rawPanel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "compartments", "compartment":
+            openSpatialCompartments()
+        case "spots", "spot", "spotiflow":
+            openSpotManager()
+        case "masks", "mask":
+            openMaskManager()
+        case "spatial":
+            openSpatialWorkbench()
+        default:
+            break
+        }
     }
 
     func openThresholdForActiveRegion() {
@@ -855,6 +1177,8 @@ final class AppModel {
     /// Last computed multi-ROI measurement table & analysis results.
     var roiMeasurements: [ROIMeasurementResult] = []
     var lastParticleSummary: ParticleAnalysisSummary?
+    /// Exact population mean intensity across ALL detected particles before the 2,000-row table truncation cap.
+    var lastParticlePopulationMeanIntensity: Double? = nil
     var lastColocalization: ColocalizationResult?
     @ObservationIgnored var thresholdPrefixCache: (key: String, total: Int, prefix: [Int])?
     @ObservationIgnored var draggingROIID: UUID?
@@ -978,6 +1302,14 @@ final class AppModel {
             selectedChannelID = next.channels.first?.id
         }
         lastMaskStats = nil
+        lastParticleSummary = nil
+        lastParticlePopulationMeanIntensity = nil
+        lastColocalization = nil
+        compartmentAnalysisTask?.cancel()
+        compartmentAnalysisTask = nil
+        isComputingCompartmentAnalysis = false
+        cachedCompartmentAnalysis = nil
+        cachedInlineSpotPSFResults = []
         smartAutoChannels.removeAll()
         preSmartDisplay.removeAll()
         textureGeneration += 1
@@ -991,9 +1323,7 @@ final class AppModel {
             clearAllManagedROIs()
             thresholdEnabled = false
             thresholdPrefixCache = nil
-            lastParticleSummary = nil
-            lastColocalization = nil
-            selectedCellID = nil
+            setSelectedCell(id32: nil)
             selectedSpotID = nil
             selectedSpotRunID = nil
             fit()
@@ -1263,6 +1593,9 @@ final class AppModel {
         isLoading = false
         isFolderStepLoading = false
         pendingOpenWithSeams = false
+        pendingSchemeDiffURL = nil
+        pendingSchemeRecipeURL = nil
+        pendingSchemePanel = nil
         loadingState = nil
         lastLoadTiming = nil
         isEnrichingDIPS = false
@@ -1311,6 +1644,16 @@ final class AppModel {
         customColoredMaskLayerIDs = []
         bundleMaskSourceLayerID = nil
         dirtyMaskLayerIDs = []
+        maskPlanes32ByID = [:]
+        compartmentAnalysisTask?.cancel()
+        compartmentAnalysisTask = nil
+        isComputingCompartmentAnalysis = false
+        cachedCompartmentAnalysis = nil
+        activeCompartmentFilter = nil
+        cachedInlineSpotPSFResults = []
+        detectCompanionQC = nil
+        spotReactiveSyncTask?.cancel()
+        spotReactiveSyncTask = nil
         isUnsavedCropWorkspace = false
         selectedSpotRunID = nil
         showRaw = false
@@ -1344,6 +1687,9 @@ final class AppModel {
         isLoading = false
         isFolderStepLoading = false
         pendingOpenWithSeams = false
+        pendingSchemeDiffURL = nil
+        pendingSchemeRecipeURL = nil
+        pendingSchemePanel = nil
         loadingState = nil
         lastRequestedPaths = []
         flashStatus("Load cancelled")
@@ -1672,6 +2018,9 @@ final class AppModel {
             pendingDroppedLUTs = []
             if error is CancellationError { return }
             pendingOpenWithSeams = false
+            pendingSchemeDiffURL = nil
+            pendingSchemeRecipeURL = nil
+            pendingSchemePanel = nil
             // On a folder/queue step failure, preserve folderTIFFs and folderIndex so the next ⌥→ skips past it!
             errorMessage = error.localizedDescription
         case .success(var loaded):
@@ -1721,6 +2070,14 @@ final class AppModel {
             customColoredMaskLayerIDs = []
             bundleMaskSourceLayerID = nil
             dirtyMaskLayerIDs = []
+            maskPlanes32ByID = [:]
+            compartmentAnalysisTask?.cancel()
+            compartmentAnalysisTask = nil
+            isComputingCompartmentAnalysis = false
+            cachedCompartmentAnalysis = nil
+            activeCompartmentFilter = nil
+            cachedInlineSpotPSFResults = []
+            detectCompanionQC = nil
             isUnsavedCropWorkspace = false
             resetWorkbenchState()
             if let restored = pendingRestoredROIs {
@@ -1828,17 +2185,22 @@ final class AppModel {
                 showStitchSeams = true
                 pendingOpenWithSeams = false
             }
+            applyPendingSchemeActions()
             resolveWorkspaceModeIfAuto(allowDowngrade: !isFolderStep && !preserveExistingDisplay)
             let loadedSnapshot = loaded
+            let primaryDetectURL = loaded.sourceURLs.first ?? loaded.channels.first?.plane.url
             Task { [weak self] in
-                let sidecar = await Task.detached(priority: .utility) {
-                    TimeSeriesAnalyzer.loadPhotobleachingSidecar(for: loadedSnapshot)
+                let (sidecar, detectQC) = await Task.detached(priority: .utility) { () -> (TimeSeriesProfile?, DetectCompanionQC?) in
+                    let ts = TimeSeriesAnalyzer.loadPhotobleachingSidecar(for: loadedSnapshot)
+                    let qc = primaryDetectURL.flatMap { SpotiflowReader.discoverDetectQC(near: $0) }
+                    return (ts, qc)
                 }.value
                 await MainActor.run {
-                    guard let self, self.loadToken == token, let sidecar else { return }
-                    if self.timeSeriesProfile == nil {
+                    guard let self, self.loadToken == token else { return }
+                    if let sidecar, self.timeSeriesProfile == nil {
                         self.timeSeriesProfile = sidecar
                     }
+                    self.detectCompanionQC = detectQC
                 }
             }
             requestRedraw()
@@ -1982,6 +2344,7 @@ final class AppModel {
         if maskChanged {
             textureGeneration += 1
             syncMaskLayersFromBundle()
+            rebindSpotCellIDsToActiveMask()
         }
         resolveWorkspaceModeIfAuto(allowDowngrade: false)
         requestRedraw()
@@ -2012,11 +2375,19 @@ final class AppModel {
             dipsOverview: cur.dipsOverview, stitchOverlay: cur.stitchOverlay,
             cellTable: extra.cellTable ?? cur.cellTable,
             spotiflow: extra.spotiflowRuns.first?.dataset ?? cur.spotiflow,
-            spotiflowRuns: extra.spotiflowRuns.isEmpty ? cur.spotiflowRuns : extra.spotiflowRuns
+            spotiflowRuns: extra.spotiflowRuns.isEmpty ? cur.spotiflowRuns : extra.spotiflowRuns,
+            overviewDownsampleFactor: cur.overviewDownsampleFactor,
+            originalWidth: cur.originalWidth,
+            originalHeight: cur.originalHeight
         )
         bundle = enriched
+        if !extra.spotiflowRuns.isEmpty && activeMaskLayer != nil {
+            rebindSpotCellIDsToActiveMask()
+        }
         if let sf = enriched.spotiflow, !showSpotiflowOverlay {
-            spotProbThreshold = sf.defaultThreshold
+            if !userModifiedSpotThreshold {
+                spotProbThreshold = sf.defaultThreshold
+            }
             // Auto-enable spot overlay for clean FOV spot sets; keep huge (>15k) stitched spot clouds
             // one click away on `Spots (N)` (O) so stitched cells stay unobstructed on initial open.
             if sf.totalCount <= 15_000 {
@@ -2092,6 +2463,9 @@ final class AppModel {
         cleanView = false
         finishLoad(.success(cropped), token: loadToken, preserveExistingDisplay: true, recordInRecents: false)
         isUnsavedCropWorkspace = true
+        if cropped.sourceDirectory.standardizedFileURL.path.contains("/Library/Caches/Fieldglass/CroppedWorkspaces/") {
+            stagedCropCacheDirectory = cropped.sourceDirectory.standardizedFileURL
+        }
         workspaceMode = displayState.workspaceMode
         userPinnedWorkspaceMode = true
         activeInspectorTab = displayState.activeInspectorTab
@@ -2101,39 +2475,57 @@ final class AppModel {
         showClipOverlay = displayState.showClipOverlay
         showPixelGrid = displayState.showPixelGrid
         spotProbThreshold = displayState.spotProbThreshold
+        spotChannelThresholds = displayState.spotChannelThresholds
+        spotSyncWithImageChannels = displayState.spotSyncWithImageChannels
+        hiddenSpotChannels = displayState.hiddenSpotChannels
         spotMarkerStyle = displayState.spotMarkerStyle
         spotColorMode = displayState.spotColorMode
         window?.title = windowTitle
 
         // Install spots BEFORE measuring ROIs so translated ROI measurements immediately include spot counts.
-        if !translatedSpots.isEmpty {
-            customSpotiflowRuns = translatedSpots
-            activeSpotiflowRunID = translatedSpots.first?.id
-            showSpotiflowOverlay = displayState.showSpotiflowOverlay
-            invalidateSpotCaches()
+        withImplicitUndoSuppressed {
+            if !translatedSpots.isEmpty {
+                customSpotiflowRuns = translatedSpots
+                for meta in displayState.spotRunMetadata {
+                    spotLayerCustomNames[meta.runID] = meta.displayName
+                    spotLayerColors[meta.runID] = meta.colorARGB
+                    if !meta.isVisible {
+                        hiddenSpotLayerIDs.insert(meta.runID)
+                    }
+                }
+                if let activeID = displayState.activeSpotRunID,
+                   translatedSpots.contains(where: { $0.id == activeID }) {
+                    activeSpotiflowRunID = activeID
+                } else {
+                    activeSpotiflowRunID = translatedSpots.first?.id
+                }
+                showSpotiflowOverlay = displayState.showSpotiflowOverlay
+                invalidateSpotCaches()
+            }
+            if !croppedMasks.isEmpty {
+                maskLayers = croppedMasks
+                let activeIdx = croppedMasks.indices.contains(displayState.activeMaskLayerIndex)
+                    ? displayState.activeMaskLayerIndex : 0
+                let active = croppedMasks[activeIdx]
+                activeMaskLayerID = active.id
+                customColoredMaskLayerIDs = Set(displayState.customColoredMaskIndices.compactMap {
+                    croppedMasks.indices.contains($0) ? croppedMasks[$0].id : nil
+                })
+                let eff = active.effectivePlane()
+                let wantsMasks = displayState.showMasks && croppedMasks.contains(where: \.isVisible)
+                attachMaskPlane(eff, url: active.url, cellCount: active.activeObjectCount, sourceLayerID: active.id, forceShowMasks: wantsMasks)
+                showMasks = wantsMasks
+            }
+            if !translatedROIs.isEmpty {
+                managedROIs = translatedROIs
+                showManagedROIs = true
+                // Never auto-select translated ROIs on cropout open so pan/zoom/cell inspection work immediately.
+                selectedROIID = nil
+                selectedROIIDs = []
+                measureManagedROIs()
+            }
         }
-        if !croppedMasks.isEmpty {
-            maskLayers = croppedMasks
-            let activeIdx = croppedMasks.indices.contains(displayState.activeMaskLayerIndex)
-                ? displayState.activeMaskLayerIndex : 0
-            let active = croppedMasks[activeIdx]
-            activeMaskLayerID = active.id
-            customColoredMaskLayerIDs = Set(displayState.customColoredMaskIndices.compactMap {
-                croppedMasks.indices.contains($0) ? croppedMasks[$0].id : nil
-            })
-            let eff = active.effectivePlane()
-            let wantsMasks = displayState.showMasks && croppedMasks.contains(where: \.isVisible)
-            attachMaskPlane(eff, url: active.url, cellCount: active.activeObjectCount, sourceLayerID: active.id, forceShowMasks: wantsMasks)
-            showMasks = wantsMasks
-        }
-        if !translatedROIs.isEmpty {
-            managedROIs = translatedROIs
-            showManagedROIs = true
-            // Never auto-select translated ROIs on cropout open so pan/zoom/cell inspection work immediately.
-            selectedROIID = nil
-            selectedROIIDs = []
-            measureManagedROIs()
-        }
+        clearUndoHistory()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.bundle != nil else { return }
             self.canvas?.reportViewportNow()
@@ -2453,21 +2845,85 @@ final class AppModel {
         RecentItemsStore.saveFolders(recentFolders)
     }
 
+    func reloadRecentItemsFromStore() {
+        recentFiles = RecentItemsStore.loadFiles()
+        recentFolders = RecentItemsStore.loadFolders()
+        recentProjects = RecentItemsStore.loadProjects()
+    }
+
+    /// Canonical cell selection setter keeping 16-bit (`selectedCellID`), 32-bit (`selectedCellID32`),
+    /// and spatial cell forensics atomically synchronized across canvas clicks, inspectors, and mask ops.
+    func setSelectedCell(id32: UInt32?) {
+        let id16: UInt16? = id32.flatMap { $0 <= UInt32(UInt16.max) ? UInt16($0) : nil }
+        let changed = (selectedCellID32 != id32) || (selectedCellID != id16)
+        selectedCellID32 = id32
+        selectedCellID = id16
+        if id32 == nil || changed {
+            selectedSpatialCellForensics = nil
+        }
+        if changed {
+            requestRedraw()
+        }
+    }
+
+    /// Updates `bundle.spotiflowRuns` / `bundle.spotiflow` in-place while preserving every other bundle field.
+    func replaceBundleSpotiflowRuns(_ runs: [SpotiflowRun]) {
+        guard let cur = bundle else { return }
+        bundle = ChannelBundle(
+            title: cur.title, sourceDirectory: cur.sourceDirectory,
+            width: cur.width, height: cur.height, channels: cur.channels,
+            isStandardRGB: cur.isStandardRGB,
+            physicalSizeXUm: cur.physicalSizeXUm, physicalSizeYUm: cur.physicalSizeYUm,
+            fileFormat: cur.fileFormat, isLabelMask: cur.isLabelMask,
+            maskURL: cur.maskURL, maskPlane: cur.maskPlane, maskCellCount: cur.maskCellCount,
+            stackDimensions: cur.stackDimensions, sourceURLs: cur.sourceURLs,
+            dipsStages: cur.dipsStages, dipsInfo: cur.dipsInfo,
+            dipsOverview: cur.dipsOverview, stitchOverlay: cur.stitchOverlay,
+            cellTable: cur.cellTable,
+            spotiflow: runs.first?.dataset,
+            spotiflowRuns: runs,
+            overviewDownsampleFactor: cur.overviewDownsampleFactor,
+            originalWidth: cur.originalWidth,
+            originalHeight: cur.originalHeight
+        )
+    }
+
+    /// Unhides image channels without recording individual undo steps (used when importing/detecting spots onto a hidden channel).
+    func unhideChannelsSilently(_ indices: [Int]) {
+        guard var b = bundle, !b.isLabelMask, !indices.isEmpty else { return }
+        var changed = false
+        for idx in indices where b.channels.indices.contains(idx) {
+            if !b.channels[idx].display.isVisible {
+                b.channels[idx].display.isVisible = true
+                changed = true
+            }
+        }
+        guard changed else { return }
+        preSoloVisibility = nil
+        bundle = b
+        syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
+        requestRedraw()
+    }
+
     func clearRecentFiles() {
         recentFiles = []
         RecentItemsStore.clearFiles()
+        WindowSyncManager.shared.broadcastRecentItemsReload(from: self)
         flashStatus("Cleared recent files")
     }
 
     func clearRecentFolders() {
         recentFolders = []
         RecentItemsStore.clearFolders()
+        WindowSyncManager.shared.broadcastRecentItemsReload(from: self)
         flashStatus("Cleared recent folders")
     }
 
     func clearRecentProjects() {
         recentProjects = []
         RecentItemsStore.clearProjects()
+        WindowSyncManager.shared.broadcastRecentItemsReload(from: self)
         flashStatus("Cleared recent projects")
     }
 
@@ -2476,6 +2932,7 @@ final class AppModel {
         recentFolders = []
         recentProjects = []
         RecentItemsStore.clearAll()
+        WindowSyncManager.shared.broadcastRecentItemsReload(from: self)
         flashStatus("Cleared recent files, folders, and projects")
     }
 
@@ -2793,6 +3250,7 @@ final class AppModel {
 
     func toggleClipOverlay() {
         guard let b = bundle, !b.isLabelMask else { return }
+        recordUndo(showClipOverlay ? "Hide Clip Overlay" : "Show Clip Overlay")
         showClipOverlay.toggle()
         bumpDisplayRevision()
         requestRedraw()
@@ -2800,8 +3258,18 @@ final class AppModel {
 
     func toggleRawBlink() {
         guard bundle?.hasAnyRawSibling == true else { return }
+        recordUndo(showRaw ? "Show Corrected View" : "Show Raw View")
         showRaw.toggle()
         lastMaskStats = nil
+        lastParticleSummary = nil
+        lastParticlePopulationMeanIntensity = nil
+        lastColocalization = nil
+        compartmentAnalysisTask?.cancel()
+        compartmentAnalysisTask = nil
+        isComputingCompartmentAnalysis = false
+        cachedCompartmentAnalysis = nil
+        cachedInlineSpotPSFResults = []
+        thresholdPrefixCache = nil
         smartAutoChannels.removeAll()
         preSmartDisplay.removeAll()
         if !managedROIs.isEmpty { measureManagedROIs() }
@@ -3175,6 +3643,9 @@ final class AppModel {
                 ruler?.end = snapAngle ? snappedRulerPoint(rawPt, relativeTo: r.start) : rawPt
             }
             if let final = ruler, hypot(final.end.x - final.start.x, final.end.y - final.start.y) < 1.0 {
+                if undoStack.last?.ruler == nil {
+                    popLastUndoIfMatching("Set Ruler")
+                }
                 clearRuler()
             }
         } else if rulerDownDevice != nil {
@@ -3239,6 +3710,7 @@ final class AppModel {
         }
         if selectedSpotID != nil {
             selectedSpotID = nil
+            selectedSpotRunID = nil
             return true
         }
         if selectedCellID != nil || selectedCellID32 != nil || selectedSpatialCellForensics != nil {
@@ -3417,23 +3889,44 @@ final class AppModel {
     }
 
     func setWindow(_ i: Int, black: UInt16, white: UInt16) {
+        guard let b = bundle, b.channels.indices.contains(i) else { return }
+        var lo = black
+        var hi = white
+        if hi <= lo {
+            if lo == 65535 { lo = 65534; hi = 65535 } else { hi = lo + 1 }
+        }
+        let cur = b.channels[i].display
+        if lo != cur.blackPoint || hi != cur.whitePoint {
+            let recentExplicitSet = lastCoalescedUndo.map {
+                $0.actionName == "Set Ch \(i + 1) Window" && Date().timeIntervalSince($0.timestamp) < 0.1
+            } ?? false
+            if !recentExplicitSet {
+                recordCoalescedUndo("Adjust Ch \(i + 1) Window", window: 0.6)
+            }
+        }
         smartAutoChannels.remove(i)
         preSmartDisplay.removeValue(forKey: i)
         mutateChannel(i) { d, _ in
-            var lo = black
-            var hi = white
-            if hi <= lo {
-                if lo == 65535 { lo = 65534; hi = 65535 } else { hi = lo + 1 }
-            }
             d.blackPoint = lo
             d.whitePoint = hi
         }
     }
 
     func setGamma(_ i: Int, _ gamma: Float) {
+        guard let b = bundle, b.channels.indices.contains(i) else { return }
+        let clamped = min(max(gamma, 0.25), 3.0)
+        let cur = b.channels[i].display
+        if abs(clamped - cur.gamma) > 0.0005 {
+            let recentExplicitReset = lastCoalescedUndo.map {
+                $0.actionName == "Reset Ch \(i + 1) Gamma" && Date().timeIntervalSince($0.timestamp) < 0.1
+            } ?? false
+            if !recentExplicitReset {
+                recordCoalescedUndo("Adjust Ch \(i + 1) Gamma", window: 0.6)
+            }
+        }
         smartAutoChannels.remove(i)
         preSmartDisplay.removeValue(forKey: i)
-        mutateChannel(i) { d, _ in d.gamma = min(max(gamma, 0.25), 3.0) }
+        mutateChannel(i) { d, _ in d.gamma = clamped }
     }
 
     func setTint(_ i: Int, _ tint: ChannelTint) {
@@ -3688,7 +4181,10 @@ final class AppModel {
     }
 
     func setChannelVisible(_ i: Int, _ visible: Bool) {
-        guard bundle?.isLabelMask != true else { return }
+        guard let b = bundle, !b.isLabelMask, b.channels.indices.contains(i) else { return }
+        if visible != b.channels[i].display.isVisible {
+            recordUndo(visible ? "Show Ch \(i + 1)" : "Hide Ch \(i + 1)")
+        }
         preSoloVisibility = nil
         mutateChannel(i) { d, _ in d.isVisible = visible }
         invalidateSpotCaches()
@@ -3751,17 +4247,30 @@ final class AppModel {
                     return isDir.boolValue ? customPath : customPath.deletingLastPathComponent()
                 }
             }
+            if singleStageOnly,
+               let stage,
+               [.stitch, .segment, .stats, .zproject].contains(stage),
+               let projRoot = bundle?.dipsOverview?.projectionRoot {
+                return projRoot
+            }
             if let expRoot = bundle?.dipsOverview?.experimentRoot {
                 return expRoot
             }
             return bundle?.sourceDirectory
+        }()
+        let extraParams: [String: String] = {
+            if stage == .denoise, let src = DIPSRunner.denoiseSourceFolder(for: bundle?.dipsOverview) {
+                return ["source_folder": src]
+            }
+            return [:]
         }()
         guard let targetDir,
               let deepLink = DIPSRunner.dipsStudioDeepLink(
                 path: targetDir,
                 stage: stage,
                 singleStageOnly: singleStageOnly,
-                options: options
+                options: options,
+                parameters: extraParams
               ) else {
             if let appURL = DIPSRunner.findDIPSStudioApp() {
                 NSWorkspace.shared.open(appURL)
@@ -3778,12 +4287,68 @@ final class AppModel {
         }
     }
 
+    /// Hands off the active spatial dataset or `.fgspatial` bundle to DIPS Studio for a `dips spatial <subcommand>` task
+    /// (`register-ims`, `audit`, `prioritize`, `export-view`).
+    func openSpatialInDIPSStudio(subcommand: String) {
+        let cleaned = subcommand.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleaned.isEmpty else { return }
+        let stageKey = cleaned.hasPrefix("spatial ") ? cleaned : "spatial \(cleaned)"
+        guard DIPSRunner.findDIPSStudioApp() != nil else {
+            flashStatus("DIPS Studio not found in /Applications — install DIPSStudio.app to run `dips \(stageKey)`")
+            return
+        }
+        let targetDir: URL? = spatialBundle?.bundleURL ?? bundle?.dipsOverview?.experimentRoot ?? bundle?.sourceDirectory
+        guard let targetDir,
+              let deepLink = DIPSRunner.dipsStudioDeepLink(
+                path: targetDir,
+                stage: nil,
+                singleStageOnly: true,
+                parameters: [:],
+                stageNameOverride: stageKey
+              ) else {
+            if let appURL = DIPSRunner.findDIPSStudioApp() {
+                NSWorkspace.shared.open(appURL)
+                flashStatus("Opened DIPS Studio")
+            }
+            return
+        }
+        if NSWorkspace.shared.open(deepLink) {
+            flashStatus("Opened \(targetDir.lastPathComponent) in DIPS Studio (\(stageKey))")
+        } else if let appURL = DIPSRunner.findDIPSStudioApp() {
+            NSWorkspace.shared.open(appURL)
+            flashStatus("Launched DIPS Studio")
+        }
+    }
+
     /// Internal Undo/Redo helper so `AppModel+Undo.swift` restores `private(set)` state without leaking setters.
-    func restoreUndoState(ruler newRuler: RulerLine?, channelDisplays: [ChannelDisplaySettings]) {
+    func restoreUndoState(
+        ruler newRuler: RulerLine?,
+        channelDisplays: [ChannelDisplaySettings],
+        showClipOverlay newClipOverlay: Bool? = nil,
+        showRaw newShowRaw: Bool? = nil
+    ) {
         ruler = newRuler
+        rulerAwaitingSecondClick = false
+        profileHoverIndex = nil
+        profileCache = nil
         smartAutoChannels.removeAll()
         preSmartDisplay.removeAll()
         preFullDisplay.removeAll()
+        if let newClipOverlay {
+            showClipOverlay = newClipOverlay
+        }
+        if let newShowRaw, bundle?.hasAnyRawSibling == true || !newShowRaw {
+            let rawChanged = (showRaw != newShowRaw)
+            showRaw = newShowRaw
+            if rawChanged {
+                lastMaskStats = nil
+                lastParticleSummary = nil
+                lastParticlePopulationMeanIntensity = nil
+                lastColocalization = nil
+                cachedCompartmentAnalysis = nil
+                cachedInlineSpotPSFResults = []
+            }
+        }
         if var b = bundle, b.channels.count == channelDisplays.count {
             for i in b.channels.indices {
                 b.channels[i].display = channelDisplays[i]
@@ -4378,10 +4943,15 @@ extension AppModel {
                     stackDimensions: cur.stackDimensions, sourceURLs: cur.sourceURLs,
                     dipsStages: cur.dipsStages, dipsInfo: cur.dipsInfo,
                     dipsOverview: cur.dipsOverview, stitchOverlay: cur.stitchOverlay,
-                    cellTable: cur.cellTable, spotiflow: cur.spotiflow, spotiflowRuns: cur.spotiflowRuns
+                    cellTable: cur.cellTable, spotiflow: cur.spotiflow, spotiflowRuns: cur.spotiflowRuns,
+                    overviewDownsampleFactor: cur.overviewDownsampleFactor,
+                    originalWidth: cur.originalWidth, originalHeight: cur.originalHeight
                 )
                 self.showMasks = true
                 self.textureGeneration += 1
+                self.syncMaskLayersFromBundle()
+                self.rebindSpotCellIDsToActiveMask()
+                if !self.managedROIs.isEmpty { self.measureManagedROIs() }
                 self.flashStatus("Segmentation masks on (\(cells) cells)")
                 self.requestRedraw()
             }
@@ -4441,10 +5011,11 @@ extension AppModel {
         )
         bundleMaskSourceLayerID = nil
         showMasks = false
-        selectedCellID = nil
+        setSelectedCell(id32: nil)
         lastMaskStats = nil
         textureGeneration += 1
         bumpMaskLayerVersion()
+        rebindSpotCellIDsToActiveMask()
         if !managedROIs.isEmpty { measureManagedROIs() }
         bumpDisplayRevision()
         requestRedraw()
@@ -4460,99 +5031,176 @@ extension AppModel {
         let projectURL = restore.projectURL
         let restoredMasks = restore.restoredMasks
         let restoredSpots = restore.restoredSpots
+        let restoredPlanes32 = restore.restoredMaskPlanes32ByID
 
         if var b = bundle, !b.isLabelMask, let recipe = session.primaryRecipe {
             b = recipe.applied(to: b)
             bundle = b
         }
 
+        // Schema v4 session state restoration (all fields optional for full v1–v3 backward compatibility)
+        if let sumCfg = session.summaryConfig {
+            sharedSummaryConfig = sumCfg
+        }
+        if let compCfg = session.compartmentConfig {
+            compartmentConfig = compCfg
+        }
+        if let overlapR = session.spotOverlapRadiusPx, overlapR.isFinite, overlapR > 0 {
+            spotOverlapRadiusPx = overlapR
+        }
+        if let matchR = session.spotMatchRadiusPx, matchR.isFinite, matchR > 0 {
+            spotMatchRadiusPx = matchR
+        }
+        if let chThresh = session.spotChannelThresholds {
+            spotChannelThresholds = chThresh
+        }
+        if let hiddenCh = session.hiddenSpotChannels {
+            hiddenSpotChannels = Set(hiddenCh)
+        }
+        if let cellFilterRaw = session.spotCellFilterRaw, let cf = SpotCellFilter(rawValue: cellFilterRaw) {
+            withImplicitUndoSuppressed {
+                spotCellFilter = cf
+            }
+        }
+        if let sync = session.spotSyncWithImageChannels {
+            spotSyncWithImageChannels = sync
+        }
+        if let marker = session.spotMarkerStyle {
+            spotMarkerStyle = min(max(marker, 0), 2)
+        }
+        if let colorRaw = session.spotColorModeRaw, let cm = SpotColorMode(rawValue: colorRaw) {
+            spotColorMode = cm
+        }
+        if let mStyleRaw = session.maskRenderStyleRaw, let ms = Self.parseMaskRenderStyle(mStyleRaw) {
+            maskRenderStyle = ms
+        }
+        if let mOp = session.maskOpacity, mOp.isFinite {
+            maskOpacity = Float(min(max(mOp, 0.0), 1.0))
+        }
+        if let showROIs = session.showManagedROIs {
+            showManagedROIs = showROIs
+        }
+
         if let b = bundle, !restoredMasks.isEmpty {
             let matching = restoredMasks.filter { $0.plane.width == b.width && $0.plane.height == b.height }
             if !matching.isEmpty {
                 maskLayers = matching
-                let active = session.activeMaskLayerName.flatMap { name in
+                var filteredPlanes32: [UUID: MaskPlane] = [:]
+                for m in matching {
+                    if let p32 = restoredPlanes32[m.id], p32.width == b.width, p32.height == b.height {
+                        filteredPlanes32[m.id] = p32
+                    }
+                }
+                maskPlanes32ByID = filteredPlanes32
+                let active = session.activeMaskLayerID.flatMap { id in
+                    matching.first(where: { $0.id == id })
+                } ?? session.activeMaskLayerName.flatMap { name in
                     matching.first(where: { $0.name == name })
                 } ?? matching.first(where: \.isVisible) ?? matching[0]
                 activeMaskLayerID = active.id
-                attachMaskPlane(active.plane, url: active.url ?? active.plane.url, cellCount: active.objectCount)
+                // CRITICAL: Always attach `effectivePlane()` & `activeObjectCount` so excluded cells stay hidden!
+                attachMaskPlane(
+                    active.effectivePlane(),
+                    url: active.url ?? active.plane.url,
+                    cellCount: active.activeObjectCount,
+                    sourceLayerID: active.id,
+                    forceShowMasks: active.isVisible
+                )
                 showMasks = active.isVisible
             }
         }
 
-        if !restoredSpots.isEmpty {
-            let activeMask = activeMaskLayer?.plane ?? bundle?.maskPlane
-            let channels = bundle?.channels ?? []
-            let imgW = bundle?.width ?? 16384
-            let imgH = bundle?.height ?? 16384
-            let existingBundleRunIDs = Set((bundle?.spotiflowRuns ?? []).map(\.id))
+        withImplicitUndoSuppressed {
+            if let removedIDs = session.removedSpotLayerIDs {
+                removedSpotLayerIDs = Set(removedIDs)
+            }
+            if !restoredSpots.isEmpty {
+                let activeMask = activeMaskLayer?.effectivePlane() ?? bundle?.maskPlane
+                let channels = bundle?.channels ?? []
+                let imgW = bundle?.width ?? 16384
+                let imgH = bundle?.height ?? 16384
+                let existingBundleRunIDs = Set((bundle?.spotiflowRuns ?? []).map(\.id))
 
-            for entry in restoredSpots {
-                let boundRun: SpotiflowRun
-                if !channels.isEmpty,
-                   let reboundDS = SpotiflowReader.load(
-                       csvURLs: [entry.csvURL],
-                       channels: channels,
-                       maskPlane: activeMask,
-                       width: imgW,
-                       height: imgH
-                   ) {
-                    boundRun = SpotiflowRun(
-                        id: entry.run.id,
-                        name: entry.run.name,
-                        modelName: entry.record.modelName ?? reboundDS.modelName,
-                        directory: entry.run.directory,
-                        dataset: reboundDS
-                    )
+                for entry in restoredSpots {
+                    let boundRun: SpotiflowRun
+                    if !channels.isEmpty,
+                       let reboundDS = SpotiflowReader.load(
+                           csvURLs: [entry.csvURL],
+                           channels: channels,
+                           maskPlane: activeMask,
+                           width: imgW,
+                           height: imgH
+                       ) {
+                        boundRun = SpotiflowRun(
+                            id: entry.run.id,
+                            name: entry.run.name,
+                            modelName: entry.record.modelName ?? reboundDS.modelName,
+                            directory: entry.run.directory,
+                            dataset: reboundDS
+                        )
+                    } else {
+                        boundRun = entry.run
+                    }
+                    if !existingBundleRunIDs.contains(boundRun.id) {
+                        customSpotiflowRuns.append(boundRun)
+                    }
+                    spotLayerCustomNames[boundRun.id] = entry.record.name
+                    spotLayerColors[boundRun.id] = entry.record.colorARGB
+                    if !entry.record.isVisible {
+                        hiddenSpotLayerIDs.insert(boundRun.id)
+                    }
+                }
+                if let activeID = session.activeSpotLayerID,
+                   let match = allSpotiflowRuns.first(where: { $0.id == activeID }) {
+                    activeSpotiflowRunID = match.id
+                } else if let activeName = session.activeSpotLayerName,
+                          let match = allSpotiflowRuns.first(where: { spotLayerDisplayName($0) == activeName }) {
+                    activeSpotiflowRunID = match.id
                 } else {
-                    boundRun = entry.run
+                    activeSpotiflowRunID = allSpotiflowRuns.first?.id ?? restoredSpots.first?.run.id
                 }
-                if !existingBundleRunIDs.contains(boundRun.id) {
-                    customSpotiflowRuns.append(boundRun)
+                if let thr = session.spotThreshold {
+                    spotProbThreshold = min(max(thr, 0.0), 0.99)
+                    userModifiedSpotThreshold = true
                 }
-                spotLayerCustomNames[boundRun.id] = entry.record.name
-                spotLayerColors[boundRun.id] = entry.record.colorARGB
-                if !entry.record.isVisible {
-                    hiddenSpotLayerIDs.insert(boundRun.id)
-                }
-            }
-            if let activeName = session.activeSpotLayerName,
-               let match = allSpotiflowRuns.first(where: { spotLayerDisplayName($0) == activeName }) {
-                activeSpotiflowRunID = match.id
+                showSpotiflowOverlay = session.showSpotOverlay ?? true
+                spotSpatialIndexCache = nil
+                invalidateSpotCaches()
             } else {
-                activeSpotiflowRunID = restoredSpots.first?.run.id
+                if let activeID = session.activeSpotLayerID,
+                   allSpotiflowRuns.contains(where: { $0.id == activeID }) {
+                    activeSpotiflowRunID = activeID
+                }
+                if let thr = session.spotThreshold {
+                    spotProbThreshold = min(max(thr, 0.0), 0.99)
+                    userModifiedSpotThreshold = true
+                    if let show = session.showSpotOverlay { showSpotiflowOverlay = show }
+                    invalidateSpotCaches()
+                }
             }
-            if let thr = session.spotThreshold {
-                spotProbThreshold = min(max(thr, 0.0), 0.99)
+
+            if !session.managedROIs.isEmpty {
+                managedROIs = session.managedROIs
+                showManagedROIs = session.showManagedROIs ?? true
+                selectedROIID = session.managedROIs.first?.id
+                if let firstID = selectedROIID { selectedROIIDs = [firstID] }
+                measureManagedROIs()
             }
-            showSpotiflowOverlay = session.showSpotOverlay ?? true
-            spotSpatialIndexCache = nil
-            invalidateSpotCaches()
-        } else if let thr = session.spotThreshold {
-            spotProbThreshold = min(max(thr, 0.0), 0.99)
-            if let show = session.showSpotOverlay { showSpotiflowOverlay = show }
-            invalidateSpotCaches()
-        }
 
-        if !session.managedROIs.isEmpty {
-            managedROIs = session.managedROIs
-            showManagedROIs = true
-            selectedROIID = session.managedROIs.first?.id
-            if let firstID = selectedROIID { selectedROIIDs = [firstID] }
-            measureManagedROIs()
-        }
-
-        if !session.bigWarpLandmarks.isEmpty {
-            bigWarpLandmarks = session.bigWarpLandmarks
-            if var sb = spatialBundle {
-                sb.bigWarpLandmarks = session.bigWarpLandmarks
-                spatialBundle = sb
+            if !session.bigWarpLandmarks.isEmpty {
+                bigWarpLandmarks = session.bigWarpLandmarks
+                if var sb = spatialBundle {
+                    sb.bigWarpLandmarks = session.bigWarpLandmarks
+                    spatialBundle = sb
+                }
+                recomputeLandmarkAffineFit()
             }
-            recomputeLandmarkAffineFit()
-        }
 
-        if let nudge = session.partnerNudge {
-            partnerNudge = nudge
+            if let nudge = session.partnerNudge {
+                partnerNudge = nudge
+            }
         }
+        clearUndoHistory()
         if let wp = session.wipePosition {
             wipePosition = min(max(wp, 0.05), 0.95)
         }

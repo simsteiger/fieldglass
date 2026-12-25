@@ -477,6 +477,10 @@ private struct DatasetHeaderStrip: View {
                 LabelMaskBadge(cells: bundle.maskCellCount)
             }
 
+            if let qc = model.detectCompanionQC {
+                DetectCompanionQCPill(model: model, qc: qc)
+            }
+
             if bundle.overviewDownsampleFactor > 1, let ow = bundle.originalWidth, let oh = bundle.originalHeight {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.down.right.and.arrow.up.left")
@@ -595,17 +599,6 @@ private struct FolderImageScrubberStrip: View {
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .help("Next image (⌥→)")
-
-            if model.isContrastLocked || (model.bundle?.isStandardRGB != true && model.bundle?.isLabelMask != true) {
-                Button {
-                    model.toggleContrastLock()
-                } label: {
-                    Image(systemName: model.isContrastLocked ? "lock.fill" : "lock.open")
-                        .font(.system(size: 10.5))
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isContrastLocked))
-                .help("Lock contrast and LUTs across images (⌘K)")
-            }
         }
     }
 
@@ -733,7 +726,11 @@ private struct MasksLayerSection: View {
     private var summaryText: String {
         if !model.maskLayers.isEmpty {
             let n = model.maskLayers.count
-            return "\(n) layer\(n == 1 ? "" : "s")"
+            let totalCells = model.maskLayers.reduce(0) { $0 + $1.activeObjectCount }
+            if n == 1 {
+                return "\(Fmt.grouped(totalCells)) cell\(totalCells == 1 ? "" : "s")"
+            }
+            return "\(n) layers · \(Fmt.grouped(totalCells))"
         }
         if let mA = model.spatialMaskA {
             return "\(Fmt.grouped(mA.uniqueCellCount)) cells"
@@ -761,6 +758,7 @@ private struct MasksLayerSection: View {
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Darkroom.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 Spacer(minLength: 4)
                 if !bundle.isLabelMask {
                     if hasLoadedMasks {
@@ -787,6 +785,40 @@ private struct MasksLayerSection: View {
                 }
             }
 
+            // Inline mask layer roster with object counts & curation pills (opens Masks Manager directly)
+            if !model.maskLayers.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(Array(model.maskLayers.prefix(5))) { layer in
+                        sidebarMaskLayerRow(layer)
+                    }
+                    if model.maskLayers.count > 5 {
+                        Button {
+                            model.openMaskManager()
+                        } label: {
+                            Text(verbatim: "+\(model.maskLayers.count - 5) more layer\(model.maskLayers.count - 5 == 1 ? "" : "s") — open Masks Manager…")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Darkroom.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 4)
+                    }
+                }
+            } else if let mA = model.spatialMaskA {
+                sidebarImplicitMaskRow(
+                    title: "Spatial Mask A",
+                    count: mA.uniqueCellCount,
+                    color: WorkbenchPalette.emerald
+                )
+            } else if bundle.hasMaskOverlay {
+                let title = bundle.dipsOverview != nil ? "Nuclei / Cells (DIPS)" : "Primary Mask"
+                sidebarImplicitMaskRow(
+                    title: title,
+                    count: bundle.maskCellCount,
+                    color: WorkbenchPalette.emerald
+                )
+            }
+
             if let table = bundle.cellTable, !bundle.isStandardRGB {
                 CellPopulationStrip(model: model, table: table)
             }
@@ -800,11 +832,123 @@ private struct MasksLayerSection: View {
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMaskManager))
                 .help("Open Masks Manager (⇧⌘M)")
+
+                if !bundle.isLabelMask && !hasLoadedMasks {
+                    Button {
+                        model.openCellposeForActiveRegion(restrictToROI: model.activeRegionContext != nil)
+                    } label: {
+                        Label("Segment…", systemImage: "brain.head.profile")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Run Cellpose / SAM segmentation (⌥⌘C)")
+                }
             }
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card.opacity(0.88)))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+    }
+
+    private func sidebarMaskLayerRow(_ layer: SegmentationMaskLayer) -> some View {
+        let isActive = model.activeMaskLayer?.id == layer.id
+        let isVisible = layer.isVisible && (model.showMasks || bundle.isLabelMask)
+        let col = Color(
+            red: Double((layer.colorARGB >> 16) & 0xFF) / 255.0,
+            green: Double((layer.colorARGB >> 8) & 0xFF) / 255.0,
+            blue: Double(layer.colorARGB & 0xFF) / 255.0
+        )
+        let flaggedCount = layer.flaggedCellIDs.subtracting(layer.excludedCellIDs).count
+        let hiddenCount = layer.excludedCellIDs.count
+
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(col)
+                    .frame(width: 7, height: 7)
+                    .opacity(isVisible ? 1 : 0.3)
+                Text(verbatim: layer.name)
+                    .font(.system(size: 11, weight: isActive ? .semibold : .regular))
+                    .foregroundStyle(isVisible ? Darkroom.text : Darkroom.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                Text(verbatim: "\(Fmt.grouped(layer.activeObjectCount)) cell\(layer.activeObjectCount == 1 ? "" : "s")")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(isActive ? WorkbenchPalette.emerald : Darkroom.secondary)
+                    .fixedSize()
+                if !bundle.isLabelMask {
+                    Button {
+                        model.toggleMaskLayerVisibility(layer.id)
+                    } label: {
+                        Image(systemName: isVisible ? "eye" : "eye.slash")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(isVisible ? Darkroom.secondary : Darkroom.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(isVisible ? "Hide \(layer.name)" : "Show \(layer.name)")
+                }
+            }
+
+            if flaggedCount > 0 || hiddenCount > 0 {
+                HStack(spacing: 4) {
+                    if flaggedCount > 0 {
+                        Text(verbatim: "\(flaggedCount) flagged")
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Darkroom.amber)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill(Darkroom.amber.opacity(0.14)))
+                    }
+                    if hiddenCount > 0 {
+                        Text(verbatim: "\(hiddenCount) hidden")
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Darkroom.secondary)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill(Color.white.opacity(0.08)))
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 13)
+            }
+        }
+        .padding(.horizontal, 7).padding(.vertical, 4.5)
+        .background(RoundedRectangle(cornerRadius: 5).fill(isActive ? Color.white.opacity(0.08) : Color.black.opacity(0.16)))
+        .contentShape(RoundedRectangle(cornerRadius: 5))
+        .onTapGesture {
+            model.selectMaskLayer(layer.id)
+            model.openMaskManager()
+            model.extractActiveMaskStats()
+        }
+        .help("\(layer.name) (\(layer.source.rawValue)) — click to inspect in Masks Manager")
+    }
+
+    private func sidebarImplicitMaskRow(title: String, count: Int, color: Color) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+                .opacity(model.showMasks || bundle.isLabelMask ? 1 : 0.3)
+            Text(verbatim: title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Darkroom.text)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            Text(verbatim: "\(Fmt.grouped(count)) cell\(count == 1 ? "" : "s")")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(WorkbenchPalette.emerald)
+                .fixedSize()
+        }
+        .padding(.horizontal, 7).padding(.vertical, 4.5)
+        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
+        .contentShape(RoundedRectangle(cornerRadius: 5))
+        .onTapGesture {
+            model.syncMaskLayersFromBundle()
+            model.openMaskManager()
+            model.extractActiveMaskStats()
+        }
+        .help("Click to inspect \(title) in Masks Manager")
     }
 }
 
@@ -1942,9 +2086,27 @@ private struct LabelMaskCard: View {
             Text("Segmentation Label Mask")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(Darkroom.text)
-            Text(verbatim: "\(Fmt.grouped(bundle.maskCellCount)) labelled objects · background = 0")
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(Darkroom.secondary)
+            let flaggedCount = model.activeMaskLayer.map { $0.flaggedCellIDs.subtracting($0.excludedCellIDs).count } ?? 0
+            let hiddenCount = model.activeMaskLayer?.excludedCellIDs.count ?? 0
+            HStack(spacing: 6) {
+                Text(verbatim: "\(Fmt.grouped(model.activeMaskLayer?.activeObjectCount ?? bundle.maskCellCount)) cells · background = 0")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Darkroom.secondary)
+                if flaggedCount > 0 {
+                    Text(verbatim: "\(flaggedCount) flagged")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Darkroom.amber)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Capsule().fill(Darkroom.amber.opacity(0.14)))
+                }
+                if hiddenCount > 0 {
+                    Text(verbatim: "\(hiddenCount) hidden")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Darkroom.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                }
+            }
             Text("Hover for label ID. Open Masks Manager (⇧⌘M) for per-object stats.")
                 .font(.system(size: 11))
                 .foregroundStyle(Darkroom.tertiary)
@@ -2490,6 +2652,15 @@ private struct SidebarFooterBar: View {
             }
 
             Button {
+                model.presentSaveDatasetPanel()
+            } label: {
+                Image(systemName: "square.and.arrow.down").font(.system(size: 11.5))
+                    .foregroundStyle(Darkroom.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Save Image / Dataset… (⌘S)")
+
+            Button {
                 model.presentSaveProjectPanel()
             } label: {
                 Image(systemName: "tray.and.arrow.down").font(.system(size: 11.5))
@@ -2513,5 +2684,155 @@ private struct SidebarFooterBar: View {
         .padding(.horizontal, 11)
         .frame(height: 32)
         .background(Darkroom.sidebar)
+    }
+}
+
+// MARK: - Subtle chroma-suite v2 `_detect/` Companion QC Pill & Popover
+
+private struct DetectCompanionQCPill: View {
+    let model: AppModel
+    let qc: DetectCompanionQC
+    @ViewState private var showPopover = false
+
+    private var accent: Color {
+        if qc.qcInvalid { return Darkroom.clipRed }
+        if !qc.psfWarnings.isEmpty { return Darkroom.amber }
+        return WorkbenchPalette.emerald
+    }
+
+    private var pillLabel: String {
+        if qc.qcInvalid { return "Detect QC · Invalid" }
+        if !qc.psfWarnings.isEmpty {
+            let n = qc.psfWarnings.count
+            return "Detect QC · \(n) warn"
+        }
+        if qc.psfInSample == true { return "Detect QC · PSF OK" }
+        return "Detect QC"
+    }
+
+    var body: some View {
+        Button {
+            showPopover.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 6, height: 6)
+                Text(verbatim: pillLabel)
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
+                if let rim = qc.cellRimPx {
+                    Text(verbatim: String(format: "· rim %.0fpx", rim))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Darkroom.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 2)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 6).fill(accent.opacity(0.10)))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(accent.opacity(0.28)))
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .help("Inspect chroma-suite v2 _detect/ QC metadata & companion tables")
+        .popover(isPresented: $showPopover, arrowEdge: .leading) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Circle().fill(accent).frame(width: 7, height: 7)
+                    Text("chroma-suite _detect/ QC")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                    Spacer()
+                    Button("Reveal") {
+                        model.revealInFinder(qc.paramsJSONURL ?? qc.detectDirectory)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                }
+
+                Divider().overlay(Darkroom.hairline)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    if let psfOK = qc.psfInSample {
+                        qcRow("In-Sample PSF", psfOK ? "Calibrated" : "Fallback / Unavailable",
+                              color: psfOK ? WorkbenchPalette.emerald : Darkroom.amber)
+                    }
+                    qcRow("QC Status", qc.qcInvalid ? "Invalid (flagged)" : "Valid",
+                          color: qc.qcInvalid ? Darkroom.clipRed : WorkbenchPalette.emerald)
+                    if let rim = qc.cellRimPx {
+                        qcRow("Cell Rim", String(format: "%.1f px", rim), color: Darkroom.text)
+                    }
+                    ForEach(qc.psfInSampleMetrics.keys.sorted().prefix(6), id: \.self) { key in
+                        if let val = qc.psfInSampleMetrics[key] {
+                            qcRow(key, String(format: "%.3f", val), color: Darkroom.secondary)
+                        }
+                    }
+                }
+
+                if !qc.psfWarnings.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("PSF Warnings")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.amber)
+                        ForEach(Array(qc.psfWarnings.prefix(6).enumerated()), id: \.offset) { _, w in
+                            Text(verbatim: "• \(w)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(Darkroom.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Darkroom.amber.opacity(0.08)))
+                }
+
+                if qc.hasCompanionTables {
+                    let tables: [(String, URL)] = [
+                        qc.cellsCSVURL.map { ("Cells CSV", $0) },
+                        qc.compartmentsCSVURL.map { ("Compartments CSV", $0) },
+                        qc.denseRegionsCSVURL.map { ("Dense Regions CSV", $0) },
+                        qc.colocCSVURL.map { ("Colocalization CSV", $0) },
+                    ].compactMap { $0 }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Companion Tables")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.secondary)
+                        ForEach(tables, id: \.0) { label, url in
+                            HStack(spacing: 6) {
+                                Text(verbatim: label)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(Darkroom.text)
+                                Spacer()
+                                Button("Reveal") {
+                                    model.revealInFinder(url)
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .frame(width: 310)
+            .background(Darkroom.card)
+        }
+    }
+
+    private func qcRow(_ label: String, _ value: String, color: Color) -> some View {
+        HStack(spacing: 8) {
+            Text(verbatim: label)
+                .font(.system(size: 10.5))
+                .foregroundStyle(Darkroom.tertiary)
+            Spacer(minLength: 4)
+            Text(verbatim: value)
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(color)
+                .lineLimit(1)
+        }
     }
 }

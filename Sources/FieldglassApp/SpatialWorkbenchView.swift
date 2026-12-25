@@ -8,6 +8,13 @@ struct SpatialWorkbenchView: View {
     let model: AppModel
     @ViewState private var geneSearch: String = ""
     @ViewState private var verdictNote: String = ""
+    @ViewState private var bigWarpSortSpec: ScientificSortSpec? = nil
+    @ViewState private var selectedBigWarpID: String? = nil
+    @ViewState private var validationSortSpec: ScientificSortSpec? = nil
+    @ViewState private var selectedValidationID: String? = nil
+    @ViewState private var fragileSortSpec: ScientificSortSpec? = nil
+    @ViewState private var selectedFragileID: String? = nil
+    @ViewState private var priorityROISortSpec: ScientificSortSpec? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -109,7 +116,6 @@ struct SpatialWorkbenchView: View {
                 model.closeSubwindow(.spatialCompanion)
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-            .keyboardShortcut(.cancelAction)
             .help("Close Spatial Imaging (Esc)")
         }
         .padding(.horizontal, 14)
@@ -419,7 +425,31 @@ struct SpatialWorkbenchView: View {
                             .buttonStyle(DarkroomButtonStyle(compact: true))
                             .disabled(model.bigWarpLandmarks.isEmpty)
 
-                            Spacer(minLength: 0)
+                            Spacer(minLength: 4)
+
+                            Button {
+                                model.openSpatialInDIPSStudio(subcommand: "audit")
+                            } label: {
+                                Label("Audit in DIPS Studio", systemImage: "checkmark.shield")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .help("Run `dips spatial audit` in DIPS Studio")
+
+                            Button {
+                                model.openSpatialInDIPSStudio(subcommand: "prioritize")
+                            } label: {
+                                Label("Prioritize", systemImage: "scope")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .help("Run `dips spatial prioritize` in DIPS Studio")
+
+                            Button {
+                                model.openSpatialInDIPSStudio(subcommand: "export-view")
+                            } label: {
+                                Label("Export Bundle", systemImage: "rectangle.on.rectangle.angled")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .help("Run `dips spatial export-view` in DIPS Studio")
                         }
                     }
 
@@ -452,53 +482,113 @@ struct SpatialWorkbenchView: View {
                             .font(.system(size: 11))
                             .foregroundStyle(Darkroom.tertiary)
                     } else {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(model.bigWarpLandmarks) { lm in
-                                let resUm = model.lastAffineFit?.residualUmByID[lm.id]
-                                HStack(spacing: 8) {
-                                    Button {
-                                        model.toggleLandmark(id: lm.id)
-                                    } label: {
-                                        Image(systemName: lm.active ? "checkmark.square.fill" : "square")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(lm.active ? WorkbenchPalette.emerald : Darkroom.tertiary)
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Text(verbatim: lm.name)
-                                        .font(Darkroom.mono)
-                                        .foregroundStyle(lm.active ? Darkroom.text : Darkroom.tertiary)
-                                        .frame(width: 58, alignment: .leading)
-
-                                    Text(verbatim: String(format: "Fix (%.1f, %.1f) ↔ Mov (%.1f, %.1f)", lm.fixedX, lm.fixedY, lm.movingX, lm.movingY))
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(Darkroom.secondary)
-
-                                    Spacer()
-
-                                    if let resUm {
-                                        Text(verbatim: String(format: "%.3f µm", resUm))
-                                            .font(Darkroom.mono)
-                                            .foregroundStyle(resUm <= 1.0 ? WorkbenchPalette.emerald : (resUm <= 2.5 ? Darkroom.amber : WorkbenchPalette.red))
-                                    }
-
-                                    Button("Fly") {
-                                        model.flyToSpatialPoint(x: lm.fixedX, y: lm.fixedY, scale: 3.0)
-                                    }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true))
-
-                                    Button {
-                                        model.removeLandmark(id: lm.id)
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 9, weight: .bold))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(Darkroom.tertiary)
+                        let bwColumns: [ScientificTableColumn] = [
+                            ScientificTableColumn(id: "active", title: "On", width: .fixed(38), alignment: .center),
+                            ScientificTableColumn(id: "name", title: "Landmark", width: .fixed(78), alignment: .leading),
+                            ScientificTableColumn(id: "fixed", title: "Fixed (px)", width: .flexible(min: 115, ideal: 135), alignment: .trailing),
+                            ScientificTableColumn(id: "moving", title: "Moving (px)", width: .flexible(min: 115, ideal: 135), alignment: .trailing),
+                            ScientificTableColumn(id: "residual", title: "Residual (µm)", width: .fixed(98), alignment: .trailing),
+                        ]
+                        let bwLookup = Dictionary(uniqueKeysWithValues: model.bigWarpLandmarks.map { ($0.id.uuidString, $0) })
+                        let bwRows: [ScientificTableRow] = model.bigWarpLandmarks.map { lm in
+                            let resUm = model.lastAffineFit?.residualUmByID[lm.id]
+                            let resColor: Color = {
+                                guard let r = resUm else { return Darkroom.tertiary }
+                                if r <= 1.0 { return WorkbenchPalette.emerald }
+                                if r <= 2.5 { return Darkroom.amber }
+                                return WorkbenchPalette.red
+                            }()
+                            return ScientificTableRow(
+                                id: lm.id.uuidString,
+                                cells: [
+                                    "active": ScientificCellContent(
+                                        lm.active ? "✓" : "—",
+                                        textColor: lm.active ? WorkbenchPalette.emerald : Darkroom.tertiary,
+                                        isMonospaced: true,
+                                        isBold: lm.active,
+                                        sortNumber: lm.active ? 1 : 0
+                                    ),
+                                    "name": ScientificCellContent(
+                                        lm.name,
+                                        textColor: lm.active ? Darkroom.text : Darkroom.tertiary,
+                                        isMonospaced: true,
+                                        isBold: true,
+                                        sortText: lm.name
+                                    ),
+                                    "fixed": ScientificCellContent(
+                                        String(format: "%.1f, %.1f", lm.fixedX, lm.fixedY),
+                                        textColor: Darkroom.secondary,
+                                        isMonospaced: true,
+                                        sortNumber: lm.fixedX
+                                    ),
+                                    "moving": ScientificCellContent(
+                                        String(format: "%.1f, %.1f", lm.movingX, lm.movingY),
+                                        textColor: Darkroom.secondary,
+                                        isMonospaced: true,
+                                        sortNumber: lm.movingX
+                                    ),
+                                    "residual": resUm.map {
+                                        ScientificCellContent(
+                                            String(format: "%.3f", $0),
+                                            textColor: resColor,
+                                            isMonospaced: true,
+                                            isBold: true,
+                                            sortNumber: $0
+                                        )
+                                    } ?? .dash,
+                                ],
+                                isDimmed: !lm.active
+                            )
+                        }
+                        let bwTableHeight = min(220, max(96, CGFloat(bwRows.count) * 25 + 32))
+                        ScientificDataTable(
+                            columns: bwColumns,
+                            rows: bwRows,
+                            sortSpec: $bigWarpSortSpec,
+                            selectedRowID: selectedBigWarpID,
+                            onSelectRow: { row in selectedBigWarpID = row.id },
+                            onDoubleClickRow: { row in
+                                if let lm = bwLookup[row.id] {
+                                    model.flyToSpatialPoint(x: lm.fixedX, y: lm.fixedY, scale: 3.0)
                                 }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(RoundedRectangle(cornerRadius: 5).fill(Darkroom.canvas.opacity(0.55)))
+                            },
+                            emptyTitle: "No BigWarp landmarks"
+                        ) { row in
+                            if let lm = bwLookup[row.id] {
+                                Button("Fly to Landmark") {
+                                    model.flyToSpatialPoint(x: lm.fixedX, y: lm.fixedY, scale: 3.0)
+                                }
+                                Button(lm.active ? "Disable Landmark" : "Enable Landmark") {
+                                    model.toggleLandmark(id: lm.id)
+                                }
+                                Divider()
+                                Button("Remove Landmark", role: .destructive) {
+                                    model.removeLandmark(id: lm.id)
+                                }
+                            }
+                        }
+                        .frame(height: bwTableHeight)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+                        if let selID = selectedBigWarpID, let lm = bwLookup[selID] {
+                            HStack(spacing: 6) {
+                                Text(verbatim: "Selected: \(lm.name)")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(Darkroom.secondary)
+                                Spacer()
+                                Button(lm.active ? "Disable" : "Enable") {
+                                    model.toggleLandmark(id: lm.id)
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                                Button("Fly") {
+                                    model.flyToSpatialPoint(x: lm.fixedX, y: lm.fixedY, scale: 3.0)
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                                Button("Remove") {
+                                    model.removeLandmark(id: lm.id)
+                                    selectedBigWarpID = nil
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
                             }
                         }
                     }
@@ -543,8 +633,21 @@ struct SpatialWorkbenchView: View {
                     }
                 }
 
-                // Registration Error Heatmap card
+                // Registration Error Heatmap & 3D Z-View card
                 sectionCard(title: "Registration Error Heatmap", icon: "flame") {
+                    if model.canOpenZOrtho {
+                        HStack(spacing: 8) {
+                            Button {
+                                model.openZOrthoForSelectedCell()
+                            } label: {
+                                Label("3D Z-View ⌥⌘Z", systemImage: "cube")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .help("Inspect 3D orthogonal XY / XZ / YZ slices for the selected cell or region")
+                            Spacer()
+                        }
+                    }
+
                     if let em = model.spatialBundle?.errorMap {
                         HStack(spacing: 10) {
                             Button {
@@ -580,14 +683,6 @@ struct SpatialWorkbenchView: View {
                                 .frame(width: 58, alignment: .trailing)
 
                             Spacer(minLength: 4)
-                            if model.canOpenZOrtho {
-                                Button {
-                                    model.openZOrthoForSelectedCell()
-                                } label: {
-                                    Label("3D Z-View ⌥⌘Z", systemImage: "cube")
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
-                            }
                         }
 
                         HStack(spacing: 8) {
@@ -617,42 +712,84 @@ struct SpatialWorkbenchView: View {
                         .padding(.top, 4)
 
                         if !reg.landmarks.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(verbatim: "Held-Out Validation Landmarks (\(reg.landmarks.count))")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(Darkroom.secondary)
-                                ForEach(reg.landmarks.prefix(12)) { lm in
-                                    HStack(spacing: 8) {
-                                        Text(verbatim: lm.id)
-                                            .font(Darkroom.mono)
-                                            .foregroundStyle(Darkroom.text)
-                                            .frame(width: 64, alignment: .leading)
-                                        Text(verbatim: String(format: "(%.0f, %.0f) px", lm.xPx, lm.yPx))
-                                            .font(Darkroom.mono)
-                                            .foregroundStyle(Darkroom.secondary)
-                                        Spacer()
-                                        Text(verbatim: String(format: "%.3f µm", lm.residualUm))
-                                            .font(Darkroom.mono)
-                                            .foregroundStyle(lm.residualUm > 1.0 ? WorkbenchPalette.red : WorkbenchPalette.emerald)
-                                        Text(verbatim: lm.status)
-                                            .font(.system(size: 9.5, design: .monospaced))
-                                            .foregroundStyle(Darkroom.tertiary)
-                                            .frame(width: 72, alignment: .trailing)
-                                        Button("Fly") {
+                            let valColumns: [ScientificTableColumn] = [
+                                ScientificTableColumn(id: "id", title: "Landmark", width: .fixed(92), alignment: .leading),
+                                ScientificTableColumn(id: "pos", title: "Position (px)", width: .flexible(min: 115, ideal: 140), alignment: .trailing),
+                                ScientificTableColumn(id: "residual", title: "Residual (µm)", width: .fixed(105), alignment: .trailing),
+                                ScientificTableColumn(id: "status", title: "Status", width: .fixed(96), alignment: .trailing),
+                            ]
+                            let valLookup = Dictionary(uniqueKeysWithValues: reg.landmarks.map { ($0.id, $0) })
+                            let valRows: [ScientificTableRow] = reg.landmarks.map { lm in
+                                ScientificTableRow(
+                                    id: lm.id,
+                                    cells: [
+                                        "id": ScientificCellContent(lm.id, textColor: Darkroom.text, isMonospaced: true, isBold: true, sortText: lm.id),
+                                        "pos": ScientificCellContent(
+                                            String(format: "%.0f, %.0f", lm.xPx, lm.yPx),
+                                            textColor: Darkroom.secondary,
+                                            isMonospaced: true,
+                                            sortNumber: lm.xPx
+                                        ),
+                                        "residual": ScientificCellContent(
+                                            String(format: "%.3f", lm.residualUm),
+                                            textColor: lm.residualUm > 1.0 ? WorkbenchPalette.red : WorkbenchPalette.emerald,
+                                            isMonospaced: true,
+                                            isBold: true,
+                                            sortNumber: lm.residualUm
+                                        ),
+                                        "status": ScientificCellContent(
+                                            lm.status,
+                                            textColor: Darkroom.secondary,
+                                            isMonospaced: true,
+                                            sortText: lm.status
+                                        ),
+                                    ]
+                                )
+                            }
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 6) {
+                                    Text(verbatim: "Held-Out Validation Landmarks (\(reg.landmarks.count))")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(Darkroom.secondary)
+                                    Spacer()
+                                    if let sel = selectedValidationID, let lm = valLookup[sel] {
+                                        Button("Fly to \(lm.id)") {
                                             model.flyToSpatialPoint(x: lm.xPx, y: lm.yPx, scale: 3.0)
                                         }
-                                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                                     }
-                                    .padding(.vertical, 2)
                                 }
+                                let valTableHeight = min(260, max(110, CGFloat(valRows.count) * 25 + 32))
+                                ScientificDataTable(
+                                    columns: valColumns,
+                                    rows: valRows,
+                                    sortSpec: $validationSortSpec,
+                                    selectedRowID: selectedValidationID,
+                                    onSelectRow: { row in selectedValidationID = row.id },
+                                    onDoubleClickRow: { row in
+                                        if let lm = valLookup[row.id] {
+                                            model.flyToSpatialPoint(x: lm.xPx, y: lm.yPx, scale: 3.0)
+                                        }
+                                    },
+                                    emptyTitle: "No validation landmarks"
+                                ) { row in
+                                    if let lm = valLookup[row.id] {
+                                        Button("Fly to \(lm.id)") {
+                                            model.flyToSpatialPoint(x: lm.xPx, y: lm.yPx, scale: 3.0)
+                                        }
+                                    }
+                                }
+                                .frame(height: valTableHeight)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
                             }
                             .padding(.top, 4)
                         }
                     }
                 }
 
-                // Pixel Provenance & Stitch Audit card
-                sectionCard(title: "Pixel Provenance & Stitch Audit", icon: "map") {
+                // Tile Coordinates & Stitch Audit card
+                sectionCard(title: "Tile Coordinates & Stitch Audit", icon: "map") {
                     if let overlay = model.bundle?.stitchOverlay {
                         HStack(spacing: 8) {
                             metricChip("Schema", "v\(overlay.schemaVersion)", accent: overlay.isAuthoritativeV2 ? WorkbenchPalette.emerald : Darkroom.amber)
@@ -679,12 +816,12 @@ struct SpatialWorkbenchView: View {
                             }
                             .padding(.top, 4)
                         } else {
-                            Text("Hover over the stitched mosaic canvas to inspect deterministic tile ID, local (x, y), physical µm, and source channel URLs.")
+                            Text("Hover over the stitched mosaic canvas to inspect the tile ID, local (x, y) coordinates, and physical µm stage position.")
                                 .font(.system(size: 11))
                                 .foregroundStyle(Darkroom.tertiary)
                         }
                     } else {
-                        Text("No DIPS stitching_metadata.json attached to the current image. Open a DIPS stitched mosaic to inspect dips-coords/v2 pixel provenance.")
+                        Text("No DIPS stitching_metadata.json attached to the current image. Open a DIPS stitched mosaic to inspect tile coordinates and stitch seams.")
                             .font(.system(size: 11))
                             .foregroundStyle(Darkroom.tertiary)
                     }
@@ -701,7 +838,7 @@ struct SpatialWorkbenchView: View {
             if model.spatialBundle == nil {
                 spatialBundleEmptyState(
                     title: "No .fgspatial Bundle Loaded",
-                    subtitle: "Open a fieldglass-spatial/v1 companion bundle to inspect dual-mask disagreement, GPU-instanced transcript clouds, and per-gene visibility filters."
+                    subtitle: "Open a .fgspatial bundle to inspect dual-mask disagreement, transcript clouds, and per-gene visibility filters."
                 )
             } else {
                 HStack(spacing: 0) {
@@ -873,30 +1010,89 @@ struct SpatialWorkbenchView: View {
                         .font(.system(size: 11))
                     }
 
-                    // Top Fragile / Mixed-State Cells
+                    // High-Fragility & Mixed-State Cells (full sortable ScientificDataTable, zero truncation cap!)
                     if let fragile = model.spatialBundle?.maskDiff?.topFragileCells, !fragile.isEmpty {
-                        sectionCard(title: "High-Fragility & Mixed-State Cells", icon: "exclamationmark.triangle") {
-                            ForEach(fragile.prefix(15)) { cell in
-                                HStack(spacing: 8) {
-                                    Text(verbatim: "Cell #\(cell.cellId)")
-                                        .font(Darkroom.mono)
-                                        .foregroundStyle(Darkroom.text)
-                                        .frame(width: 96, alignment: .leading)
-                                    Text(verbatim: cell.matchClass)
-                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                        .padding(.horizontal, 5).padding(.vertical, 2)
-                                        .background(Capsule().fill(WorkbenchPalette.amber.opacity(0.18)))
-                                        .foregroundStyle(WorkbenchPalette.amber)
-                                    Text(verbatim: String(format: "%.0f%% reass · S_mc %.2f · %d tx", cell.reassignedFraction * 100, cell.meanStability, cell.transcriptCount))
-                                        .font(Darkroom.mono)
+                        sectionCard(title: "High-Fragility & Mixed-State Cells (\(Fmt.grouped(fragile.count)))", icon: "exclamationmark.triangle") {
+                            let fCols: [ScientificTableColumn] = [
+                                ScientificTableColumn(id: "cell", title: "Cell", width: .fixed(92), alignment: .leading),
+                                ScientificTableColumn(id: "class", title: "Class", width: .fixed(96), alignment: .leading),
+                                ScientificTableColumn(id: "reass", title: "Reassigned", width: .fixed(84), alignment: .trailing),
+                                ScientificTableColumn(id: "smc", title: "Mean S_mc", width: .fixed(80), alignment: .trailing),
+                                ScientificTableColumn(id: "tx", title: "Transcripts", width: .flexible(min: 76, ideal: 90), alignment: .trailing),
+                            ]
+                            let fLookup = Dictionary(uniqueKeysWithValues: fragile.map { (String($0.cellId), $0) })
+                            let fRows: [ScientificTableRow] = fragile.map { cell in
+                                let key = String(cell.cellId)
+                                return ScientificTableRow(
+                                    id: key,
+                                    cells: [
+                                        "cell": ScientificCellContent(
+                                            "#\(cell.cellId)",
+                                            textColor: Darkroom.text,
+                                            isMonospaced: true,
+                                            isBold: true,
+                                            sortNumber: Double(cell.cellId)
+                                        ),
+                                        "class": ScientificCellContent(
+                                            cell.matchClass,
+                                            badge: ScientificCellBadge(cell.matchClass, color: WorkbenchPalette.amber),
+                                            sortText: cell.matchClass
+                                        ),
+                                        "reass": ScientificCellContent(
+                                            String(format: "%.1f%%", cell.reassignedFraction * 100),
+                                            textColor: cell.reassignedFraction > 0.3 ? Darkroom.amber : Darkroom.secondary,
+                                            isMonospaced: true,
+                                            sortNumber: cell.reassignedFraction
+                                        ),
+                                        "smc": ScientificCellContent(
+                                            String(format: "%.3f", cell.meanStability),
+                                            textColor: cell.meanStability < 0.5 ? WorkbenchPalette.red : Color(red: 0.14, green: 0.92, blue: 1.00),
+                                            isMonospaced: true,
+                                            sortNumber: cell.meanStability
+                                        ),
+                                        "tx": ScientificCellContent(
+                                            Fmt.grouped(cell.transcriptCount),
+                                            textColor: Darkroom.secondary,
+                                            isMonospaced: true,
+                                            sortNumber: Double(cell.transcriptCount)
+                                        ),
+                                    ]
+                                )
+                            }
+                            let fHeight = min(300, max(120, CGFloat(fRows.count) * 25 + 32))
+                            ScientificDataTable(
+                                columns: fCols,
+                                rows: fRows,
+                                sortSpec: $fragileSortSpec,
+                                selectedRowID: selectedFragileID,
+                                onSelectRow: { row in selectedFragileID = row.id },
+                                onDoubleClickRow: { row in
+                                    if let c = fLookup[row.id] {
+                                        model.flyToSpatialPoint(x: c.xPx, y: c.yPx, cellID: c.cellId, scale: 3.5)
+                                    }
+                                },
+                                emptyTitle: "No fragile cells"
+                            ) { row in
+                                if let c = fLookup[row.id] {
+                                    Button("Inspect Cell #\(c.cellId)") {
+                                        model.flyToSpatialPoint(x: c.xPx, y: c.yPx, cellID: c.cellId, scale: 3.5)
+                                    }
+                                }
+                            }
+                            .frame(height: fHeight)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+                            if let sel = selectedFragileID, let c = fLookup[sel] {
+                                HStack {
+                                    Text(verbatim: "Cell #\(c.cellId) · (\(Int(c.xPx)), \(Int(c.yPx))) px")
+                                        .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(Darkroom.secondary)
                                     Spacer()
-                                    Button("Inspect") {
-                                        model.flyToSpatialPoint(x: cell.xPx, y: cell.yPx, cellID: cell.cellId, scale: 3.5)
+                                    Button("Inspect on Canvas") {
+                                        model.flyToSpatialPoint(x: c.xPx, y: c.yPx, cellID: c.cellId, scale: 3.5)
                                     }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                                 }
-                                .padding(.vertical, 2)
                             }
                         }
                     }
@@ -1048,58 +1244,140 @@ struct SpatialWorkbenchView: View {
                 }
 
                 if rois.isEmpty {
-                    Text("No priority_rois.json entries loaded. Run `dips-spatial prioritize` and `export-view` to generate a ranked native-only acquisition queue.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Darkroom.tertiary)
-                        .padding(.vertical, 20)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("No priority_rois.json entries loaded. Run `dips spatial prioritize` and `dips spatial export-view` to generate a ranked acquisition queue.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Darkroom.tertiary)
+                        HStack(spacing: 6) {
+                            Button {
+                                model.openSpatialInDIPSStudio(subcommand: "prioritize")
+                            } label: {
+                                Label("Run Spatial Prioritize in DIPS Studio", systemImage: "scope")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                            Button {
+                                model.openSpatialInDIPSStudio(subcommand: "audit")
+                            } label: {
+                                Label("Audit", systemImage: "checkmark.shield")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            Button {
+                                model.openSpatialInDIPSStudio(subcommand: "export-view")
+                            } label: {
+                                Label("Export Bundle", systemImage: "rectangle.on.rectangle.angled")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                        }
+                    }
+                    .padding(.vertical, 12)
                     Spacer()
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 6) {
-                            ForEach(rois) { roi in
-                                let isSelected = selectedROI?.id == roi.id
-                                let latest = model.latestAdjudication(forROI: roi.id)
-                                HStack(spacing: 8) {
-                                    Text(verbatim: "#\(roi.rank)")
-                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(Darkroom.amber)
-                                        .frame(width: 30, alignment: .leading)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(verbatim: roi.id)
-                                                .font(.system(size: 11.5, weight: .semibold))
-                                                .foregroundStyle(Darkroom.text)
-                                            Text(verbatim: String(format: "U = %.3f", roi.uScore))
-                                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                                .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.00))
-                                            if let latest {
-                                                Text(verbatim: latest.verdict.label)
-                                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                                    .padding(.horizontal, 5).padding(.vertical, 1)
-                                                    .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.20)))
-                                                    .foregroundStyle(WorkbenchPalette.emerald)
-                                            }
-                                        }
-                                        Text(verbatim: roi.reason.isEmpty ? "High ambiguity candidate" : roi.reason)
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(Darkroom.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer()
-                                    Button("Fly") {
-                                        model.flyToPriorityROI(roi)
-                                    }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: isSelected))
-                                }
-                                .padding(8)
-                                .background(RoundedRectangle(cornerRadius: 7).fill(isSelected ? Color.white.opacity(0.08) : Darkroom.card.opacity(0.7)))
-                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(isSelected ? Color(red: 0.14, green: 0.92, blue: 1.00).opacity(0.55) : Darkroom.hairline))
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    model.selectedPriorityROIID = roi.id
-                                }
+                    let roiColumns: [ScientificTableColumn] = [
+                        ScientificTableColumn(id: "rank", title: "#", width: .fixed(42), alignment: .trailing),
+                        ScientificTableColumn(id: "id", title: "ROI ID", width: .fixed(96), alignment: .leading),
+                        ScientificTableColumn(id: "uScore", title: "U Score", width: .fixed(72), alignment: .trailing),
+                        ScientificTableColumn(id: "ambig", title: "Ambiguity", width: .fixed(76), alignment: .trailing),
+                        ScientificTableColumn(id: "verdict", title: "Verdict", width: .fixed(96), alignment: .leading),
+                        ScientificTableColumn(id: "reason", title: "Reason", width: .flexible(min: 110, ideal: 160), alignment: .leading),
+                    ]
+                    let roiLookup = Dictionary(uniqueKeysWithValues: rois.map { ($0.id, $0) })
+                    let roiRows: [ScientificTableRow] = rois.map { roi in
+                        let latest = model.latestAdjudication(forROI: roi.id)
+                        return ScientificTableRow(
+                            id: roi.id,
+                            cells: [
+                                "rank": ScientificCellContent(
+                                    "#\(roi.rank)",
+                                    textColor: Darkroom.amber,
+                                    isMonospaced: true,
+                                    isBold: true,
+                                    sortNumber: Double(roi.rank)
+                                ),
+                                "id": ScientificCellContent(
+                                    roi.id,
+                                    textColor: Darkroom.text,
+                                    isMonospaced: true,
+                                    isBold: true,
+                                    sortText: roi.id
+                                ),
+                                "uScore": ScientificCellContent(
+                                    String(format: "%.3f", roi.uScore),
+                                    textColor: Color(red: 0.14, green: 0.92, blue: 1.00),
+                                    isMonospaced: true,
+                                    isBold: true,
+                                    sortNumber: roi.uScore
+                                ),
+                                "ambig": roi.ambiguity.map {
+                                    ScientificCellContent(
+                                        String(format: "%.3f", $0),
+                                        textColor: Darkroom.secondary,
+                                        isMonospaced: true,
+                                        sortNumber: $0
+                                    )
+                                } ?? .dash,
+                                "verdict": latest.map {
+                                    ScientificCellContent(
+                                        $0.verdict.label,
+                                        badge: ScientificCellBadge($0.verdict.label, color: WorkbenchPalette.emerald),
+                                        sortText: $0.verdict.label
+                                    )
+                                } ?? .dash,
+                                "reason": ScientificCellContent(
+                                    roi.reason.isEmpty ? "High ambiguity candidate" : roi.reason,
+                                    textColor: Darkroom.secondary,
+                                    sortText: roi.reason
+                                ),
+                            ]
+                        )
+                    }
+                    ScientificDataTable(
+                        columns: roiColumns,
+                        rows: roiRows,
+                        sortSpec: $priorityROISortSpec,
+                        selectedRowID: selectedROI?.id,
+                        onSelectRow: { row in
+                            model.selectedPriorityROIID = row.id
+                        },
+                        onDoubleClickRow: { row in
+                            if let roi = roiLookup[row.id] {
+                                model.flyToPriorityROI(roi)
+                            }
+                        },
+                        emptyTitle: "No priority ROIs"
+                    ) { row in
+                        if let roi = roiLookup[row.id] {
+                            Button("Fly to \(roi.id)") {
+                                model.flyToPriorityROI(roi)
                             }
                         }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
+
+                    HStack(spacing: 6) {
+                        if let roi = selectedROI {
+                            Button {
+                                model.flyToPriorityROI(roi)
+                            } label: {
+                                Label("Fly to #\(roi.rank) \(roi.id)", systemImage: "scope")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            model.openSpatialInDIPSStudio(subcommand: "prioritize")
+                        } label: {
+                            Label("Re-run Prioritize", systemImage: "arrow.up.forward.app")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Open in DIPS Studio (`dips spatial prioritize`)")
+                        Button {
+                            model.openSpatialInDIPSStudio(subcommand: "export-view")
+                        } label: {
+                            Label("Export Bundle", systemImage: "rectangle.on.rectangle.angled")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Open in DIPS Studio (`dips spatial export-view`)")
                     }
                 }
             }

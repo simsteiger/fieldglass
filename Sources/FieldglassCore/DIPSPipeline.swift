@@ -368,7 +368,11 @@ enum DIPSFiles {
             dir = parent
         }
         let projections = directories(experiment).filter { $0.lastPathComponent.hasPrefix("_TIF_") }
-        let preferred = ["_TIF_MaxProj", "_TIF_Stack", "_TIF_Series"]
+        let preferred = [
+            "_TIF_MaxProj", "_TIF_MeanProj", "_TIF_MedianProj",
+            "_TIF_SumProj", "_TIF_MinProj", "_TIF_StdProj", "_TIF_VarProj",
+            "_TIF_Stack", "_TIF_Series"
+        ]
         for name in preferred {
             if let match = projections.first(where: { $0.lastPathComponent == name }) { return match }
         }
@@ -804,15 +808,39 @@ private extension DIPSPipeline {
         }
 
         let originOffsetArr = canvasJSON["origin_offset_px"] as? [Any]
-        let originOffsetX = (originOffsetArr?.count ?? 0) >= 1 ? (DIPSJSON.double(originOffsetArr?[0]) ?? 0.0) : 0.0
-        let originOffsetY = (originOffsetArr?.count ?? 0) >= 2 ? (DIPSJSON.double(originOffsetArr?[1]) ?? 0.0) : 0.0
+        var originOffsetX = (originOffsetArr?.count ?? 0) >= 1 ? (DIPSJSON.double(originOffsetArr?[0]) ?? 0.0) : 0.0
+        var originOffsetY = (originOffsetArr?.count ?? 0) >= 2 ? (DIPSJSON.double(originOffsetArr?[1]) ?? 0.0) : 0.0
         let canvasW = DIPSJSON.double(canvasJSON["width_px"])
         let canvasH = DIPSJSON.double(canvasJSON["height_px"])
-        let borderCropJSON = outputJSON["border_crop"] as? [String: Any]
-        let borderCropX0 = DIPSJSON.double(borderCropJSON?["x0"]) ?? 0.0
-        let borderCropY0 = DIPSJSON.double(borderCropJSON?["y0"]) ?? 0.0
+        let borderCropJSON = (outputJSON["border_crop"] as? [String: Any]) ?? (canvasJSON["border_crop"] as? [String: Any])
+        let cropBoxArr = (borderCropJSON?["crop_box_px"] as? [Any])
+            ?? (outputJSON["crop_box_px"] as? [Any])
+            ?? (canvasJSON["crop_box_px"] as? [Any])
+        // `dips/src/dips/stitching/pipeline.py` writes `crop_box_px` in row-major NumPy slice corners `[y0, x0, y1, x1]`.
+        let cropBoxParsed: (x0: Double, y0: Double, width: Double, height: Double)? = {
+            guard let arr = cropBoxArr, arr.count >= 4,
+                  let y0 = DIPSJSON.double(arr[0]),
+                  let x0 = DIPSJSON.double(arr[1]),
+                  let y1 = DIPSJSON.double(arr[2]),
+                  let x1 = DIPSJSON.double(arr[3]) else { return nil }
+            return (x0: x0, y0: y0, width: max(0.0, x1 - x0), height: max(0.0, y1 - y0))
+        }()
+        let borderCropX0 = DIPSJSON.double(borderCropJSON?["x0"])
+            ?? DIPSJSON.double(borderCropJSON?["x"])
+            ?? DIPSJSON.double(borderCropJSON?["left"])
+            ?? cropBoxParsed?.x0
+            ?? 0.0
+        let borderCropY0 = DIPSJSON.double(borderCropJSON?["y0"])
+            ?? DIPSJSON.double(borderCropJSON?["y"])
+            ?? DIPSJSON.double(borderCropJSON?["top"])
+            ?? cropBoxParsed?.y0
+            ?? 0.0
         let borderCropW = DIPSJSON.double(borderCropJSON?["width"])
+            ?? DIPSJSON.double(borderCropJSON?["w"])
+            ?? cropBoxParsed?.width
         let borderCropH = DIPSJSON.double(borderCropJSON?["height"])
+            ?? DIPSJSON.double(borderCropJSON?["h"])
+            ?? cropBoxParsed?.height
 
         // Parse channel_sources (e.g. "405": {"_denoised": 9}) so we find the exact pre-stitch stage tiles.
         var channelSources: [Int: String] = [:]
@@ -914,12 +942,58 @@ private extension DIPSPipeline {
 
             let tileW = parsedTiles.first?.w ?? 1024
             let tileH = parsedTiles.first?.h ?? 1024
+            let hasBorderCrop = borderCropX0 != 0 || borderCropY0 != 0 || borderCropW != nil || borderCropH != nil
+            let minSolX = parsedTiles.map(\.solX).min() ?? 0
+            let minSolY = parsedTiles.map(\.solY).min() ?? 0
+            let rawMaxExtentX = parsedTiles.map { $0.solX + Double($0.w) }.max() ?? Double(max(imageWidth, tileW))
+            let rawMaxExtentY = parsedTiles.map { $0.solY + Double($0.h) }.max() ?? Double(max(imageHeight, tileH))
+
+            // Handle border_crop consistently on dips-coords/v2:
+            // Detect whether the opened mosaic is cropped and whether tiles.positions are already post-crop
+            // (negative border origins or fitting tightly inside border_crop) before subtracting crop origin.
+            let openedUncroppedImage: Bool = {
+                guard hasBorderCrop, imageWidth > 0, imageHeight > 0,
+                      let cw = borderCropW, let ch = borderCropH else { return false }
+                let matchesCropped = abs(Double(imageWidth) - cw) <= 2.0 && abs(Double(imageHeight) - ch) <= 2.0
+                let matchesUncropped = abs(Double(imageWidth) - (canvasW ?? rawMaxExtentX)) <= 2.0
+                    && abs(Double(imageHeight) - (canvasH ?? rawMaxExtentY)) <= 2.0
+                return !matchesCropped && matchesUncropped
+            }()
+
+            let applyCropToV2 = hasBorderCrop && !openedUncroppedImage
+            if applyCropToV2 && (borderCropX0 != 0 || borderCropY0 != 0) {
+                let alreadyShifted = (borderCropX0 > 0 && minSolX <= -0.5)
+                    || (borderCropY0 > 0 && minSolY <= -0.5)
+                let alreadyFitsCropped = (borderCropW.map { rawMaxExtentX <= $0 + 1.0 } ?? false)
+                    && (borderCropH.map { rawMaxExtentY <= $0 + 1.0 } ?? false)
+                if !alreadyShifted && !alreadyFitsCropped {
+                    parsedTiles = parsedTiles.map { t in
+                        V2Tile(
+                            id: t.id, fieldToken: t.fieldToken, gridCol: t.gridCol, gridRow: t.gridRow,
+                            nomX: t.nomX - borderCropX0, nomY: t.nomY - borderCropY0,
+                            solX: t.solX - borderCropX0, solY: t.solY - borderCropY0,
+                            w: t.w, h: t.h,
+                            physOrigin: t.physOrigin, sourceChannels: t.sourceChannels, sourceURLs: t.sourceURLs
+                        )
+                    }
+                    originOffsetX += borderCropX0
+                    originOffsetY += borderCropY0
+                }
+            }
+
             let maxExtentX = parsedTiles.map { $0.solX + Double($0.w) }.max() ?? Double(max(imageWidth, tileW))
             let maxExtentY = parsedTiles.map { $0.solY + Double($0.h) }.max() ?? Double(max(imageHeight, tileH))
-            let authoritativeW = canvasW ?? maxExtentX
-            let authoritativeH = canvasH ?? maxExtentY
-            let spanW = max(1.0, imageWidth > 0 ? max(Double(imageWidth), authoritativeW) : authoritativeW)
-            let spanH = max(1.0, imageHeight > 0 ? max(Double(imageHeight), authoritativeH) : authoritativeH)
+            let authoritativeW = applyCropToV2 ? (borderCropW ?? canvasW ?? maxExtentX) : (canvasW ?? maxExtentX)
+            let authoritativeH = applyCropToV2 ? (borderCropH ?? canvasH ?? maxExtentY) : (canvasH ?? maxExtentY)
+            let spanW: Double
+            let spanH: Double
+            if applyCropToV2 {
+                spanW = max(1.0, imageWidth > 0 ? Double(imageWidth) : authoritativeW)
+                spanH = max(1.0, imageHeight > 0 ? Double(imageHeight) : authoritativeH)
+            } else {
+                spanW = max(1.0, imageWidth > 0 ? max(Double(imageWidth), authoritativeW) : authoritativeW)
+                spanH = max(1.0, imageHeight > 0 ? max(Double(imageHeight), authoritativeH) : authoritativeH)
+            }
 
             let stitchTiles: [DIPSStitchTile] = parsedTiles.map { t in
                 DIPSStitchTile(

@@ -4,9 +4,12 @@ import Foundation
 // MARK: - Unified Quantitative Data & Stats Output Layer
 
 public enum DataStatsDatasetKind: String, CaseIterable, Identifiable, Sendable, Hashable {
+    case customSummary = "Custom Summary Table"
     case roiMeasurements = "ROI Multi-Channel Stats"
     case maskObjectStats = "Mask Object Stats"
     case spotDetections = "Spot Detections"
+    case compartmentAnalysis = "Compartment Breakdown"
+    case spotOverlapClusters = "Multi-Color Spot Overlaps"
     case colocalization = "2D Colocalization"
     case lineProfile = "Ruler Line Profile"
     case timeSeries = "Time-Series Trajectory"
@@ -20,9 +23,12 @@ public enum DataStatsDatasetKind: String, CaseIterable, Identifiable, Sendable, 
 
     public var defaultFilename: String {
         switch self {
+        case .customSummary: return "custom_summary.csv"
         case .roiMeasurements: return "roi_measurements.csv"
         case .maskObjectStats: return "mask_stats_<layer>.csv"
         case .spotDetections: return "spots.csv"
+        case .compartmentAnalysis: return "compartment_cells.csv"
+        case .spotOverlapClusters: return "spot_overlap_clusters.csv"
         case .colocalization: return "colocalization.csv"
         case .lineProfile: return "line_profile.csv"
         case .timeSeries: return "time_series.csv"
@@ -36,7 +42,8 @@ public enum DataStatsDatasetKind: String, CaseIterable, Identifiable, Sendable, 
 
     public var isTabular: Bool {
         switch self {
-        case .roiMeasurements, .maskObjectStats, .spotDetections, .colocalization,
+        case .customSummary, .roiMeasurements, .maskObjectStats, .spotDetections,
+             .compartmentAnalysis, .spotOverlapClusters, .colocalization,
              .lineProfile, .timeSeries, .thresholdParticles:
             return true
         case .roiSetZip, .maskTIFFs, .displayRecipe, .manifest:
@@ -55,19 +62,35 @@ public struct DataExportSelection: Sendable, Equatable {
     public var selectedMaskLayerIDs: Set<UUID>?
     /// Optional custom publication channel names keyed by channel index.
     public var customChannelNames: [Int: String]
+    /// Configuration for `.customSummary` (`custom_summary.csv` & `custom_summary.md`).
+    public var summaryConfig: SummaryConfig
+    /// Optional subset of spot layer IDs (from `DataExportInput.spotRuns`) to combine/export (`nil` = default/all).
+    public var selectedSpotLayerIDs: Set<String>?
+    /// Optional subset of ROI IDs to filter exported ROI measurements and `RoiSet.zip` (`nil` = all ROIs).
+    public var selectedROIIDs: Set<UUID>?
+    /// Optional explicit spatial compartment configuration for `.compartmentAnalysis`.
+    public var compartmentConfig: CompartmentSelectionConfig?
 
     public init(
         includedKinds: Set<DataStatsDatasetKind> = Set(DataStatsDatasetKind.allCases),
         includeTidyLongFormROI: Bool = false,
         includeManifest: Bool = true,
         selectedMaskLayerIDs: Set<UUID>? = nil,
-        customChannelNames: [Int: String] = [:]
+        customChannelNames: [Int: String] = [:],
+        summaryConfig: SummaryConfig = .publication,
+        selectedSpotLayerIDs: Set<String>? = nil,
+        selectedROIIDs: Set<UUID>? = nil,
+        compartmentConfig: CompartmentSelectionConfig? = nil
     ) {
         self.includedKinds = includedKinds
         self.includeTidyLongFormROI = includeTidyLongFormROI
         self.includeManifest = includeManifest
         self.selectedMaskLayerIDs = selectedMaskLayerIDs
         self.customChannelNames = customChannelNames
+        self.summaryConfig = summaryConfig
+        self.selectedSpotLayerIDs = selectedSpotLayerIDs
+        self.selectedROIIDs = selectedROIIDs
+        self.compartmentConfig = compartmentConfig
     }
 }
 
@@ -117,6 +140,12 @@ public struct DataExportInput: Sendable {
     public let showScaleBar: Bool
     public let showMasks: Bool
     public let showClipOverlay: Bool
+    public let spotRuns: [SpotiflowRun]
+    public let spotOverlapRadiusPx: Double
+    public let precomputedCompartmentAnalysis: CompartmentAnalysisResult?
+    public let psfResults: [SpotPSFResult]?
+    public let cachedMaskStatsFingerprint: String?
+    public let maskPlanes32ByID: [UUID: MaskPlane]
 
     public init(
         bundle: ChannelBundle,
@@ -135,7 +164,13 @@ public struct DataExportInput: Sendable {
         thresholdChannelLabel: String? = nil,
         showScaleBar: Bool = true,
         showMasks: Bool = true,
-        showClipOverlay: Bool = false
+        showClipOverlay: Bool = false,
+        spotRuns: [SpotiflowRun] = [],
+        spotOverlapRadiusPx: Double = 2.5,
+        precomputedCompartmentAnalysis: CompartmentAnalysisResult? = nil,
+        psfResults: [SpotPSFResult]? = nil,
+        cachedMaskStatsFingerprint: String? = nil,
+        maskPlanes32ByID: [UUID: MaskPlane] = [:]
     ) {
         self.bundle = bundle
         self.partner = partner
@@ -154,6 +189,12 @@ public struct DataExportInput: Sendable {
         self.showScaleBar = showScaleBar
         self.showMasks = showMasks
         self.showClipOverlay = showClipOverlay
+        self.spotRuns = spotRuns
+        self.spotOverlapRadiusPx = spotOverlapRadiusPx
+        self.precomputedCompartmentAnalysis = precomputedCompartmentAnalysis
+        self.psfResults = psfResults
+        self.cachedMaskStatsFingerprint = cachedMaskStatsFingerprint
+        self.maskPlanes32ByID = maskPlanes32ByID
     }
 }
 
@@ -247,15 +288,74 @@ public enum DataStatsExporter {
         return layers
     }
 
-    public static func availability(for input: DataExportInput) -> [DataDatasetAvailability] {
-        let layers = effectiveMaskLayers(for: input)
+    public static func effectiveROIs(for input: DataExportInput, selection: DataExportSelection? = nil) -> [ImageJROI] {
+        if let filter = selection?.selectedROIIDs {
+            return input.managedROIs.filter { filter.contains($0.id) }
+        }
+        return input.managedROIs
+    }
+
+    public static func effectiveSpotSources(for input: DataExportInput, selection: DataExportSelection? = nil) -> [LabeledSpotSource] {
+        let base: [LabeledSpotSource]
+        if !input.spotRuns.isEmpty {
+            base = input.spotRuns.map { LabeledSpotSource(id: $0.id, name: $0.name, spots: $0.dataset.spots) }
+        } else if !input.spots.isEmpty {
+            base = [LabeledSpotSource(id: "active", name: input.spotModelName ?? "Active Spots", spots: input.spots)]
+        } else {
+            base = []
+        }
+        if let filter = selection?.selectedSpotLayerIDs {
+            return base.filter { filter.contains($0.id) }
+        }
+        return base
+    }
+
+    public static func effectiveSpots(for input: DataExportInput, selection: DataExportSelection? = nil) -> [SpotiflowSpot] {
+        if selection?.selectedSpotLayerIDs != nil {
+            return effectiveSpotSources(for: input, selection: selection).flatMap(\.spots)
+        }
+        if !input.spots.isEmpty {
+            return input.spots
+        }
+        if !input.spotRuns.isEmpty {
+            return input.spotRuns.flatMap(\.dataset.spots)
+        }
+        return []
+    }
+
+    public static func availability(for input: DataExportInput, selection: DataExportSelection? = nil) -> [DataDatasetAvailability] {
+        let layers = effectiveMaskLayers(for: input, selection: selection)
         let totalMaskObjects = layers.reduce(0) { $0 + $1.activeObjectCount }
-        let roiCount = max(input.roiMeasurements.count, input.managedROIs.count)
+        let rois = effectiveROIs(for: input, selection: selection)
+        let filteredMeasCount: Int = {
+            if let filter = selection?.selectedROIIDs {
+                return input.roiMeasurements.filter { filter.contains($0.roiID) }.count
+            }
+            return input.roiMeasurements.count
+        }()
+        let roiCount = max(filteredMeasCount, rois.count)
+        let spots = effectiveSpots(for: input, selection: selection)
         let lineCount = input.lineProfile?.sampleCount ?? 0
         let tsFrames = input.timeSeries?.frameCount ?? 0
         let particleCount = input.thresholdParticles?.particleCount ?? 0
+        let compResult = resolvedCompartmentAnalysis(for: input, selection: selection)
+        let overlapResult = resolvedSpotOverlapAnalysis(for: input, selection: selection)
+
+        var summarySources: [String] = []
+        if roiCount > 0 { summarySources.append("ROIs") }
+        if !layers.isEmpty && totalMaskObjects > 0 { summarySources.append("Masks") }
+        if !spots.isEmpty { summarySources.append("Spots") }
+        if particleCount > 0 { summarySources.append("Particles") }
 
         return [
+            DataDatasetAvailability(
+                kind: .customSummary,
+                isAvailable: !summarySources.isEmpty,
+                itemCount: summarySources.count,
+                detail: !summarySources.isEmpty
+                    ? "Publication summary of \(summarySources.joined(separator: " + "))"
+                    : "Measure ROIs, masks, spots, or particles first"
+            ),
             DataDatasetAvailability(
                 kind: .roiMeasurements,
                 isAvailable: roiCount > 0,
@@ -274,11 +374,27 @@ public enum DataStatsExporter {
             ),
             DataDatasetAvailability(
                 kind: .spotDetections,
-                isAvailable: !input.spots.isEmpty,
-                itemCount: input.spots.count,
-                detail: !input.spots.isEmpty
-                    ? "\(input.spots.count) passing spots" + (input.spotModelName.map { " (\($0))" } ?? "")
+                isAvailable: !spots.isEmpty,
+                itemCount: spots.count,
+                detail: !spots.isEmpty
+                    ? "\(spots.count) passing spots" + (input.spotModelName.map { " (\($0))" } ?? "")
                     : "No active Spotiflow / RS-FISH spots"
+            ),
+            DataDatasetAvailability(
+                kind: .compartmentAnalysis,
+                isAvailable: compResult != nil,
+                itemCount: compResult.map { $0.cells.isEmpty ? $0.matchingSpots.count : $0.cells.count } ?? 0,
+                detail: compResult.map { res in
+                    "\(res.cells.count) cells · \(res.matchingSpots.count) spots (\(res.config.rule.shortLabel))"
+                } ?? "Load masks + spots or ≥2 mask layers"
+            ),
+            DataDatasetAvailability(
+                kind: .spotOverlapClusters,
+                isAvailable: overlapResult != nil,
+                itemCount: overlapResult?.clusters.count ?? 0,
+                detail: overlapResult.map { res in
+                    "\(res.clusters.count) cluster\(res.clusters.count == 1 ? "" : "s") across \(res.channelLabels.count) ch (r=\(String(format: "%.1f", res.radiusPx)) px)"
+                } ?? "Need spots in ≥2 fluorescence channels"
             ),
             DataDatasetAvailability(
                 kind: .colocalization,
@@ -314,10 +430,10 @@ public enum DataStatsExporter {
             ),
             DataDatasetAvailability(
                 kind: .roiSetZip,
-                isAvailable: !input.managedROIs.isEmpty,
-                itemCount: input.managedROIs.count,
-                detail: !input.managedROIs.isEmpty
-                    ? "\(input.managedROIs.count) ImageJ-native .roi entries"
+                isAvailable: !rois.isEmpty,
+                itemCount: rois.count,
+                detail: !rois.isEmpty
+                    ? "\(rois.count) ImageJ-native .roi entries"
                     : "No managed ROIs in session"
             ),
             DataDatasetAvailability(
@@ -345,30 +461,126 @@ public enum DataStatsExporter {
 
     // MARK: - On-the-Fly Resolution Helpers
 
-    private static func resolvedROIMeasurements(for input: DataExportInput) -> [ROIMeasurementResult] {
-        if !input.roiMeasurements.isEmpty { return input.roiMeasurements }
-        guard !input.managedROIs.isEmpty else { return [] }
-        let layers = effectiveMaskLayers(for: input)
-        let maskPlane = layers.first?.effectivePlane()
-        let spotsOpt: [SpotiflowSpot]? = input.spots.isEmpty ? nil : input.spots
-        return ROIMeasurementEngine.measure(
-            rois: input.managedROIs,
-            in: input.bundle,
-            partner: input.partner,
-            showRaw: input.showRaw,
-            maskPlane: maskPlane,
-            spots: spotsOpt
-        )
+    /// Deterministic freshness fingerprint for cached mask object stats covering layer identity,
+    /// exclusions, flags, raw-vs-corrected mode, channel labels, and active spot list.
+    public static func maskStatsFingerprint(
+        for layer: SegmentationMaskLayer,
+        bundle: ChannelBundle,
+        showRaw: Bool,
+        spots: [SpotiflowSpot]
+    ) -> String {
+        let excludedSig = layer.excludedCellIDs.sorted().map(String.init).joined(separator: ",")
+        let flaggedSig = layer.flaggedCellIDs.sorted().map(String.init).joined(separator: ",")
+        let chLabels = bundle.channels.map(\.label).joined(separator: "|")
+        let spotSig: String = {
+            if spots.isEmpty { return "0" }
+            let firstID = spots.first?.id ?? 0
+            let lastID = spots.last?.id ?? 0
+            return "\(spots.count):\(firstID):\(lastID)"
+        }()
+        return "\(layer.id.uuidString)|\(layer.name)|\(layer.objectCount)|ex=\(excludedSig)|fl=\(flaggedSig)|raw=\(showRaw ? 1 : 0)|ch=\(chLabels)|sp=\(spotSig)"
     }
 
-    private static func resolvedMaskStats(for layer: SegmentationMaskLayer, input: DataExportInput) -> MaskStatsSummary {
-        if let cached = input.cachedMaskStats,
+    private static func resolvedROIMeasurements(for input: DataExportInput, selection: DataExportSelection? = nil) -> [ROIMeasurementResult] {
+        let needsSubsetRecompute = (selection?.selectedMaskLayerIDs != nil || selection?.selectedSpotLayerIDs != nil)
+        let rois = effectiveROIs(for: input, selection: selection)
+        if !needsSubsetRecompute, !input.roiMeasurements.isEmpty {
+            if let filter = selection?.selectedROIIDs {
+                return input.roiMeasurements.filter { filter.contains($0.roiID) }
+            }
+            return input.roiMeasurements
+        }
+        if !rois.isEmpty {
+            let layers = effectiveMaskLayers(for: input, selection: selection)
+            let firstLayer = layers.first
+            let maskPlane = firstLayer?.effectivePlane()
+            let mask32 = firstLayer.flatMap { input.maskPlanes32ByID[$0.id] }
+            let spots = effectiveSpots(for: input, selection: selection)
+            let spotsOpt: [SpotiflowSpot]? = spots.isEmpty ? nil : spots
+            return ROIMeasurementEngine.measure(
+                rois: rois,
+                in: input.bundle,
+                partner: input.partner,
+                showRaw: input.showRaw,
+                maskPlane: maskPlane,
+                mask32: mask32,
+                spots: spotsOpt
+            )
+        }
+        if !input.roiMeasurements.isEmpty {
+            if let filter = selection?.selectedROIIDs {
+                return input.roiMeasurements.filter { filter.contains($0.roiID) }
+            }
+            return input.roiMeasurements
+        }
+        return []
+    }
+
+    private static func resolvedMaskStats(
+        for layer: SegmentationMaskLayer,
+        input: DataExportInput,
+        selection: DataExportSelection? = nil
+    ) -> MaskStatsSummary {
+        let spots = effectiveSpots(for: input, selection: selection)
+        let usingFilteredSpots = selection?.selectedSpotLayerIDs != nil
+        if !usingFilteredSpots,
+           let cached = input.cachedMaskStats,
            cached.layerName == layer.name,
            !cached.objects.isEmpty,
-           cached.objectCount == layer.activeObjectCount {
-            return cached
+           cached.objectCount == layer.activeObjectCount,
+           cached.channelLabels == input.bundle.channels.map(\.label) {
+            let activeFlagged = layer.flaggedCellIDs.subtracting(layer.excludedCellIDs)
+            let cachedFlagged = Set(cached.objects.filter(\.isFlagged).map(\.id))
+            let flagsMatch = cached.objects.filter(\.isFlagged).count == activeFlagged.count
+                && cachedFlagged == activeFlagged
+            let excludedClean = layer.excludedCellIDs.isEmpty
+                || !cached.objects.contains(where: { layer.excludedCellIDs.contains($0.id) })
+
+            let fingerprintAndSourceFresh: Bool = {
+                if let providedFP = input.cachedMaskStatsFingerprint {
+                    let expectedFP = maskStatsFingerprint(
+                        for: layer,
+                        bundle: input.bundle,
+                        showRaw: input.showRaw,
+                        spots: spots
+                    )
+                    return providedFP == expectedFP
+                }
+                // Without an explicit fingerprint, never serve cached stats if showRaw is enabled and raw planes exist.
+                if input.showRaw && input.bundle.channels.contains(where: { $0.rawPlane != nil }) {
+                    return false
+                }
+                if spots.isEmpty {
+                    return !cached.objects.contains(where: { $0.spotCount != nil })
+                }
+                guard !cached.objects.contains(where: { $0.spotCount == nil }) else {
+                    return false
+                }
+                let cachedInCellTotal = cached.objects.compactMap(\.spotCount).reduce(0, +)
+                let w = layer.plane.width
+                let h = layer.plane.height
+                let excluded = layer.excludedCellIDs
+                var expectedInCellTotal = 0
+                layer.plane.pixels.withUnsafeBufferPointer { buf in
+                    guard let ptr = buf.baseAddress else { return }
+                    for sp in spots {
+                        let sx = Int(sp.xPx.rounded(.down))
+                        let sy = Int(sp.yPx.rounded(.down))
+                        guard sx >= 0 && sx < w && sy >= 0 && sy < h else { continue }
+                        let lbl = UInt32(ptr[sy * w + sx])
+                        if lbl > 0 && !excluded.contains(lbl) {
+                            expectedInCellTotal += 1
+                        }
+                    }
+                }
+                return cachedInCellTotal == expectedInCellTotal
+            }()
+
+            if flagsMatch && excludedClean && fingerprintAndSourceFresh {
+                return cached
+            }
         }
-        let spotsOpt: [SpotiflowSpot]? = input.spots.isEmpty ? nil : input.spots
+        let spotsOpt: [SpotiflowSpot]? = spots.isEmpty ? nil : spots
         return MaskStatsEngine.extract(
             maskPlane: layer.plane,
             layerName: layer.name,
@@ -379,6 +591,232 @@ public enum DataStatsExporter {
             spots: spotsOpt,
             excludedIDs: layer.excludedCellIDs,
             flaggedIDs: layer.flaggedCellIDs
+        )
+    }
+
+    public static func resolvedCompartmentAnalysis(
+        for input: DataExportInput,
+        selection: DataExportSelection? = nil
+    ) -> CompartmentAnalysisResult? {
+        let allLayers = effectiveMaskLayers(for: input, selection: nil)
+        guard !allLayers.isEmpty else { return nil }
+
+        var cfg = selection?.compartmentConfig ?? CompartmentSelectionConfig()
+        cfg.rimWidthPx = cfg.clampedRimWidthPx
+        if cfg.selectedMaskLayerIDs == nil, let maskSel = selection?.selectedMaskLayerIDs {
+            cfg.selectedMaskLayerIDs = maskSel
+        }
+        if cfg.selectedSpotLayerIDs == nil, let spotSel = selection?.selectedSpotLayerIDs {
+            cfg.selectedSpotLayerIDs = spotSel
+        }
+        if cfg.selectedROIIDs == nil, let roiSel = selection?.selectedROIIDs {
+            cfg.selectedROIIDs = roiSel
+            if selection?.compartmentConfig == nil {
+                cfg.restrictToROIs = true
+            }
+        }
+
+        let eligibleMasks: [SegmentationMaskLayer] = {
+            if let maskSel = cfg.selectedMaskLayerIDs {
+                let kept = allLayers.filter { maskSel.contains($0.id) }
+                if !kept.isEmpty { return kept }
+            }
+            return allLayers
+        }()
+
+        let primaryLayer: SegmentationMaskLayer? = {
+            if let pid = cfg.primaryMaskLayerID {
+                return eligibleMasks.first(where: { $0.id == pid }) ?? allLayers.first(where: { $0.id == pid })
+            }
+            return eligibleMasks.first
+        }()
+        let secondaryLayer: SegmentationMaskLayer? = {
+            if let sid = cfg.secondaryMaskLayerID {
+                guard sid != primaryLayer?.id else { return nil }
+                return eligibleMasks.first(where: { $0.id == sid }) ?? allLayers.first(where: { $0.id == sid })
+            }
+            if cfg.primaryMaskLayerID == nil, eligibleMasks.count >= 2 {
+                return eligibleMasks[1]
+            }
+            return nil
+        }()
+
+        guard primaryLayer != nil else { return nil }
+
+        let allSources = effectiveSpotSources(for: input, selection: nil)
+        let activeSources: [LabeledSpotSource] = {
+            if let spotSel = cfg.selectedSpotLayerIDs {
+                return allSources.filter { spotSel.contains($0.id) }
+            }
+            return allSources
+        }()
+        let hasSpots = activeSources.contains { !$0.spots.isEmpty }
+        guard hasSpots || secondaryLayer != nil else { return nil }
+
+        // Reuse precomputed compartment analysis directly (zero redundant BFS) when config & mask/spot selection match.
+        if let precomputed = input.precomputedCompartmentAnalysis {
+            var preCfg = precomputed.config
+            preCfg.rimWidthPx = preCfg.clampedRimWidthPx
+            if preCfg == cfg,
+               precomputed.primaryMaskName == primaryLayer?.name,
+               precomputed.secondaryMaskName == secondaryLayer?.name {
+                return precomputed
+            }
+        }
+
+        return CompartmentAnalysisEngine.analyze(
+            bundle: input.bundle,
+            spotSources: allSources,
+            maskLayers: allLayers,
+            rois: input.managedROIs,
+            config: cfg,
+            maskPlanes32ByID: input.maskPlanes32ByID
+        )
+    }
+
+    public static func resolvedSpotOverlapAnalysis(
+        for input: DataExportInput,
+        selection: DataExportSelection? = nil
+    ) -> SpotOverlapAnalysisResult? {
+        let spots = effectiveSpots(for: input, selection: selection)
+        guard spots.count >= 2 else { return nil }
+        var distinctChannels = Set<String>()
+        for s in spots {
+            let trimmed = s.channelLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = !trimmed.isEmpty
+                ? trimmed
+                : (s.wavelengthNm.flatMap { $0 > 0 ? "\($0) nm" : nil } ?? "Unassigned")
+            distinctChannels.insert(key)
+            if distinctChannels.count >= 2 { break }
+        }
+        guard distinctChannels.count >= 2 else { return nil }
+        return SpotOverlapClusterEngine.analyze(
+            spots: spots,
+            maxDistancePx: input.spotOverlapRadiusPx,
+            physicalSizeXUm: input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil,
+            scopeAreaPx2: Double(max(1, input.bundle.width * input.bundle.height)),
+            channelOrder: input.bundle.channels.map(\.label)
+        )
+    }
+
+    // MARK: - Unified Custom Publication Summary
+
+    /// Combines custom summaries of all available quantitative datasets (ROIs, Mask Objects, Spots, Threshold Particles)
+    /// into a single publication-ready `SummaryTableResult` honoring `config`.
+    public static func buildCustomSummary(
+        for input: DataExportInput,
+        config: SummaryConfig,
+        selectedMaskLayerIDs: Set<UUID>? = nil,
+        selectedROIIDs: Set<UUID>? = nil,
+        selectedSpotLayerIDs: Set<String>? = nil
+    ) -> SummaryTableResult {
+        let filterSelection = DataExportSelection(
+            selectedMaskLayerIDs: selectedMaskLayerIDs,
+            selectedSpotLayerIDs: selectedSpotLayerIDs,
+            selectedROIIDs: selectedROIIDs
+        )
+        let metrics = config.effectiveMetrics
+        var columns: [SummaryColumn] = [
+            SummaryColumn(id: "dataset", title: "Dataset", isNumeric: false),
+            SummaryColumn(id: "group", title: "Group", isNumeric: false),
+            SummaryColumn(id: "measure", title: "Measure", isNumeric: false),
+        ]
+        for m in metrics {
+            columns.append(SummaryColumn(id: "metric_\(m.columnSuffix)", title: m.shortLabel, isNumeric: true))
+        }
+
+        var combinedRows: [SummaryRow] = []
+        var combinedNotes: [String] = []
+        var seenNotes = Set<String>()
+        var includedDatasets: [String] = []
+
+        func appendSubTable(_ datasetName: String, _ sub: SummaryTableResult) {
+            guard !sub.rows.isEmpty else { return }
+            includedDatasets.append(datasetName)
+            for row in sub.rows {
+                combinedRows.append(SummaryRow(
+                    id: "\(datasetName)::\(row.id)",
+                    groupLabel: row.groupLabel,
+                    metricLabel: row.metricLabel,
+                    cells: [datasetName] + row.cells,
+                    sortValues: [nil] + row.sortValues
+                ))
+            }
+            for note in sub.notes where seenNotes.insert(note).inserted {
+                combinedNotes.append(note)
+            }
+        }
+
+        // 1. ROIs
+        let roiResults = resolvedROIMeasurements(for: input, selection: filterSelection)
+        if !roiResults.isEmpty {
+            let flaggedROIIDs = Set(input.managedROIs.filter(\.isFlagged).map(\.id))
+            appendSubTable("ROIs", SummaryTableEngine.summarizeROIs(roiResults, config: config, flaggedROIIDs: flaggedROIIDs))
+        }
+
+        // 2. Mask Objects (all active layers)
+        let layers = effectiveMaskLayers(for: input, selection: filterSelection)
+        if !layers.isEmpty {
+            let summaries = layers.map { resolvedMaskStats(for: $0, input: input, selection: filterSelection) }.filter { !$0.objects.isEmpty }
+            if let first = summaries.first {
+                let extra = Array(summaries.dropFirst())
+                appendSubTable(
+                    "Mask Objects",
+                    SummaryTableEngine.summarizeMaskObjects(
+                        first,
+                        additionalLayers: extra,
+                        cellTable: input.bundle.cellTable,
+                        config: config
+                    )
+                )
+            }
+        }
+
+        // 3. Spots
+        let spots = effectiveSpots(for: input, selection: filterSelection)
+        if !spots.isEmpty {
+            let pxX = input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil
+            let pxY = input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil
+            let imageAreaUm2: Double? = {
+                guard let sx = pxX, sx > 0 else { return nil }
+                let sy = (pxY != nil && pxY! > 0) ? pxY! : sx
+                return Double(input.bundle.width) * sx * Double(input.bundle.height) * sy
+            }()
+            appendSubTable(
+                "Spots",
+                SummaryTableEngine.summarizeSpots(
+                    spots,
+                    physicalSizeXUm: pxX,
+                    physicalSizeYUm: pxY,
+                    areaUm2: imageAreaUm2,
+                    psfResults: input.psfResults,
+                    config: config
+                )
+            )
+        }
+
+        // 4. Threshold Particles
+        if let tp = input.thresholdParticles, !tp.particles.isEmpty {
+            appendSubTable(
+                "Particles",
+                SummaryTableEngine.summarizeParticles(tp.particles, config: config)
+            )
+        }
+
+        let presetTag = config.presetName ?? config.grouping.rawValue
+        let subtitle = includedDatasets.isEmpty
+            ? "\(presetTag) · No datasets"
+            : "\(presetTag) · \(includedDatasets.joined(separator: " + "))"
+        if combinedRows.isEmpty {
+            combinedNotes.append("No quantitative datasets available to summarize.")
+        }
+
+        return SummaryTableResult(
+            title: "\(input.bundle.title) — Custom Summary",
+            subtitle: subtitle,
+            columns: columns,
+            rows: combinedRows,
+            notes: combinedNotes
         )
     }
 
@@ -400,7 +838,7 @@ public enum DataStatsExporter {
         for r in results {
             for ch in r.channels {
                 let src = ch.isPartner ? "Partner" : "Primary"
-                let metrics: [(String, String)] = [
+                var metrics: [(String, String)] = [
                     ("Pixels", String(r.pixelCount)),
                     ("Area_um2", r.areaUm2.map { String(format: "%.4f", $0) } ?? ""),
                     ("Mean", String(format: "%.3f", ch.mean)),
@@ -411,6 +849,9 @@ public enum DataStatsExporter {
                     ("IntDen", String(format: "%.2f", ch.intDen)),
                     ("RawIntDen", String(format: "%.0f", ch.rawIntDen)),
                 ]
+                if let chSpots = ch.spotCount {
+                    metrics.append(("Channel_Spots", String(chSpots)))
+                }
                 for (m, v) in metrics where !v.isEmpty {
                     let row = [r.roiName, r.roiType.displayName, ch.channelLabel, src, m, v]
                         .map { escapeCell($0, delimiter: delimiter) }
@@ -578,7 +1019,9 @@ public enum DataStatsExporter {
         for kind: DataStatsDatasetKind,
         input: DataExportInput,
         maxRows: Int = 150,
-        includeTidyLongFormROI: Bool = false
+        includeTidyLongFormROI: Bool = false,
+        summaryConfig: SummaryConfig = .publication,
+        selection: DataExportSelection? = nil
     ) -> String {
         let cap = max(1, maxRows)
         func truncate(_ raw: String) -> String {
@@ -590,8 +1033,21 @@ public enum DataStatsExporter {
         }
 
         switch kind {
+        case .customSummary:
+            let table = buildCustomSummary(
+                for: input,
+                config: selection?.summaryConfig ?? summaryConfig,
+                selectedMaskLayerIDs: selection?.selectedMaskLayerIDs,
+                selectedROIIDs: selection?.selectedROIIDs,
+                selectedSpotLayerIDs: selection?.selectedSpotLayerIDs
+            )
+            guard !table.rows.isEmpty else {
+                return "No quantitative data available to summarize yet.\nMeasure ROIs, extract mask stats, detect spots, or run particle analysis."
+            }
+            return truncate(table.formatTSV())
+
         case .roiMeasurements:
-            let results = resolvedROIMeasurements(for: input)
+            let results = resolvedROIMeasurements(for: input, selection: selection)
             guard !results.isEmpty else { return "No ROI measurements available yet.\nDraw or import ROIs, then click Measure ROIs Now." }
             let table = includeTidyLongFormROI
                 ? formatROIMeasurementsLong(results, delimiter: "\t")
@@ -599,21 +1055,43 @@ public enum DataStatsExporter {
             return truncate(table)
 
         case .maskObjectStats:
-            let layers = effectiveMaskLayers(for: input)
+            let layers = effectiveMaskLayers(for: input, selection: selection)
             guard let first = layers.first else { return "No segmentation mask layers available yet." }
-            let summary = resolvedMaskStats(for: first, input: input)
+            let summary = resolvedMaskStats(for: first, input: input, selection: selection)
             guard !summary.objects.isEmpty else { return "Mask layer \"\(first.name)\" has 0 labeled objects." }
             let prefix = layers.count > 1 ? "# Previewing layer 1 of \(layers.count): \(first.name) (export writes one CSV per layer)\n" : ""
             return prefix + truncate(MaskStatsEngine.formatTable(summary, delimiter: "\t"))
 
         case .spotDetections:
-            guard !input.spots.isEmpty else { return "No active spot detections in session." }
+            let spots = effectiveSpots(for: input, selection: selection)
+            guard !spots.isEmpty else { return "No active spot detections in session." }
             return truncate(formatSpotsTable(
-                input.spots,
+                spots,
                 physicalSizeXUm: input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil,
                 physicalSizeYUm: input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil,
                 delimiter: "\t"
             ))
+
+        case .compartmentAnalysis:
+            guard let comp = resolvedCompartmentAnalysis(for: input, selection: selection) else {
+                return "No compartment breakdown available yet.\nLoad masks + spots or ≥2 mask layers."
+            }
+            if !comp.cells.isEmpty {
+                return truncate(comp.formatCellsTable(delimiter: "\t"))
+            }
+            if !comp.matchingSpots.isEmpty {
+                return truncate(comp.formatSpotsTable(delimiter: "\t"))
+            }
+            return "Compartment analysis produced 0 matching cells or spots."
+
+        case .spotOverlapClusters:
+            guard let overlap = resolvedSpotOverlapAnalysis(for: input, selection: selection) else {
+                return "Need active spots in ≥2 fluorescence channels to detect multi-color overlaps."
+            }
+            if overlap.clusters.isEmpty {
+                return "0 multi-color spot clusters found within \(String(format: "%.2f", overlap.radiusPx)) px across \(overlap.channelLabels.count) channels."
+            }
+            return truncate(overlap.formatTable(delimiter: "\t"))
 
         case .colocalization:
             guard let coloc = input.colocalization else { return "No 2D colocalization result computed yet." }
@@ -634,18 +1112,19 @@ public enum DataStatsExporter {
             return truncate(formatThresholdParticlesTable(summary, channelLabel: input.thresholdChannelLabel, delimiter: "\t"))
 
         case .roiSetZip:
-            guard !input.managedROIs.isEmpty else { return "No managed ROIs to archive into RoiSet.zip." }
+            let rois = effectiveROIs(for: input, selection: selection)
+            guard !rois.isEmpty else { return "No managed ROIs to archive into RoiSet.zip." }
             var lines = ["Index\tName\tType\tX_px\tY_px\tWidth_px\tHeight_px\tVisible"]
-            for (i, r) in input.managedROIs.prefix(cap).enumerated() {
+            for (i, r) in rois.prefix(cap).enumerated() {
                 lines.append("\(i + 1)\t\(r.name)\t\(r.type.displayName)\t\(Int(r.bounds.minX.rounded()))\t\(Int(r.bounds.minY.rounded()))\t\(Int(r.bounds.width.rounded()))\t\(Int(r.bounds.height.rounded()))\t\(r.isVisible ? "Yes" : "No")")
             }
-            if input.managedROIs.count > cap {
-                lines.append("… (\(input.managedROIs.count - cap) more ROIs)")
+            if rois.count > cap {
+                lines.append("… (\(rois.count - cap) more ROIs)")
             }
             return lines.joined(separator: "\n")
 
         case .maskTIFFs:
-            let layers = effectiveMaskLayers(for: input)
+            let layers = effectiveMaskLayers(for: input, selection: selection)
             guard !layers.isEmpty else { return "No segmentation mask layers to write as 16-bit TIFF." }
             var lines = ["Layer\tSource\tObjects\tDimensions\tOutput_File"]
             for (i, l) in layers.enumerated() {
@@ -692,8 +1171,21 @@ public enum DataStatsExporter {
         let calStr = b.hasValidCalibration ? String(format: "%.4f µm/px", b.physicalSizeXUm ?? 0) : "uncalibrated"
         sections.append("# Fieldglass Quantitative Summary · \(b.title) · \(b.width)x\(b.height) px · \(calStr)")
 
+        if selection.includedKinds.contains(.customSummary) {
+            let summaryTable = buildCustomSummary(
+                for: input,
+                config: selection.summaryConfig,
+                selectedMaskLayerIDs: selection.selectedMaskLayerIDs,
+                selectedROIIDs: selection.selectedROIIDs,
+                selectedSpotLayerIDs: selection.selectedSpotLayerIDs
+            )
+            if !summaryTable.rows.isEmpty {
+                sections.append("# SECTION: Custom Summary Table\n" + summaryTable.formatTSV().trimmingCharacters(in: .newlines))
+            }
+        }
+
         if selection.includedKinds.contains(.roiMeasurements) {
-            let results = resolvedROIMeasurements(for: input)
+            let results = resolvedROIMeasurements(for: input, selection: selection)
             if !results.isEmpty {
                 let body = selection.includeTidyLongFormROI
                     ? formatROIMeasurementsLong(results, delimiter: "\t")
@@ -705,21 +1197,37 @@ public enum DataStatsExporter {
         if selection.includedKinds.contains(.maskObjectStats) {
             let layers = effectiveMaskLayers(for: input, selection: selection)
             for layer in layers {
-                let summary = resolvedMaskStats(for: layer, input: input)
+                let summary = resolvedMaskStats(for: layer, input: input, selection: selection)
                 if !summary.objects.isEmpty {
                     sections.append("# SECTION: Mask Object Stats (\(layer.name))\n" + MaskStatsEngine.formatTable(summary, delimiter: "\t").trimmingCharacters(in: .newlines))
                 }
             }
         }
 
-        if selection.includedKinds.contains(.spotDetections), !input.spots.isEmpty {
+        let effectiveSpotsList = effectiveSpots(for: input, selection: selection)
+        if selection.includedKinds.contains(.spotDetections), !effectiveSpotsList.isEmpty {
             let table = formatSpotsTable(
-                input.spots,
+                effectiveSpotsList,
                 physicalSizeXUm: b.hasValidCalibration ? b.physicalSizeXUm : nil,
                 physicalSizeYUm: b.hasValidCalibration ? b.effectivePhysicalSizeYUm : nil,
                 delimiter: "\t"
             )
             sections.append("# SECTION: Spot Detections\n" + table.trimmingCharacters(in: .newlines))
+        }
+
+        if selection.includedKinds.contains(.compartmentAnalysis),
+           let comp = resolvedCompartmentAnalysis(for: input, selection: selection) {
+            if !comp.cells.isEmpty {
+                sections.append("# SECTION: Compartment Breakdown (Cells)\n" + comp.formatCellsTable(delimiter: "\t").trimmingCharacters(in: .newlines))
+            }
+            if !comp.matchingSpots.isEmpty {
+                sections.append("# SECTION: Compartment Breakdown (Spots)\n" + comp.formatSpotsTable(delimiter: "\t").trimmingCharacters(in: .newlines))
+            }
+        }
+
+        if selection.includedKinds.contains(.spotOverlapClusters),
+           let overlap = resolvedSpotOverlapAnalysis(for: input, selection: selection) {
+            sections.append("# SECTION: Multi-Color Spot Overlaps\n" + overlap.formatTable(delimiter: "\t").trimmingCharacters(in: .newlines))
         }
 
         if selection.includedKinds.contains(.colocalization), let coloc = input.colocalization {
@@ -765,9 +1273,31 @@ public enum DataStatsExporter {
             ))
         }
 
+        // 0. Custom Publication Summary Table (`custom_summary.csv` & `custom_summary.md`)
+        if selection.includedKinds.contains(.customSummary) {
+            let summaryTable = buildCustomSummary(
+                for: input,
+                config: selection.summaryConfig,
+                selectedMaskLayerIDs: selection.selectedMaskLayerIDs,
+                selectedROIIDs: selection.selectedROIIDs,
+                selectedSpotLayerIDs: selection.selectedSpotLayerIDs
+            )
+            if !summaryTable.rows.isEmpty {
+                let csv = summaryTable.formatCSV()
+                let csvURL = directoryURL.appendingPathComponent("custom_summary.csv")
+                try csv.write(to: csvURL, atomically: true, encoding: .utf8)
+                record(csvURL, relativePath: "custom_summary.csv", kind: .customSummary, rowCount: summaryTable.rows.count)
+
+                let md = summaryTable.formatMarkdown()
+                let mdURL = directoryURL.appendingPathComponent("custom_summary.md")
+                try md.write(to: mdURL, atomically: true, encoding: .utf8)
+                record(mdURL, relativePath: "custom_summary.md", kind: .customSummary, rowCount: summaryTable.rows.count)
+            }
+        }
+
         // 1. ROI Multi-Channel Stats (+ optional tidy long-form CSV)
         if selection.includedKinds.contains(.roiMeasurements) {
-            let results = resolvedROIMeasurements(for: input)
+            let results = resolvedROIMeasurements(for: input, selection: selection)
             if !results.isEmpty {
                 let csv = ROIMeasurementEngine.formatTable(results, delimiter: ",")
                 let url = directoryURL.appendingPathComponent("roi_measurements.csv")
@@ -790,7 +1320,7 @@ public enum DataStatsExporter {
         if selection.includedKinds.contains(.maskObjectStats), !layers.isEmpty {
             var usedSlugs = Set<String>()
             for (idx, layer) in layers.enumerated() {
-                let summary = resolvedMaskStats(for: layer, input: input)
+                let summary = resolvedMaskStats(for: layer, input: input, selection: selection)
                 guard !summary.objects.isEmpty else { continue }
                 let slug = uniqueSlug(layer.name, fallback: "layer_\(idx + 1)", used: &usedSlugs)
                 let filename = "mask_stats_\(slug).csv"
@@ -802,16 +1332,43 @@ public enum DataStatsExporter {
         }
 
         // 3. Spot Detections
-        if selection.includedKinds.contains(.spotDetections), !input.spots.isEmpty {
+        let exportSpots = effectiveSpots(for: input, selection: selection)
+        if selection.includedKinds.contains(.spotDetections), !exportSpots.isEmpty {
             let csv = formatSpotsTable(
-                input.spots,
+                exportSpots,
                 physicalSizeXUm: input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil,
                 physicalSizeYUm: input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil,
                 delimiter: ","
             )
             let url = directoryURL.appendingPathComponent("spots.csv")
             try csv.write(to: url, atomically: true, encoding: .utf8)
-            record(url, relativePath: "spots.csv", kind: .spotDetections, rowCount: input.spots.count)
+            record(url, relativePath: "spots.csv", kind: .spotDetections, rowCount: exportSpots.count)
+        }
+
+        // 3b. Spatial Compartment Breakdown (`compartment_cells.csv` & `compartment_spots.csv`)
+        if selection.includedKinds.contains(.compartmentAnalysis),
+           let comp = resolvedCompartmentAnalysis(for: input, selection: selection) {
+            if !comp.cells.isEmpty {
+                let cellsCSV = comp.formatCellsTable(delimiter: ",")
+                let cellsURL = directoryURL.appendingPathComponent("compartment_cells.csv")
+                try cellsCSV.write(to: cellsURL, atomically: true, encoding: .utf8)
+                record(cellsURL, relativePath: "compartment_cells.csv", kind: .compartmentAnalysis, rowCount: comp.cells.count)
+            }
+            if !comp.matchingSpots.isEmpty {
+                let spotsCSV = comp.formatSpotsTable(delimiter: ",")
+                let spotsURL = directoryURL.appendingPathComponent("compartment_spots.csv")
+                try spotsCSV.write(to: spotsURL, atomically: true, encoding: .utf8)
+                record(spotsURL, relativePath: "compartment_spots.csv", kind: .compartmentAnalysis, rowCount: comp.matchingSpots.count)
+            }
+        }
+
+        // 3c. Multi-Color Spot Overlap Clusters (`spot_overlap_clusters.csv`)
+        if selection.includedKinds.contains(.spotOverlapClusters),
+           let overlap = resolvedSpotOverlapAnalysis(for: input, selection: selection) {
+            let csv = overlap.formatTable(delimiter: ",")
+            let url = directoryURL.appendingPathComponent("spot_overlap_clusters.csv")
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+            record(url, relativePath: "spot_overlap_clusters.csv", kind: .spotOverlapClusters, rowCount: overlap.clusters.count)
         }
 
         // 4. 2D Colocalization
@@ -847,13 +1404,14 @@ public enum DataStatsExporter {
         }
 
         // 8. ImageJ RoiSet.zip
-        if selection.includedKinds.contains(.roiSetZip), !input.managedROIs.isEmpty {
+        let exportROIs = effectiveROIs(for: input, selection: selection)
+        if selection.includedKinds.contains(.roiSetZip), !exportROIs.isEmpty {
             let url = directoryURL.appendingPathComponent("RoiSet.zip")
-            try ImageJROICodec.save(input.managedROIs, to: url)
-            record(url, relativePath: "RoiSet.zip", kind: .roiSetZip, rowCount: input.managedROIs.count)
+            try ImageJROICodec.save(exportROIs, to: url)
+            record(url, relativePath: "RoiSet.zip", kind: .roiSetZip, rowCount: exportROIs.count)
         }
 
-        // 9. 16-bit Mask TIFFs (`masks/<slug>_mask.tif`)
+        // 9. Lossless Mask TIFFs (`masks/<slug>_mask.tif`; 32-bit UInt32 when >65,535 labels or 32-bit MaskPlane provided)
         if selection.includedKinds.contains(.maskTIFFs), !layers.isEmpty {
             let masksDir = directoryURL.appendingPathComponent("masks", isDirectory: true)
             try FileManager.default.createDirectory(at: masksDir, withIntermediateDirectories: true)
@@ -862,6 +1420,40 @@ public enum DataStatsExporter {
                 let slug = uniqueSlug(layer.name, fallback: "layer_\(idx + 1)", used: &usedSlugs)
                 let filename = "\(slug)_mask.tif"
                 let url = masksDir.appendingPathComponent(filename)
+
+                var highBitMask: MaskPlane? = input.maskPlanes32ByID[layer.id]
+                if highBitMask == nil,
+                   let srcURL = layer.url,
+                   (layer.objectCount > Int(UInt16.max) || layer.plane.pixels.contains(UInt16.max)),
+                   let loaded32 = try? MaskReader.read(url: srcURL, expectedWidth: layer.plane.width, expectedHeight: layer.plane.height),
+                   loaded32.maxLabelID > UInt32(UInt16.max) {
+                    highBitMask = loaded32
+                }
+
+                if let mask32 = highBitMask,
+                   (input.maskPlanes32ByID[layer.id] != nil || mask32.maxLabelID > UInt32(UInt16.max)) {
+                    var labels = mask32.labels
+                    if !layer.excludedCellIDs.isEmpty {
+                        let excluded = layer.excludedCellIDs
+                        for i in labels.indices where labels[i] > 0 && excluded.contains(labels[i]) {
+                            labels[i] = 0
+                        }
+                    }
+                    try FieldglassProjectSession.writeUInt32LabelTIFF(
+                        labels: labels,
+                        width: mask32.width,
+                        height: mask32.height,
+                        physicalSizeXUm: input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil,
+                        physicalSizeYUm: input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil,
+                        to: url
+                    )
+                    let activeCount = layer.excludedCellIDs.isEmpty
+                        ? max(layer.activeObjectCount, mask32.uniqueCellCount)
+                        : MaskReader.countUniqueLabels(in: labels).count
+                    record(url, relativePath: "masks/\(filename)", kind: .maskTIFFs, rowCount: activeCount)
+                    continue
+                }
+
                 let effPlane = layer.effectivePlane()
                 let activeCount = layer.activeObjectCount
                 let ch = LoadedChannel(

@@ -1,4 +1,6 @@
 cask "fieldglass" do
+  # Version and sha256 track the latest published GitHub Release DMG
+  # and are updated when the v1.4.0 release asset is tagged and uploaded.
   version "1.3.1"
   sha256 "6cf39fb371c4a24d3952fba072cb8831966de82e9407ea7e36a1aa5f4bc7a7f8"
 

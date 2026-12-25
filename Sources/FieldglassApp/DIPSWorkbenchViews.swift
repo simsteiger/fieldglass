@@ -312,13 +312,36 @@ private struct PopulationPopover: View {
 struct CellInspectorCard: View {
     let model: AppModel
     let bundle: ChannelBundle
-    let id: UInt16
+    let id32: UInt32
+
+    var id: UInt16 { id32 <= UInt32(UInt16.max) ? UInt16(id32) : 0 }
+
+    init(model: AppModel, bundle: ChannelBundle, id32: UInt32) {
+        self.model = model
+        self.bundle = bundle
+        self.id32 = id32
+    }
+
+    init(model: AppModel, bundle: ChannelBundle, id: UInt16) {
+        self.model = model
+        self.bundle = bundle
+        self.id32 = UInt32(id)
+    }
 
     var body: some View {
-        let stats = bundle.cellTable?.cellsByID[id]
+        let id16: UInt16? = id32 <= UInt32(UInt16.max) ? UInt16(id32) : nil
+        let stats = bundle.cellTable?.cellsByID32[id32] ?? id16.flatMap { bundle.cellTable?.cellsByID[$0] }
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                CellIDPill(id: id)
+                if let id16 {
+                    CellIDPill(id: id16)
+                } else {
+                    Text(verbatim: id32 == 0 ? "bg" : "Cell #\(id32)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .foregroundStyle(id32 == 0 ? Darkroom.secondary : Color.black.opacity(0.85))
+                        .background(Capsule().fill(id32 == 0 ? Color.white.opacity(0.08) : LabelPalette.color(UInt16(truncatingIfNeeded: id32))))
+                }
                 if let profile = stats?.signalProfile {
                     Text(verbatim: profile)
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -329,7 +352,7 @@ struct CellInspectorCard: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                Button { model.selectCell(id: nil) } label: {
+                Button { model.setSelectedCell(id32: nil) } label: {
                     Image(systemName: "xmark").font(.system(size: 9.5, weight: .bold))
                 }
                 .buttonStyle(.plain)
@@ -350,12 +373,12 @@ struct CellInspectorCard: View {
                 morphology(stats)
                 if !stats.channels.isEmpty { channelTable(stats) }
             } else {
-                Text("Cell #\(id) is not in \(bundle.cellTable?.csvURL.lastPathComponent ?? "the stats CSV")")
+                Text("Cell #\(id32) is not in \(bundle.cellTable?.csvURL.lastPathComponent ?? "the stats CSV")")
                     .font(.system(size: 10.5))
                     .foregroundStyle(Darkroom.tertiary)
             }
-            if model.effectiveSpotiflow != nil {
-                let filtered = model.filteredSpotCounts(forCell: id)
+            if model.effectiveSpotiflow != nil, let id16 {
+                let filtered = model.filteredSpotCounts(forCell: id16)
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
                         Image(systemName: "sparkles")
@@ -374,20 +397,20 @@ struct CellInspectorCard: View {
                     }
                     HStack(spacing: 6) {
                         Button {
-                            model.openSpotiflowInvestigator(scope: .cell(id))
+                            model.openSpotiflowInvestigator(scope: .cell(id16))
                         } label: {
                             Label("Spot Inspector", systemImage: "scope")
                         }
                         .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Open Spot Inspector scoped to Cell #\(id)")
+                        .help("Open Spot Inspector scoped to Cell #\(id32)")
                         if model.canOpenZOrtho {
                             Button {
-                                model.openZOrthoForSelectedCell(cellID: id)
+                                model.openZOrthoForSelectedCell(cellID: id16)
                             } label: {
                                 Label("3D Z", systemImage: "cube")
                             }
                             .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("View Cell #\(id) in 3D orthogonal XY/XZ/YZ from the original .ims or Z-stack")
+                            .help("View Cell #\(id32) in 3D orthogonal XY/XZ/YZ from the original .ims or Z-stack")
                         }
                         Button {
                             model.presentExportPanel(scope: .cell)
@@ -395,21 +418,21 @@ struct CellInspectorCard: View {
                             Label("Export", systemImage: "crop")
                         }
                         .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Crop & Export Cell #\(id) (PNG, Overview+Inset, or Raw 16-bit TIFF)")
+                        .help("Crop & Export Cell #\(id32) (PNG, Overview+Inset, or Raw 16-bit TIFF)")
                         Spacer(minLength: 0)
                     }
                 }
                 .padding(.top, 2)
             } else {
                 HStack(spacing: 6) {
-                    if model.canOpenZOrtho {
+                    if model.canOpenZOrtho, let id16 {
                         Button {
-                            model.openZOrthoForSelectedCell(cellID: id)
+                            model.openZOrthoForSelectedCell(cellID: id16)
                         } label: {
-                            Label("3D Z · Cell #\(id)", systemImage: "cube")
+                            Label("3D Z · Cell #\(id32)", systemImage: "cube")
                         }
                         .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("View Cell #\(id) in 3D orthogonal XY/XZ/YZ from the original .ims or Z-stack")
+                        .help("View Cell #\(id32) in 3D orthogonal XY/XZ/YZ from the original .ims or Z-stack")
                     }
                     Button {
                         model.presentExportPanel(scope: .cell)
@@ -417,14 +440,14 @@ struct CellInspectorCard: View {
                         Label("Export", systemImage: "crop")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Crop & Export Cell #\(id) (PNG, Overview+Inset, or Raw 16-bit TIFF)")
+                    .help("Crop & Export Cell #\(id32) (PNG, Overview+Inset, or Raw 16-bit TIFF)")
                     Spacer(minLength: 0)
                 }
                 .padding(.top, 2)
             }
 
             // Smart 1-click QC curation strip for this segmented cell
-            let cid32 = UInt32(id)
+            let cid32 = id32
             let isFlagged = model.isMaskCellFlagged(cid32)
             Divider().overlay(Darkroom.hairline.opacity(0.6))
             HStack(spacing: 5) {
@@ -435,7 +458,7 @@ struct CellInspectorCard: View {
                         .foregroundStyle(isFlagged ? Darkroom.amber : Darkroom.secondary)
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: isFlagged))
-                .help("Mark Cell #\(id) for review or batch hiding")
+                .help("Mark Cell #\(id32) for review or batch hiding")
 
                 Button {
                     model.toggleExcludeMaskCell(cid32)
@@ -443,7 +466,7 @@ struct CellInspectorCard: View {
                     Label("Hide", systemImage: "eye.slash")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
-                .help("Hide & exclude Cell #\(id) from overlay, stats, and exports (reversible in Masks Manager)")
+                .help("Hide & exclude Cell #\(id32) from overlay, stats, and exports (reversible in Masks Manager)")
 
                 Button {
                     model.eraseMaskCellPermanently(cid32)
@@ -452,7 +475,8 @@ struct CellInspectorCard: View {
                         .foregroundStyle(Darkroom.clipRed.opacity(0.9))
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
-                .help("Erase Cell #\(id) from the active mask layer")
+                .disabled(id16 == nil)
+                .help(id16 == nil ? "Erase requires a 16-bit mask layer" : "Erase Cell #\(id32) from the active mask layer")
 
                 Spacer(minLength: 2)
 
@@ -462,7 +486,7 @@ struct CellInspectorCard: View {
                     Label("→ ROI", systemImage: "selection.pin.in.out")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
-                .help("Trace exact contour of Cell #\(id) into ROI Manager")
+                .help("Trace exact contour of Cell #\(id32) into ROI Manager")
             }
         }
         .padding(10)
@@ -1047,10 +1071,20 @@ struct DIPSRunnerSheet: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Open this dataset and stage in DIPS Studio for full CLI options, multi-folder batching, and Remote SSH/Slurm GPU")
             }
-            Button("Done") { model.showRunnerSheet = false }
+            Button {
+                model.toggleSubwindowFloating(.runner)
+            } label: {
+                let isPinned = model.isSubwindowFloating(.runner)
+                Image(systemName: isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 10.5))
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSubwindowFloating(.runner)))
+            .help(model.isSubwindowFloating(.runner) ? "Unpin Pipeline Runner" : "Pin Pipeline Runner above canvas")
+
+            Button("Done") { model.closeSubwindow(.runner) }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .keyboardShortcut(.cancelAction)
-                .help("Close (a running job keeps going)")
+                .help("Close Pipeline Runner (Esc — a running job keeps going)")
         }
     }
 
@@ -1233,7 +1267,7 @@ struct DIPSRunnerSheet: View {
                     .frame(width: 142)
 
                     if session.cellposeConfig.roiScope != .fullImage {
-                        Text(verbatim: resolvedROIs.isEmpty ? "0 ROIs → Full" : "\(resolvedROIs.count) ROI\(resolvedROIs.count == 1 ? "" : "s")")
+                        Text(verbatim: resolvedROIs.isEmpty ? "0 ROIs" : "\(resolvedROIs.count) ROI\(resolvedROIs.count == 1 ? "" : "s")")
                             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(resolvedROIs.isEmpty ? Darkroom.amber : WorkbenchPalette.emerald)
                             .padding(.horizontal, 6).padding(.vertical, 2)
@@ -1260,6 +1294,12 @@ struct DIPSRunnerSheet: View {
                         .font(.system(size: 10.5, design: .monospaced))
                         .frame(minWidth: 110)
                 }
+            }
+
+            if session.cellposeConfig.roiScope != .fullImage && resolvedROIs.isEmpty {
+                Text("Draw a crop box (X) or select an ROI first — or switch Scope to Full Image.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Darkroom.amber)
             }
 
             HStack(spacing: 6) {
@@ -1347,13 +1387,19 @@ struct DIPSRunnerSheet: View {
                     .controlSize(.small)
                     .frame(width: 138)
                     if session.spotiflowROIScope != .fullImage {
-                        Text(verbatim: resolvedSpotROIs.isEmpty ? "0 → Full" : "\(resolvedSpotROIs.count) ROI\(resolvedSpotROIs.count == 1 ? "" : "s")")
+                        Text(verbatim: resolvedSpotROIs.isEmpty ? "0 ROIs" : "\(resolvedSpotROIs.count) ROI\(resolvedSpotROIs.count == 1 ? "" : "s")")
                             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(resolvedSpotROIs.isEmpty ? Darkroom.amber : WorkbenchPalette.emerald)
                             .padding(.horizontal, 5).padding(.vertical, 2)
                             .background(Capsule().fill((resolvedSpotROIs.isEmpty ? Darkroom.amber : WorkbenchPalette.emerald).opacity(0.14)))
                     }
                 }
+            }
+
+            if session.spotiflowROIScope != .fullImage && resolvedSpotROIs.isEmpty {
+                Text("Draw a crop box (X) or select an ROI first — or switch Scope to Full Image.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Darkroom.amber)
             }
 
             HStack(spacing: 5) {
@@ -1560,6 +1606,10 @@ struct DIPSRunnerSheet: View {
                 toggle("--skip-ca", o.skipCA)
                 toggle("--store-raw", o.storeRaw)
             }
+            HStack(spacing: 12) {
+                toggle("--store-multichannel", o.storeMultichannel)
+                toggle("--force", o.force)
+            }
         case .denoise:
             HStack(spacing: 12) {
                 Stepper(value: o.denoiseEpochs, in: 1...200) {
@@ -1677,7 +1727,8 @@ struct DIPSRunnerSheet: View {
             isMIP: model.bundle?.stackDimensions?.isMIP ?? false,
             activeROIRect: model.activeRegionContext?.rect,
             cellposeROIs: model.resolveROIGeometries(for: session.cellposeConfig.roiScope),
-            spotiflowROIs: model.resolveROIGeometries(for: session.spotiflowROIScope)
+            spotiflowROIs: model.resolveROIGeometries(for: session.spotiflowROIScope),
+            currentT: model.bundle?.stackDimensions?.currentT
         )
         return HStack(alignment: .top, spacing: 8) {
             Text(verbatim: previewText)
@@ -1685,7 +1736,7 @@ struct DIPSRunnerSheet: View {
                 .foregroundStyle(Darkroom.text)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
             Button {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(previewText, forType: .string)
@@ -1694,8 +1745,10 @@ struct DIPSRunnerSheet: View {
                 Label(copied ? "Copied" : "Copy Command", systemImage: copied ? "checkmark" : "doc.on.doc")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
+            .fixedSize()
         }
         .padding(8)
+        .frame(minHeight: 36, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.35)))
         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
     }
@@ -1723,14 +1776,23 @@ struct DIPSRunnerSheet: View {
     }
 
     private var footer: some View {
-        let spotsRunDisabled = session.kind == .spots && (model.bundle == nil || session.enabledSpotiflowCount == 0 || hasEmptyEnabledSpotiflowRun)
+        let cellposeROIs = model.resolveROIGeometries(for: session.cellposeConfig.roiScope)
+        let spotiflowROIs = model.resolveROIGeometries(for: session.spotiflowROIScope)
+        let cellposeMissingROI = session.kind == .cellpose && session.cellposeConfig.roiScope != .fullImage && cellposeROIs.isEmpty
+        let spotsMissingROI = session.kind == .spots && session.spotiflowROIScope != .fullImage && spotiflowROIs.isEmpty
+        let cellposeRunDisabled = session.kind == .cellpose && (model.bundle == nil || cellposeMissingROI)
+        let spotsRunDisabled = session.kind == .spots && (model.bundle == nil || session.enabledSpotiflowCount == 0 || hasEmptyEnabledSpotiflowRun || spotsMissingROI)
+        let runDisabled = spotsRunDisabled || cellposeRunDisabled
+        let runMatchesDataset = session.lastRunSourceLoadToken == nil || session.lastRunSourceLoadToken == model.loadToken
         return HStack(spacing: 10) {
             statusView
             Spacer()
             if session.succeeded && session.lastCompletedKind == session.kind {
-                let cellposeMatchesDataset = (session.kind != .cellpose)
-                    || (session.lastCellposeLoadToken == nil || session.lastCellposeLoadToken == model.loadToken)
-                if session.kind == .cellpose && session.lastCellposeDidAutoAttach && cellposeMatchesDataset {
+                if !runMatchesDataset {
+                    Text("Output belongs to previous image")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Darkroom.amber)
+                } else if session.kind == .cellpose && session.lastCellposeDidAutoAttach {
                     Button {
                         model.showRunnerSheet = false
                         model.openMaskManager()
@@ -1738,7 +1800,7 @@ struct DIPSRunnerSheet: View {
                         Label("Open Masks Manager", systemImage: "circle.hexagongrid")
                     }
                     .buttonStyle(EmeraldPillStyle())
-                } else if cellposeMatchesDataset {
+                } else {
                     Button { loadOutput() } label: {
                         Label(session.kind == .cellpose ? "Attach Mask Overlay Now" : "Load Output in Fieldglass",
                               systemImage: session.kind == .cellpose ? "hexagon.fill" : "arrow.down.doc")
@@ -1754,17 +1816,24 @@ struct DIPSRunnerSheet: View {
                 let runLabel: String = {
                     if session.kind == .spots {
                         let n = session.enabledSpotiflowCount
-                        let rois = model.resolveROIGeometries(for: session.spotiflowROIScope)
-                        let scopeTag = rois.count > 1 ? " (\(rois.count) ROIs)" : (rois.count == 1 ? " (ROI)" : "")
+                        let scopeTag = spotiflowROIs.count > 1 ? " (\(spotiflowROIs.count) ROIs)" : (spotiflowROIs.count == 1 ? " (ROI)" : "")
                         return n > 1 ? "Run Batch (\(n))\(scopeTag)" : "Run Spotiflow\(scopeTag)"
                     }
                     if session.kind == .cellpose {
-                        let rois = model.resolveROIGeometries(for: session.cellposeConfig.roiScope)
-                        if rois.count > 1 { return "Run Cellpose (\(rois.count) ROIs)" }
-                        if rois.count == 1 { return "Run Cellpose (ROI)" }
+                        if cellposeROIs.count > 1 { return "Run Cellpose (\(cellposeROIs.count) ROIs)" }
+                        if cellposeROIs.count == 1 { return "Run Cellpose (ROI)" }
                         return "Run Cellpose"
                     }
                     return "Run"
+                }()
+                let runHelp: String = {
+                    if cellposeMissingROI || spotsMissingROI {
+                        return "Draw a crop box (X) or select an ROI first — or switch Scope to Full Image"
+                    }
+                    if hasEmptyEnabledSpotiflowRun && session.kind == .spots {
+                        return "Select at least one channel for each enabled Spotiflow run"
+                    }
+                    return "Start run (⌘↩)"
                 }()
                 Button {
                     copied = false
@@ -1774,16 +1843,15 @@ struct DIPSRunnerSheet: View {
                         currentZ: model.bundle?.stackDimensions?.currentZ,
                         isMIP: model.bundle?.stackDimensions?.isMIP ?? false,
                         activeROIRect: model.activeRegionContext?.rect,
-                        cellposeROIs: model.resolveROIGeometries(for: session.cellposeConfig.roiScope),
-                        spotiflowROIs: model.resolveROIGeometries(for: session.spotiflowROIScope),
-                        loadToken: model.loadToken
+                        cellposeROIs: cellposeROIs,
+                        spotiflowROIs: spotiflowROIs,
+                        loadToken: model.loadToken,
+                        currentT: model.bundle?.stackDimensions?.currentT
                     )
                 } label: { Label(runLabel, systemImage: "play.fill") }
                     .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                    .disabled(spotsRunDisabled)
-                    .help(hasEmptyEnabledSpotiflowRun && session.kind == .spots
-                          ? "Select at least one channel for each enabled Spotiflow run"
-                          : "Start run (⌘↩)")
+                    .disabled(runDisabled)
+                    .help(runHelp)
                     .keyboardShortcut(.return, modifiers: .command)
             }
         }
@@ -1820,6 +1888,10 @@ struct DIPSRunnerSheet: View {
     }
 
     private func loadOutput() {
+        guard session.lastRunSourceLoadToken == nil || session.lastRunSourceLoadToken == model.loadToken else {
+            model.flashStatus("Skipped loading runner output — active image changed while job was running")
+            return
+        }
         model.showRunnerSheet = false
         if session.kind == .cellpose, let maskURL = session.lastCellposeOutputMaskURL,
            FileManager.default.fileExists(atPath: maskURL.path) {

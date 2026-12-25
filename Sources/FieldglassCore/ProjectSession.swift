@@ -44,6 +44,7 @@ public struct SavedSpotLayerRecord: Codable, Sendable, Equatable {
 }
 
 public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
+    public let layerID: UUID?
     public let name: String
     public let source: MaskLayerSource
     /// Relative path inside `.fgproject/masks/...` OR absolute path on disk.
@@ -68,8 +69,10 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         roiScopeLabel: String? = nil,
         modelLabel: String? = nil,
         excludedCellIDs: [UInt32]? = nil,
-        flaggedCellIDs: [UInt32]? = nil
+        flaggedCellIDs: [UInt32]? = nil,
+        layerID: UUID? = nil
     ) {
+        self.layerID = layerID
         self.name = name
         self.source = source
         self.relativePath = relativePath
@@ -82,10 +85,26 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         self.excludedCellIDs = excludedCellIDs
         self.flaggedCellIDs = flaggedCellIDs
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        layerID = try c.decodeIfPresent(UUID.self, forKey: .layerID)
+        name = try c.decode(String.self, forKey: .name)
+        source = try c.decode(MaskLayerSource.self, forKey: .source)
+        relativePath = try c.decodeIfPresent(String.self, forKey: .relativePath)
+        externalPath = try c.decodeIfPresent(String.self, forKey: .externalPath)
+        objectCount = try c.decodeIfPresent(Int.self, forKey: .objectCount) ?? 0
+        isVisible = try c.decodeIfPresent(Bool.self, forKey: .isVisible) ?? true
+        colorARGB = try c.decodeIfPresent(UInt32.self, forKey: .colorARGB) ?? 0xFF34D399
+        roiScopeLabel = try c.decodeIfPresent(String.self, forKey: .roiScopeLabel)
+        modelLabel = try c.decodeIfPresent(String.self, forKey: .modelLabel)
+        excludedCellIDs = try c.decodeIfPresent([UInt32].self, forKey: .excludedCellIDs)
+        flaggedCellIDs = try c.decodeIfPresent([UInt32].self, forKey: .flaggedCellIDs)
+    }
 }
 
 public struct FieldglassProjectSession: Codable, Sendable, Equatable {
-    public static let currentSchemaVersion = 3
+    public static let currentSchemaVersion = 4
 
     private static let logger = Logger(subsystem: "de.simonsteiger.fieldglass", category: "ProjectSession")
 
@@ -122,6 +141,23 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
     public let zIndex: Int?
     public let tIndex: Int?
     public let isMIP: Bool?
+    // Schema v4 session state extensions (all optional for full v1–v3 backward compatibility)
+    public let summaryConfig: SummaryConfig?
+    public let compartmentConfig: CompartmentSelectionConfig?
+    public let spotChannelThresholds: [String: Double]?
+    public let hiddenSpotChannels: [String]?
+    public let spotCellFilterRaw: String?
+    public let spotSyncWithImageChannels: Bool?
+    public let spotMatchRadiusPx: Double?
+    public let spotOverlapRadiusPx: Double?
+    public let spotMarkerStyle: Int?
+    public let spotColorModeRaw: String?
+    public let maskRenderStyleRaw: String?
+    public let maskOpacity: Double?
+    public let showManagedROIs: Bool?
+    public let activeMaskLayerID: UUID?
+    public let activeSpotLayerID: String?
+    public let removedSpotLayerIDs: [String]?
 
     public init(
         schemaVersion: Int = FieldglassProjectSession.currentSchemaVersion,
@@ -149,7 +185,23 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         viewportScale: Double? = nil,
         zIndex: Int? = nil,
         tIndex: Int? = nil,
-        isMIP: Bool? = nil
+        isMIP: Bool? = nil,
+        summaryConfig: SummaryConfig? = nil,
+        compartmentConfig: CompartmentSelectionConfig? = nil,
+        spotChannelThresholds: [String: Double]? = nil,
+        hiddenSpotChannels: [String]? = nil,
+        spotCellFilterRaw: String? = nil,
+        spotSyncWithImageChannels: Bool? = nil,
+        spotMatchRadiusPx: Double? = nil,
+        spotOverlapRadiusPx: Double? = nil,
+        spotMarkerStyle: Int? = nil,
+        spotColorModeRaw: String? = nil,
+        maskRenderStyleRaw: String? = nil,
+        maskOpacity: Double? = nil,
+        showManagedROIs: Bool? = nil,
+        activeMaskLayerID: UUID? = nil,
+        activeSpotLayerID: String? = nil,
+        removedSpotLayerIDs: [String]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.savedAt = savedAt
@@ -177,6 +229,68 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         self.zIndex = zIndex
         self.tIndex = tIndex
         self.isMIP = isMIP
+        self.summaryConfig = summaryConfig
+        self.compartmentConfig = compartmentConfig
+        self.spotChannelThresholds = spotChannelThresholds
+        self.hiddenSpotChannels = hiddenSpotChannels
+        self.spotCellFilterRaw = spotCellFilterRaw
+        self.spotSyncWithImageChannels = spotSyncWithImageChannels
+        self.spotMatchRadiusPx = spotMatchRadiusPx
+        self.spotOverlapRadiusPx = spotOverlapRadiusPx
+        self.spotMarkerStyle = spotMarkerStyle
+        self.spotColorModeRaw = spotColorModeRaw
+        self.maskRenderStyleRaw = maskRenderStyleRaw
+        self.maskOpacity = maskOpacity
+        self.showManagedROIs = showManagedROIs
+        self.activeMaskLayerID = activeMaskLayerID
+        self.activeSpotLayerID = activeSpotLayerID
+        self.removedSpotLayerIDs = removedSpotLayerIDs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        savedAt = try c.decodeIfPresent(String.self, forKey: .savedAt) ?? ""
+        primaryPaths = try c.decodeIfPresent([String].self, forKey: .primaryPaths) ?? []
+        embeddedPrimaryRelativePath = try c.decodeIfPresent(String.self, forKey: .embeddedPrimaryRelativePath)
+        partnerPath = try c.decodeIfPresent(String.self, forKey: .partnerPath)
+        embeddedPartnerRelativePath = try c.decodeIfPresent(String.self, forKey: .embeddedPartnerRelativePath)
+        partnerLabel = try c.decodeIfPresent(String.self, forKey: .partnerLabel)
+        spatialBundlePath = try c.decodeIfPresent(String.self, forKey: .spatialBundlePath)
+        primaryRecipe = try c.decodeIfPresent(DisplayRecipe.self, forKey: .primaryRecipe)
+        partnerNudge = try c.decodeIfPresent(SpatialManualNudge.self, forKey: .partnerNudge)
+        compareModeRaw = try c.decodeIfPresent(String.self, forKey: .compareModeRaw)
+        wipePosition = try c.decodeIfPresent(Double.self, forKey: .wipePosition)
+        managedROIs = try c.decodeIfPresent([ImageJROI].self, forKey: .managedROIs) ?? []
+        maskLayerRecords = try c.decodeIfPresent([SavedMaskLayerRecord].self, forKey: .maskLayerRecords)
+        activeMaskLayerName = try c.decodeIfPresent(String.self, forKey: .activeMaskLayerName)
+        spotLayerRecords = try c.decodeIfPresent([SavedSpotLayerRecord].self, forKey: .spotLayerRecords)
+        activeSpotLayerName = try c.decodeIfPresent(String.self, forKey: .activeSpotLayerName)
+        spotThreshold = try c.decodeIfPresent(Double.self, forKey: .spotThreshold)
+        showSpotOverlay = try c.decodeIfPresent(Bool.self, forKey: .showSpotOverlay)
+        bigWarpLandmarks = try c.decodeIfPresent([BigWarpLandmark].self, forKey: .bigWarpLandmarks) ?? []
+        viewportCenterX = try c.decodeIfPresent(Double.self, forKey: .viewportCenterX)
+        viewportCenterY = try c.decodeIfPresent(Double.self, forKey: .viewportCenterY)
+        viewportScale = try c.decodeIfPresent(Double.self, forKey: .viewportScale)
+        zIndex = try c.decodeIfPresent(Int.self, forKey: .zIndex)
+        tIndex = try c.decodeIfPresent(Int.self, forKey: .tIndex)
+        isMIP = try c.decodeIfPresent(Bool.self, forKey: .isMIP)
+        summaryConfig = try c.decodeIfPresent(SummaryConfig.self, forKey: .summaryConfig)
+        compartmentConfig = try c.decodeIfPresent(CompartmentSelectionConfig.self, forKey: .compartmentConfig)
+        spotChannelThresholds = try c.decodeIfPresent([String: Double].self, forKey: .spotChannelThresholds)
+        hiddenSpotChannels = try c.decodeIfPresent([String].self, forKey: .hiddenSpotChannels)
+        spotCellFilterRaw = try c.decodeIfPresent(String.self, forKey: .spotCellFilterRaw)
+        spotSyncWithImageChannels = try c.decodeIfPresent(Bool.self, forKey: .spotSyncWithImageChannels)
+        spotMatchRadiusPx = try c.decodeIfPresent(Double.self, forKey: .spotMatchRadiusPx)
+        spotOverlapRadiusPx = try c.decodeIfPresent(Double.self, forKey: .spotOverlapRadiusPx)
+        spotMarkerStyle = try c.decodeIfPresent(Int.self, forKey: .spotMarkerStyle)
+        spotColorModeRaw = try c.decodeIfPresent(String.self, forKey: .spotColorModeRaw)
+        maskRenderStyleRaw = try c.decodeIfPresent(String.self, forKey: .maskRenderStyleRaw)
+        maskOpacity = try c.decodeIfPresent(Double.self, forKey: .maskOpacity)
+        showManagedROIs = try c.decodeIfPresent(Bool.self, forKey: .showManagedROIs)
+        activeMaskLayerID = try c.decodeIfPresent(UUID.self, forKey: .activeMaskLayerID)
+        activeSpotLayerID = try c.decodeIfPresent(String.self, forKey: .activeSpotLayerID)
+        removedSpotLayerIDs = try c.decodeIfPresent([String].self, forKey: .removedSpotLayerIDs)
     }
 
     /// Saves a single-file `.fgproject` JSON session.
@@ -194,6 +308,7 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         public let primaryURLs: [URL]
         public let partnerURL: URL?
         public let maskPlanes: [(record: SavedMaskLayerRecord, plane: MaskPlane)]
+        public let maskPlanes32ByID: [UUID: MaskPlane]
         public let warnings: [String]
 
         public init(
@@ -201,12 +316,14 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
             primaryURLs: [URL],
             partnerURL: URL?,
             maskPlanes: [(record: SavedMaskLayerRecord, plane: MaskPlane)],
-            warnings: [String]
+            warnings: [String],
+            maskPlanes32ByID: [UUID: MaskPlane] = [:]
         ) {
             self.session = session
             self.primaryURLs = primaryURLs
             self.partnerURL = partnerURL
             self.maskPlanes = maskPlanes
+            self.maskPlanes32ByID = maskPlanes32ByID
             self.warnings = warnings
         }
     }
@@ -328,6 +445,7 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         partnerBundle: ChannelBundle?,
         maskLayers: [SegmentationMaskLayer],
         maskPlanes32: [String: MaskPlane] = [:],
+        maskPlanes32ByID: [UUID: MaskPlane] = [:],
         spotRuns: [(run: SpotiflowRun, displayName: String, isVisible: Bool, colorARGB: UInt32)] = [],
         embedImageData: Bool,
         to packageURL: URL
@@ -375,7 +493,9 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                     let dest = tempDir.appendingPathComponent(rel)
 
                     // Preserve full 32-bit label fidelity whenever labels exceed 65,535.
-                    var highBitMask: MaskPlane? = maskPlanes32[layer.name]
+                    // Key by UUID first (`maskPlanes32ByID`) so duplicate layer names never collide,
+                    // falling back to legacy name-keyed `maskPlanes32`.
+                    var highBitMask: MaskPlane? = maskPlanes32ByID[layer.id] ?? maskPlanes32[layer.name]
                     if highBitMask == nil,
                        let srcURL = layer.url,
                        (layer.objectCount > Int(UInt16.max) || layer.plane.pixels.contains(UInt16.max)),
@@ -423,7 +543,8 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                         roiScopeLabel: layer.roiScopeLabel,
                         modelLabel: layer.modelLabel,
                         excludedCellIDs: layer.excludedCellIDs.isEmpty ? nil : layer.excludedCellIDs.sorted(),
-                        flaggedCellIDs: layer.flaggedCellIDs.isEmpty ? nil : layer.flaggedCellIDs.sorted()
+                        flaggedCellIDs: layer.flaggedCellIDs.isEmpty ? nil : layer.flaggedCellIDs.sorted(),
+                        layerID: layer.id
                     ))
                 }
             }
@@ -478,7 +599,23 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                 viewportScale: baseSession.viewportScale,
                 zIndex: baseSession.zIndex,
                 tIndex: baseSession.tIndex,
-                isMIP: baseSession.isMIP
+                isMIP: baseSession.isMIP,
+                summaryConfig: baseSession.summaryConfig,
+                compartmentConfig: baseSession.compartmentConfig,
+                spotChannelThresholds: baseSession.spotChannelThresholds,
+                hiddenSpotChannels: baseSession.hiddenSpotChannels,
+                spotCellFilterRaw: baseSession.spotCellFilterRaw,
+                spotSyncWithImageChannels: baseSession.spotSyncWithImageChannels,
+                spotMatchRadiusPx: baseSession.spotMatchRadiusPx,
+                spotOverlapRadiusPx: baseSession.spotOverlapRadiusPx,
+                spotMarkerStyle: baseSession.spotMarkerStyle,
+                spotColorModeRaw: baseSession.spotColorModeRaw,
+                maskRenderStyleRaw: baseSession.maskRenderStyleRaw,
+                maskOpacity: baseSession.maskOpacity,
+                showManagedROIs: baseSession.showManagedROIs,
+                activeMaskLayerID: baseSession.activeMaskLayerID,
+                activeSpotLayerID: baseSession.activeSpotLayerID,
+                removedSpotLayerIDs: baseSession.removedSpotLayerIDs
             )
 
             let manifestURL = tempDir.appendingPathComponent("project.json")
@@ -518,6 +655,7 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         }
         let fm = FileManager.default
         var maskPlanes: [(record: SavedMaskLayerRecord, plane: MaskPlane)] = []
+        var maskPlanes32ByID: [UUID: MaskPlane] = [:]
         if let records = session.maskLayerRecords {
             for rec in records {
                 let candidateURL: URL? = {
@@ -535,6 +673,9 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                 if let plane = (try? TIFFReader.readMaskUInt32(url: mURL))
                     ?? (try? MaskReader.read(url: mURL)) {
                     maskPlanes.append((record: rec, plane: plane))
+                    if let lid = rec.layerID {
+                        maskPlanes32ByID[lid] = plane
+                    }
                 }
             }
         }
@@ -543,7 +684,8 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
             primaryURLs: session.resolvedPrimaryURLs(projectURL: url),
             partnerURL: session.resolvedPartnerURL(projectURL: url),
             maskPlanes: maskPlanes,
-            warnings: warnings
+            warnings: warnings,
+            maskPlanes32ByID: maskPlanes32ByID
         )
     }
 

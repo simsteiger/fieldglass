@@ -132,6 +132,7 @@ public struct MaskObjectChannelStat: Identifiable, Sendable, Equatable {
     public let minValue: UInt16
     public let maxValue: UInt16
     public let intDen: Double
+    public let spotCount: Int?
 
     public init(
         channelIndex: Int,
@@ -141,7 +142,8 @@ public struct MaskObjectChannelStat: Identifiable, Sendable, Equatable {
         median: Double,
         minValue: UInt16,
         maxValue: UInt16,
-        intDen: Double
+        intDen: Double,
+        spotCount: Int? = nil
     ) {
         self.channelIndex = channelIndex
         self.channelLabel = channelLabel
@@ -151,6 +153,7 @@ public struct MaskObjectChannelStat: Identifiable, Sendable, Equatable {
         self.minValue = minValue
         self.maxValue = maxValue
         self.intDen = intDen
+        self.spotCount = spotCount
     }
 }
 
@@ -351,8 +354,45 @@ public enum MaskStatsEngine {
         var labelToSlot = [Int](repeating: -1, count: 65536)
         for (slot, lbl) in sortedLabels.enumerated() { labelToSlot[Int(lbl)] = slot }
 
-        // Pass 2: Per-channel intensity stats (sum, sumSq, min, max, and exact median when objN <= 4000)
+        // Pass 2: Optional Spotiflow spot counts (both object total and exact per-channel)
         let chCount = bundle.channels.count
+        var spotCounts: [Int]? = nil
+        var chSpotCounts: [[Int]]? = nil
+        if let spots {
+            var sc = [Int](repeating: 0, count: objN)
+            var perCh = Array(repeating: [Int](repeating: 0, count: objN), count: chCount)
+            let channels = bundle.channels
+            maskPlane.pixels.withUnsafeBufferPointer { mbuf in
+                let m = mbuf.baseAddress!
+                for sp in spots {
+                    let sx = Int(sp.xPx.rounded(.down))
+                    let sy = Int(sp.yPx.rounded(.down))
+                    guard sx >= 0 && sx < w && sy >= 0 && sy < h else { continue }
+                    let idx = sy * w + sx
+                    if let grid = roiIndexGrid, grid[idx] == 0 { continue }
+                    let lbl = Int(m[idx])
+                    guard lbl > 0 else { continue }
+                    let slot = labelToSlot[lbl]
+                    guard slot >= 0 else { continue }
+                    sc[slot] += 1
+                    for (cIdx, ch) in channels.enumerated() {
+                        if SpotiflowSpot.spot(
+                            sp,
+                            matchesChannelIndex: ch.index,
+                            label: ch.label,
+                            wavelengthNm: ch.wavelengthNm,
+                            totalChannelCount: chCount
+                        ) {
+                            perCh[cIdx][slot] += 1
+                        }
+                    }
+                }
+            }
+            spotCounts = sc
+            chSpotCounts = perCh
+        }
+
+        // Pass 3: Per-channel intensity stats (sum, sumSq, min, max, and exact median when objN <= 4000)
         let computeExactMedian = (objN <= 4000)
         var chStatsByObj: [[MaskObjectChannelStat]] = Array(repeating: [], count: objN)
         for slot in 0..<objN { chStatsByObj[slot].reserveCapacity(chCount) }
@@ -435,30 +475,10 @@ public enum MaskStatsEngine {
                     median: med,
                     minValue: mins[slot] == UInt16.max ? 0 : mins[slot],
                     maxValue: maxs[slot],
-                    intDen: sums[slot]
+                    intDen: sums[slot],
+                    spotCount: chSpotCounts?[cIdx][slot]
                 ))
             }
-        }
-
-        // Pass 3: Optional Spotiflow spot counts per mask object
-        var spotCounts: [Int]? = nil
-        if let spots {
-            var sc = [Int](repeating: 0, count: objN)
-            maskPlane.pixels.withUnsafeBufferPointer { mbuf in
-                let m = mbuf.baseAddress!
-                for sp in spots {
-                    let sx = Int(sp.xPx.rounded(.down))
-                    let sy = Int(sp.yPx.rounded(.down))
-                    guard sx >= 0 && sx < w && sy >= 0 && sy < h else { continue }
-                    let idx = sy * w + sx
-                    if let grid = roiIndexGrid, grid[idx] == 0 { continue }
-                    let lbl = Int(m[idx])
-                    guard lbl > 0 else { continue }
-                    let slot = labelToSlot[lbl]
-                    if slot >= 0 { sc[slot] += 1 }
-                }
-            }
-            spotCounts = sc
         }
 
         let pxAreaUm2: Double? = {
@@ -523,7 +543,7 @@ public enum MaskStatsEngine {
             return s
         }
         let hasROI = summary.objects.contains { $0.roiName != nil }
-        let hasSpots = summary.objects.contains { $0.spotCount != nil }
+        let hasSpots = summary.objects.contains { $0.spotCount != nil || $0.channels.contains { $0.spotCount != nil } }
         let hasFlagged = summary.objects.contains { $0.isFlagged }
 
         var header = ["Object_ID", "Mask_Layer"]
@@ -534,6 +554,9 @@ public enum MaskStatsEngine {
         for lbl in summary.channelLabels {
             let safe = lbl.replacingOccurrences(of: " ", with: "_")
             header += ["\(safe)_Mean", "\(safe)_Median", "\(safe)_StdDev", "\(safe)_IntDen", "\(safe)_Max"]
+            if hasSpots {
+                header.append("\(safe)_Spots")
+            }
         }
 
         var lines: [String] = [header.map(esc).joined(separator: delimiter)]
@@ -558,6 +581,9 @@ public enum MaskStatsEngine {
                     String(format: "%.0f", c.intDen),
                     "\(c.maxValue)",
                 ]
+                if hasSpots {
+                    cols.append(c.spotCount.map(String.init) ?? "")
+                }
             }
             lines.append(cols.map(esc).joined(separator: delimiter))
         }

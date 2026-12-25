@@ -34,10 +34,13 @@ final class DIPSRunnerSession {
     private(set) var lastCellposeLayerName: String = "CellposeSAM"
     private(set) var lastCellposeScopeLabel: String = "Full Image"
     private(set) var lastCellposeLoadToken: Int?
+    private(set) var lastRunSourceLoadToken: Int?
     private(set) var lastCellposeModelName: String?
     private(set) var cellposePythonOverride = UserDefaults.standard.string(forKey: DIPSRunnerSession.cellposePythonKey) ?? ""
     @ObservationIgnored private var cellposePrimaryChannelInitialized = false
     @ObservationIgnored private var userPickedCustomCellposePath = false
+    @ObservationIgnored private var preparedDenoiseSourceFolder: String?
+    @ObservationIgnored private var preparedExperimentRootPath: String?
     @ObservationIgnored var onCellposeSucceeded: (@MainActor (URL, CellposeOutputMode, String, String, String, Int?) -> Void)?
 
     private(set) var console = ""
@@ -61,15 +64,20 @@ final class DIPSRunnerSession {
         lastSuggestedSpotsOut = ""
         spotiflowRuns = []
         spotiflowOutputPath = ""
+        spotiflowROIScope = .fullImage
         lastSpotiflowOutputURL = nil
+        cellposeConfig.roiScope = .fullImage
         cellposeConfig.secondaryChannelIndex = nil
         cellposeOutputMaskPath = ""
         lastCellposeOutputMaskURL = nil
         lastCellposeDidAutoAttach = false
         lastCellposeLoadToken = nil
+        lastRunSourceLoadToken = nil
         lastCellposeModelName = nil
         cellposePrimaryChannelInitialized = false
         userPickedCustomCellposePath = false
+        preparedDenoiseSourceFolder = nil
+        preparedExperimentRootPath = nil
         lastSuggestedCellposeOut = ""
         lastCompletedKind = nil
         exitCode = nil
@@ -182,12 +190,29 @@ final class DIPSRunnerSession {
         }
     }
 
+    private var resolvedDenoiseSourceFolder: String? {
+        guard kind == .denoise else { return nil }
+        let trimmed = inputPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return preparedDenoiseSourceFolder }
+        let url = inputURL
+        if url.pathComponents.contains(where: { $0.hasPrefix("_TIF_") }) {
+            return DIPSRunner.denoiseSourceFolder(for: url)
+        }
+        if let prepRoot = preparedExperimentRootPath,
+           url.standardizedFileURL.path == prepRoot,
+           let prepFolder = preparedDenoiseSourceFolder {
+            return prepFolder
+        }
+        return DIPSRunner.denoiseSourceFolder(for: url)
+    }
+
     var arguments: [String] {
         DIPSRunner.buildArguments(
             kind: kind,
             inputURL: inputURL,
             options: options,
-            supportsBorderCrop: supportsStitchBorderCrop
+            supportsBorderCrop: supportsStitchBorderCrop,
+            denoiseSourceFolder: resolvedDenoiseSourceFolder
         )
     }
 
@@ -201,15 +226,17 @@ final class DIPSRunnerSession {
         isMIP: Bool = false,
         activeROIRect: CGRect? = nil,
         cellposeROIs: [ROIScopeGeometry] = [],
-        spotiflowROIs: [ROIScopeGeometry] = []
+        spotiflowROIs: [ROIScopeGeometry] = [],
+        currentT: Int? = nil
     ) -> String {
+        let resolvedT = currentT ?? bundle?.stackDimensions?.currentT
         if kind == .spots {
             if let b = bundle {
                 let spec = SpotiflowRunner.buildSpec(
                     bundle: b, runs: spotiflowRuns,
                     outputSpotsDir: spotiflowOutputPath.isEmpty ? nil : spotiflowOutputURL,
                     roiGeometries: spotiflowROIs,
-                    currentZ: currentZ, useMIP: isMIP
+                    currentZ: currentZ, useMIP: isMIP, currentT: resolvedT
                 )
                 return SpotiflowRunner.shellPreview(python: spotiflowPython, spec: spec)
             }
@@ -224,7 +251,8 @@ final class DIPSRunnerSession {
                     activeROIRect: activeROIRect,
                     roiGeometries: cellposeROIs,
                     currentZ: currentZ,
-                    useMIP: isMIP
+                    useMIP: isMIP,
+                    currentT: resolvedT
                 )
                 return CellposeRunner.shellPreview(python: cellposePython, spec: spec)
             }
@@ -274,6 +302,16 @@ final class DIPSRunnerSession {
         kind = newKind
         if newKind == .stitch {
             refreshStitchOptionSupportIfNeeded()
+        }
+        if let b = bundle {
+            let probeURL = b.sourceURLs.first ?? b.sourceDirectory
+            let liveOverview = DIPSPipeline.inspectOverview(
+                for: [probeURL],
+                currentMaskURL: b.maskURL,
+                currentMaskCellCount: b.maskCellCount
+            ) ?? b.dipsOverview
+            preparedExperimentRootPath = liveOverview?.experimentRoot.standardizedFileURL.path
+            preparedDenoiseSourceFolder = DIPSRunner.denoiseSourceFolder(for: liveOverview)
         }
         let suggested = Self.defaultInput(for: newKind, bundle: bundle)
         if inputPath.isEmpty || inputPath == lastSuggested { inputPath = suggested ?? inputPath }
@@ -425,13 +463,22 @@ final class DIPSRunnerSession {
         activeROIRect: CGRect? = nil,
         cellposeROIs: [ROIScopeGeometry] = [],
         spotiflowROIs: [ROIScopeGeometry] = [],
-        loadToken: Int? = nil
+        loadToken: Int? = nil,
+        currentT: Int? = nil
     ) {
         guard !isRunning else { return }
         launchError = nil
+        lastRunSourceLoadToken = loadToken
+        let resolvedT = currentT ?? bundle?.stackDimensions?.currentT
 
         if kind == .spots {
-            startSpotiflowBatch(bundle: bundle, currentZ: currentZ, isMIP: isMIP, roiGeometries: spotiflowROIs)
+            startSpotiflowBatch(
+                bundle: bundle,
+                currentZ: currentZ,
+                isMIP: isMIP,
+                roiGeometries: spotiflowROIs,
+                currentT: resolvedT
+            )
             return
         }
         if kind == .cellpose {
@@ -441,7 +488,8 @@ final class DIPSRunnerSession {
                 isMIP: isMIP,
                 activeROIRect: activeROIRect,
                 roiGeometries: cellposeROIs,
-                loadToken: loadToken
+                loadToken: loadToken,
+                currentT: resolvedT
             )
             return
         }
@@ -466,13 +514,23 @@ final class DIPSRunnerSession {
                       header: "$ \(DIPSRunner.shellPreview(executable: exe, arguments: args))\n")
     }
 
-    private func startSpotiflowBatch(bundle: ChannelBundle?, currentZ: Int?, isMIP: Bool, roiGeometries: [ROIScopeGeometry]) {
+    private func startSpotiflowBatch(
+        bundle: ChannelBundle?,
+        currentZ: Int?,
+        isMIP: Bool,
+        roiGeometries: [ROIScopeGeometry],
+        currentT: Int?
+    ) {
         guard let b = bundle else {
             launchError = "Open a fluorescence image in Fieldglass first to run Spotiflow."
             return
         }
         guard let py = spotiflowPython else {
             launchError = "No Python environment with spotiflow found. Point to a .venv/bin/python with spotiflow installed."
+            return
+        }
+        if spotiflowROIScope != .fullImage && roiGeometries.isEmpty {
+            launchError = "Draw a crop box (X) or select an ROI first — or switch Scope to Full Image."
             return
         }
         let activeRuns = spotiflowRuns.filter(\.enabled)
@@ -490,7 +548,7 @@ final class DIPSRunnerSession {
         lastSpotiflowOutputURL = outDir
         let spec = SpotiflowRunner.buildSpec(
             bundle: b, runs: activeRuns, outputSpotsDir: outDir,
-            roiGeometries: roiGeometries, currentZ: currentZ, useMIP: isMIP
+            roiGeometries: roiGeometries, currentZ: currentZ, useMIP: isMIP, currentT: currentT
         )
         do {
             let (scriptURL, specURL) = try SpotiflowRunner.prepareExecutionFiles(spec: spec)
@@ -508,7 +566,8 @@ final class DIPSRunnerSession {
         isMIP: Bool,
         activeROIRect: CGRect?,
         roiGeometries: [ROIScopeGeometry],
-        loadToken: Int?
+        loadToken: Int?,
+        currentT: Int?
     ) {
         guard let b = bundle else {
             launchError = "Open an image in Fieldglass first to run Cellpose."
@@ -516,6 +575,10 @@ final class DIPSRunnerSession {
         }
         guard let py = cellposePython else {
             launchError = "No Python environment with cellpose found. Point to a conda/venv python3 with cellpose installed."
+            return
+        }
+        if cellposeConfig.roiScope != .fullImage && roiGeometries.isEmpty {
+            launchError = "Draw a crop box (X) or select an ROI first — or switch Scope to Full Image."
             return
         }
         // Auto-refresh non-colliding output path before consecutive runs unless the user explicitly chose a custom path.
@@ -541,7 +604,8 @@ final class DIPSRunnerSession {
             activeROIRect: activeROIRect,
             roiGeometries: roiGeometries,
             currentZ: currentZ,
-            useMIP: isMIP
+            useMIP: isMIP,
+            currentT: currentT
         )
         // Always record the actual resolved spec path (after non-overwrite protection) so auto-attach
         // NEVER looks at a stale/pre-redirect path!

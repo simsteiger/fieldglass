@@ -98,9 +98,20 @@ struct IMSTileGridView: View {
                 Label("Run dips process…", systemImage: "play.rectangle")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
+            Button {
+                model.toggleSubwindowFloating(.imsTileGrid)
+            } label: {
+                let isPinned = model.isSubwindowFloating(.imsTileGrid)
+                Image(systemName: isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 10.5))
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSubwindowFloating(.imsTileGrid)))
+            .help(model.isSubwindowFloating(.imsTileGrid) ? "Unpin Tile Grid" : "Pin Tile Grid above canvas")
+
             Button("Done") { model.closeSubwindow(.imsTileGrid) }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                 .keyboardShortcut(.cancelAction)
+                .help("Close Raw .ims Tile Grid (Esc)")
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .background(Darkroom.sidebar)

@@ -32,8 +32,7 @@ extension AppModel {
         compareSource = nil
         isCompareLoading = false
         compareGeneration += 1
-        selectedCellID = nil
-        selectedCellID32 = nil
+        setSelectedCell(id32: nil)
         activeSignalProfileFilter = nil
         showPopulationPopover = false
         showProvenancePopover = false
@@ -44,19 +43,24 @@ extension AppModel {
         processTileCache = [:]
         discoveredStitchableIMSTiles = []
         imsTileGridURLs = []
-        customSpotiflowRuns = []
-        activeSpotiflowRunID = nil
-        compareSpotiflowRunID = nil
-        spotLayerColors = [:]
-        spotLayerCustomNames = [:]
-        hiddenSpotLayerIDs = []
-        removedSpotLayerIDs = []
+        withImplicitUndoSuppressed {
+            customSpotiflowRuns = []
+            activeSpotiflowRunID = nil
+            compareSpotiflowRunID = nil
+            spotLayerColors = [:]
+            spotLayerCustomNames = [:]
+            hiddenSpotLayerIDs = []
+            removedSpotLayerIDs = []
+        }
         spotDetectionChannelIndices = []
         spotDetectionChannelsInitialized = false
         isRunningInstantSpots = false
+        fijiRSFishWatchCleanup?()
+        fijiRSFishWatchCleanup = nil
         fijiRSFishWatchTask?.cancel()
         fijiRSFishWatchTask = nil
         spotCompareFilter = .all
+        userModifiedSpotThreshold = false
         spotChannelThresholds = [:]
         showSpotiflowOverlay = false
         hiddenSpotChannels = []
@@ -97,9 +101,19 @@ extension AppModel {
         activeMaskLayerID = nil
         bundleMaskSourceLayerID = nil
         dirtyMaskLayerIDs = []
+        maskPlanes32ByID = [:]
         lastMaskStats = nil
         isExtractingMaskStats = false
         maskStatsScope = .fullImage
+        compartmentAnalysisTask?.cancel()
+        compartmentAnalysisTask = nil
+        isComputingCompartmentAnalysis = false
+        cachedCompartmentAnalysis = nil
+        activeCompartmentFilter = nil
+        cachedInlineSpotPSFResults = []
+        detectCompanionQC = nil
+        spotReactiveSyncTask?.cancel()
+        spotReactiveSyncTask = nil
         timeSeriesProfile = nil
         isComputingTimeSeries = false
         autoSaveTask?.cancel()
@@ -114,6 +128,7 @@ extension AppModel {
         activeAutoThresholdMethod = nil
         thresholdPrefixCache = nil
         lastParticleSummary = nil
+        lastParticlePopulationMeanIntensity = nil
         lastColocalization = nil
         showPixelMatrix = false
         pinnedPixelMatrixCoord = nil
@@ -275,7 +290,12 @@ extension AppModel {
     }
 
     /// Called after any same-FOV bundle install (slice, stage swap, blink): the partner must be re-resolved.
+    /// External partner bundles (`⌘D` / `.fgspatial`) are preserved across Z/T/MIP/Stage changes.
     func refreshCompareAfterInstall() {
+        if compareSource == .externalPartner, compareBundle != nil {
+            compareGeneration += 1
+            return
+        }
         guard compareMode != .off else { return }
         compareBundle = nil
         compareGeneration += 1
@@ -400,19 +420,11 @@ extension AppModel {
     }
 
     func selectCell(id: UInt16?) {
-        let id32 = id.map(UInt32.init)
-        guard selectedCellID != id || selectedCellID32 != id32 else { return }
-        selectedCellID = id
-        selectedCellID32 = id32
-        requestRedraw()
+        setSelectedCell(id32: id.map(UInt32.init))
     }
 
     func selectCell32(id: UInt32?) {
-        let id16: UInt16? = id.flatMap { $0 <= UInt32(UInt16.max) ? UInt16($0) : nil }
-        guard selectedCellID32 != id || selectedCellID != id16 else { return }
-        selectedCellID32 = id
-        selectedCellID = id16
-        requestRedraw()
+        setSelectedCell(id32: id)
     }
 
     var selectedCellStats: DIPSCellStats? {
@@ -734,6 +746,7 @@ extension AppModel {
         clearSpotColocHighlight()
         spotSpatialIndexCache = nil
         invalidateSpotCaches()
+        scheduleReactiveSpotStatsSync()
         if let name = activeSpotiflowRun?.name {
             flashStatus("Spotiflow run: \(name)")
         }
@@ -751,6 +764,7 @@ extension AppModel {
             spotCompareFilter = .all
             clearSpotColocHighlight()
             invalidateSpotCaches()
+            scheduleReactiveSpotStatsSync()
             requestRedraw()
             return
         }
@@ -764,6 +778,7 @@ extension AppModel {
         }
         clearSpotColocHighlight()
         invalidateSpotCaches()
+        scheduleReactiveSpotStatsSync()
         requestRedraw()
     }
 
@@ -848,6 +863,7 @@ extension AppModel {
     }
 
     func toggleSpotChannel(_ channelID: String) {
+        recordUndo("Toggle Spot Channel")
         if spotSyncWithImageChannels, let ds = effectiveSpotiflow {
             // Seed explicit hidden set from current synced visibility before switching to independent mode
             let syncedHiddenLabels = effectiveHiddenSpotChannelLabels(for: ds)
@@ -860,6 +876,7 @@ extension AppModel {
             hiddenSpotChannels.insert(channelID)
         }
         invalidateSpotCaches()
+        scheduleReactiveSpotStatsSync()
     }
 
     func isSpotChannelSoloed(_ channelID: String) -> Bool {
@@ -870,6 +887,7 @@ extension AppModel {
 
     func soloSpotChannel(_ channelID: String) {
         guard let ds = effectiveSpotiflow, ds.channels.count > 1 else { return }
+        recordUndo("Solo Spot Channel")
         let alreadySolo = isSpotChannelSoloed(channelID)
         spotSyncWithImageChannels = false
         if alreadySolo {
@@ -878,18 +896,23 @@ extension AppModel {
             hiddenSpotChannels = Set(ds.channels.map(\.id).filter { $0 != channelID })
         }
         invalidateSpotCaches()
+        scheduleReactiveSpotStatsSync()
     }
 
     func showAllSpotChannels() {
+        recordUndo("Show All Spot Channels")
         spotSyncWithImageChannels = false
         hiddenSpotChannels.removeAll()
         invalidateSpotCaches()
+        scheduleReactiveSpotStatsSync()
     }
 
     func toggleSpotSyncWithImageChannels() {
+        recordUndo("Toggle Spot Channel Sync")
         spotSyncWithImageChannels.toggle()
         if spotSyncWithImageChannels { hiddenSpotChannels.removeAll() }
         invalidateSpotCaches()
+        scheduleReactiveSpotStatsSync()
         flashStatus(spotSyncWithImageChannels ? "Spot channels synced with image channels" : "Independent spot channel controls")
     }
 
@@ -898,6 +921,29 @@ extension AppModel {
         spotGridFilterCache = nil
         spotCompareCache = nil
         spotCellCountsCache = nil
+    }
+
+    /// Lightweight debounced sync keeping ROI spot counts, Mask object spot counts, and Compartment Analysis
+    /// fresh whenever spot thresholds, channel filters, image-sync toggle, or spot layers change.
+    func scheduleReactiveSpotStatsSync(delayMs: Int = 140) {
+        guard bundle != nil else { return }
+        lastMaskStats = nil
+        spotReactiveSyncTask?.cancel()
+        let token = loadToken
+        spotReactiveSyncTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self, self.loadToken == token else { return }
+            if !self.managedROIs.isEmpty || self.spotROIRect != nil {
+                self.measureManagedROIs()
+            }
+            if self.showMaskManager && self.activeMaskLayer != nil {
+                self.extractActiveMaskStats()
+            }
+            if self.cachedCompartmentAnalysis != nil || self.openWorkbenchWindows.contains(.exportStudio) {
+                self.refreshCompartmentAnalysis()
+            }
+            self.spotReactiveSyncTask = nil
+        }
     }
 
     // MARK: Unified Canvas Crop / ROI Box (X) & Effortless O(1) Direct Spot Clicking
@@ -968,6 +1014,9 @@ extension AppModel {
         spotROIOpensInvestigatorOnRelease = false
         guard let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx else {
             spotROIRect = nil
+            if undoStack.last?.spotROIRect == nil {
+                popLastUndoIfMatching("Draw Crop Box")
+            }
             if autoSpot {
                 if handleSpotClick(atDevice: p),
                    let sid = selectedSpotID,
@@ -1152,6 +1201,32 @@ extension AppModel {
         return true
     }
 
+    /// Steps the selected spot backward or forward through the active filtered spot list
+    /// (used by ← / → inside the Spots & PSF Investigator window).
+    @discardableResult
+    func stepSelectedSpot(by delta: Int) -> Bool {
+        guard delta != 0 else { return false }
+        let spots = filteredSpotiflowSpots()
+        guard !spots.isEmpty else { return false }
+        let nextIndex: Int
+        if let curID = selectedSpotID, let idx = spots.firstIndex(where: { $0.id == curID }) {
+            nextIndex = (idx + delta + spots.count) % spots.count
+        } else {
+            nextIndex = delta > 0 ? 0 : (spots.count - 1)
+        }
+        let spot = spots[nextIndex]
+        let runID = activeSpotiflowRun?.id
+        selectedSpotID = spot.id
+        selectedSpotRunID = runID
+        if case .spotNeighborhood(_, _, _, let rad) = spotInvestigationScope {
+            spotInvestigationScope = .spotNeighborhood(spotID: spot.id, centerX: spot.xPx, centerY: spot.yPx, radiusPx: rad)
+        }
+        zoomToSpot(spot, runID: runID)
+        flashStatus(String(format: "Spot #%d (%@ · %d / %d) · p=%.3f",
+                           spot.id, spot.channelLabel, nextIndex + 1, spots.count, spot.probability))
+        return true
+    }
+
     var hoveredSpot: SpotiflowSpot? {
         guard let id = hoveredSpotID else { return nil }
         if let hit = effectiveSpotiflow?.spots.first(where: { $0.id == id }) { return hit }
@@ -1314,26 +1389,34 @@ extension AppModel {
     /// Sets the global probability threshold across all channels (clears per-channel overrides so the global slider stays predictable).
     func setSpotProbThreshold(_ value: Double) {
         let clamped = min(max((value * 100).rounded() / 100, 0.0), 0.99)
+        userModifiedSpotThreshold = true
         if clamped != spotProbThreshold || !spotChannelThresholds.isEmpty {
+            recordCoalescedUndo("Adjust Spot Threshold", window: 0.6)
             spotProbThreshold = clamped
             spotChannelThresholds.removeAll()
             invalidateSpotCaches()
+            scheduleReactiveSpotStatsSync()
         }
     }
 
     /// Sets an independent probability threshold strictly for `channelLabel` (e.g., 488 nm vs 637 nm).
     func setSpotChannelThreshold(_ value: Double, for channelLabel: String) {
         let clamped = min(max((value * 100).rounded() / 100, 0.0), 0.99)
+        userModifiedSpotThreshold = true
         if spotChannelThresholds[channelLabel] != clamped {
+            recordCoalescedUndo("Adjust Spot Channel Threshold", window: 0.6)
             spotChannelThresholds[channelLabel] = clamped
             invalidateSpotCaches()
+            scheduleReactiveSpotStatsSync()
         }
     }
 
     func resetSpotChannelThresholds() {
         guard !spotChannelThresholds.isEmpty else { return }
+        recordUndo("Reset Spot Channel Thresholds")
         spotChannelThresholds.removeAll()
         invalidateSpotCaches()
+        scheduleReactiveSpotStatsSync()
         flashStatus(String(format: "All spot channels synced to p ≥ %.2f", spotProbThreshold))
     }
 

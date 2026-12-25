@@ -17,7 +17,7 @@ Any external pipeline can drop the following standard sidecar files next to its 
 | **Per-Cell Statistics** | `_statistics/<stem>_mask_stats.csv` | `label, area_um2, centroid_x, centroid_y, solidity, eccentricity, signal_profile, ch<nm>_mean, ch<nm>_snr, ...` | Click-to-inspect Cell Card, Population Popover, signal-profile GPU filter |
 | **Subpixel Detections** | `_spots/<stem>_ch<nm>_spots.csv` (or multi-channel CSV) | `x_px, y_px, [z_px], prob / confidence, [channel / wavelength_nm], [cell_id]` + optional `*_spots_heatmap.tif` | GPU spot overlay (`O`), live global & per-channel `p` sliders, 8× PSF Loupe, Cross-Channel Overlap (`⌥⌘O`) |
 | **Stitching Graph** | `stitching_metadata.json` | `{ grid_cols, grid_rows, strategy, overlap_percent, blend_width_px, irls_iterations, tiles: [{ id, nominal_x, nominal_y, solved_x, solved_y, width, height }], seams: [{ tile_a, tile_b, confidence, residual_px, overlap_rect }] }` | Exact overlap corridors (`S`), Huber IRLS Stitch Graph & Cyan/Magenta Pre-Stitch Alignment Slider (`⌥⌘S`), decoupled Stitch vs. CA vectors (`⌥⌘P`) |
-| **Denoise / Process QC** | `denoise_qc.csv`, `_metadata/<stem>_metadata.json` | Severity (`pass / warn / fail`), physical pixel size (`resolutionX/Y/Z`), projection & correction provenance | Provenance popover (`i`), QC badges, calibrated scale bar (`B`) |
+| **Denoise / Process QC** | `denoise_qc.csv`, `_metadata/<stem>_metadata.json` | Severity (`pass / warn / fail`), physical pixel size (`resolutionX/Y/Z`), projection & correction metadata | Image Info popover (`I`), QC badges, calibrated scale bar (`B`) |
 
 ---
 
@@ -51,7 +51,7 @@ Combining **10x Xenium** (or MERSCOPE / CosMx / multi-round SABER & DNA-FISH) on
 ### Concrete Phased Implementation Plan (Next Milestone)
 
 1. **Phase A — Universal Darkroom Primitives (1–2 days):**
-   - Add **File › Compare Partner Image…** (arbitrary two-file Wipe / Residual / Anaglyph without requiring DIPS folder layout).
+   - Add **File › Compare with…** (arbitrary two-file Wipe / Residual / Anaglyph without requiring DIPS folder layout).
    - Support **16-bit PNG label masks** (`*_cp_masks.png`) alongside `*_mask.tif`.
    - Add optional `{stem}_photobleaching.json` decay overlay for 5D `XYCZT` time-series.
 2. **Phase B — Spatial Transcriptomics Sidecar Reader & Gene Filter (3–4 days):**

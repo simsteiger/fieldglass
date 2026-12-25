@@ -9,8 +9,8 @@ Fieldglass targets macOS 14 (Sonoma) or newer on Apple Silicon (`arm64`).
 | **macOS** | macOS 14.0 (Sonoma) | macOS 15+ |
 | **Chip** | Apple Silicon (`arm64`) | M1 Pro / Max / Ultra or newer |
 | **Memory** | 16 GB unified memory | 32–64 GB for multi-GB `16K+` stitches |
-| **Optional: Fiji** | `/Applications/Fiji.app` | Enables `.lut` discovery, single-instance handoff (`⇧⌘F`), BigWarp, and Bio-Formats cache |
-| **Optional: Python Suite** | `~/.fieldglass/env` (managed in `⌘,`) | Required only for Cellpose/CellposeSAM (`⌥⌘C`) and Spotiflow batch inference; core viewing, ROI analysis, and ~50 ms native spot calling need no Python |
+| **Optional: Fiji** | `/Applications/Fiji.app`, `/Applications/Fiji/Fiji.app`, or `~/Applications/Fiji.app` | Enables `.lut` discovery, single-instance handoff (`⇧⌘F`), RS-FISH, BigWarp, and Bio-Formats cache |
+| **Optional: Python Suite** | `~/.fieldglass/env` (managed in `⌘,`) | Required only for Cellpose/CellposeSAM (`⌥⌘C`) and Spotiflow batch inference; core viewing, ROI analysis, PSF fitting, and native spot calling need no Python |
 
 ---
 
@@ -34,7 +34,7 @@ xattr -dr com.apple.quarantine /Applications/Fieldglass.app
 
 ## Option 2 — Prebuilt `.dmg` Release
 
-1. Download `Fieldglass-v1.3.1-arm64.dmg` from [GitHub Releases](https://github.com/simsteiger/fieldglass/releases).
+1. Download the latest `arm64` `.dmg` asset from [GitHub Releases](https://github.com/simsteiger/fieldglass/releases).
 2. Open the DMG and drag **Fieldglass.app** into `/Applications`.
 3. Clear the quarantine attribute once for the ad-hoc signed build:
    ```bash
@@ -76,14 +76,14 @@ cd fieldglass
 
 ## Optional: Unified `~/.fieldglass/env` Python Suite
 
-Core image viewing, 16-bit histograms, ROI measurements, GPU thresholding, colocalization, Fiji handoff, and native 2D DoG + Radial Symmetry spot calling run in native Swift/Metal with no Python installation.
+Core image viewing, 16-bit histograms, ROI measurements, GPU thresholding, colocalization, Fiji handoff, 2D Gaussian PSF fitting, and native 2D DoG + Radial Symmetry spot calling run in native Swift/Metal with no Python installation.
 
-To run **Cellpose / CellposeSAM (`⌥⌘C`)** or **Spotiflow** batch models on Apple Silicon MPS:
+To run **Cellpose / CellposeSAM (`⌥⌘C`)** (including Cellpose 4.3 `cpsam`, `cpsam_v2`, and `cpdino`), **Spotiflow**, or local `dips` pipelines on Apple Silicon MPS:
 
 1. Open **Settings (++cmd+comma++)** and select the **Python & GPU** tab.
 2. Click **Install Unified Suite**.
 
-Fieldglass creates `~/.fieldglass/env` and installs PyTorch (MPS), `torchvision`, `cellpose`, `spotiflow`, `tifffile`, `imagecodecs`, `numpy`, `scipy`, `scikit-image`, `h5py`, and `pandas` without modifying system Python. The same `~/.fieldglass/env` environment is shared automatically with DIPSStudio if you also run `RippeLab/dips` pipelines.
+Fieldglass creates `~/.fieldglass/env` and installs PyTorch (MPS), `torchvision`, `cellpose`, `spotiflow`, `tifffile`, `imagecodecs`, `numpy`, `scipy`, `scikit-image`, `h5py`, and `pandas` without modifying system Python. Update checks run a solver-accurate dry-run (`uv pip install --upgrade --dry-run` or `pip install --upgrade --dry-run --report -`) so reported updates always respect the environment's Python version and PEP 440 dependency bounds. You can also install or update `RippeLab/dips` directly from `git+https://github.com/RippeLab/dips.git`, a local repository checkout, or a `.whl` file. The same `~/.fieldglass/env` environment is shared automatically with DIPS Studio.
 
 ![Fieldglass Settings window showing workspace preferences and unified Python environment controls](../assets/preferences.png)
 

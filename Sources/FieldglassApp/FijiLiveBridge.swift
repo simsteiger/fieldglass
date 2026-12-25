@@ -54,6 +54,8 @@ final class FijiRoundTripWatcher {
     private var targets: [Target] = []
     private var sources: [DispatchSourceFileSystemObject] = []
     private var fds: [Int32] = []
+    private var watchedDirPaths: Set<String> = []
+    private var stabilityCheckTask: Task<Void, Never>?
     private let onUpdate: @MainActor (FijiRoundTripNotice) -> Void
 
     init(onUpdate: @escaping @MainActor (FijiRoundTripNotice) -> Void) {
@@ -61,13 +63,17 @@ final class FijiRoundTripWatcher {
     }
 
     deinit {
+        stabilityCheckTask?.cancel()
         for src in sources { src.cancel() }
     }
 
     func stop() {
+        stabilityCheckTask?.cancel()
+        stabilityCheckTask = nil
         for src in sources { src.cancel() }
         sources.removeAll()
         fds.removeAll()
+        watchedDirPaths.removeAll()
         targets.removeAll()
     }
 
@@ -82,8 +88,11 @@ final class FijiRoundTripWatcher {
     }
 
     private func ensureWatchingDirectory(_ dir: URL) {
-        let fd = open(dir.path, O_EVTONLY)
+        let stdPath = dir.standardizedFileURL.path
+        guard !watchedDirPaths.contains(stdPath) else { return }
+        let fd = open(stdPath, O_EVTONLY)
         guard fd >= 0 else { return }
+        watchedDirPaths.insert(stdPath)
         let src = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
             eventMask: [.write, .rename, .attrib, .extend],
@@ -91,9 +100,7 @@ final class FijiRoundTripWatcher {
         )
         src.setEventHandler { [weak self] in
             Task { @MainActor in
-                // Brief debounce so Fiji finishes flushing TIFF / CSV bytes before we inspect.
-                try? await Task.sleep(for: .milliseconds(250))
-                self?.checkTargets()
+                self?.scheduleStabilityCheck()
             }
         }
         src.setCancelHandler {
@@ -104,25 +111,52 @@ final class FijiRoundTripWatcher {
         src.resume()
     }
 
-    private func checkTargets() {
-        let fm = FileManager.default
-        for i in targets.indices {
-            let t = targets[i]
-            guard fm.fileExists(atPath: t.url.path),
-                  let attrs = try? fm.attributesOfItem(atPath: t.url.path) else { continue }
-            let mod = attrs[.modificationDate] as? Date
-            let size = (attrs[.size] as? NSNumber)?.int64Value
-            let changed = (mod != t.lastMod) || (size != t.lastSize && (size ?? 0) > 0)
-            if changed {
-                targets[i].lastMod = mod
-                targets[i].lastSize = size
-                onUpdate(FijiRoundTripNotice(
-                    kind: t.kind,
-                    fileURL: t.url,
-                    label: t.label,
-                    detectedAt: Date()
-                ))
+    /// Requires 2 consecutive matching `(fileSize, modDate)` checks 250 ms apart before firing callbacks
+    /// so Fiji finishes flushing large TIFFs and `bigwarp_landmarks.csv` writes completely.
+    private func scheduleStabilityCheck() {
+        stabilityCheckTask?.cancel()
+        stabilityCheckTask = Task { @MainActor [weak self] in
+            var previous: [Int: (size: Int64, mod: Date?)] = [:]
+            for _ in 0..<24 {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self else { return }
+                let fm = FileManager.default
+                var pendingUnstable = false
+                for i in self.targets.indices {
+                    let t = self.targets[i]
+                    guard fm.fileExists(atPath: t.url.path),
+                          let attrs = try? fm.attributesOfItem(atPath: t.url.path) else {
+                        previous.removeValue(forKey: i)
+                        continue
+                    }
+                    let mod = attrs[.modificationDate] as? Date
+                    let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                    let changed = size > 0 && ((mod != t.lastMod) || (size != t.lastSize))
+                    guard changed else {
+                        previous.removeValue(forKey: i)
+                        continue
+                    }
+                    if let prev = previous[i], prev.size == size, prev.mod == mod {
+                        self.targets[i].lastMod = mod
+                        self.targets[i].lastSize = size
+                        previous.removeValue(forKey: i)
+                        self.onUpdate(FijiRoundTripNotice(
+                            kind: t.kind,
+                            fileURL: t.url,
+                            label: t.label,
+                            detectedAt: Date()
+                        ))
+                    } else {
+                        previous[i] = (size: size, mod: mod)
+                        pendingUnstable = true
+                    }
+                }
+                if !pendingUnstable {
+                    self.stabilityCheckTask = nil
+                    return
+                }
             }
+            self?.stabilityCheckTask = nil
         }
     }
 }

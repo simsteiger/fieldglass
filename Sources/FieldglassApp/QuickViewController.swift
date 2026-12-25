@@ -238,6 +238,7 @@ final class QuickViewController: NSObject, NSWindowDelegate {
         case "g": model.toggleSplitGrid()
         case "p": model.toggleMIP()
         case "m": model.toggleMasks()
+        case "i": if model.bundle != nil { model.showProvenancePopover.toggle() } else { return false }
         case "w": if model.canCompare || model.compareMode != .off { model.toggleCompare(.wipe) } else { return false }
         case "d": if model.canCompare || model.compareMode != .off { model.toggleCompare(.difference) } else { return false }
         case "1", "2", "3", "4", "5", "6", "7", "8", "9":
@@ -352,9 +353,7 @@ private struct QuickTopBar: View {
                         .font(Darkroom.mono)
                         .foregroundStyle(Darkroom.secondary)
                         .lineLimit(1)
-                    if let info = b.dipsInfo {
-                        DIPSInfoButton(model: model, bundle: b, info: info)
-                    }
+                    DIPSInfoButton(model: model, bundle: b, info: b.dipsInfo)
                     if b.isLabelMask {
                         LabelMaskBadge(cells: b.maskCellCount)
                     }
@@ -362,13 +361,13 @@ private struct QuickTopBar: View {
                 if let position = model.folderPositionLabel {
                     HStack(spacing: 2) {
                         Button { model.stepFolder(by: -1) } label: { Image(systemName: "chevron.left") }
-                            .help("Previous TIFF in folder (←)")
+                            .help("Previous image in folder (←)")
                         Text(verbatim: position)
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(Darkroom.secondary)
                             .padding(.horizontal, 4)
                         Button { model.stepFolder(by: 1) } label: { Image(systemName: "chevron.right") }
-                            .help("Next TIFF in folder (→)")
+                            .help("Next image in folder (→)")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                 }

@@ -287,12 +287,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// True while a text field (e.g. the numeric B/W entry) has keyboard focus: plain-letter menu
     /// equivalents must never steal its keystrokes.
     private var isEditingText: Bool {
-        NSApp.keyWindow?.firstResponder is NSTextView
+        isEditingText(in: NSApp.keyWindow)
+    }
+
+    private func isEditingText(in keyWin: NSWindow?) -> Bool {
+        keyWin?.firstResponder is NSTextView
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         model.windowManager = workbenchWindows
+        model.onOpenGlobalSingletonWindow = { [weak self] sheet, tab in
+            self?.openGlobalSingletonWorkbenchWindow(sheet, preferencesTab: tab)
+        }
         model.onOpenBundleInNewWindow = { [weak self] bundle, masks, rois, spots, title, displayState in
             self?.openWorkspaceInNewWindow(
                 bundle: bundle,
@@ -361,166 +368,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             self.clearAllSpacePanning()
             return event
         }
-        // Window-level `?`, Space-pan, Zoom, Floating-Utility forwarding & Esc monitor:
+        // Window-level ⌘Z/⇧⌘Z, `?`, Space-pan, Zoom, Floating-Workbench forwarding & Esc monitor:
         // - Never steals keys while a modal dialog/sheet is active.
+        // - ⌘Z / ⇧⌘Z Undo & Redo work immediately across ALL windows (darkroom, QuickView, and every floating
+        //   workbench window), deferring to NSTextView ONLY when the focused text editor actually has undoable text.
         // - Esc while editing text dispatches cancelOperation so SwiftUI `.onExitCommand` runs cleanly,
         //   then blurs first responder (restoring the Metal canvas on darkroom windows).
         // - Esc while loading immediately calls cancelLoad() (1 press even if cleanView was active).
-        // - Inside floating utility windows (ROI/Mask/Spot/Analysis Studio), Esc cancels active draw tools ONLY
-        //   (preserving Threshold/Cell/ROI state), then closes the window; plain channel/zoom/view shortcuts forward cleanly!
+        // - Inside floating workbench windows (except Preferences & Pipeline Runner), context-local keys and
+        //   universal canvas/view/channel/hyperstack shortcuts forward cleanly while never hijacking text fields!
         // - Plain `?` opens Keyboard Shortcuts (routing QuickView to main model's windowManager).
         mainKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            guard NSApp.modalWindow == nil, NSApp.keyWindow?.attachedSheet == nil else { return event }
-
-            // Esc while editing text: dispatch cancelOperation so SwiftUI `.onExitCommand` fires cleanly,
-            // then restore the canvas responder on darkroom windows (or blur elsewhere) so ROI keys keep working.
-            if event.keyCode == 53, self.isEditingText {
-                let keyWin = NSApp.keyWindow
-                NSApp.sendAction(#selector(NSResponder.cancelOperation(_:)), to: nil, from: nil)
-                if keyWin === self.window {
-                    keyWin?.makeFirstResponder(self.model.canvas)
-                } else if let extra = self.extraDarkroomWindows.first(where: { $0.window === keyWin }) {
-                    keyWin?.makeFirstResponder(extra.model.canvas)
-                } else {
-                    keyWin?.makeFirstResponder(nil)
-                }
-                return nil
-            }
-            guard !self.isEditingText else { return event }
-            guard let key = NSApp.keyWindow else { return event }
-
-            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
-            let nonShiftMods = mods.intersection([.command, .control, .option])
-            let rawChars = event.charactersIgnoringModifiers ?? ""
-            let lowerChars = rawChars.lowercased()
-
-            // `?` opens Shortcuts overlay (even from QuickView via main `self.model`).
-            if rawChars == "?", nonShiftMods.isEmpty {
-                let targetModel = self.quickView.isKeyPanel ? self.model : self.activeModel
-                targetModel.openShortcuts()
-                return nil
-            }
-
-            let ownerWindow: NSWindow?
-            let ownerModel: AppModel
-            let ownerWorkbench: WorkbenchWindowManager?
-            if self.quickView.isKeyPanel {
-                ownerWindow = self.quickView.hudPanel
-                ownerModel = self.quickView.model
-                ownerWorkbench = nil
-            } else if let extra = self.extraDarkroomWindows.first(where: { $0.window === key || $0.workbench.isWorkbenchWindow(key) }) {
-                ownerWindow = extra.window
-                ownerModel = extra.model
-                ownerWorkbench = extra.workbench
-            } else {
-                ownerWindow = self.window
-                ownerModel = self.model
-                ownerWorkbench = self.workbenchWindows
-            }
-
-            // Spacebar: during any active draw/ruler/crop/landmark mode, Space strictly activates temporary pan
-            // (NEVER fires Blink or closes QuickView!). Outside draw tools, suppress key-repeat strobing!
-            if event.keyCode == 49, nonShiftMods.isEmpty {
-                if ownerModel.hasActiveDrawTool {
-                    ownerModel.isSpacePanning = true
-                    ownerModel.canvas?.refreshCanvasCursor()
-                    return nil
-                }
-                if event.isARepeat { return nil }
-            }
-
-            // Universal ⌘= / ⌘+ / ⌘- zoom support (in addition to unshifted = / -).
-            if mods == [.command] || mods == [.command, .shift] {
-                if rawChars == "=" || rawChars == "+" {
-                    if ownerModel.bundle != nil { ownerModel.zoomStep(in: true); return nil }
-                } else if rawChars == "-" {
-                    if ownerModel.bundle != nil { ownerModel.zoomStep(in: false); return nil }
-                }
-            }
-
-            // Esc handling: LoadingOverlay cancel takes absolute top priority!
-            if event.keyCode == 53 {
-                if ownerModel.isLoading {
-                    ownerModel.cancelLoad()
-                    return nil
-                }
-                if let wb = ownerWorkbench, let kind = wb.kind(for: key) {
-                    let isFloatingUtility = (kind == .roiManager || kind == .maskManager || kind == .spotManager || kind == .analysisStudio)
-                    if isFloatingUtility, ownerModel.cancelActiveDrawToolOnly() {
-                        return nil
-                    }
-                    wb.close(kind)
-                    return nil
-                }
-                guard key === ownerWindow, key.attachedSheet == nil else { return event }
-                if ownerModel.errorMessage != nil {
-                    ownerModel.dismissError()
-                    return nil
-                }
-                return ownerModel.escapeAction() ? nil : event
-            }
-
-            // Forward common channel/zoom/view shortcuts when a floating utility window is key and not editing text!
-            if let wb = ownerWorkbench, let kind = wb.kind(for: key),
-               (kind == .roiManager || kind == .maskManager || kind == .spotManager || kind == .analysisStudio) {
-                if mods == [.option], let n = Int(lowerChars), (1...9).contains(n) {
-                    ownerModel.solo(n - 1)
-                    return nil
-                }
-                if nonShiftMods.isEmpty {
-                    if mods.isEmpty, let n = Int(lowerChars), (1...9).contains(n) {
-                        ownerModel.toggleVisibility(n - 1)
-                        return nil
-                    }
-                    switch rawChars {
-                    case "0": ownerModel.fit(); return nil
-                    case "=", "+": ownerModel.zoomStep(in: true); return nil
-                    case "-": ownerModel.zoomStep(in: false); return nil
-                    case "[": ownerModel.stepZ(-1); return nil
-                    case "]": ownerModel.stepZ(1); return nil
-                    default: break
-                    }
-                    if kind == .roiManager,
-                       ownerModel.showManagedROIs, !ownerModel.effectiveSelectedROIIDs.isEmpty {
-                        let step: Double = mods.contains(.shift) ? 10.0 : 1.0
-                        switch event.keyCode {
-                        case 123: ownerModel.nudgeSelectedROIs(dx: -step, dy: 0); return nil
-                        case 124: ownerModel.nudgeSelectedROIs(dx: step, dy: 0); return nil
-                        case 125: ownerModel.nudgeSelectedROIs(dx: 0, dy: step); return nil
-                        case 126: ownerModel.nudgeSelectedROIs(dx: 0, dy: -step); return nil
-                        default: break
-                        }
-                    }
-                    if mods.isEmpty {
-                        switch lowerChars {
-                        case "m": ownerModel.toggleMasks(); return nil
-                        case "o": ownerModel.toggleSpots(); return nil
-                        default: break
-                        }
-                        if kind == .roiManager, (event.keyCode == 51 || event.keyCode == 117),
-                           ownerModel.showManagedROIs, !ownerModel.effectiveSelectedROIIDs.isEmpty {
-                            ownerModel.deleteSelectedManagedROI()
-                            return nil
-                        }
-                    }
-                }
-            }
-
-            // Plain ← / → folder & drop-queue browsing in Simple Mode (works even if canvas lost first responder!).
-            if key === ownerWindow, mods.isEmpty, (event.keyCode == 123 || event.keyCode == 124),
-               ownerModel.isSimpleMode, ownerModel.effectiveSelectedROIIDs.isEmpty,
-               ownerModel.folderTIFFs.count > 1 {
-                ownerModel.stepFolder(by: event.keyCode == 123 ? -1 : 1)
-                return nil
-            }
-
-            // Main/secondary darkroom fallback for Shift+= (`+`) and unshifted `=` when canvas isn't first responder.
-            if key === ownerWindow, nonShiftMods.isEmpty, (rawChars == "=" || rawChars == "+"), ownerModel.bundle != nil {
-                ownerModel.zoomStep(in: true)
-                return nil
-            }
-            return event
+            return self.handleLocalKeyDownEvent(event, keyWindowOverride: nil)
         }
         quickView.onPromote = { [weak self] state in
             self?.promoteFromQuickView(state)
@@ -650,6 +510,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if let m = mainKeyMonitor { NSEvent.removeMonitor(m); mainKeyMonitor = nil }
         if let m = keyUpMonitor { NSEvent.removeMonitor(m); keyUpMonitor = nil }
         workbenchWindows.closeAll()
+        for extra in extraDarkroomWindows {
+            extra.workbench.closeAll()
+        }
         quickView.close()
         return .terminateNow
     }
@@ -743,28 +606,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         clearAllSpacePanning()
     }
 
+    /// Prompts to save or discard unsaved cropped workspace windows before closing them,
+    /// so accidental ⌘W never silently destroys an unsaved cropout.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard let entry = extraDarkroomWindows.first(where: { $0.window === sender }),
+              entry.model.isUnsavedCropWorkspace,
+              entry.model.bundle != nil else {
+            return true
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Save cropped dataset before closing?"
+        alert.informativeText = "This cropped workspace has not been saved yet. Save it as a 16-bit TIFF or .fgproject, or discard it."
+        alert.addButton(withTitle: "Save Dataset…")
+        alert.addButton(withTitle: "Discard")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate()
+        let response = alert.runModal()
+        switch response {
+        case .alertFirstButtonReturn:
+            entry.model.presentSaveDatasetPanel(onSaved: { [weak sender] in
+                sender?.close()
+            })
+            return false
+        case .alertSecondButtonReturn:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// ⌘W / red close button: drop the bundle, caches, dataset-bound subwindows and GPU textures at once,
     /// so memory returns to baseline and the old image can never reappear when the window is reopened.
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow else { return }
         if closing === window {
             workbenchWindows.closeDataBoundWindows(keepRunningRunner: true)
+            model.cleanupStagedCropCacheDirectory()
             model.clear(purgeCaches: true)
             return
         }
         if let idx = extraDarkroomWindows.firstIndex(where: { $0.window === closing }) {
             let entry = extraDarkroomWindows.remove(at: idx)
             entry.workbench.closeAll()
+            entry.model.cleanupStagedCropCacheDirectory()
             entry.model.clear(purgeCaches: true)
             WindowSyncManager.shared.unregister(entry.model)
             entry.window.contentView = nil
         }
     }
 
+    private func openGlobalSingletonWorkbenchWindow(_ sheet: ActiveWorkbenchSheet, preferencesTab: PreferencesTab?) {
+        if let tab = preferencesTab {
+            model.activePreferencesTab = tab
+        }
+        model.openWorkbenchWindows.insert(sheet.windowKind)
+        workbenchWindows.open(sheet, model: model)
+    }
+
     @objc private func menuNewWindow() {
         let m = AppModel()
         let wm = WorkbenchWindowManager(model: m, isSecondaryWindow: true)
         m.windowManager = wm
+        m.onOpenGlobalSingletonWindow = { [weak self] sheet, tab in
+            self?.openGlobalSingletonWorkbenchWindow(sheet, preferencesTab: tab)
+        }
         m.onOpenBundleInNewWindow = { [weak self] bundle, masks, rois, spots, title, displayState in
             self?.openWorkspaceInNewWindow(
                 bundle: bundle,
@@ -816,6 +722,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let m = AppModel()
         let wm = WorkbenchWindowManager(model: m, isSecondaryWindow: true)
         m.windowManager = wm
+        m.onOpenGlobalSingletonWindow = { [weak self] sheet, tab in
+            self?.openGlobalSingletonWorkbenchWindow(sheet, preferencesTab: tab)
+        }
         m.onOpenBundleInNewWindow = { [weak self] b2, m2, r2, s2, t2, ds2 in
             self?.openWorkspaceInNewWindow(
                 bundle: b2,
@@ -878,12 +787,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuOpenSampleDataset() { ensureDarkroomWindowVisible().openSampleDataset() }
     @objc private func menuSaveROIsAndMasksPackage() { activeModel.presentSaveROIsAndMasksPackagePanel() }
     @objc private func menuPreferences() {
-        let target = quickView.isKeyPanel ? model : activeModel
-        target.openPreferences()
+        openGlobalSingletonWorkbenchWindow(.preferences, preferencesTab: nil)
     }
     @objc private func menuShortcuts() {
-        let target = quickView.isKeyPanel ? model : activeModel
-        target.openShortcuts()
+        openGlobalSingletonWorkbenchWindow(.shortcuts, preferencesTab: nil)
     }
     @objc private func menuToggleWorkspaceMode() { activeModel.toggleWorkspaceMode() }
     @objc private func menuPrevFolderImage() { activeModel.stepFolder(by: -1) }
@@ -909,17 +816,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         ensureDarkroomWindowVisible().runInstantRadialSymmetryLayer()
     }
     @objc private func menuUndo() {
-        if !isEditingText && activeModel.canUndo {
-            activeModel.performUndo()
-        } else {
+        if isEditingText,
+           let um = (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager,
+           um.canUndo {
             NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+            return
+        }
+        if activeModel.canUndo {
+            activeModel.performUndo()
         }
     }
     @objc private func menuRedo() {
-        if !isEditingText && activeModel.canRedo {
-            activeModel.performRedo()
-        } else {
+        if isEditingText,
+           let um = (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager,
+           um.canRedo {
             NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
+            return
+        }
+        if activeModel.canRedo {
+            activeModel.performRedo()
         }
     }
 
@@ -931,11 +846,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let paths = queryItems
             .filter { $0.name == "path" }
             .compactMap(\.value)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .map(HeadlessCLI.resolve)
         let wantsSeams: Bool = queryItems
             .first(where: { $0.name == "seams" })?.value
             .map { ["1", "true", "yes"].contains($0.lowercased()) } ?? false
+        let diffURL: URL? = queryItems
+            .first(where: { $0.name == "diff" })?.value
+            .flatMap { val -> URL? in
+                let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : HeadlessCLI.resolve(trimmed)
+            }
+        let recipeURL: URL? = queryItems
+            .first(where: { $0.name == "recipe" })?.value
+            .flatMap { val -> URL? in
+                let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : HeadlessCLI.resolve(trimmed)
+            }
+        let panelName: String? = queryItems
+            .first(where: { $0.name == "panel" })?.value
+            .flatMap { val -> String? in
+                let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return trimmed.isEmpty ? nil : trimmed
+            }
         let action = (url.host ?? comps?.path ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+
+        if action == "open", paths.isEmpty, let panelName, model.bundle != nil {
+            showMainWindow()
+            if wantsSeams, model.canShowSeams { model.showStitchSeams = true }
+            if let recipeURL, FileManager.default.fileExists(atPath: recipeURL.path),
+               let recipe = try? DisplayRecipe.load(from: recipeURL) {
+                model.applyDisplayRecipe(recipe)
+            }
+            if let diffURL, FileManager.default.fileExists(atPath: diffURL.path) {
+                model.loadExternalPartnerImage(url: diffURL, defaultMode: .difference)
+            }
+            model.openNamedWorkbenchPanel(panelName)
+            return
+        }
+
         guard !paths.isEmpty else {
             showError("fieldglass://\(action) needs at least one ?path=<percent-encoded path>")
             return
@@ -943,13 +892,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         switch action {
         case "open":
             showMainWindow()
-            if wantsSeams { model.pendingOpenWithSeams = true }
+            model.pendingOpenWithSeams = wantsSeams
+            model.pendingSchemeDiffURL = diffURL
+            model.pendingSchemeRecipeURL = recipeURL
+            model.pendingSchemePanel = panelName
             model.reload(urls: paths)
         case "quickview":
             quickView.show(urls: paths)
         case "open-stack":
             showMainWindow()
-            if wantsSeams { model.pendingOpenWithSeams = true }
+            model.pendingOpenWithSeams = wantsSeams
+            model.pendingSchemeDiffURL = diffURL
+            model.pendingSchemeRecipeURL = recipeURL
+            model.pendingSchemePanel = panelName
             if paths.count == 1 {
                 let first = paths[0]
                 Task { [weak self] in
@@ -1242,6 +1197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(analyze, "Run Spotiflow Batch…", #selector(menuRunSpotiflow), "", [])
         add(analyze, "Import Spots CSV…", #selector(menuLoadSpotiflowCSV), "", [])
         add(analyze, "Analysis Studio (Threshold & Colocalization)…", #selector(menuAnalysisStudio), "t", [.command, .shift])
+        add(analyze, "Spatial Compartments…", #selector(menuSpatialCompartments), "k", [.command, .option])
         analyze.addItem(.separator())
         add(analyze, "Add Selection to ROI Manager", #selector(menuAddSelectionToROI), "t", [])
         add(analyze, "Measure ROIs", #selector(menuMeasureROIs), "m", [.command, .option])
@@ -1370,7 +1326,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
               let folder = RecentItemsStore.loadFolders().first(where: { $0.path == path }) else { return }
         ensureDarkroomWindowVisible().openRecentFolder(folder, browseInPanel: false)
     }
-    @objc private func menuClearRecent() { model.clearRecentItems() }
+    @objc private func menuClearRecent() {
+        activeModel.clearRecentItems()
+        model.reloadRecentItemsFromStore()
+        quickView.model.reloadRecentItemsFromStore()
+        for extra in extraDarkroomWindows {
+            extra.model.reloadRecentItemsFromStore()
+        }
+    }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === openRecentMenu else { return }
@@ -1469,10 +1432,386 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuLoadSiblings() { activeModel.loadSiblingStack() }
     @objc private func menuActualSize() { activeModel.actualSize() }
 
-    /// Plain-key (non-Command/Control) actions: only when the main darkroom or QuickView panel is key
-    /// (never while typing in a text field or while focused on an auxiliary workbench subwindow).
+    /// Floating workbench windows that forward universal canvas, view, channel & hyperstack shortcuts.
+    /// Excludes Preferences, Pipeline Runner, and Shortcuts (where users type filters or edit paths/commands;
+    /// `Esc`, `⌘Z`, `⇧⌘Z`, `⌘.`, `⌘↩` still work there).
+    private func supportsFloatingWorkbenchShortcuts(_ kind: WorkbenchWindowKind) -> Bool {
+        kind != .preferences && kind != .runner && kind != .shortcuts
+    }
+
+    private var activeWorkbenchWindowKind: WorkbenchWindowKind? {
+        guard let key = NSApp.keyWindow else { return nil }
+        if let k = workbenchWindows.kind(for: key) { return k }
+        return extraDarkroomWindows.compactMap { $0.workbench.kind(for: key) }.first
+    }
+
+    /// Unified key-down router invoked by `mainKeyMonitor` (and directly testable with a synthetic key window).
+    func handleLocalKeyDownEvent(_ event: NSEvent, keyWindowOverride: NSWindow? = nil) -> NSEvent? {
+        let effectiveKey = keyWindowOverride ?? NSApp.keyWindow
+        guard NSApp.modalWindow == nil, effectiveKey?.attachedSheet == nil else { return event }
+
+        let editing = isEditingText(in: effectiveKey)
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let nonShiftMods = mods.intersection([.command, .control, .option])
+        let rawChars = event.charactersIgnoringModifiers ?? ""
+        let lowerChars = rawChars.lowercased()
+
+        // Universal ⌘Z / ⇧⌘Z Undo & Redo across ALL windows (darkroom, secondary darkrooms,
+        // QuickView, and every floating workbench window). Defer to NSTextView ONLY if its own
+        // undoManager actually has text edits to undo/redo!
+        if lowerChars == "z", (mods == [.command] || mods == [.command, .shift]) {
+            let isRedo = mods.contains(.shift)
+            if editing,
+               let um = (effectiveKey?.firstResponder as? NSTextView)?.undoManager {
+                if isRedo ? um.canRedo : um.canUndo {
+                    return event
+                }
+            }
+            let target: AppModel = {
+                if let k = effectiveKey,
+                   let extra = extraDarkroomWindows.first(where: { $0.window === k || $0.workbench.isWorkbenchWindow(k) }) {
+                    return extra.model
+                }
+                return activeModel
+            }()
+            if isRedo {
+                if target.canRedo {
+                    target.performRedo()
+                    return nil
+                }
+            } else {
+                if target.canUndo {
+                    target.performUndo()
+                    return nil
+                }
+            }
+            return event
+        }
+
+        // Esc while editing text: dispatch cancelOperation so SwiftUI `.onExitCommand` fires cleanly,
+        // then restore the canvas responder on darkroom windows (or blur elsewhere) so ROI keys keep working.
+        if event.keyCode == 53, editing {
+            NSApp.sendAction(#selector(NSResponder.cancelOperation(_:)), to: nil, from: nil)
+            if effectiveKey === window {
+                effectiveKey?.makeFirstResponder(model.canvas)
+            } else if let extra = extraDarkroomWindows.first(where: { $0.window === effectiveKey }) {
+                effectiveKey?.makeFirstResponder(extra.model.canvas)
+            } else {
+                effectiveKey?.makeFirstResponder(nil)
+            }
+            return nil
+        }
+        guard !editing else { return event }
+        guard let key = effectiveKey else { return event }
+
+        // `?` opens the app-wide singleton Shortcuts overlay.
+        if rawChars == "?", nonShiftMods.isEmpty {
+            openGlobalSingletonWorkbenchWindow(.shortcuts, preferencesTab: nil)
+            return nil
+        }
+
+        let ownerWindow: NSWindow?
+        let ownerModel: AppModel
+        let ownerWorkbench: WorkbenchWindowManager?
+        if keyWindowOverride == nil && quickView.isKeyPanel {
+            ownerWindow = quickView.hudPanel
+            ownerModel = quickView.model
+            ownerWorkbench = nil
+        } else if let extra = extraDarkroomWindows.first(where: { $0.window === key || $0.workbench.isWorkbenchWindow(key) }) {
+            ownerWindow = extra.window
+            ownerModel = extra.model
+            ownerWorkbench = extra.workbench
+        } else {
+            ownerWindow = window
+            ownerModel = model
+            ownerWorkbench = workbenchWindows
+        }
+
+        // Spacebar: during any active draw/ruler/crop/landmark mode, Space strictly activates temporary pan
+        // (NEVER fires Blink or closes QuickView!). Outside draw tools, suppress key-repeat strobing!
+        if event.keyCode == 49, nonShiftMods.isEmpty {
+            if ownerModel.hasActiveDrawTool {
+                ownerModel.isSpacePanning = true
+                ownerModel.canvas?.refreshCanvasCursor()
+                return nil
+            }
+            if event.isARepeat { return nil }
+        }
+
+        // Universal ⌘= / ⌘+ / ⌘- zoom support (in addition to unshifted = / -).
+        if mods == [.command] || mods == [.command, .shift] {
+            if rawChars == "=" || rawChars == "+" {
+                if ownerModel.bundle != nil { ownerModel.zoomStep(in: true); return nil }
+            } else if rawChars == "-" {
+                if ownerModel.bundle != nil { ownerModel.zoomStep(in: false); return nil }
+            }
+        }
+
+        // Esc handling: LoadingOverlay cancel takes absolute top priority!
+        if event.keyCode == 53 {
+            if ownerModel.isLoading {
+                ownerModel.cancelLoad()
+                return nil
+            }
+            if let wb = ownerWorkbench, let kind = wb.kind(for: key) {
+                let isDrawToolHost = (kind == .roiManager || kind == .maskManager || kind == .spotManager || kind == .analysisStudio || kind == .spatialCompanion)
+                if isDrawToolHost, ownerModel.cancelActiveDrawToolOnly() {
+                    return nil
+                }
+                wb.close(kind)
+                return nil
+            }
+            guard key === ownerWindow, key.attachedSheet == nil else { return event }
+            if ownerModel.errorMessage != nil {
+                ownerModel.dismissError()
+                return nil
+            }
+            return ownerModel.escapeAction() ? nil : event
+        }
+
+        // Unified floating workbench shortcut forwarding (all non-modal floating windows except Preferences & Pipeline Runner).
+        if let wb = ownerWorkbench, let kind = wb.kind(for: key) {
+            if handleFloatingWorkbenchKeyEvent(event, ownerModel: ownerModel, ownerWorkbench: wb, kind: kind, isEditing: editing) {
+                return nil
+            }
+        }
+
+        // Darkroom non-editing keyboard fallbacks (work even when SwiftUI sidebar/toolbar has focus instead of Metal canvas):
+        if key === ownerWindow, nonShiftMods.isEmpty {
+            // Return / Enter: commit active polygon (>=3 vertices) or multi-point ROI.
+            if mods.isEmpty, (event.keyCode == 36 || event.keyCode == 76) {
+                if ownerModel.activePolygonPoints.count >= 3 {
+                    ownerModel.commitActivePolygonROI()
+                    return nil
+                }
+                if !ownerModel.activeMultiPoints.isEmpty {
+                    ownerModel.commitActiveMultiPointROI()
+                    return nil
+                }
+            }
+            // Delete / Forward Delete: pop last active ROI vertex, else delete selected managed ROI(s).
+            if mods.isEmpty, (event.keyCode == 51 || event.keyCode == 117) {
+                if ownerModel.popLastActiveROIVertex() {
+                    return nil
+                }
+                if ownerModel.showManagedROIs, !ownerModel.effectiveSelectedROIIDs.isEmpty {
+                    ownerModel.deleteSelectedManagedROI()
+                    return nil
+                }
+            }
+            // Arrow / Shift+Arrow: nudge selected ROI(s) by 1 px / 10 px.
+            if ownerModel.showManagedROIs, !ownerModel.effectiveSelectedROIIDs.isEmpty,
+               (mods.isEmpty || mods == [.shift]) {
+                let step: Double = mods.contains(.shift) ? 10.0 : 1.0
+                switch event.keyCode {
+                case 123: ownerModel.nudgeSelectedROIs(dx: -step, dy: 0); return nil
+                case 124: ownerModel.nudgeSelectedROIs(dx: step, dy: 0); return nil
+                case 125: ownerModel.nudgeSelectedROIs(dx: 0, dy: step); return nil
+                case 126: ownerModel.nudgeSelectedROIs(dx: 0, dy: -step); return nil
+                default: break
+                }
+            }
+            // Plain ← / → folder & drop-queue browsing in BOTH Simple & Advanced Mode whenever no ROI/draw/landmark mode is active!
+            if mods.isEmpty, (event.keyCode == 123 || event.keyCode == 124),
+               ownerModel.effectiveSelectedROIIDs.isEmpty,
+               ownerModel.roiDrawTool == .none,
+               !ownerModel.isPlacingLandmark,
+               ownerModel.folderTIFFs.count > 1 {
+                ownerModel.stepFolder(by: event.keyCode == 123 ? -1 : 1)
+                return nil
+            }
+            // Main/secondary darkroom fallback for Shift+= (`+`) and unshifted `=` when canvas isn't first responder.
+            if (rawChars == "=" || rawChars == "+"), ownerModel.bundle != nil {
+                ownerModel.zoomStep(in: true)
+                return nil
+            }
+        }
+        return event
+    }
+
+    /// Unified keyboard router for ALL non-modal floating workbench windows.
+    /// Checks context-local keys first, then universal canvas/view/channel/hyperstack shortcuts.
+    /// Keeps `Tab` strictly darkroom-only so macOS keyboard focus navigation in floating windows still works.
+    private func handleFloatingWorkbenchKeyEvent(
+        _ event: NSEvent,
+        ownerModel: AppModel,
+        ownerWorkbench: WorkbenchWindowManager,
+        kind: WorkbenchWindowKind,
+        isEditing: Bool
+    ) -> Bool {
+        _ = ownerWorkbench
+        guard !isEditing, supportsFloatingWorkbenchShortcuts(kind) else { return false }
+
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let nonShiftMods = mods.intersection([.command, .control, .option])
+        let rawChars = event.charactersIgnoringModifiers ?? ""
+        let lowerChars = rawChars.lowercased()
+        let hasBundle = ownerModel.bundle != nil
+
+        // Option-modified universal shortcuts (⌥1–9 Solo channel, ⌥←/⌥→ Folder browse)
+        if mods == [.option] {
+            if hasBundle, let n = Int(lowerChars), (1...9).contains(n) {
+                ownerModel.solo(n - 1)
+                return true
+            }
+            if event.keyCode == 123, ownerModel.folderTIFFs.count > 1 {
+                ownerModel.stepFolder(by: -1)
+                return true
+            }
+            if event.keyCode == 124, ownerModel.folderTIFFs.count > 1 {
+                ownerModel.stepFolder(by: 1)
+                return true
+            }
+            return false
+        }
+
+        guard nonShiftMods.isEmpty else { return false }
+
+        // 1. Context-local shortcuts (checked before universal canvas shortcuts)
+        switch kind {
+        case .roiManager:
+            if ownerModel.showManagedROIs, !ownerModel.effectiveSelectedROIIDs.isEmpty {
+                let step: Double = mods.contains(.shift) ? 10.0 : 1.0
+                switch event.keyCode {
+                case 123: ownerModel.nudgeSelectedROIs(dx: -step, dy: 0); return true
+                case 124: ownerModel.nudgeSelectedROIs(dx: step, dy: 0); return true
+                case 125: ownerModel.nudgeSelectedROIs(dx: 0, dy: step); return true
+                case 126: ownerModel.nudgeSelectedROIs(dx: 0, dy: -step); return true
+                default: break
+                }
+                if mods.isEmpty, (event.keyCode == 51 || event.keyCode == 117) {
+                    ownerModel.deleteSelectedManagedROI()
+                    return true
+                }
+            }
+            if mods.isEmpty, hasBundle {
+                switch lowerChars {
+                case "t": ownerModel.addCurrentSelectionToROIManager(); return true
+                case "r": ownerModel.toggleRulerMode(); return true
+                case "x": ownerModel.toggleSpotROIMode(autoOpenInvestigator: false); return true
+                default: break
+                }
+            }
+        case .spotManager:
+            if mods.isEmpty, (event.keyCode == 123 || event.keyCode == 124) {
+                let delta = (event.keyCode == 123 ? -1 : 1)
+                if ownerModel.activeSpotInvestigatorListTabIsOverlap {
+                    ownerModel.spotOverlapClusterStepDelta = delta
+                    ownerModel.spotOverlapClusterStepSignal &+= 1
+                    return true
+                }
+                if ownerModel.stepSelectedSpot(by: delta) {
+                    return true
+                }
+            }
+        case .zOrtho:
+            if mods.isEmpty {
+                if rawChars == "[" {
+                    ownerModel.zOrthoStepDelta = -1
+                    ownerModel.zOrthoStepSignal &+= 1
+                    return true
+                }
+                if rawChars == "]" {
+                    ownerModel.zOrthoStepDelta = 1
+                    ownerModel.zOrthoStepSignal &+= 1
+                    return true
+                }
+            }
+        default:
+            break
+        }
+
+        // 2. Universal Canvas / View / Channel / Compare / Hyperstack shortcuts
+        guard hasBundle else { return false }
+
+        if mods == [.shift] {
+            if lowerChars == "a" { ownerModel.smartBrightnessAll(); return true }
+            if lowerChars == "f" { ownerModel.toggleFullWindowAll(); return true }
+            if rawChars == "{" || rawChars == "[" {
+                if ownerModel.bundle?.stackDimensions?.hasT == true {
+                    ownerModel.stepT(-1)
+                    return true
+                }
+                return false
+            }
+            if rawChars == "}" || rawChars == "]" {
+                if ownerModel.bundle?.stackDimensions?.hasT == true {
+                    ownerModel.stepT(1)
+                    return true
+                }
+                return false
+            }
+            if rawChars == "+" || rawChars == "=" {
+                ownerModel.zoomStep(in: true)
+                return true
+            }
+            return false
+        }
+
+        guard mods.isEmpty else { return false }
+
+        if let n = Int(lowerChars), (1...9).contains(n) {
+            ownerModel.toggleVisibility(n - 1)
+            return true
+        }
+        if event.keyCode == 49 {
+            if !event.isARepeat, !ownerModel.hasActiveDrawTool, ownerModel.canSpaceBlink {
+                ownerModel.spaceAction()
+                return true
+            }
+            return false
+        }
+
+        switch lowerChars {
+        case "0": ownerModel.fit(); return true
+        case "=", "+": ownerModel.zoomStep(in: true); return true
+        case "-": ownerModel.zoomStep(in: false); return true
+        case "a": ownerModel.autoWindowAll(); return true
+        case "l": ownerModel.toggleLogGamma(); return true
+        case "f": ownerModel.cycleLUT(); return true
+        case "c": ownerModel.toggleClipOverlay(); return true
+        case "m": ownerModel.toggleMasks(); return true
+        case "o": ownerModel.toggleSpots(); return true
+        case "s": ownerModel.toggleSeams(); return true
+        case "b": ownerModel.toggleScaleBar(); return true
+        case "g": ownerModel.toggleSplitGrid(); return true
+        case "i":
+            if ownerModel.cleanView { ownerModel.setCleanView(false) }
+            ownerModel.showProvenancePopover.toggle()
+            return true
+        case "w": ownerModel.toggleCompare(.wipe); return true
+        case "d": ownerModel.toggleCompare(.difference); return true
+        case "[":
+            if ownerModel.bundle?.stackDimensions?.hasZ == true { ownerModel.stepZ(-1); return true }
+            return false
+        case "]":
+            if ownerModel.bundle?.stackDimensions?.hasZ == true { ownerModel.stepZ(1); return true }
+            return false
+        case "p":
+            if ownerModel.bundle?.stackDimensions?.hasZ == true, !ownerModel.isMIPComputing {
+                ownerModel.toggleMIP()
+                return true
+            }
+            return false
+        case "\\":
+            if ownerModel.canPlayCine { ownerModel.toggleCine(); return true }
+            return false
+        case "r":
+            guard kind != .exportStudio else { return false }
+            ownerModel.toggleRulerMode(); return true
+        case "x":
+            guard kind != .exportStudio else { return false }
+            ownerModel.toggleSpotROIMode(autoOpenInvestigator: false); return true
+        case "t": ownerModel.addCurrentSelectionToROIManager(); return true
+        default:
+            return false
+        }
+    }
+
+    /// Plain-key (non-Command/Control) actions: active in darkrooms, QuickView, and non-modal floating
+    /// workbench windows (never while typing in a text field, Preferences, or Pipeline Runner).
     private func plainKey(_ body: (AppModel) -> Void) {
-        guard !isEditingText, isMainOrQuickViewKey else { return }
+        guard !isEditingText, canHandleCanvasShortcutsInKeyWindow else { return }
         body(activeModel)
     }
 
@@ -1480,6 +1819,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let key = NSApp.keyWindow
         let isDarkroom = (key === window) || extraDarkroomWindows.contains { $0.window === key }
         return (isDarkroom || quickView.isKeyPanel) && key?.sheetParent == nil && key?.attachedSheet == nil
+    }
+
+    private var canHandleCanvasShortcutsInKeyWindow: Bool {
+        if isMainOrQuickViewKey { return true }
+        guard let key = NSApp.keyWindow, key.sheetParent == nil, key.attachedSheet == nil else { return false }
+        guard let kind = activeWorkbenchWindowKind else { return false }
+        return supportsFloatingWorkbenchShortcuts(kind)
     }
 
     @objc private func menuFit() { plainKey { $0.fit() } }
@@ -1492,8 +1838,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuCycleLUT() { plainKey { $0.cycleLUT() } }
     @objc private func menuToggleClip() { plainKey { $0.toggleClipOverlay() } }
     @objc private func menuSpace() { plainKey { $0.spaceAction() } }
-    @objc private func menuCleanView() { plainKey { $0.toggleCleanView() } }
-    @objc private func menuProvenance() { plainKey { if $0.bundle != nil { $0.showProvenancePopover.toggle() } } }
+    @objc private func menuCleanView() {
+        guard !isEditingText, isMainOrQuickViewKey else { return }
+        activeModel.toggleCleanView()
+    }
+    @objc private func menuProvenance() {
+        plainKey {
+            guard $0.bundle != nil else { return }
+            if $0.cleanView { $0.setCleanView(false) }
+            $0.showProvenancePopover.toggle()
+        }
+    }
     @objc private func menuMasks() { plainKey { $0.toggleMasks() } }
     @objc private func menuZPrev() { plainKey { $0.stepZ(-1) } }
     @objc private func menuZNext() { plainKey { $0.stepZ(1) } }
@@ -1536,6 +1891,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuAnalysisStudio() {
         ensureDarkroomWindowVisible().openAnalysisStudio()
     }
+    @objc private func menuSpatialCompartments() {
+        ensureDarkroomWindowVisible().openSpatialCompartments()
+    }
     @objc private func menuToggleThreshold() { activeModel.toggleThresholdOverlay() }
     @objc private func menuPixelMatrix() { activeModel.togglePixelMatrix() }
     @objc private func menuOpenRegionInNewWindow() { activeModel.openActiveRegionInNewWindow() }
@@ -1571,12 +1929,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let isRGB = model.bundle?.isStandardRGB == true
         let inQuickView = quickView.isKeyPanel
 
-        // Any menu equivalent lacking Command or Control (plain letters, Shift+A, Shift+F, Option+1-6, Tab, Space)
-        // must NEVER hijack text fields or fire while focused inside a workbench subwindow!
+        // Menu equivalents lacking Command or Control (plain letters, Shift+A, Shift+F, Option+1-9, Option+Arrows, Space)
+        // never hijack text fields, Preferences, or Pipeline Runner — while staying enabled across darkroom, QuickView,
+        // and all other floating workbench windows. Tab (Clean View) stays strictly darkroom-only so Tab focus works in panels.
         if !item.keyEquivalent.isEmpty,
-           item.keyEquivalentModifierMask.intersection([.command, .control]).isEmpty,
-           (isEditingText || !isMainOrQuickViewKey) {
-            return false
+           item.keyEquivalentModifierMask.intersection([.command, .control]).isEmpty {
+            if isEditingText { return false }
+            if item.action == #selector(menuCleanView) {
+                if !isMainOrQuickViewKey { return false }
+            } else if !canHandleCanvasShortcutsInKeyWindow {
+                return false
+            }
         }
 
         switch item.action {
@@ -1659,23 +2022,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
             return hasBundle
         case #selector(menuUndo):
-            if isEditingText {
-                let um = (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager
-                item.title = um?.undoMenuItemTitle ?? "Undo"
-                return um?.canUndo == true
+            if isEditingText,
+               let um = (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager,
+               um.canUndo {
+                item.title = um.undoMenuItemTitle
+                return true
             }
             item.title = model.undoActionName.map { "Undo \($0)" } ?? "Undo"
             return model.canUndo
         case #selector(menuRedo):
-            if isEditingText {
-                let um = (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager
-                item.title = um?.redoMenuItemTitle ?? "Redo"
-                return um?.canRedo == true
+            if isEditingText,
+               let um = (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager,
+               um.canRedo {
+                item.title = um.redoMenuItemTitle
+                return true
             }
             item.title = model.redoActionName.map { "Redo \($0)" } ?? "Redo"
             return model.canRedo
         case #selector(menuToggleCompactChannelCards):
-            item.state = (model.compactChannelCardsOverride == true) ? .on : .off
+            item.state = (model.compactChannelCardsOverride == true) ? .on
+                : (model.compactChannelCardsOverride == nil ? .mixed : .off)
             return !inQuickView
         case #selector(menuMaskManager):
             item.state = model.showMaskManager ? .on : .off
@@ -1697,6 +2063,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return !inQuickView && hasBundle && !model.effectiveExportROIs().isEmpty
         case #selector(menuAnalysisStudio):
             item.state = model.showAnalysisStudio ? .on : .off
+            return !inQuickView && hasBundle && !isLabelMask
+        case #selector(menuSpatialCompartments):
             return !inQuickView && hasBundle && !isLabelMask
         case #selector(menuToggleThreshold):
             item.state = model.thresholdEnabled ? .on : .off
@@ -1826,10 +2194,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return model.canShowScaleBar
         case #selector(menuRuler):
             item.state = model.rulerMode ? .on : .off
-            return hasBundle && !model.splitGrid
+            return hasBundle && !model.splitGrid && activeWorkbenchWindowKind != .exportStudio
         case #selector(menuCanvasROI):
             item.state = (model.spotROIMode || model.spotROIRect != nil) ? .on : .off
-            return !inQuickView && hasBundle && !model.splitGrid
+            return !inQuickView && hasBundle && !model.splitGrid && activeWorkbenchWindowKind != .exportStudio
         case #selector(menuSplitGrid):
             item.state = model.splitGrid ? .on : .off
             return model.canSplitGrid

@@ -203,6 +203,16 @@ struct ProcessInspectorView: View {
             .disabled(!hasExportData)
             .help("Save analyzed tile CA & FFC metrics as CSV")
 
+            Button {
+                model.toggleSubwindowFloating(.processInspector)
+            } label: {
+                let isPinned = model.isSubwindowFloating(.processInspector)
+                Image(systemName: isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 10.5))
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSubwindowFloating(.processInspector)))
+            .help(model.isSubwindowFloating(.processInspector) ? "Unpin Process QC Investigator" : "Pin Process QC Investigator above canvas")
+
             Button("Done") { model.closeSubwindow(.processInspector) }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                 .keyboardShortcut(.cancelAction)

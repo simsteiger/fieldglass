@@ -14,7 +14,7 @@ import UniformTypeIdentifiers
 public enum FieldglassMCPServer {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "fieldglass"
-    public static let serverVersion = "1.3.1"
+    public static let serverVersion = "1.4.0"
 
     /// Runs the blocking newline-delimited JSON-RPC 2.0 stdio event loop (`fieldglass --mcp`).
     public static func runStdioLoop() -> Int32 {

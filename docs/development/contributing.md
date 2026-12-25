@@ -11,7 +11,7 @@ cd fieldglass
 # Build debug (must have 0 Swift warnings)
 swift build
 
-# Run full Swift Testing suite (84 tests across 14 suites)
+# Run full Swift Testing suite
 swift test
 
 # Build & install signed Release /Applications/Fieldglass.app

@@ -129,7 +129,9 @@ extension AppModel {
         arbitraryPartnerLabel = nil
         selectedPriorityROIID = nil
         selectedSpatialCellForensics = nil
-        partnerNudge = .identity
+        withImplicitUndoSuppressed {
+            partnerNudge = .identity
+        }
         bigWarpLandmarks = []
         isPlacingLandmark = false
         showBigWarpLandmarks = false
@@ -214,7 +216,9 @@ extension AppModel {
         arbitraryPartnerURL = nil
         arbitraryPartnerLabel = nil
         partnerChannelStates = []
-        partnerNudge = .identity
+        withImplicitUndoSuppressed {
+            partnerNudge = .identity
+        }
         showPartnerBlink = false
         isCompareLoading = false
         compareGeneration += 1
@@ -250,6 +254,7 @@ extension AppModel {
             let spatial: SpatialBundle
             let primary: ChannelBundle
             let partner: ChannelBundle?
+            let partnerWarning: String?
         }
 
         loadTask = Task { [weak self] in
@@ -258,20 +263,68 @@ extension AppModel {
                 return Result {
                     let spatial = try SpatialCompanionLoader.loadBundle(at: bundleURL)
                     if Task.isCancelled { throw CancellationError() }
-                    let primary: ChannelBundle
+                    var primary: ChannelBundle
                     if let pURL = spatial.primaryImageURL, FileManager.default.fileExists(atPath: pURL.path) {
                         primary = try SpatialCompanionLoader.loadPrimaryChannels(at: pURL, manifest: spatial.manifest)
                     } else {
                         primary = Self.makeSyntheticCanvasBundle(for: spatial)
                     }
+                    if let stitchURL = spatial.stitchingMetadataURL,
+                       FileManager.default.fileExists(atPath: stitchURL.path),
+                       let stitchOv = DIPSPipeline.readStitchOverlay(
+                           fromMetadataURL: stitchURL,
+                           imageWidth: primary.width,
+                           imageHeight: primary.height,
+                           includePreStitchSources: false
+                       ) {
+                        primary = ChannelBundle(
+                            title: primary.title,
+                            sourceDirectory: primary.sourceDirectory,
+                            width: primary.width,
+                            height: primary.height,
+                            channels: primary.channels,
+                            isStandardRGB: primary.isStandardRGB,
+                            physicalSizeXUm: primary.physicalSizeXUm,
+                            physicalSizeYUm: primary.physicalSizeYUm,
+                            fileFormat: primary.fileFormat,
+                            isLabelMask: primary.isLabelMask,
+                            maskURL: primary.maskURL,
+                            maskPlane: primary.maskPlane,
+                            maskCellCount: primary.maskCellCount,
+                            stackDimensions: primary.stackDimensions,
+                            sourceURLs: primary.sourceURLs,
+                            dipsStages: primary.dipsStages,
+                            dipsInfo: primary.dipsInfo,
+                            dipsOverview: primary.dipsOverview,
+                            stitchOverlay: stitchOv,
+                            cellTable: primary.cellTable,
+                            spotiflow: primary.spotiflow,
+                            spotiflowRuns: primary.spotiflowRuns,
+                            overviewDownsampleFactor: primary.overviewDownsampleFactor,
+                            originalWidth: primary.originalWidth,
+                            originalHeight: primary.originalHeight
+                        )
+                    }
                     if Task.isCancelled { throw CancellationError() }
                     var partner: ChannelBundle?
-                    if let qURL = spatial.partnerImageURL, FileManager.default.fileExists(atPath: qURL.path),
-                       let loadedPartner = try? SpatialCompanionLoader.loadPartnerChannels(at: qURL, manifest: spatial.manifest),
-                       loadedPartner.width == primary.width, loadedPartner.height == primary.height {
-                        partner = loadedPartner
+                    var partnerWarning: String?
+                    if let qURL = spatial.partnerImageURL {
+                        if FileManager.default.fileExists(atPath: qURL.path) {
+                            do {
+                                let loadedPartner = try SpatialCompanionLoader.loadPartnerChannels(at: qURL, manifest: spatial.manifest)
+                                if loadedPartner.width == primary.width && loadedPartner.height == primary.height {
+                                    partner = loadedPartner
+                                } else {
+                                    partnerWarning = "Partner image “\(qURL.lastPathComponent)” is \(loadedPartner.width)×\(loadedPartner.height), expected \(primary.width)×\(primary.height) — skipped partner overlay"
+                                }
+                            } catch {
+                                partnerWarning = "Could not decode partner image “\(qURL.lastPathComponent)”: \(error.localizedDescription)"
+                            }
+                        } else {
+                            partnerWarning = "Partner image “\(qURL.lastPathComponent)” is missing from the .fgspatial bundle"
+                        }
                     }
-                    return LoadedSpatialPayload(spatial: spatial, primary: primary, partner: partner)
+                    return LoadedSpatialPayload(spatial: spatial, primary: primary, partner: partner, partnerWarning: partnerWarning)
                 }
             }
             let result = await withTaskCancellationHandler {
@@ -319,7 +372,9 @@ extension AppModel {
                     self.compareMode = .wipe
                     self.compareGeneration += 1
                 }
-                self.partnerNudge = payload.spatial.registration?.manualNudge ?? .identity
+                withImplicitUndoSuppressed {
+                    self.partnerNudge = payload.spatial.registration?.manualNudge ?? .identity
+                }
                 self.bigWarpLandmarks = payload.spatial.bigWarpLandmarks
                 self.isPlacingLandmark = false
                 self.showBigWarpLandmarks = false
@@ -334,9 +389,14 @@ extension AppModel {
                 if let pr = savedProjectRestore {
                     self.applyProjectRestore(pr, isSpatialBundle: true)
                 } else {
+                    self.applyPendingSchemeActions()
                     self.requestRedraw()
-                    let ptCount = payload.spatial.points?.pointCount ?? 0
-                    self.flashStatus("Loaded \(payload.spatial.manifest.studyName) · \(Fmt.grouped(ptCount)) transcripts · \(payload.spatial.maskDescriptors.count) masks")
+                    if let warning = payload.partnerWarning {
+                        self.flashStatus(warning)
+                    } else {
+                        let ptCount = payload.spatial.points?.pointCount ?? 0
+                        self.flashStatus("Loaded \(payload.spatial.manifest.studyName) · \(Fmt.grouped(ptCount)) transcripts · \(payload.spatial.maskDescriptors.count) masks")
+                    }
                 }
                 if autoOpenWorkbench {
                     self.openSpatialWorkbench(tab: .registration)
@@ -490,10 +550,7 @@ extension AppModel {
     }
 
     func clearSpatialCellSelection() {
-        selectedCellID = nil
-        selectedCellID32 = nil
-        selectedSpatialCellForensics = nil
-        requestRedraw()
+        setSelectedCell(id32: nil)
     }
 
     func inspectSpatialCell(at coord: PixelCoord) {
@@ -677,8 +734,23 @@ extension AppModel {
         return partnerNudge.inverseMatrixRows(imageWidth: Double(b.width), imageHeight: Double(b.height))
     }
 
+    func nudgePartnerAlignment(_ mutate: (inout SpatialManualNudge) -> Void) {
+        var next = partnerNudge
+        mutate(&next)
+        guard next != partnerNudge else { return }
+        recordCoalescedUndo("Adjust Partner Alignment", window: 0.6)
+        withImplicitUndoSuppressed {
+            partnerNudge = next
+        }
+        requestRedraw()
+    }
+
     func resetPartnerNudge() {
-        partnerNudge = .identity
+        guard !partnerNudge.isIdentity else { return }
+        recordUndo("Reset Partner Alignment")
+        withImplicitUndoSuppressed {
+            partnerNudge = .identity
+        }
         requestRedraw()
         flashStatus("Reset GPU registration nudge")
     }
@@ -911,21 +983,23 @@ extension AppModel {
     /// 1-click cross-modality mix preset: Primary DAPI anchor + all Confocal non-DAPI markers in Overlay mode!
     func applyDAPIPlusConfocalMarkersPreset() {
         guard let b = bundle, !partnerChannelStates.isEmpty else { return }
-        // Keep Primary DAPI (first channel or DAPI-named) visible, mute extra primary stains to prevent clutter.
-        let dapiPrimaryIdx = b.channels.firstIndex(where: {
-            $0.label.lowercased().contains("dapi") || $0.wavelengthNm == 405
-        }) ?? 0
-        for i in b.channels.indices {
-            setChannelVisible(i, i == dapiPrimaryIdx)
-        }
-        // Mute duplicate Partner DAPI so confocal markers (γH2AX, PML, ALT-FISH) pop cleanly over Xenium DAPI.
-        let partnerDapiIdx = spatialBundle?.manifest.partnerDapiChannel
-            ?? partnerChannelStates.firstIndex(where: { $0.label.lowercased().contains("dapi") || $0.wavelengthNm == 405 })
-        let hasMarkers = partnerChannelStates.count > 1
-        for j in partnerChannelStates.indices {
-            partnerChannelStates[j].isVisible = hasMarkers ? (j != partnerDapiIdx) : true
-            if partnerChannelStates[j].isVisible {
-                smartContrastPartnerChannel(j)
+        recordAtomicUndo("DAPI + Confocal Markers") {
+            // Keep Primary DAPI (first channel or DAPI-named) visible, mute extra primary stains to prevent clutter.
+            let dapiPrimaryIdx = b.channels.firstIndex(where: {
+                $0.label.lowercased().contains("dapi") || $0.wavelengthNm == 405
+            }) ?? 0
+            for i in b.channels.indices {
+                setChannelVisible(i, i == dapiPrimaryIdx)
+            }
+            // Mute duplicate Partner DAPI so confocal markers (γH2AX, PML, ALT-FISH) pop cleanly over Xenium DAPI.
+            let partnerDapiIdx = spatialBundle?.manifest.partnerDapiChannel
+                ?? partnerChannelStates.firstIndex(where: { $0.label.lowercased().contains("dapi") || $0.wavelengthNm == 405 })
+            let hasMarkers = partnerChannelStates.count > 1
+            for j in partnerChannelStates.indices {
+                partnerChannelStates[j].isVisible = hasMarkers ? (j != partnerDapiIdx) : true
+                if partnerChannelStates[j].isVisible {
+                    smartContrastPartnerChannel(j)
+                }
             }
         }
         preSoloPartnerVisibility = nil
@@ -936,10 +1010,12 @@ extension AppModel {
 
     /// Restores visibility on all Primary & Partner channels.
     func showAllCrossModalityChannels() {
-        if let b = bundle {
-            for i in b.channels.indices { setChannelVisible(i, true) }
+        recordAtomicUndo("Show All Cross-Modality Channels") {
+            if let b = bundle {
+                for i in b.channels.indices { setChannelVisible(i, true) }
+            }
+            for j in partnerChannelStates.indices { partnerChannelStates[j].isVisible = true }
         }
-        for j in partnerChannelStates.indices { partnerChannelStates[j].isVisible = true }
         preSoloPartnerVisibility = nil
         requestRedraw()
         flashStatus("All Primary & Partner channels visible")
@@ -986,7 +1062,19 @@ extension AppModel {
         let ip = imagePoint(fromDevice: devicePoint)
         guard ip.x >= 0, ip.y >= 0, ip.x < Double(b.width), ip.y < Double(b.height) else { return false }
         if let fixed = pendingFixedPoint {
-            addLandmarkPair(fixedPx: fixed, movingPx: ip)
+            // Apply inverse live GPU partner nudge so moving coordinates always live in true un-nudged partner space.
+            let movingPt: CGPoint = {
+                guard !partnerNudge.isIdentity else { return ip }
+                let (r0, r1, _) = partnerNudge.inverseMatrixRows(imageWidth: Double(b.width), imageHeight: Double(b.height))
+                let mx = Double(r0.x) * Double(ip.x) + Double(r0.y) * Double(ip.y) + Double(r0.z)
+                let my = Double(r1.x) * Double(ip.x) + Double(r1.y) * Double(ip.y) + Double(r1.z)
+                guard mx.isFinite && my.isFinite else { return ip }
+                return CGPoint(
+                    x: min(max(mx, 0), Double(b.width)),
+                    y: min(max(my, 0), Double(b.height))
+                )
+            }()
+            addLandmarkPair(fixedPx: fixed, movingPx: movingPt)
             pendingFixedPoint = nil
         } else {
             pendingFixedPoint = ip
@@ -1057,6 +1145,7 @@ extension AppModel {
     func importBigWarpCSV(from url: URL) {
         do {
             let loaded = try BigWarpCSV.load(from: url)
+            recordUndo("Import BigWarp Landmarks")
             bigWarpLandmarks = loaded
             pendingFixedPoint = nil
             if var sb = spatialBundle {
@@ -1110,8 +1199,11 @@ extension AppModel {
         }
     }
 
-    /// Invokes `dips-spatial register` safely via `Process` (argument array, zero shell injection)
-    /// using the bundle's saved BigWarp landmarks and reloads updated registration metrics on completion.
+    /// Invokes `dips-spatial register` (or `dips spatial register`) safely via `Process` (argument array,
+    /// zero shell injection) using the bundle's un-warped 16-bit TIFF `images/partner_raw.tif` backup and
+    /// saved BigWarp landmarks, atomically replaces `images/partner.tif` with `moving_warped.tif`, preserves
+    /// existing `z_alignment` in `registration.json`, reloads `compareBundle`, resets `partnerNudge = .identity`,
+    /// clears stale undo history to prevent double-warping, and reloads updated registration metrics + error map.
     func refitRegistrationViaDipsSpatial() {
         recomputeLandmarkAffineFit()
         guard let sb = spatialBundle else {
@@ -1123,16 +1215,47 @@ extension AppModel {
             return
         }
 
-        // Persist latest landmarks and manual nudge before invoking CLI.
+        // Preserve un-warped partner image once as a real 16-bit TIFF `images/partner_raw.tif` before first refit
+        // so repeated refits NEVER re-warp an already-warped image and NEVER rename an HDF5 `.ims` file to `.tif`.
+        let imagesDir = partnerURL.deletingLastPathComponent()
+        let partnerRawURL = imagesDir.appendingPathComponent("partner_raw.tif")
+        let partnerExt = partnerURL.pathExtension.lowercased()
+        let isNonTIFFPartner = (partnerExt != "tif" && partnerExt != "tiff")
+        let targetWarpedPartnerURL = isNonTIFFPartner
+            ? imagesDir.appendingPathComponent("partner.tif")
+            : partnerURL
+
         do {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: partnerRawURL.path) {
+                let tmpBackup = imagesDir
+                    .appendingPathComponent(".partner_raw_\(UUID().uuidString.prefix(8)).tmp.tif")
+                if isNonTIFFPartner {
+                    let partnerToExport: ChannelBundle
+                    if let livePartner = compareBundle {
+                        partnerToExport = livePartner
+                    } else {
+                        partnerToExport = try SpatialCompanionLoader.loadPartnerChannels(at: partnerURL, manifest: sb.manifest)
+                    }
+                    try HeadlessExporter.writeRaw16BitTIFF(
+                        bundle: partnerToExport,
+                        to: tmpBackup,
+                        showRaw: false,
+                        preserveAllChannels: true
+                    )
+                } else {
+                    try fm.copyItem(at: partnerURL, to: tmpBackup)
+                }
+                try fm.moveItem(at: tmpBackup, to: partnerRawURL)
+            }
             try SpatialCompanionLoader.saveBigWarpLandmarks(bigWarpLandmarks, to: sb.bigWarpLandmarksURL)
             try SpatialCompanionLoader.saveManualNudge(partnerNudge, toRegistrationURL: sb.registrationURL)
         } catch {
-            lastRefitStatus = "Failed saving landmarks before re-fit: \(error.localizedDescription)"
+            lastRefitStatus = "Failed preparing partner backup or landmarks before re-fit: \(error.localizedDescription)"
             return
         }
 
-        guard let executable = Self.findDipsSpatialExecutable() else {
+        guard let command = DIPSRunner.findDipsSpatialCommand() else {
             lastRefitStatus = "dips-spatial CLI not found in PATH — live Swift affine preview updated locally"
             flashStatus(lastRefitStatus!)
             return
@@ -1142,113 +1265,205 @@ extension AppModel {
         let outDir = sb.bundleURL
         let pxUm = sb.manifest.pixelSizeUm
         let regURL = sb.registrationURL
-        let args: [String] = [
+        let manifest = sb.manifest
+        let activeLandmarksCount = bigWarpLandmarks.filter(\.active).count
+        // Snapshot existing `z_alignment` JSON bytes before refit so 2D re-registration never drops 3D axial alignment.
+        let preservedZAlignmentData: Data? = {
+            guard FileManager.default.fileExists(atPath: regURL.path),
+                  let data = try? Data(contentsOf: regURL),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let zObj = obj["z_alignment"], !(zObj is NSNull) else { return nil }
+            return try? JSONSerialization.data(withJSONObject: zObj, options: [])
+        }()
+
+        var args: [String] = command.prefixArguments + [
             "register",
             primaryURL.path,
-            partnerURL.path,
+            partnerRawURL.path,
             "--out-dir", outDir.path,
             "--bigwarp-landmarks", landmarksURL.path,
             "--fixed-px-um", String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), pxUm),
             "--moving-px-um", String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), pxUm),
         ]
+        if activeLandmarksCount >= 3 {
+            args.append("--landmarks-only")
+        }
+        if let dapiCh = manifest.partnerDapiChannel, dapiCh >= 0 {
+            args.append(contentsOf: ["--moving-channel", "\(dapiCh)"])
+        }
 
         isRefittingRegistration = true
-        lastRefitStatus = "Running dips-spatial register with \(bigWarpLandmarks.filter(\.active).count) active landmarks…"
+        lastRefitStatus = "Running dips-spatial register with \(activeLandmarksCount) active landmarks\(activeLandmarksCount >= 3 ? " (--landmarks-only)" : "")…"
 
+        struct RefitResult: Sendable {
+            let exitCode: Int32
+            let output: String
+            let reloadedPartner: ChannelBundle?
+            let updatedRegistration: SpatialRegistrationReport?
+            let reloadedErrorMap: SpatialErrorMap?
+            let replaceError: String?
+        }
+
+        let executable = command.executable
+        let finalArgs = args
         Task { [weak self] in
-            let outcome = await Task.detached(priority: .userInitiated) { () -> (exitCode: Int32, output: String) in
+            let outcome = await Task.detached(priority: .userInitiated) { () -> RefitResult in
                 let proc = Process()
                 proc.executableURL = executable
-                proc.arguments = args
+                proc.arguments = finalArgs
                 let pipe = Pipe()
                 proc.standardOutput = pipe
                 proc.standardError = pipe
                 do {
                     try proc.run()
                 } catch {
-                    return (-1, "Launch failed: \(error.localizedDescription)")
+                    return RefitResult(
+                        exitCode: -1, output: "Launch failed: \(error.localizedDescription)",
+                        reloadedPartner: nil, updatedRegistration: nil, reloadedErrorMap: nil, replaceError: nil
+                    )
                 }
                 let outData = pipe.fileHandleForReading.readDataToEndOfFile()
                 proc.waitUntilExit()
                 let text = String(data: outData, encoding: .utf8) ?? ""
-                return (proc.terminationStatus, text)
+                guard proc.terminationStatus == 0 else {
+                    return RefitResult(
+                        exitCode: proc.terminationStatus, output: text,
+                        reloadedPartner: nil, updatedRegistration: nil, reloadedErrorMap: nil, replaceError: nil
+                    )
+                }
+
+                let fm = FileManager.default
+                let warpedURL = outDir.appendingPathComponent("moving_warped.tif")
+                var replaceErr: String?
+                if fm.fileExists(atPath: warpedURL.path) {
+                    do {
+                        let stageURL = targetWarpedPartnerURL.deletingLastPathComponent()
+                            .appendingPathComponent(".partner_warped_\(UUID().uuidString.prefix(8)).tmp.tif")
+                        if fm.fileExists(atPath: stageURL.path) {
+                            try? fm.removeItem(at: stageURL)
+                        }
+                        try fm.moveItem(at: warpedURL, to: stageURL)
+                        if fm.fileExists(atPath: targetWarpedPartnerURL.path) {
+                            _ = try fm.replaceItemAt(targetWarpedPartnerURL, withItemAt: stageURL, backupItemName: nil, options: .usingNewMetadataOnly)
+                        } else {
+                            try fm.moveItem(at: stageURL, to: targetWarpedPartnerURL)
+                        }
+                    } catch {
+                        replaceErr = error.localizedDescription
+                    }
+                }
+
+                ChannelLoader.invalidateCaches()
+                let reloadedPartner = try? SpatialCompanionLoader.loadPartnerChannels(at: targetWarpedPartnerURL, manifest: manifest)
+
+                // Persist clean identity manual_nudge AND preserve prior `z_alignment` in registration.json.
+                try? SpatialCompanionLoader.saveManualNudge(.identity, toRegistrationURL: regURL)
+                if let preservedZAlignmentData,
+                   let zObj = try? JSONSerialization.jsonObject(with: preservedZAlignmentData),
+                   let regData = try? Data(contentsOf: regURL),
+                   var regObj = try? JSONSerialization.jsonObject(with: regData) as? [String: Any],
+                   (regObj["z_alignment"] == nil || regObj["z_alignment"] is NSNull) {
+                    regObj["z_alignment"] = zObj
+                    if let merged = try? JSONSerialization.data(withJSONObject: regObj, options: [.prettyPrinted, .sortedKeys]) {
+                        try? merged.write(to: regURL, options: .atomic)
+                    }
+                }
+                var updatedReg: SpatialRegistrationReport?
+                if let regData = try? Data(contentsOf: regURL) {
+                    updatedReg = try? JSONDecoder().decode(SpatialRegistrationReport.self, from: regData)
+                }
+
+                var freshMap: SpatialErrorMap?
+                let errRelPath = updatedReg?.errorMapPath ?? "registration_error_um.f32bin"
+                if let errURL = SpatialCompanionLoader.resolveRelative(errRelPath, in: outDir),
+                   fm.fileExists(atPath: errURL.path),
+                   let ew = updatedReg?.errorMapWidth,
+                   let eh = updatedReg?.errorMapHeight,
+                   ew > 0, eh > 0 {
+                    freshMap = try? SpatialCompanionLoader.loadErrorMap(at: errURL, width: ew, height: eh)
+                }
+
+                return RefitResult(
+                    exitCode: 0,
+                    output: text,
+                    reloadedPartner: reloadedPartner,
+                    updatedRegistration: updatedReg,
+                    reloadedErrorMap: freshMap,
+                    replaceError: replaceErr
+                )
             }.value
 
             guard let self else { return }
             self.isRefittingRegistration = false
             if outcome.exitCode == 0 {
-                if let regData = try? Data(contentsOf: regURL),
-                   let updated = try? JSONDecoder().decode(SpatialRegistrationReport.self, from: regData),
-                   let currentSB = self.spatialBundle,
-                   currentSB.bundleURL == outDir {
-                    var reloadedErrorMap = currentSB.errorMap
-                    let errRelPath = updated.errorMapPath ?? "registration_error_um.f32bin"
-                    let ew = updated.errorMapWidth ?? currentSB.errorMap?.width
-                    let eh = updated.errorMapHeight ?? currentSB.errorMap?.height
-                    if let errURL = SpatialCompanionLoader.resolveRelative(errRelPath, in: currentSB.bundleURL),
-                       FileManager.default.fileExists(atPath: errURL.path),
-                       let ew, let eh, ew > 0, eh > 0,
-                       let freshMap = try? SpatialCompanionLoader.loadErrorMap(at: errURL, width: ew, height: eh) {
-                        reloadedErrorMap = freshMap
-                        self.registrationErrorMaxUm = max(0.5, min(25.0, freshMap.p95ErrorUm > 0.05 ? freshMap.p95ErrorUm * 1.25 : 2.0))
+                if let replaceErr = outcome.replaceError {
+                    self.lastRefitStatus = "dips-spatial succeeded but replacing partner.tif failed: \(replaceErr)"
+                    self.flashStatus(self.lastRefitStatus!)
+                    return
+                }
+                guard let currentSB = self.spatialBundle, currentSB.bundleURL == outDir else { return }
+
+                if let newPartner = outcome.reloadedPartner,
+                   let primary = self.bundle,
+                   newPartner.width == primary.width, newPartner.height == primary.height {
+                    self.compareBundle = newPartner
+                    self.compareSource = .externalPartner
+                    self.arbitraryPartnerURL = targetWarpedPartnerURL
+                    if self.partnerChannelStates.count != newPartner.channels.count {
+                        self.initPartnerChannelStates(from: newPartner, manifest: currentSB.manifest)
                     }
-                    self.spatialBundle = SpatialBundle(
-                        bundleURL: currentSB.bundleURL,
-                        manifest: currentSB.manifest,
-                        primaryImageURL: currentSB.primaryImageURL,
-                        partnerImageURL: currentSB.partnerImageURL,
-                        registration: updated,
-                        errorMap: reloadedErrorMap,
-                        maskDescriptors: currentSB.maskDescriptors,
-                        maskA: currentSB.maskA,
-                        maskB: currentSB.maskB,
-                        maskAId: currentSB.maskAId,
-                        maskBId: currentSB.maskBId,
-                        maskDiff: currentSB.maskDiff,
-                        genes: currentSB.genes,
-                        points: currentSB.points,
-                        priorityROIs: currentSB.priorityROIs,
-                        adjudicationsURL: currentSB.adjudicationsURL,
-                        adjudications: currentSB.adjudications,
-                        registrationURL: currentSB.registrationURL,
-                        bigWarpLandmarksURL: currentSB.bigWarpLandmarksURL,
-                        bigWarpLandmarks: currentSB.bigWarpLandmarks
-                    )
-                    self.spatialGeneration += 1
+                    self.compareGeneration += 1
+                }
+
+                withImplicitUndoSuppressed {
+                    self.partnerNudge = .identity
+                }
+                // Establish a clean undo boundary after mutating partner.tif on disk so ⌘Z never re-applies stale pre-refit nudges.
+                self.clearUndoHistory()
+
+                let finalReg = outcome.updatedRegistration ?? currentSB.registration
+                let finalErrorMap: SpatialErrorMap? = {
+                    if let m = outcome.reloadedErrorMap { return m }
+                    if let existing = currentSB.errorMap,
+                       FileManager.default.fileExists(atPath: existing.url.path) {
+                        return try? SpatialCompanionLoader.loadErrorMap(at: existing.url, width: existing.width, height: existing.height)
+                    }
+                    return currentSB.errorMap
+                }()
+                if let freshMap = finalErrorMap {
+                    self.registrationErrorMaxUm = max(0.5, min(25.0, freshMap.p95ErrorUm > 0.05 ? freshMap.p95ErrorUm * 1.25 : 2.0))
+                }
+
+                self.spatialBundle = SpatialBundle(
+                    bundleURL: currentSB.bundleURL,
+                    manifest: currentSB.manifest,
+                    primaryImageURL: currentSB.primaryImageURL,
+                    partnerImageURL: targetWarpedPartnerURL,
+                    registration: finalReg,
+                    errorMap: finalErrorMap,
+                    maskDescriptors: currentSB.maskDescriptors,
+                    maskA: currentSB.maskA,
+                    maskB: currentSB.maskB,
+                    maskAId: currentSB.maskAId,
+                    maskBId: currentSB.maskBId,
+                    maskDiff: currentSB.maskDiff,
+                    genes: currentSB.genes,
+                    points: currentSB.points,
+                    priorityROIs: currentSB.priorityROIs,
+                    adjudicationsURL: currentSB.adjudicationsURL,
+                    adjudications: currentSB.adjudications,
+                    registrationURL: currentSB.registrationURL,
+                    bigWarpLandmarksURL: currentSB.bigWarpLandmarksURL,
+                    bigWarpLandmarks: currentSB.bigWarpLandmarks,
+                    stitchingMetadataURL: currentSB.stitchingMetadataURL
+                )
+                self.spatialGeneration += 1
+                self.bumpDisplayRevision()
+                if let updated = outcome.updatedRegistration {
                     let med = updated.medianErrorUm.map { String(format: "%.3f µm", $0) } ?? "—"
                     let p95 = updated.p95ErrorUm.map { String(format: "%.3f µm", $0) } ?? "—"
                     self.lastRefitStatus = "Re-fit succeeded · Median \(med) · P95 \(p95)"
                 } else {
-                    if let currentSB = self.spatialBundle,
-                       currentSB.bundleURL == outDir,
-                       let existingMap = currentSB.errorMap,
-                       FileManager.default.fileExists(atPath: existingMap.url.path),
-                       let freshMap = try? SpatialCompanionLoader.loadErrorMap(at: existingMap.url, width: existingMap.width, height: existingMap.height) {
-                        self.spatialBundle = SpatialBundle(
-                            bundleURL: currentSB.bundleURL,
-                            manifest: currentSB.manifest,
-                            primaryImageURL: currentSB.primaryImageURL,
-                            partnerImageURL: currentSB.partnerImageURL,
-                            registration: currentSB.registration,
-                            errorMap: freshMap,
-                            maskDescriptors: currentSB.maskDescriptors,
-                            maskA: currentSB.maskA,
-                            maskB: currentSB.maskB,
-                            maskAId: currentSB.maskAId,
-                            maskBId: currentSB.maskBId,
-                            maskDiff: currentSB.maskDiff,
-                            genes: currentSB.genes,
-                            points: currentSB.points,
-                            priorityROIs: currentSB.priorityROIs,
-                            adjudicationsURL: currentSB.adjudicationsURL,
-                            adjudications: currentSB.adjudications,
-                            registrationURL: currentSB.registrationURL,
-                            bigWarpLandmarksURL: currentSB.bigWarpLandmarksURL,
-                            bigWarpLandmarks: currentSB.bigWarpLandmarks
-                        )
-                        self.registrationErrorMaxUm = max(0.5, min(25.0, freshMap.p95ErrorUm > 0.05 ? freshMap.p95ErrorUm * 1.25 : 2.0))
-                        self.spatialGeneration += 1
-                    }
                     self.lastRefitStatus = "dips-spatial re-fit completed"
                 }
                 self.flashStatus(self.lastRefitStatus ?? "Re-fit complete")
@@ -1261,27 +1476,6 @@ extension AppModel {
     }
 
     private nonisolated static func findDipsSpatialExecutable() -> URL? {
-        let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser
-        var candidates: [String] = []
-        if let envOverride = ProcessInfo.processInfo.environment["DIPS_SPATIAL_BIN"], !envOverride.isEmpty {
-            candidates.append(NSString(string: envOverride).expandingTildeInPath)
-        }
-        candidates.append(ManagedPythonEnvironment.defaultRootURL.appendingPathComponent("bin/dips-spatial").path)
-        candidates.append(home.appendingPathComponent(".local/bin/dips-spatial").path)
-        candidates.append("/opt/homebrew/bin/dips-spatial")
-        candidates.append("/usr/local/bin/dips-spatial")
-        candidates.append(home.appendingPathComponent("miniconda3/bin/dips-spatial").path)
-        candidates.append(home.appendingPathComponent("mambaforge/bin/dips-spatial").path)
-        if let path = ProcessInfo.processInfo.environment["PATH"] {
-            for dir in path.split(separator: ":") where !dir.isEmpty {
-                candidates.append(URL(fileURLWithPath: String(dir)).appendingPathComponent("dips-spatial").path)
-            }
-        }
-        var seen = Set<String>()
-        for p in candidates where seen.insert(p).inserted && fm.isExecutableFile(atPath: p) {
-            return URL(fileURLWithPath: p)
-        }
-        return nil
+        DIPSRunner.findDipsSpatialExecutable()
     }
 }

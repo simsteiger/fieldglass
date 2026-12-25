@@ -30,7 +30,7 @@ Fieldglass gives you three instant GPU-accelerated ways to verify that `dips pro
 | **Split-Curtain Wipe** | `W` | Drag a vertical glass wipe handle across the canvas at 60 fps (`CORRECTED ◀┃▶ DENOISED`) with synchronized LUTs & windows. |
 | **Signed Residual Map** | `D` | Real-time Metal difference `current − partner` scaled by adjustable gain (`1×–10×`): **Cyan/Blue** = removed background noise, **Obsidian** = unchanged, **Amber/Red** = positive residual / potential signal amplification (`SIGNAL_AMPLIFIED_RATIO > 1.05`). |
 
-Provenance & Noise2Void QC badges (`denoise_qc.csv`, `_run_info.json`, `_metadata/*_metadata.json`) appear inside the **`(i)` DIPS Provenance** popover alongside objective, camera, binning, and calibration details.
+Noise2Void QC badges (`denoise_qc.csv`, `_run_info.json`, `_metadata/*_metadata.json`) appear inside the **`(i)` Image Info** popover (`I`) alongside the full file path, objective, camera, binning, and calibration details.
 
 ---
 

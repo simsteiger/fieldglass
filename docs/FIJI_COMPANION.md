@@ -1,6 +1,6 @@
 # Fiji / ImageJ Companion Guide
 
-Fieldglass is engineered to sit right in front of **Fiji / ImageJ** as a 60+ fps native Apple Silicon Metal darkroom — keeping both tools seamlessly synchronized without replacing Fiji's rich plugin ecosystem.
+Fieldglass is engineered to sit right in front of **Fiji / ImageJ** as a native Apple Silicon Metal darkroom — keeping both tools synchronized without replacing Fiji's rich plugin ecosystem.
 
 ## 1. One-Key Single-Instance Handoff (`⇧⌘F`)
 
@@ -47,8 +47,7 @@ When inspecting a registered partner image (`⌘D`) or `.fgspatial` bundle:
 
 ## 7. Optional Fiji Plugin: `Plugins › Fieldglass › Send to Fieldglass`
 
-Choose **`File › Fiji Companion › Install Fieldglass Bridge Plugin in Fiji…`** (opt-in; never touches `/Applications/Fiji.app` unless you click it) to install:
-- `/Applications/Fiji.app/macros/AutoRun/Fieldglass_Bridge.ijm`
-- `/Applications/Fiji.app/plugins/Fieldglass/Send_to_Fieldglass.ijm`
+Choose **`File › Fiji Companion › Install Fieldglass Bridge Plugin in Fiji…`** (opt-in; never touches Fiji unless you click it) to install:
+- `<Fiji.app>/plugins/Fieldglass/Send_to_Fieldglass.ijm`
 
 After restarting Fiji once, you can send any active Fiji window (+ its ROI Manager) straight into Fieldglass via **Plugins › Fieldglass › Send to Fieldglass**.

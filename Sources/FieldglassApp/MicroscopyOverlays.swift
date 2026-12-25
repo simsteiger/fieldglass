@@ -21,7 +21,9 @@ struct CanvasOverlays: View {
             let hasBottomLegend = showClipLegend || (model.activeCompare != .off && model.activeCompare != .wipe)
             let hasBottomRegionBar = showWorkbench && !model.spotROIMode && model.roiDrawTool == .none && model.activeRegionContext != nil
             let safeCornerBottomPad: CGFloat = (hasBottomRegionBar ? 58 : 0) + (hasBottomLegend ? 40 : 0) + 12
-            let scaleBarBottomPad: CGFloat = (canvasW < 860 && (hasBottomLegend || hasBottomRegionBar)) ? safeCornerBottomPad : 14
+            let scaleBarBottomPad: CGFloat = hasBottomRegionBar
+                ? safeCornerBottomPad
+                : ((canvasW < 860 && hasBottomLegend) ? safeCornerBottomPad : 14)
             let hasActiveScaleBar = model.showScaleBar && model.canShowScaleBar
             let pmBottom: CGFloat = max(hasActiveScaleBar ? (scaleBarBottomPad + 42) : 12, safeCornerBottomPad)
             let topBasePad: CGFloat = model.activeCompare == .wipe ? 74 : (model.gridLayout != nil ? 44 : 36)
@@ -556,7 +558,7 @@ struct CanvasROIActionRibbon: View {
                     model.selectedROIIDs.removeAll()
                     model.requestRedraw()
                 } else {
-                    model.clearSpotROI()
+                    model.clearSpotROI(recordUndoHistory: true)
                 }
             } label: {
                 Image(systemName: "xmark").font(.system(size: 8.5, weight: .bold))
@@ -1134,7 +1136,7 @@ private struct LineProfilePanel: View {
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .help("Copy calibrated distance, x, y, and width-averaged raw uint16 values of every channel along the line")
-                    Button { model.clearRuler() } label: {
+                    Button { model.clearRuler(recordUndoHistory: true) } label: {
                         Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
                     }
                     .buttonStyle(.plain)

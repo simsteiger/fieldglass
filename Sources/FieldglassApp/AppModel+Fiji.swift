@@ -219,20 +219,43 @@ extension AppModel {
     /// Launches Fiji BigWarp with Primary (fixed) + Partner (moving) + `bigwarp_landmarks.csv`
     /// and automatically reloads landmarks whenever BigWarp saves the CSV.
     func launchFijiBigWarp() {
-        guard let fixedURL = activeFileURLs.first,
-              let movingURL = arbitraryPartnerURL ?? compareBundle?.sourceURLs.first else {
+        let fm = FileManager.default
+        let fixedURL: URL? = {
+            if let primary = spatialBundle?.primaryImageURL, fm.fileExists(atPath: primary.path) {
+                return primary
+            }
+            return activeFileURLs.first { url in
+                var isDir: ObjCBool = false
+                fm.fileExists(atPath: url.path, isDirectory: &isDir)
+                return !isDir.boolValue
+            }
+        }()
+        let movingURL: URL? = {
+            if let partner = spatialBundle?.partnerImageURL {
+                let raw = partner.deletingLastPathComponent().appendingPathComponent("partner_raw.tif")
+                if fm.fileExists(atPath: raw.path) { return raw }
+                if fm.fileExists(atPath: partner.path) { return partner }
+            }
+            return arbitraryPartnerURL ?? compareBundle?.sourceURLs.first
+        }()
+        guard let fixedURL, let movingURL else {
             flashStatus("Load a registered Partner image (⌘D) or .fgspatial bundle first to launch Fiji BigWarp")
             return
         }
         let csvURL: URL = {
             if let existing = spatialBundle?.bigWarpLandmarksURL { return existing }
-            let dir = FileManager.default.homeDirectoryForCurrentUser
+            let dir = fm.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Caches/Fieldglass/BigWarp", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             return dir.appendingPathComponent("bigwarp_landmarks.csv")
         }()
-        if !bigWarpLandmarks.isEmpty || !FileManager.default.fileExists(atPath: csvURL.path) {
-            try? BigWarpCSV.save(bigWarpLandmarks, to: csvURL)
+        if !bigWarpLandmarks.isEmpty || !fm.fileExists(atPath: csvURL.path) {
+            do {
+                try BigWarpCSV.save(bigWarpLandmarks, to: csvURL)
+            } catch {
+                errorMessage = "Could not save BigWarp landmarks CSV before launching Fiji: \(error.localizedDescription)"
+                return
+            }
         }
         armRoundTripWatcher(urls: [csvURL], kind: .bigWarpLandmarksUpdated, label: csvURL.lastPathComponent)
         FijiBigWarpLauncher.launch(fixedURL: fixedURL, movingURL: movingURL, landmarksCSV: csvURL) { [weak self] msg, isErr in
@@ -279,6 +302,7 @@ extension AppModel {
         fijiRoundTripNotice = notice
         if notice.kind == .bigWarpLandmarksUpdated {
             if let loaded = try? BigWarpCSV.load(from: notice.fileURL), !loaded.isEmpty {
+                recordUndo("Sync BigWarp Landmarks from Fiji")
                 bigWarpLandmarks = loaded
                 spatialBundle?.bigWarpLandmarks = loaded
                 showBigWarpLandmarks = true

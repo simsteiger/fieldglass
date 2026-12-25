@@ -162,6 +162,67 @@ public enum DIPSRunner {
         return nil
     }
 
+    /// Locates the `dips-spatial` CLI executable across `overridePath`, `DIPS_SPATIAL_BIN`,
+    /// the unified `~/.fieldglass/env/bin/dips-spatial`, active `VIRTUAL_ENV` / `CONDA_PREFIX`,
+    /// conda/mamba `envs/*`, `~/.local/bin`, Homebrew, and `PATH`.
+    /// When `nil` is returned, callers may fall back to invoking `dips spatial ...` via
+    /// `DIPSRunner.findExecutable()` (or use `findDipsSpatialCommand`).
+    public static func findDipsSpatialExecutable(overridePath: String? = nil) -> URL? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        var candidates: [String] = []
+        if let overridePath, !overridePath.isEmpty {
+            candidates.append(NSString(string: overridePath).expandingTildeInPath)
+        }
+        if let envBin = ProcessInfo.processInfo.environment["DIPS_SPATIAL_BIN"], !envBin.isEmpty {
+            candidates.append(NSString(string: envBin).expandingTildeInPath)
+        }
+        candidates.append(ManagedPythonEnvironment.defaultRootURL.appendingPathComponent("bin/dips-spatial").path)
+        for envKey in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+            if let v = ProcessInfo.processInfo.environment[envKey], !v.isEmpty {
+                candidates.append(URL(fileURLWithPath: v).appendingPathComponent("bin/dips-spatial").path)
+            }
+        }
+        candidates.append(home.appendingPathComponent(".local/bin/dips-spatial").path)
+        for condaRoot in ["miniconda3", "miniforge3", "anaconda3", "mambaforge", "micromamba", ".local/share/mamba"] {
+            candidates.append(home.appendingPathComponent("\(condaRoot)/bin/dips-spatial").path)
+            let envsDir = home.appendingPathComponent("\(condaRoot)/envs")
+            if let envs = try? fm.contentsOfDirectory(at: envsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for env in envs {
+                    candidates.append(env.appendingPathComponent("bin/dips-spatial").path)
+                }
+            }
+        }
+        candidates.append("/opt/homebrew/bin/dips-spatial")
+        candidates.append("/usr/local/bin/dips-spatial")
+        if let path = ProcessInfo.processInfo.environment["PATH"] {
+            for directory in path.split(separator: ":") where !directory.isEmpty {
+                candidates.append(URL(fileURLWithPath: String(directory)).appendingPathComponent("dips-spatial").path)
+            }
+        }
+        var seen = Set<String>()
+        for path in candidates where seen.insert(path).inserted && fm.isExecutableFile(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        return nil
+    }
+
+    /// Resolves either the standalone `dips-spatial` binary or falls back to `dips spatial`
+    /// when `dips-spatial` is installed as a DIPS CLI plugin subcommand.
+    public static func findDipsSpatialCommand(
+        overridePath: String? = nil,
+        dipsOverridePath: String? = nil
+    ) -> (executable: URL, prefixArguments: [String])? {
+        if let direct = findDipsSpatialExecutable(overridePath: overridePath) {
+            return (direct, [])
+        }
+        if let dipsBin = findExecutable(overridePath: dipsOverridePath),
+           supportsOption("--help", subcommand: "spatial", executable: dipsBin) {
+            return (dipsBin, ["spatial"])
+        }
+        return nil
+    }
+
     private final class LockedOptionProbeCache: @unchecked Sendable {
         private let lock = NSLock()
         private var store: [String: Bool] = [:]
@@ -249,8 +310,15 @@ public enum DIPSRunner {
         case .segment:
             var args = [
                 "segment", inputURL.path, "--mode", options.segmentMode,
-                "--channel", options.segmentChannel, "--model", options.segmentModel
+                "--channel", options.segmentChannel
             ]
+            let modelTrimmed = options.segmentModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let legacyModelChoices: Set<String> = ["nuclei", "cyto", "cyto2"]
+            if legacyModelChoices.contains(modelTrimmed.lowercased()) {
+                args.append(contentsOf: ["--model", modelTrimmed.lowercased()])
+            } else if !modelTrimmed.isEmpty {
+                args.append(contentsOf: ["--pretrained-model", modelTrimmed])
+            }
             args.append(options.segmentUseGPU ? "--gpu" : "--no-gpu")
             return args
         case .stats:
@@ -289,6 +357,17 @@ public enum DIPSRunner {
             return nil
         }
         return name
+    }
+
+    /// Resolves a non-default `_TIF_*` source folder for `dips denoise` directly from an input path
+    /// (checking path components first, then inspecting the experiment directory on disk).
+    public static func denoiseSourceFolder(for inputURL: URL) -> String? {
+        let std = inputURL.standardizedFileURL
+        for component in std.pathComponents.reversed() where component.hasPrefix("_TIF_") {
+            return component == "_TIF_MaxProj" ? nil : component
+        }
+        let overview = DIPSPipeline.inspectOverview(for: [std], currentMaskURL: nil, currentMaskCellCount: 0)
+        return denoiseSourceFolder(for: overview)
     }
 
     // MARK: - DIPS Studio Companion App Bridge (`dipsstudio://`)
@@ -348,21 +427,62 @@ public enum DIPSRunner {
                 items.append(URLQueryItem(name: "mode", value: "single"))
             }
         }
+        var mergedParams: [String: String] = [:]
         if let options {
-            if stage == .stitch {
+            switch stage {
+            case .process?:
+                if !options.projection.isEmpty { mergedParams["projection"] = options.projection }
+                if !options.tiffFormat.isEmpty { mergedParams["tiff_format"] = options.tiffFormat }
+                if options.skipFFC { mergedParams["skip_ffc"] = "true" }
+                if options.skipCA { mergedParams["skip_ca"] = "true" }
+                if options.storeRaw { mergedParams["store_raw"] = "true" }
+                mergedParams["store_multichannel"] = options.storeMultichannel ? "true" : "false"
+                if options.force { mergedParams["force"] = "true" }
+            case .denoise?:
+                mergedParams["epochs"] = "\(max(1, options.denoiseEpochs))"
+                if !options.denoiseMode.isEmpty { mergedParams["mode"] = options.denoiseMode }
+            case .stitch?:
                 if options.stitchCropBlackBorders {
                     items.append(URLQueryItem(name: "crop_black_borders", value: "1"))
                 }
                 if !options.stitchRegistration.isEmpty {
                     items.append(URLQueryItem(name: "registration", value: options.stitchRegistration))
                 }
-            } else if stage == .segment, !options.segmentModel.isEmpty {
-                items.append(URLQueryItem(name: "model", value: options.segmentModel))
+                if options.stitchUseGPU { mergedParams["gpu"] = "true" }
+                if options.stitchDiagnostics {
+                    mergedParams["diagnostics"] = "true"
+                    mergedParams["qc"] = "true"
+                }
+            case .segment?:
+                if !options.segmentModel.isEmpty {
+                    items.append(URLQueryItem(name: "model", value: options.segmentModel))
+                }
+                if !options.segmentMode.isEmpty { mergedParams["mode"] = options.segmentMode }
+                if !options.segmentChannel.isEmpty { mergedParams["channel"] = options.segmentChannel }
+                mergedParams["gpu"] = options.segmentUseGPU ? "true" : "false"
+            case .stats?:
+                if !options.statsBackgroundMode.isEmpty {
+                    mergedParams["background_mode"] = options.statsBackgroundMode
+                }
+                mergedParams["snr_threshold"] = String(
+                    format: "%.1f",
+                    locale: Locale(identifier: "en_US_POSIX"),
+                    options.statsSNRThreshold
+                )
+                if options.statsVisualize { mergedParams["visualize"] = "true" }
+            case .zproject?:
+                let method = options.projection == "stack" ? "maximum" : options.projection
+                if !method.isEmpty { mergedParams["method"] = method }
+            case .cellpose?, .spots?, nil:
+                break
             }
         }
-        for key in parameters.keys.sorted() {
+        for (key, value) in parameters {
+            mergedParams[key] = value
+        }
+        for key in mergedParams.keys.sorted() {
             let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleanKey.isEmpty, let value = parameters[key] else { continue }
+            guard !cleanKey.isEmpty, let value = mergedParams[key] else { continue }
             items.append(URLQueryItem(name: "param.\(cleanKey)", value: value))
         }
         comps.queryItems = items

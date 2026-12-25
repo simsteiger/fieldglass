@@ -1757,6 +1757,138 @@ public struct SpotiflowSpot: Identifiable, Sendable, Equatable {
         self.cellID = cellID
         self.peakIntensity = peakIntensity
     }
+
+    private static let genericUnassignedChannelLabels: Set<String> = [
+        "all", "spots", "spot", "unknown", "default",
+        "rs-fish", "rsfish", "spotiflow", "unassigned", "none",
+    ]
+
+    /// Normalizes a channel label for cross-engine spot matching:
+    /// lowercases, trims whitespace, strips a leading `"partner:"` prefix and trailing `" nm"` / `"nm"` suffix.
+    public static func normalizedChannelLabel(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.hasPrefix("partner:") {
+            s = String(s.dropFirst("partner:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if s.hasSuffix(" nm") {
+            s = String(s.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if s.hasSuffix("nm"), s.count > 2 {
+            let before = s[s.index(s.endIndex, offsetBy: -3)]
+            if before.isNumber || before.isWhitespace {
+                s = String(s.dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return s
+    }
+
+    /// Parses a fluorescence wavelength in nanometres (`350...850`) from a channel or spot label
+    /// (e.g., `"488 nm"`, `"Ch 488"`, `"561nm_PML"`, `"DAPI"` -> `405`).
+    public static func parseWavelengthNm(in text: String) -> Int? {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return nil }
+        var fallback: Int? = nil
+        for match in lower.matches(of: /([0-9]+)(?:\s*nm)?/) {
+            guard match.1.count == 3, let nm = Int(match.1), (350...850).contains(nm) else { continue }
+            if match.0.hasSuffix("nm") {
+                return nm
+            }
+            if fallback == nil {
+                fallback = nm
+            }
+        }
+        if let fallback { return fallback }
+        if lower.contains("dapi") || lower.contains("hoechst") {
+            return 405
+        }
+        return nil
+    }
+
+    /// Parses a 1-based channel index token such as `"ch 2"`, `"channel 2"`, `"c2"`, or `"ch_02"`.
+    private static func parseOneBasedChannelNumber(in normalized: String) -> Int? {
+        guard let match = normalized.wholeMatch(of: /(?:channel|ch|c)[\s_\-:#]*0*([1-9][0-9]*)/) else {
+            return nil
+        }
+        return Int(match.1)
+    }
+
+    /// Canonical matcher determining whether `spot` belongs to a specific channel in a stack of `totalChannelCount` channels.
+    /// Guarantees unassigned/generic spots never get duplicated across every channel of a multi-channel stack.
+    public static func spot(
+        _ spot: SpotiflowSpot,
+        matchesChannelIndex index: Int,
+        label: String,
+        wavelengthNm: Int?,
+        totalChannelCount: Int
+    ) -> Bool {
+        let spotExplicitNm = spot.wavelengthNm.flatMap { $0 > 0 ? $0 : nil }
+        let channelExplicitNm = wavelengthNm.flatMap { $0 > 0 ? $0 : nil }
+
+        // 1. Explicit positive wavelengths on both sides take strict precedence.
+        if let sNm = spotExplicitNm, let cNm = channelExplicitNm {
+            return sNm == cNm
+        }
+
+        let normSpot = normalizedChannelLabel(spot.channelLabel)
+        let normChan = normalizedChannelLabel(label)
+
+        // 2. Unassigned / generic spot labels without wavelength ONLY match a single-channel image.
+        let isGenericSpot = normSpot.isEmpty || genericUnassignedChannelLabels.contains(normSpot)
+        if spotExplicitNm == nil && isGenericSpot {
+            return totalChannelCount == 1
+        }
+
+        // 3. Cross-check wavelength parsed from labels when at least one side carries a wavelength.
+        let spotEffectiveNm = spotExplicitNm ?? parseWavelengthNm(in: spot.channelLabel)
+        let chanEffectiveNm = channelExplicitNm ?? parseWavelengthNm(in: label)
+        if let sNm = spotExplicitNm, let cNm = chanEffectiveNm {
+            return sNm == cNm
+        }
+        if let sNm = spotEffectiveNm, let cNm = channelExplicitNm {
+            return sNm == cNm
+        }
+        if let sNm = spotEffectiveNm, let cNm = chanEffectiveNm {
+            return sNm == cNm
+        }
+
+        // 4. Exact normalized label match (e.g., "GFP" == "gfp", "Partner: 488 nm" == "488").
+        if !normSpot.isEmpty && !normChan.isEmpty && normSpot == normChan {
+            return true
+        }
+
+        // 5. 1-based channel token match ("ch N", "channel N", "cN") when no wavelength conflicts.
+        if let chNum = parseOneBasedChannelNumber(in: normSpot), chNum == index + 1 {
+            return true
+        }
+
+        return false
+    }
+
+    /// Convenience wrapper around `SpotiflowSpot.spot(_:matchesChannelIndex:label:wavelengthNm:totalChannelCount:)`.
+    public func matchesChannel(
+        index: Int,
+        label: String,
+        wavelengthNm: Int?,
+        totalChannelCount: Int
+    ) -> Bool {
+        Self.spot(
+            self,
+            matchesChannelIndex: index,
+            label: label,
+            wavelengthNm: wavelengthNm,
+            totalChannelCount: totalChannelCount
+        )
+    }
+
+    /// Convenience wrapper matching against a `LoadedChannel`.
+    public func matchesChannel(_ channel: LoadedChannel, totalChannelCount: Int) -> Bool {
+        Self.spot(
+            self,
+            matchesChannelIndex: channel.index,
+            label: channel.label,
+            wavelengthNm: channel.wavelengthNm,
+            totalChannelCount: totalChannelCount
+        )
+    }
 }
 
 public struct SpotiflowChannelSummary: Identifiable, Sendable, Equatable {

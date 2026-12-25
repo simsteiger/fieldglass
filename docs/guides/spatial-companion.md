@@ -10,7 +10,7 @@ Instead of replacing vendor exploration tools (such as 10x Xenium Explorer), Fie
 
 Drop any `.fgspatial` directory onto Fieldglass or press **++shift+cmd+b++** (**File › Open Spatial Bundle…**).
 
-You can also compare **any two arbitrary microscopy files** without a `.fgspatial` bundle via **File › Compare Partner Image… (++cmd+d++)**!
+You can also compare **any two arbitrary microscopy files** without a `.fgspatial` bundle via **File › Compare with… (++cmd+d++)**.
 
 ---
 
@@ -35,7 +35,7 @@ Click **Smart Colors** in the sidebar to assign perceptually separated fluoresce
 ## Interactive Registration Refinement & BigWarp Interop
 
 - **60 fps GPU Registration Nudge**: Adjust `ΔX`, `ΔY`, `Δθ` (rotation), `Scale`, and `Flip X/Y` live in the Metal fragment shader (`SpatialOverlayUniform`) without resampling a single pixel on CPU. Save back to `registration.json` with one click.
-- **BigWarp Landmarks**: Toggle landmark display (`Pts`, hidden by default for a clean darkroom canvas), place/edit correspondences interactively, import/export standard **Fiji BigWarp CSVs**, or launch **File › Fiji Companion › Refine Registration in Fiji BigWarp…** with live automatic CSV reload!
+- **BigWarp Landmarks**: Toggle landmark display (`Pts`, hidden by default for a clean darkroom canvas), place/edit correspondences interactively, import/export standard **Fiji BigWarp CSVs**, or launch **File › Fiji Companion › Refine Registration in Fiji BigWarp…** (with Bio-Formats loading, `apply` support, and automatic CSV reload).
 - **Spatially Resolved Registration Error Heatmap**: Toggle `Err` to overlay `r32Float` per-region registration error (µm) with explicit hatching for unresolved regions.
 
 ---
