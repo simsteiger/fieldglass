@@ -6460,7 +6460,8 @@ struct CompartmentAndSpotOverlapTests {
         #expect(abs(overlay.mosaicWidthPx - 1900.0) < 1e-6)
         #expect(abs(overlay.mosaicHeightPx - 1000.0) < 1e-6)
         // Tile 0 solved_px was (0, 0) pre-crop; subtracting (x0=24, y0=12) shifts it to (-24, -12)
-        let t0 = try #require(overlay.tiles.first(where: { $0.id == 0 }))
+        let t0Opt = overlay.tiles.first { $0.id == 0 }
+        let t0 = try #require(t0Opt)
         #expect(abs(t0.solvedX - (-24.0)) < 1e-6)
         #expect(abs(t0.solvedY - (-12.0)) < 1e-6)
         #expect(abs(overlay.originOffsetX - 24.0) < 1e-6)
@@ -6505,7 +6506,8 @@ struct CompartmentAndSpotOverlapTests {
         defer { tmp.close() }
 
         // 1. dips-spatial optional spec in corePackages
-        let spatialSpec = try #require(ManagedPythonEnvironment.corePackages.first(where: { $0.id == "dips-spatial" }))
+        let spatialSpecOpt = ManagedPythonEnvironment.corePackages.first { $0.id == "dips-spatial" }
+        let spatialSpec = try #require(spatialSpecOpt)
         #expect(spatialSpec.required == false)
         #expect(spatialSpec.importName == "dips_spatial")
 
@@ -6670,19 +6672,22 @@ struct CompartmentAndSpotOverlapTests {
             input: input,
             selection: DataExportSelection(selectedSpotLayerIDs: ["runA"])
         )
-        let flaggedPreviewLine = try #require(roiSubsetPreview.split(separator: "\n").first(where: { $0.contains("FlaggedROI") }))
+        let flaggedPreviewLineOpt = roiSubsetPreview.split(separator: "\n").first { $0.contains("FlaggedROI") }
+        let flaggedPreviewLine = try #require(flaggedPreviewLineOpt)
         #expect(!flaggedPreviewLine.contains("\t1\t1\t") || roiSubsetPreview.contains("ActiveROI"))
         let subsetSummary = DataStatsExporter.buildCustomSummary(
             for: input,
             config: .totals,
             selectedSpotLayerIDs: ["runA"]
         )
-        let roiSpotTotalRow = try #require(subsetSummary.rows.first(where: { $0.cells.first == "ROIs" && $0.metricLabel == "ROI Total Spots" }))
+        let roiSpotTotalRowOpt = subsetSummary.rows.first { $0.cells.first == "ROIs" && $0.metricLabel == "ROI Total Spots" }
+        let roiSpotTotalRow = try #require(roiSpotTotalRowOpt)
         // With only runA (spot1 inside ActiveROI, 0 spots in FlaggedROI), sum across the 2 ROIs is 1 (not 2 from unfiltered cache!)
         #expect(abs((roiSpotTotalRow.sortValues[4] ?? -1) - 1.0) < 1e-6)
 
         // 1c. psfResults forwarded into buildCustomSummary -> Spots table includes FWHM (nm)
-        #expect(subsetSummary.rows.contains(where: { $0.cells.first == "Spots" && $0.metricLabel == "FWHM (nm)" }))
+        let hasSpotFWHM = subsetSummary.rows.contains { $0.cells.first == "Spots" && $0.metricLabel == "FWHM (nm)" }
+        #expect(hasSpotFWHM)
 
         // 2. Stale cachedMaskStats rejected when flags changed (CSV & summary must reflect flagged cell 2!)
         var flagCfg = SummaryConfig.publication
@@ -6720,7 +6725,8 @@ struct CompartmentAndSpotOverlapTests {
             maskPlanes32ByID: [flaggedLayer.id: mask32]
         )
         #expect(comp32.cells.map(\.id) == [70_001, 80_002])
-        #expect(comp32.cells.first(where: { $0.id == 70_001 })?.totalSpots == 1)
+        let cell70001Spots = comp32.cells.first { $0.id == 70_001 }?.totalSpots
+        #expect(cell70001Spots == 1)
 
         // 6. SummaryGrouping.byCellMembership works cleanly on spots
         var cellMemCfg = SummaryConfig.publication

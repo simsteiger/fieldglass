@@ -66,9 +66,9 @@ jobs:
         run: |
           PLUGIN="/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib"
           if [[ -f "${PLUGIN}" ]]; then
-            swift test -Xswiftc -load-plugin-library -Xswiftc "${PLUGIN}"
+            swift test -Xswiftc -warnings-as-errors -Xswiftc -load-plugin-library -Xswiftc "${PLUGIN}"
           else
-            swift test
+            swift test -Xswiftc -warnings-as-errors
           fi
 
       - name: Validate packaging scripts and Homebrew Cask syntax
