@@ -3018,7 +3018,7 @@ enum GUISelfTest {
         delegate: AppDelegate,
         win: NSWindow,
         outDir: URL,
-        check: @MainActor (String, Bool, String) throws -> Void
+        check: (String, Bool, String) throws -> Void
     ) async throws {
         func pump(_ ms: Int = 180) async {
             try? await Task.sleep(for: .milliseconds(ms))
