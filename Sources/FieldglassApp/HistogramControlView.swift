@@ -97,23 +97,25 @@ struct HistogramControlView: View {
             .onContinuousHover { phase in
                 switch phase {
                 case .active(let loc):
-                    if !isHovering {
-                        isHovering = true
-                        NSCursor.resizeLeftRight.set()
-                    }
+                    isHovering = true
                     let nearB = abs(loc.x - xb)
                     let nearW = abs(loc.x - xw)
+                    let nextHandle: Handle
                     if abs(xb - xw) <= 2 {
-                        hoveredHandle = loc.x <= xb ? .black : .white
+                        nextHandle = loc.x <= xb ? .black : .white
                     } else if xw - xb >= 32, loc.x > xb + 10, loc.x < xw - 10 {
-                        hoveredHandle = .pan
+                        nextHandle = .pan
                     } else {
-                        hoveredHandle = nearB <= nearW ? .black : .white
+                        nextHandle = nearB <= nearW ? .black : .white
                     }
+                    hoveredHandle = nextHandle
+                    updateCursor(for: nextHandle)
                 case .ended:
                     if isHovering {
                         isHovering = false
-                        NSCursor.arrow.set()
+                        if active == nil {
+                            NSCursor.arrow.set()
+                        }
                     }
                     hoveredHandle = nil
                 }
@@ -131,6 +133,11 @@ struct HistogramControlView: View {
                         active = nil
                         dragDomain = nil
                         didNotifyDragStart = false
+                        if isHovering {
+                            updateCursor(for: hoveredHandle)
+                        } else {
+                            NSCursor.arrow.set()
+                        }
                     }
             )
         }
@@ -141,6 +148,18 @@ struct HistogramControlView: View {
         .help(hasDetachedZeroPadding
               ? "Linear + log-ghost histogram (stitch 0-padding excluded from adaptive axis). Drag B / W to adjust window; Option-drag or mid-band drag to pan."
               : "Linear + log-ghost histogram with live γ ramp. Drag B / W to adjust; drag W past right edge to extend axis; Option-drag to pan.")
+    }
+
+    private func updateCursor(for hovered: Handle?) {
+        if active == .pan {
+            NSCursor.closedHand.set()
+        } else if active == .black || active == .white {
+            NSCursor.resizeLeftRight.set()
+        } else if hovered == .pan || NSEvent.modifierFlags.contains(.option) {
+            NSCursor.openHand.set()
+        } else {
+            NSCursor.resizeLeftRight.set()
+        }
     }
 
     // MARK: Drag
@@ -159,6 +178,7 @@ struct HistogramControlView: View {
                 panStartBlack = Double(black)
                 panStartWhite = Double(white)
                 panStartValue = exactValue(for: sx, width: w, domain: d)
+                NSCursor.closedHand.set()
             } else if abs(xb - xw) <= 2.0 || abs(sx - xb) == abs(sx - xw) {
                 if sx < xb - 1.0 {
                     active = .black
@@ -169,8 +189,10 @@ struct HistogramControlView: View {
                 } else {
                     return
                 }
+                NSCursor.resizeLeftRight.set()
             } else {
                 active = abs(sx - xb) < abs(sx - xw) ? .black : .white
+                NSCursor.resizeLeftRight.set()
             }
             if !didNotifyDragStart {
                 didNotifyDragStart = true
@@ -272,11 +294,15 @@ struct HistogramControlView: View {
     private func drawHistogram(ctx: inout GraphicsContext, size: CGSize, domain d: ClosedRange<Double>, xb: CGFloat, xw: CGFloat) {
         let w = size.width
         let h = size.height
-        let top: CGFloat = 6
+        let top: CGFloat = compact ? 2 : 14
+        let stripH: CGFloat = 2.5
+        let plotH: CGFloat = max(top + 2, h - stripH)
 
         let lo = min(xb, xw)
         let hi = max(xb, xw)
-        ctx.fill(Path(CGRect(x: lo, y: 0, width: max(hi - lo, 1), height: h)), with: .color(Color.white.opacity(0.05)))
+        let clampedLo = min(max(lo, 0), w)
+        let clampedHi = min(max(hi, clampedLo + 1), w)
+        ctx.fill(Path(CGRect(x: lo, y: 0, width: max(hi - lo, 1), height: plotH)), with: .color(Color.white.opacity(0.05)))
 
         let logBins: [Float]
         let linBins: [Float]
@@ -299,44 +325,70 @@ struct HistogramControlView: View {
         let x1 = CGFloat((binHi - d.lowerBound) / span) * w
 
         // 1. Subtle log-scale silhouette behind (Fiji B&C style: reveals rare bright puncta tails).
-        let logArea = areaPath(bins: logBins, x0: x0, x1: x1, height: h, top: top)
+        let logArea = areaPath(bins: logBins, x0: x0, x1: x1, height: plotH, top: top)
         var insideLog = ctx
-        insideLog.clip(to: Path(CGRect(x: lo, y: 0, width: max(hi - lo, 1), height: h)))
-        ctx.fill(logArea, with: .color(tint.opacity(0.11)))
+        insideLog.clip(to: Path(CGRect(x: lo, y: 0, width: max(hi - lo, 1), height: plotH)))
+        ctx.fill(logArea, with: .color(tint.opacity(0.09)))
         insideLog.fill(logArea, with: .color(tint.opacity(0.24)))
 
-        // 2. Crisp linear-scale histogram on top (shows true background peak & fluorescence shoulder).
-        let linArea = areaPath(bins: linBins, x0: x0, x1: x1, height: h, top: top)
-        let linTop = topStrokePath(bins: linBins, x0: x0, x1: x1, height: h, top: top)
+        // 2. Crisp linear-scale histogram on top (dimmed out-of-window tails, vivid active window).
+        let linArea = areaPath(bins: linBins, x0: x0, x1: x1, height: plotH, top: top)
+        let linTop = topStrokePath(bins: linBins, x0: x0, x1: x1, height: plotH, top: top)
         var insideLin = ctx
-        insideLin.clip(to: Path(CGRect(x: lo, y: 0, width: max(hi - lo, 1), height: h)))
-        ctx.fill(linArea, with: .color(tint.opacity(0.28)))
+        insideLin.clip(to: Path(CGRect(x: lo, y: 0, width: max(hi - lo, 1), height: plotH)))
+        ctx.fill(linArea, with: .color(tint.opacity(0.22)))
         insideLin.fill(linArea, with: .color(tint.opacity(0.82)))
         insideLin.stroke(linTop, with: .color(tint.opacity(0.95)), lineWidth: 1)
 
-        // 3. p01 / p99 subtle reference ticks at bottom.
+        // 3. p01 / p99 subtle reference ticks at bottom of plot area.
         for p in [p01, p99] {
             let px = x(for: p, width: w, domain: d)
             guard px >= 0, px <= w else { continue }
-            ctx.fill(Path(CGRect(x: px - 0.5, y: h - 5, width: 1, height: 5)), with: .color(Color.white.opacity(0.42)))
+            ctx.fill(Path(CGRect(x: px - 0.5, y: plotH - 5, width: 1, height: 5)), with: .color(Color.white.opacity(0.42)))
         }
 
-        // 4. Live B→W (γ) transfer ramp curve (just like Fiji's B&C diagonal line).
-        let clampedLo = min(max(lo, 0), w)
-        let clampedHi = min(max(hi, clampedLo + 1), w)
-        var ramp = Path()
-        ramp.move(to: CGPoint(x: 0, y: h - 1))
-        ramp.addLine(to: CGPoint(x: clampedLo, y: h - 1))
+        // 4. Live B→W (γ) transfer ramp curve: dimmed out-of-window tails (0.22), vivid active ramp (0.72, amber if |γ−1| > 0.02).
+        let rampBottom = plotH - 0.5
+        let rampHeight = max(1, rampBottom - top)
+        var tailPath = Path()
+        if clampedLo > 0 {
+            tailPath.move(to: CGPoint(x: 0, y: rampBottom))
+            tailPath.addLine(to: CGPoint(x: clampedLo, y: rampBottom))
+        }
+        if clampedHi < w {
+            tailPath.move(to: CGPoint(x: clampedHi, y: top))
+            tailPath.addLine(to: CGPoint(x: w, y: top))
+        }
+        ctx.stroke(tailPath, with: .color(Color.white.opacity(0.22)), style: StrokeStyle(lineWidth: 1.0, lineCap: .round))
+
+        var activeRamp = Path()
+        activeRamp.move(to: CGPoint(x: clampedLo, y: rampBottom))
         let steps = 24
         let g = max(0.05, Double(gamma))
         for s in 1...steps {
             let t = Double(s) / Double(steps)
             let rx = clampedLo + CGFloat(t) * (clampedHi - clampedLo)
-            let ry = (h - 1) - CGFloat(pow(t, g)) * (h - top - 1)
-            ramp.addLine(to: CGPoint(x: rx, y: ry))
+            let ry = rampBottom - CGFloat(pow(t, g)) * rampHeight
+            activeRamp.addLine(to: CGPoint(x: rx, y: ry))
         }
-        ramp.addLine(to: CGPoint(x: w, y: top))
-        ctx.stroke(ramp, with: .color(Color.white.opacity(0.52)), style: StrokeStyle(lineWidth: 1.1, lineCap: .round))
+        let isNonLinearGamma = abs(Double(gamma) - 1.0) > 0.02
+        let rampColor = isNonLinearGamma ? Darkroom.amber.opacity(0.72) : Color.white.opacity(0.72)
+        ctx.stroke(activeRamp, with: .color(rampColor), style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
+
+        // 5. 2.5-pt LUT gradient strip along the bottom edge from B to W (clamped flanks: black < B, full tint > W).
+        let stripY = h - stripH
+        if clampedLo > 0 {
+            ctx.fill(Path(CGRect(x: 0, y: stripY, width: clampedLo, height: stripH)), with: .color(Color.black.opacity(0.9)))
+        }
+        let activeStripRect = CGRect(x: clampedLo, y: stripY, width: max(1, clampedHi - clampedLo), height: stripH)
+        let grad = Gradient(colors: [Color.black, tint])
+        ctx.fill(
+            Path(activeStripRect),
+            with: .linearGradient(grad, startPoint: CGPoint(x: clampedLo, y: stripY), endPoint: CGPoint(x: clampedHi, y: stripY))
+        )
+        if clampedHi < w {
+            ctx.fill(Path(CGRect(x: clampedHi, y: stripY, width: w - clampedHi, height: stripH)), with: .color(tint))
+        }
     }
 
     @ViewBuilder

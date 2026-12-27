@@ -188,3 +188,47 @@ struct TableExportToolbarButtons: View {
         }
     }
 }
+
+// MARK: - Canonical Floating Workbench Window Controls (Pin + Calm Done)
+
+/// Canonical trailing window controls (Pin toggle + calm Done button) shared across all floating workbench windows.
+/// Intentionally avoids `.keyboardShortcut(.cancelAction)` so `FieldglassApp.mainKeyMonitor` owns hierarchical
+/// `Esc` (popover -> active draw -> close) and `⌘.` (DIPS Runner stop vs close) deterministically.
+struct WorkbenchWindowTrailingControls: View {
+    let model: AppModel
+    let kind: WorkbenchWindowKind
+    var showPin: Bool = true
+    var onClose: (() -> Void)? = nil
+
+    private static let pinnedTint = Color(red: 0.28, green: 0.85, blue: 0.72)
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if showPin {
+                let isPinned = model.isSubwindowFloating(kind)
+                Button {
+                    model.toggleSubwindowFloating(kind)
+                } label: {
+                    Image(systemName: isPinned ? "pin.fill" : "pin")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(isPinned ? Self.pinnedTint : Darkroom.secondary)
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: isPinned))
+                .fixedSize()
+                .help(isPinned ? "Pinned above canvas — click to unpin" : "Pin above canvas")
+            }
+
+            Button("Done") {
+                if let onClose {
+                    onClose()
+                } else {
+                    model.closeSubwindow(kind)
+                }
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .fixedSize()
+            .help("Close \(kind.shortTitle) (Esc / ⌘W)")
+        }
+        .fixedSize()
+    }
+}

@@ -19,15 +19,20 @@ struct MaskManagerView: View {
     let model: AppModel
     @ViewState private var editingLayerID: UUID?
     @ViewState private var renameDraft = ""
+    @ViewState private var pendingTrashLayer: SegmentationMaskLayer? = nil
     @FocusState private var renameFieldFocused: Bool
     @ViewState private var colorPickerLayerID: UUID?
     @ViewState private var showExportPopover = false
     @ViewState private var showDisplayPopover = false
     @ViewState private var showSegmentPopover = false
+    @ViewState private var showLayersOverflowPopover = false
     @ViewState private var objectFilterText = ""
+    @FocusState private var isObjectSearchFocused: Bool
     @ViewState private var curationFilter: MaskCurationFilter = .active
     @ViewState private var selectedObjectID: UInt32?
     @ViewState private var selectedHiddenID: UInt32?
+    @ViewState private var scrollToRowID: String? = nil
+    @ViewState private var scrollToRowToken: Int = 0
     @ViewState private var tableSortSpec: ScientificSortSpec? = ScientificSortSpec(columnID: "id", direction: .ascending)
     @ViewState private var hiddenSortSpec: ScientificSortSpec? = ScientificSortSpec(columnID: "id", direction: .ascending)
     @ViewState private var summarySortSpec: ScientificSortSpec? = nil
@@ -49,6 +54,8 @@ struct MaskManagerView: View {
     private var needsMultiLayerSummary: Bool {
         model.sharedSummaryConfig.grouping == .byMaskLayer
             || model.sharedSummaryConfig.grouping == .byLayerAndChannel
+            || model.sharedSummaryConfig.grouping == .perMaskLayerPivot
+            || model.sharedSummaryConfig.grouping == .perMaskObjectPivot
     }
 
     private static func uint32SetSignature(_ ids: Set<UInt32>) -> String {
@@ -97,10 +104,7 @@ struct MaskManagerView: View {
     }
 
     private var objectSummaryCacheKey: String {
-        let cfg = model.sharedSummaryConfig
-        let metricsSig = cfg.effectiveMetrics.map(\.rawValue).joined(separator: ",")
-        let chSig = cfg.selectedChannelLabels.map { $0.sorted().joined(separator: ",") } ?? "all"
-        let sumSig = "\(cfg.grouping.rawValue)|\(metricsSig)|\(cfg.includeGeometry)|\(cfg.includeIntensity)|\(cfg.includeSpots)|\(chSig)"
+        let sumSig = model.sharedSummaryConfig.cacheSignature
         let extraSig = needsMultiLayerSummary
             ? "\(multiLayerSummaryKey)|\(additionalLayerStatsKey):\(additionalLayerStatsCache.count)"
             : "single"
@@ -117,7 +121,31 @@ struct MaskManagerView: View {
     }
 
     var body: some View {
-        attachSecondaryObservers(attachPrimaryObservers(rootContent))
+        attachKeyboardObservers(attachSecondaryObservers(attachPrimaryObservers(rootContent)))
+            .alert(
+                "Move Primary Mask File to Trash?",
+                isPresented: Binding(
+                    get: { pendingTrashLayer != nil },
+                    set: { if !$0 { pendingTrashLayer = nil } }
+                ),
+                presenting: pendingTrashLayer
+            ) { layer in
+                Button("Remove from View Only") {
+                    pendingTrashLayer = nil
+                    model.removeMaskLayer(layer.id)
+                }
+                Button("Move File to Trash", role: .destructive) {
+                    pendingTrashLayer = nil
+                    model.trashMaskLayerFile(layer.id)
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingTrashLayer = nil
+                }
+            } message: { layer in
+                let fname = layer.url?.lastPathComponent ?? layer.name
+                let folder = layer.url?.deletingLastPathComponent().lastPathComponent ?? ""
+                Text("“\(fname)”\(folder.isEmpty ? "" : " in \(folder)/") is an upstream or external segmentation mask. Moving it to Trash is recoverable via Finder Trash, or you can safely remove it from Fieldglass without touching the file.")
+            }
     }
 
     private var rootContent: some View {
@@ -136,6 +164,7 @@ struct MaskManagerView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.canvas)
+        .preferredColorScheme(.dark)
         .onAppear {
             model.syncMaskLayersFromBundle()
             selectedObjectID = modelSelectedCellID32
@@ -196,6 +225,75 @@ struct MaskManagerView: View {
             }
     }
 
+    private func attachKeyboardObservers<V: View>(_ content: V) -> some View {
+        content
+            .onChange(of: model.focusSearchSignal) { _, _ in
+                guard model.focusSearchTargetKind == .maskManager else { return }
+                isObjectSearchFocused = true
+            }
+            .onChange(of: model.maskStepRowSignal) { _, _ in
+                stepSelectedObjectRow(delta: model.maskStepRowDelta)
+            }
+            .onChange(of: model.maskDeleteKeySignal) { _, _ in
+                guard !isObjectSearchFocused, !renameFieldFocused else { return }
+                if curationFilter == .hidden {
+                    if let hid = selectedHiddenID {
+                        selectedHiddenID = nil
+                        model.toggleExcludeMaskCell(hid)
+                    }
+                } else if let objID = selectedObjectID ?? modelSelectedCellID32 {
+                    selectedObjectID = nil
+                    model.toggleExcludeMaskCell(objID)
+                }
+            }
+    }
+
+    private func stepSelectedObjectRow(delta rawDelta: Int) {
+        let delta = rawDelta >= 0 ? 1 : -1
+        if curationFilter == .hidden {
+            let allHiddenIDs = (model.activeMaskLayer?.excludedCellIDs ?? []).sorted()
+            let visibleHidden = filteredHiddenIDs(allHiddenIDs)
+            let activeLayerName = model.activeMaskLayer?.name ?? model.lastMaskStats?.layerName ?? "Primary Mask"
+            let hiddenRows = ScientificDataTableSorter.sort(
+                buildHiddenTableModel(hiddenIDs: visibleHidden, layerName: activeLayerName).rows,
+                by: hiddenSortSpec
+            )
+            guard !hiddenRows.isEmpty else { return }
+            let nextIdx: Int = {
+                if let cur = selectedHiddenID,
+                   let curIdx = hiddenRows.firstIndex(where: { $0.id == "\(cur)" }) {
+                    return min(max(0, curIdx + delta), hiddenRows.count - 1)
+                }
+                return delta > 0 ? 0 : (hiddenRows.count - 1)
+            }()
+            if let cid = UInt32(hiddenRows[nextIdx].id) {
+                selectedHiddenID = cid
+                scrollToRowID = hiddenRows[nextIdx].id
+                scrollToRowToken &+= 1
+            }
+            return
+        }
+
+        guard !showSummaryTable, !cachedSortedRows.isEmpty else { return }
+        let currentID = selectedObjectID ?? modelSelectedCellID32
+        let nextIdx: Int = {
+            if let cur = currentID,
+               let curIdx = cachedSortedRows.firstIndex(where: { $0.id == "\(cur)" }) {
+                return min(max(0, curIdx + delta), cachedSortedRows.count - 1)
+            }
+            return delta > 0 ? 0 : (cachedSortedRows.count - 1)
+        }()
+        let nextRow = cachedSortedRows[nextIdx]
+        if let obj = cachedObjectTableByRowID[nextRow.id] {
+            selectedObjectID = obj.id
+            model.setSelectedCell(id32: obj.id)
+            if !model.showMasks { model.showMasks = true }
+            model.requestRedraw()
+            scrollToRowID = nextRow.id
+            scrollToRowToken &+= 1
+        }
+    }
+
     private func refreshObjectTableCache() {
         let tableKey = objectTableCacheKey
         let summaryKey = objectSummaryCacheKey
@@ -237,6 +335,8 @@ struct MaskManagerView: View {
               model.maskLayers.count > 1,
               let b = model.bundle,
               !model.isDepthColorProjectionActive else {
+            if !additionalLayerStatsCache.isEmpty { additionalLayerStatsCache = [] }
+            if !additionalLayerStatsKey.isEmpty { additionalLayerStatsKey = "" }
             return
         }
         let activeID = model.activeMaskLayer?.id
@@ -310,17 +410,16 @@ struct MaskManagerView: View {
     // MARK: Header Bar
 
     private var headerBar: some View {
-        let isPinned = model.isSubwindowFloating(.maskManager)
-        return ViewThatFits(in: .horizontal) {
-            maskHeaderRow(compact: false, isPinned: isPinned)
-            maskHeaderRow(compact: true, isPinned: isPinned)
+        ViewThatFits(in: .horizontal) {
+            maskHeaderRow(compact: false)
+            maskHeaderRow(compact: true)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .background(Darkroom.sidebar)
     }
 
-    private func maskHeaderRow(compact: Bool, isPinned: Bool) -> some View {
+    private func maskHeaderRow(compact: Bool) -> some View {
         HStack(spacing: compact ? 6 : 8) {
             Image(systemName: "circle.hexagongrid.fill")
                 .font(.system(size: 13, weight: .semibold))
@@ -334,73 +433,59 @@ struct MaskManagerView: View {
             Divider().frame(height: 16).overlay(Darkroom.hairline)
 
             if !isLabelMask {
-                if model.activeMaskLayer != nil {
-                    Button {
-                        showSegmentPopover.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "brain.head.profile").font(.system(size: 10.5))
-                            Text("Segment…")
-                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+                Button {
+                    showSegmentPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "brain.head.profile").font(.system(size: 10.5))
+                        Text("Segment…")
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .fixedSize()
+                .disabled(model.bundle == nil)
+                .help("Segment a new mask layer, merge ROI into active layer, or create from Threshold")
+                .popover(isPresented: $showSegmentPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        exportMenuRow(
+                            title: "New Cellpose / SAM Layer…",
+                            symbol: "square.stack.3d.up",
+                            enabled: model.bundle != nil
+                        ) {
+                            showSegmentPopover = false
+                            model.openCellposeForActiveRegion(
+                                restrictToROI: false,
+                                scope: model.managedROIs.isEmpty ? .fullImage : .allManagedROIs,
+                                outputMode: .addNewLayer
+                            )
+                        }
+                        exportMenuRow(
+                            title: "Segment ROI & Merge into Active…",
+                            symbol: "plus.circle",
+                            enabled: model.bundle != nil && model.activeMaskLayer != nil
+                        ) {
+                            showSegmentPopover = false
+                            model.openCellposeForActiveRegion(
+                                restrictToROI: true,
+                                outputMode: .mergeIntoActive
+                            )
+                        }
+                        Divider().overlay(Darkroom.hairline).padding(.vertical, 2)
+                        exportMenuRow(
+                            title: "Create from Threshold…",
+                            symbol: "waveform.path.ecg",
+                            enabled: model.bundle != nil
+                        ) {
+                            showSegmentPopover = false
+                            model.analysisStudioTab = .threshold
+                            model.openAnalysisStudio()
                         }
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                    .fixedSize()
-                    .disabled(model.bundle == nil)
-                    .help("Segment a new mask layer, merge ROI into active layer, or create from Threshold")
-                    .popover(isPresented: $showSegmentPopover, arrowEdge: .bottom) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            exportMenuRow(
-                                title: "New Cellpose / SAM Layer…",
-                                symbol: "square.stack.3d.up",
-                                enabled: model.bundle != nil
-                            ) {
-                                showSegmentPopover = false
-                                model.openCellposeForActiveRegion(
-                                    restrictToROI: false,
-                                    scope: model.managedROIs.isEmpty ? .fullImage : .allManagedROIs,
-                                    outputMode: .addNewLayer
-                                )
-                            }
-                            exportMenuRow(
-                                title: "Segment ROI & Merge into Active…",
-                                symbol: "plus.circle",
-                                enabled: model.bundle != nil && model.activeMaskLayer != nil
-                            ) {
-                                showSegmentPopover = false
-                                model.openCellposeForActiveRegion(
-                                    restrictToROI: true,
-                                    outputMode: .mergeIntoActive
-                                )
-                            }
-                            Divider().overlay(Darkroom.hairline).padding(.vertical, 2)
-                            exportMenuRow(
-                                title: "Create from Threshold…",
-                                symbol: "waveform.path.ecg",
-                                enabled: model.bundle != nil
-                            ) {
-                                showSegmentPopover = false
-                                model.analysisStudioTab = .threshold
-                                model.openAnalysisStudio()
-                            }
-                        }
-                        .padding(8)
-                        .frame(width: 248)
-                        .background(Darkroom.card)
-                    }
-                } else {
-                    Button {
-                        model.openCellposeForActiveRegion(
-                            restrictToROI: false,
-                            scope: model.managedROIs.isEmpty ? .fullImage : .allManagedROIs
-                        )
-                    } label: {
-                        Label("Segment…", systemImage: "brain.head.profile")
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                    .fixedSize()
-                    .disabled(model.bundle == nil)
-                    .help("Run Cellpose / SAM on Full Image or ROIs")
+                    .padding(8)
+                    .frame(width: 248)
+                    .background(Darkroom.card)
+                    .preferredColorScheme(.dark)
                 }
 
                 Button {
@@ -483,23 +568,10 @@ struct MaskManagerView: View {
                 .padding(8)
                 .frame(width: 236)
                 .background(Darkroom.card)
+                .preferredColorScheme(.dark)
             }
 
-            Button {
-                model.toggleSubwindowFloating(.maskManager)
-            } label: {
-                Image(systemName: isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 10.5))
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: isPinned))
-            .fixedSize()
-            .help(isPinned ? "Unpin Masks window" : "Pin Masks window above canvas")
-
-            Button("Done") { model.closeSubwindow(.maskManager) }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .fixedSize()
-                .keyboardShortcut(.cancelAction)
-                .help("Close Masks (Esc)")
+            WorkbenchWindowTrailingControls(model: model, kind: .maskManager)
         }
     }
 
@@ -533,21 +605,25 @@ struct MaskManagerView: View {
                     .foregroundStyle(Darkroom.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Button {
-                    model.setAutoSaveROIsAndMasks(!model.autoSaveROIsAndMasks)
-                } label: {
-                    Label("Auto-Save", systemImage: model.autoSaveROIsAndMasks ? "checkmark.circle.fill" : "circle")
+
+                if model.hasRemovedDiscoveredMaskLayers {
+                    Button("Restore") {
+                        model.restoreDiscoveredMaskLayers()
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .fixedSize()
+                    .help("Restore removed discovered mask layers from disk")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.autoSaveROIsAndMasks))
-                .fixedSize()
-                .help("Save ROIs and modified mask layers beside the image automatically")
 
                 if !isLabelMask {
                     Button {
                         showDisplayPopover.toggle()
                     } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 10))
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 9.5))
+                            Text("Display")
+                        }
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: showDisplayPopover))
                     .fixedSize()
@@ -557,16 +633,89 @@ struct MaskManagerView: View {
                         maskDisplayPopoverContent
                     }
 
-                    Button {
+                    DarkroomEyeToggle(
+                        isVisible: model.showMasks,
+                        bordered: true,
+                        helpText: model.showMasks
+                            ? "Masks visible on canvas — click to hide (M)"
+                            : "Masks hidden — click to show (M)"
+                    ) {
                         model.toggleMasks()
-                    } label: {
-                        Image(systemName: model.showMasks ? "eye" : "eye.slash")
-                            .font(.system(size: 10.5))
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMasks))
                     .fixedSize()
                     .disabled(model.maskLayers.isEmpty)
-                    .help(model.showMasks ? "Hide mask overlay on canvas (M)" : "Show mask overlay on canvas (M)")
+                }
+
+                Button {
+                    showLayersOverflowPopover.toggle()
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .frame(width: 14, height: 14)
+                        if !model.autoSaveROIsAndMasks {
+                            Circle()
+                                .fill(Darkroom.amber)
+                                .frame(width: 4.5, height: 4.5)
+                                .offset(x: 2, y: -1)
+                        }
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: showLayersOverflowPopover))
+                .fixedSize()
+                .help(model.autoSaveROIsAndMasks
+                      ? "Layer actions & Auto-Save (ON)"
+                      : "Layer actions · Auto-Save ROIs & Masks is OFF")
+                .popover(isPresented: $showLayersOverflowPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        DarkroomSwitchToggle(
+                            "Auto-Save Sidecar",
+                            isOn: Binding(
+                                get: { model.autoSaveROIsAndMasks },
+                                set: { model.setAutoSaveROIsAndMasks($0) }
+                            ),
+                            helpText: "Automatically save ROI & mask edits to sidecar files next to the image",
+                            fill: true
+                        )
+
+                        if model.hasRemovedDiscoveredMaskLayers {
+                            exportMenuRow(
+                                title: "Restore Discovered Masks",
+                                symbol: "arrow.counterclockwise",
+                                enabled: true
+                            ) {
+                                showLayersOverflowPopover = false
+                                model.restoreDiscoveredMaskLayers()
+                            }
+                        }
+
+                        if !isLabelMask && !model.maskLayers.isEmpty {
+                            Divider().overlay(Darkroom.hairline).padding(.vertical, 2)
+                            Button {
+                                showLayersOverflowPopover = false
+                                model.clearAllMaskLayers()
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Darkroom.clipRed)
+                                        .frame(width: 16)
+                                    Text("Clear All Masks")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(Darkroom.clipRed)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(8)
+                    .frame(width: 236)
+                    .background(Darkroom.card)
+                    .preferredColorScheme(.dark)
                 }
             }
             .padding(.horizontal, 10)
@@ -585,7 +734,7 @@ struct MaskManagerView: View {
                         .foregroundStyle(Darkroom.secondary)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("Run Cellpose / SAM, create a mask from Threshold, or import a *_mask.tif.")
+                    Text("Use Segment… or Import… above to add a mask layer.")
                         .font(.system(size: 11))
                         .foregroundStyle(Darkroom.tertiary)
                         .multilineTextAlignment(.center)
@@ -593,30 +742,32 @@ struct MaskManagerView: View {
                         .padding(.horizontal, 18)
                     if !isLabelMask && model.bundle != nil {
                         VStack(spacing: 6) {
-                            Button {
-                                model.openCellposeForActiveRegion(restrictToROI: false)
-                            } label: {
-                                Label("Segment (Cellpose / SAM)…", systemImage: "brain.head.profile")
+                            if model.bundle?.maskURL != nil {
+                                Button {
+                                    model.toggleMasks()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        if model.isMaskLoading {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "circle.hexagongrid")
+                                        }
+                                        Text(model.isMaskLoading ? "Loading Mask…" : "Load Mask")
+                                    }
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true, fill: true))
+                                .disabled(model.isMaskLoading)
+                                .frame(maxWidth: 204)
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
-                            .frame(maxWidth: 204)
-
-                            Button {
-                                model.analysisStudioTab = .threshold
-                                model.openAnalysisStudio()
-                            } label: {
-                                Label("Create from Threshold…", systemImage: "waveform.path.ecg")
+                            if model.hasRemovedDiscoveredMaskLayers {
+                                Button {
+                                    model.restoreDiscoveredMaskLayers()
+                                } label: {
+                                    Label("Restore Discovered Masks", systemImage: "arrow.counterclockwise")
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                                .frame(maxWidth: 204)
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
-                            .frame(maxWidth: 204)
-
-                            Button {
-                                model.presentImportMaskLayerPanel()
-                            } label: {
-                                Label("Import *_mask.tif…", systemImage: "square.and.arrow.down")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
-                            .frame(maxWidth: 204)
                         }
                         .padding(.top, 2)
                     }
@@ -656,13 +807,9 @@ struct MaskManagerView: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(Darkroom.secondary)
                 HStack(spacing: 4) {
-                    ForEach([(0, "Outline + Fill"), (1, "Outlines"), (2, "Solid")], id: \.0) { code, label in
+                    ForEach([(0, "Both"), (1, "Outlines"), (2, "Solid")], id: \.0) { code, label in
                         Button(label) {
-                            model.maskRenderStyle = code
-                            UserDefaults.standard.set(code, forKey: "FGExportMaskStyle")
-                            if !model.showMasks && !model.maskLayers.isEmpty { model.toggleMasks() }
-                            model.bumpMaskLayerVersion()
-                            model.requestRedraw()
+                            model.setMaskRenderStyle(code)
                         }
                         .buttonStyle(DarkroomButtonStyle(compact: true, active: model.maskRenderStyle == code, fill: true))
                     }
@@ -676,10 +823,7 @@ struct MaskManagerView: View {
                 Slider(
                     value: Binding(
                         get: { Double(model.maskOpacity) },
-                        set: {
-                            model.maskOpacity = Float($0)
-                            model.requestRedraw()
-                        }
+                        set: { model.setMaskOpacity(Float($0)) }
                     ),
                     in: 0.15...1.0
                 )
@@ -699,6 +843,9 @@ struct MaskManagerView: View {
 
     private func layerRow(_ layer: SegmentationMaskLayer) -> some View {
         let isActive = model.activeMaskLayer?.id == layer.id
+        let isPerCellRainbow = !model.customColoredMaskLayerIDs.contains(layer.id)
+        let flaggedCount = layer.flaggedCellIDs.subtracting(layer.excludedCellIDs).count
+        let hiddenCount = layer.excludedCellIDs.count
         let col = Color(
             red: Double((layer.colorARGB >> 16) & 0xFF) / 255.0,
             green: Double((layer.colorARGB >> 8) & 0xFF) / 255.0,
@@ -712,35 +859,75 @@ struct MaskManagerView: View {
                     .fill(col)
                     .frame(width: 11, height: 11)
                     .overlay(Circle().strokeBorder(Color.white.opacity(0.4), lineWidth: 0.8))
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help("Change layer tint or restore Per-Cell Rainbow colors")
             .popover(isPresented: Binding(
                 get: { colorPickerLayerID == layer.id },
                 set: { if !$0 { colorPickerLayerID = nil } }
             ), arrowEdge: .trailing) {
-                HStack(spacing: 6) {
-                    ForEach(AppModel.roiPaletteNamed, id: \.argb) { sw in
-                        let c = Color(
-                            red: Double((sw.argb >> 16) & 0xFF) / 255.0,
-                            green: Double((sw.argb >> 8) & 0xFF) / 255.0,
-                            blue: Double(sw.argb & 0xFF) / 255.0
-                        )
-                        Button {
-                            model.setMaskLayerColor(layer.id, argb: sw.argb)
-                            colorPickerLayerID = nil
-                        } label: {
-                            Circle().fill(c).frame(width: 16, height: 16)
-                                .overlay(Circle().strokeBorder(
-                                    layer.colorARGB == sw.argb ? Color.white : Color.white.opacity(0.2),
-                                    lineWidth: layer.colorARGB == sw.argb ? 2 : 0.8
+                VStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        model.resetMaskLayerColorToPerCell(layer.id)
+                        colorPickerLayerID = nil
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(AngularGradient(
+                                    colors: [.red, .yellow, .green, .cyan, .blue, .purple, .red],
+                                    center: .center
                                 ))
+                                .frame(width: 12, height: 12)
+                                .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 0.7))
+                            Text("Per-Cell Rainbow")
+                                .font(.system(size: 11, weight: isPerCellRainbow ? .semibold : .medium))
+                                .foregroundStyle(Darkroom.text)
+                            Spacer(minLength: 6)
+                            if isPerCellRainbow {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundStyle(WorkbenchPalette.emerald)
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .help(sw.name)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4.5)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(isPerCellRainbow ? WorkbenchPalette.emerald.opacity(0.14) : Color.white.opacity(0.05)))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(isPerCellRainbow ? WorkbenchPalette.emerald.opacity(0.45) : Darkroom.hairline))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Color each cell with a distinct golden-ratio hue")
+
+                    HStack(spacing: 6) {
+                        ForEach(AppModel.roiPaletteNamed, id: \.argb) { sw in
+                            let c = Color(
+                                red: Double((sw.argb >> 16) & 0xFF) / 255.0,
+                                green: Double((sw.argb >> 8) & 0xFF) / 255.0,
+                                blue: Double(sw.argb & 0xFF) / 255.0
+                            )
+                            let isSelectedSwatch = !isPerCellRainbow && layer.colorARGB == sw.argb
+                            Button {
+                                model.setMaskLayerColor(layer.id, argb: sw.argb)
+                                colorPickerLayerID = nil
+                            } label: {
+                                Circle().fill(c).frame(width: 16, height: 16)
+                                    .overlay(Circle().strokeBorder(
+                                        isSelectedSwatch ? Color.white : Color.white.opacity(0.2),
+                                        lineWidth: isSelectedSwatch ? 2 : 0.8
+                                    ))
+                                    .frame(width: 20, height: 20)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(sw.name)
+                        }
                     }
                 }
-                .padding(8)
+                .padding(9)
                 .background(Darkroom.card)
+                .preferredColorScheme(.dark)
             }
 
             VStack(alignment: .leading, spacing: 2) {
@@ -791,34 +978,73 @@ struct MaskManagerView: View {
                             .lineLimit(1)
                     }
                 }
+
+                if flaggedCount > 0 || hiddenCount > 0 {
+                    HStack(spacing: 4) {
+                        if flaggedCount > 0 {
+                            Text(verbatim: "\(flaggedCount) flagged")
+                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Darkroom.amber)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Capsule().fill(Darkroom.amber.opacity(0.14)))
+                        }
+                        if hiddenCount > 0 {
+                            Text(verbatim: "\(hiddenCount) hidden")
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Darkroom.secondary)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Capsule().fill(Color.white.opacity(0.08)))
+                        }
+                    }
+                }
             }
 
             Spacer(minLength: 4)
 
-            if !isActive && !isLabelMask && model.activeMaskLayer != nil {
-                Button { model.mergeMaskLayerIntoActive(layer.id) } label: {
-                    Image(systemName: "square.stack.3d.down.right").font(.system(size: 10.5))
+            HStack(spacing: 4) {
+                if !isActive && !isLabelMask && model.activeMaskLayer != nil {
+                    Button { model.mergeMaskLayerIntoActive(layer.id) } label: {
+                        Image(systemName: "square.stack.3d.down.right")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Darkroom.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Merge \(layer.name) into active layer")
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(Darkroom.secondary)
-                .help("Merge \(layer.name) into active layer")
-            }
 
-            if !isLabelMask {
-                Button { model.toggleMaskLayerVisibility(layer.id) } label: {
-                    Image(systemName: (layer.isVisible && model.showMasks) ? "eye" : "eye.slash")
-                        .font(.system(size: 11))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle((layer.isVisible && model.showMasks) ? Darkroom.secondary : Darkroom.tertiary)
-                .help("Toggle mask visibility")
+                if !isLabelMask {
+                    DarkroomEyeToggle(
+                        isVisible: layer.isVisible && model.showMasks,
+                        bordered: false,
+                        helpText: (layer.isVisible && model.showMasks)
+                            ? "Hide \(layer.name) on canvas"
+                            : "Show \(layer.name) on canvas"
+                    ) {
+                        model.toggleMaskLayerVisibility(layer.id)
+                    }
 
-                Button { model.removeMaskLayer(layer.id) } label: {
-                    Image(systemName: "trash").font(.system(size: 10.5))
+                    let isProtected = model.isProtectedMaskLayer(layer)
+                    let canTrashGenerated = !isProtected && layer.url != nil
+                    Button {
+                        if canTrashGenerated {
+                            model.trashMaskLayerFile(layer.id)
+                        } else {
+                            model.removeMaskLayer(layer.id)
+                        }
+                    } label: {
+                        Image(systemName: canTrashGenerated ? "trash" : "xmark")
+                            .font(.system(size: 10.5, weight: canTrashGenerated ? .regular : .semibold))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(canTrashGenerated
+                        ? "Remove generated mask and move file in _fieldglass_masks/ to Trash"
+                        : "Remove mask layer from view without deleting original file (⌘Z to undo)")
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(Darkroom.tertiary)
-                .help("Remove mask layer from session")
             }
         }
         .padding(.horizontal, 8)
@@ -847,22 +1073,26 @@ struct MaskManagerView: View {
             }
             if !isLabelMask {
                 Button(layer.excludedCellIDs.isEmpty ? "Duplicate Layer" : "Duplicate Clean Layer") {
-                    let eff = layer.effectivePlane()
-                    let newName = layer.excludedCellIDs.isEmpty ? "\(layer.name) Copy" : "\(layer.name) (Cleaned)"
-                    model.addMaskLayer(
-                        plane: eff,
-                        name: newName,
-                        source: layer.source,
-                        url: nil,
-                        objectCount: layer.activeObjectCount,
-                        roiScopeLabel: layer.roiScopeLabel,
-                        modelLabel: layer.modelLabel,
-                        mode: .addNewLayer
-                    )
+                    model.duplicateMaskLayer(layer.id)
                 }
+                Button("Reset to Per-Cell Rainbow") {
+                    model.resetMaskLayerColorToPerCell(layer.id)
+                }
+                .disabled(isPerCellRainbow)
                 Divider()
-                Button("Remove Layer", role: .destructive) {
+                Button("Remove from View (Keep File)") {
                     model.removeMaskLayer(layer.id)
+                }
+                if let url = layer.url, FileManager.default.fileExists(atPath: url.path) {
+                    if model.isProtectedMaskLayer(layer) {
+                        Button("Move File to Trash…", role: .destructive) {
+                            pendingTrashLayer = layer
+                        }
+                    } else {
+                        Button("Remove & Move File to Trash", role: .destructive) {
+                            model.trashMaskLayerFile(layer.id)
+                        }
+                    }
                 }
             }
         }
@@ -922,7 +1152,7 @@ struct MaskManagerView: View {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Erase Cell #\(cellID)?"
-        alert.informativeText = "This permanently removes Cell #\(cellID) pixels from the active mask layer. Use Hide instead if you want to exclude it non-destructively."
+        alert.informativeText = "Removes Cell #\(cellID) from this mask layer in session (⌘Z to undo; disk files are untouched)."
         alert.addButton(withTitle: "Erase")
         alert.addButton(withTitle: "Cancel")
         if alert.runModal() == .alertFirstButtonReturn {
@@ -1210,7 +1440,11 @@ struct MaskManagerView: View {
         }()
 
         let availableSummaryGroupings: [SummaryGrouping] = {
-            var list: [SummaryGrouping] = [.overall, .byChannel, .byROI, .byFlagStatus, .byMaskLayer, .byLayerAndChannel]
+            var list: [SummaryGrouping] = [
+                .overall, .byChannel, .byROI, .byFlagStatus,
+                .byMaskLayer, .byLayerAndChannel,
+                .perMaskLayerPivot, .perMaskObjectPivot
+            ]
             if model.bundle?.cellTable != nil {
                 list.append(.bySignalProfile)
             }
@@ -1261,7 +1495,7 @@ struct MaskManagerView: View {
                     Button {
                         model.hideFlaggedMaskCells()
                     } label: {
-                        Label("Hide Flagged (\(flaggedCount))", systemImage: "eye.slash")
+                        Label("Exclude Flagged (\(flaggedCount))", systemImage: "eye.slash")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .fixedSize()
@@ -1422,9 +1656,20 @@ struct MaskManagerView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 11))
                     .foregroundStyle(Darkroom.text)
+                    .focused($isObjectSearchFocused)
+                    .onSubmit {
+                        isObjectSearchFocused = false
+                    }
+                    .onExitCommand {
+                        isObjectSearchFocused = false
+                    }
                 if !objectFilterText.isEmpty {
                     Button { objectFilterText = "" } label: {
-                        Image(systemName: "xmark.circle.fill").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -1436,9 +1681,11 @@ struct MaskManagerView: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 6) {
                     curationPills
-                    scopePicker
-                    if let fallback = roiScopeFallbackText {
-                        scopeFallbackPill(fallback)
+                    if !isHiddenTab {
+                        scopePicker
+                        if let fallback = roiScopeFallbackText {
+                            scopeFallbackPill(fallback)
+                        }
                     }
                     Spacer(minLength: 4)
                     searchBox.frame(minWidth: 120, maxWidth: 220)
@@ -1447,9 +1694,11 @@ struct MaskManagerView: View {
                     HStack(spacing: 6) {
                         curationPills
                         Spacer(minLength: 4)
-                        scopePicker
+                        if !isHiddenTab {
+                            scopePicker
+                        }
                     }
-                    if let fallback = roiScopeFallbackText {
+                    if !isHiddenTab, let fallback = roiScopeFallbackText {
                         scopeFallbackPill(fallback)
                     }
                     searchBox.frame(minWidth: 0, maxWidth: .infinity)
@@ -1511,78 +1760,88 @@ struct MaskManagerView: View {
 
             Divider().overlay(Darkroom.hairline)
 
-            if isHiddenTab {
-                hiddenObjectsPane(
-                    allHiddenCount: allHiddenIDs.count,
-                    hiddenColumns: hiddenTable.columns,
-                    hiddenRows: sortedHiddenRows
-                )
-            } else if showSummaryTable, let summaryResult, !sortedObjects.isEmpty {
-                ScientificSummaryTableView(result: summaryResult, sortSpec: $summarySortSpec)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScientificDataTable(
-                    columns: objectColumns,
-                    rows: sortedObjectRows,
-                    sortSpec: $tableSortSpec,
-                    selectedRowID: effectiveSelectedID32.map { "\($0)" },
-                    onSelectRow: { row in
-                        if let obj = objectByRowID[row.id] {
-                            selectedObjectID = obj.id
-                            model.setSelectedCell(id32: obj.id)
-                            if !model.showMasks { model.showMasks = true }
-                            model.requestRedraw()
-                        }
-                    },
-                    onDoubleClickRow: { row in
-                        if let obj = objectByRowID[row.id] {
-                            selectedObjectID = obj.id
-                            model.zoomToMaskObject(obj)
-                        }
-                    },
-                    emptyTitle: model.maskLayers.isEmpty
-                        ? "No segmentation masks loaded"
-                        : (stats == nil ? "Measuring objects…" : "No objects match the current scope or filter"),
-                    emptySubtitle: model.maskLayers.isEmpty
-                        ? "Segment or import a mask layer on the left to inspect per-object area, circularity, and channel intensities."
-                        : (stats == nil
-                           ? "Select a mask layer or click refresh to measure segmented objects."
-                           : "Clear the search filter or broaden your scope to see objects."),
-                    preSorted: true,
-                    rowContextMenu: { row in
-                        if let obj = objectByRowID[row.id] {
-                            Button("Zoom to Object #\(obj.id)") {
-                                selectedObjectID = obj.id
-                                model.zoomToMaskObject(obj)
-                            }
-                            Button(obj.isFlagged ? "Unflag Object #\(obj.id)" : "Flag Object #\(obj.id)") {
-                                model.toggleFlagMaskCell(obj.id)
-                            }
-                            Button("Hide / Exclude Object #\(obj.id)") {
-                                model.toggleExcludeMaskCell(obj.id)
-                            }
-                            Divider()
-                            Button("Open Object #\(obj.id) in New Window") {
-                                model.openCropInNewWindow(obj.bbox.insetBy(dx: -24, dy: -24), title: "Cell-\(obj.id)")
-                            }
-                            if model.canOpenZOrtho {
-                                Button("3D Orthogonal Z-View of Object #\(obj.id)") {
-                                    model.openZOrthoForRect(obj.bbox.insetBy(dx: -36, dy: -36), title: "Object #\(obj.id)")
+            ScrollViewReader { proxy in
+                Group {
+                    if isHiddenTab {
+                        hiddenObjectsPane(
+                            allHiddenCount: allHiddenIDs.count,
+                            hiddenColumns: hiddenTable.columns,
+                            hiddenRows: sortedHiddenRows
+                        )
+                    } else if showSummaryTable, let summaryResult, !sortedObjects.isEmpty {
+                        ScientificSummaryTableView(result: summaryResult, sortSpec: $summarySortSpec)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScientificDataTable(
+                            columns: objectColumns,
+                            rows: sortedObjectRows,
+                            sortSpec: $tableSortSpec,
+                            selectedRowID: effectiveSelectedID32.map { "\($0)" },
+                            onSelectRow: { row in
+                                if let obj = objectByRowID[row.id] {
+                                    selectedObjectID = obj.id
+                                    model.setSelectedCell(id32: obj.id)
+                                    if !model.showMasks { model.showMasks = true }
+                                    model.requestRedraw()
+                                }
+                            },
+                            onDoubleClickRow: { row in
+                                if let obj = objectByRowID[row.id] {
+                                    selectedObjectID = obj.id
+                                    model.zoomToMaskObject(obj)
+                                }
+                            },
+                            emptyTitle: model.maskLayers.isEmpty
+                                ? "No segmentation masks loaded"
+                                : (stats == nil ? "Measuring objects…" : "No objects match the current scope or filter"),
+                            emptySubtitle: model.maskLayers.isEmpty
+                                ? "Segment or import a mask layer on the left to inspect per-object area, circularity, and channel intensities."
+                                : (stats == nil
+                                   ? "Select a mask layer or click refresh to measure segmented objects."
+                                   : "Clear the search filter or broaden your scope to see objects."),
+                            preSorted: true,
+                            rowContextMenu: { row in
+                                if let obj = objectByRowID[row.id] {
+                                    Button("Zoom to Object #\(obj.id)") {
+                                        selectedObjectID = obj.id
+                                        model.zoomToMaskObject(obj)
+                                    }
+                                    Button(obj.isFlagged ? "Unflag Object #\(obj.id)" : "Flag Object #\(obj.id)") {
+                                        model.toggleFlagMaskCell(obj.id)
+                                    }
+                                    Button("Hide / Exclude Object #\(obj.id)") {
+                                        model.toggleExcludeMaskCell(obj.id)
+                                    }
+                                    Divider()
+                                    Button("Open Object #\(obj.id) in New Window") {
+                                        model.openCropInNewWindow(obj.bbox.insetBy(dx: -24, dy: -24), title: "Cell-\(obj.id)")
+                                    }
+                                    if model.canOpenZOrtho {
+                                        Button("3D Orthogonal Z-View of Object #\(obj.id)") {
+                                            model.openZOrthoForRect(obj.bbox.insetBy(dx: -36, dy: -36), title: "Object #\(obj.id)")
+                                        }
+                                    }
+                                    Button("Promote Object #\(obj.id) → Contour ROI") {
+                                        model.promoteMaskCellToROI(cellID: obj.id)
+                                    }
+                                    Button("Copy Cropped PNG") {
+                                        model.copyCroppedImageToClipboard(obj.bbox.insetBy(dx: -20, dy: -20), title: "Obj-\(obj.id)")
+                                    }
+                                    Divider()
+                                    Button("Erase Object #\(obj.id) from Mask…", role: .destructive) {
+                                        confirmEraseMaskCell(obj.id)
+                                    }
                                 }
                             }
-                            Button("Promote Object #\(obj.id) → Contour ROI") {
-                                model.promoteMaskCellToROI(cellID: obj.id)
-                            }
-                            Button("Copy Cropped PNG") {
-                                model.copyCroppedImageToClipboard(obj.bbox.insetBy(dx: -20, dy: -20), title: "Obj-\(obj.id)")
-                            }
-                            Divider()
-                            Button("Erase Object #\(obj.id) from Mask…", role: .destructive) {
-                                confirmEraseMaskCell(obj.id)
-                            }
-                        }
+                        )
                     }
-                )
+                }
+                .onChange(of: scrollToRowToken) { _, _ in
+                    guard let targetID = scrollToRowID else { return }
+                    withAnimation(.easeOut(duration: 0.1)) {
+                        proxy.scrollTo(targetID, anchor: nil)
+                    }
+                }
             }
         }
     }
@@ -1627,18 +1886,20 @@ struct MaskManagerView: View {
             Button {
                 model.promoteMaskCellToROI(cellID: obj.id)
             } label: {
-                Label("Contour → ROI", systemImage: "selection.pin.in.out")
+                Label("→ ROI", systemImage: "selection.pin.in.out")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .fixedSize()
+            .help("Promote Cell #\(obj.id) exact contour into ROI Manager")
 
             Button {
                 model.openCropInNewWindow(obj.bbox.insetBy(dx: -24, dy: -24), title: "Cell-\(obj.id)")
             } label: {
-                Label("New Window", systemImage: "macwindow.badge.plus")
+                Label("Pop Out", systemImage: "macwindow.badge.plus")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .fixedSize()
+            .help("Open Cell #\(obj.id) crop in a new Darkroom window")
 
             if model.canOpenZOrtho {
                 Button {
@@ -1650,12 +1911,15 @@ struct MaskManagerView: View {
                 .fixedSize()
             }
 
-            Button {
+            DarkroomTogglePill(
+                "Flagged",
+                systemImage: obj.isFlagged ? "flag.fill" : "flag",
+                isOn: obj.isFlagged,
+                activeTint: Darkroom.amber,
+                helpText: obj.isFlagged ? "Remove flag from Cell #\(obj.id)" : "Flag Cell #\(obj.id) for review"
+            ) {
                 model.toggleFlagMaskCell(obj.id)
-            } label: {
-                Label(obj.isFlagged ? "Unflag" : "Flag", systemImage: obj.isFlagged ? "flag.fill" : "flag")
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: obj.isFlagged))
             .fixedSize()
 
             Button {
@@ -1740,6 +2004,17 @@ struct MaskManagerView: View {
                         curationFilter = .active
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
+
+                    Button {
+                        selectedHiddenID = nil
+                        model.eraseHiddenMaskCells()
+                        curationFilter = .active
+                    } label: {
+                        Label("Erase All Hidden", systemImage: "trash")
+                            .foregroundStyle(Darkroom.clipRed)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Erase all \(allHiddenCount) hidden object\(allHiddenCount == 1 ? "" : "s") from the active mask layer (⌘Z to undo)")
                 }
                 .padding(.horizontal, 12).padding(.vertical, 7)
                 .background(Darkroom.sidebar.opacity(0.45))

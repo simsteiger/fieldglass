@@ -335,6 +335,7 @@ private struct ColorLUTPopover: View {
                         .foregroundStyle(Darkroom.text)
                         .focused($isSearchFocused)
                         .onSubmit { applyFirstMatch() }
+                        .onExitCommand { NSApp.keyWindow?.makeFirstResponder(nil) }
                     if !query.isEmpty {
                         Button { query = "" } label: {
                             Image(systemName: "xmark.circle.fill").font(.system(size: 9.5)).foregroundStyle(Darkroom.tertiary)

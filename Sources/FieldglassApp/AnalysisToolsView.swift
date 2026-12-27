@@ -34,6 +34,7 @@ struct AnalysisToolsView: View {
     @ViewState private var lastCountedParticleSignature: String = ""
     @ViewState private var rawThresholdStatsCache: (key: String, stats: ChannelStats)? = nil
     @ViewState private var rawStatsTask: Task<Void, Never>? = nil
+    @ViewState private var thresholdFullDomain: Bool = false
 
     // 2D Colocalization controls
     @ViewState private var colocChannelA: Int = 0
@@ -163,6 +164,7 @@ struct AnalysisToolsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.canvas)
+        .preferredColorScheme(.dark)
         .onAppear {
             syncThresholdTextFields()
             initializeSmartDefaults()
@@ -311,22 +313,58 @@ struct AnalysisToolsView: View {
         model.activeAutoThresholdMethod = nil
     }
 
+    private static func isNuclearOrBrightfieldChannel(_ ch: LoadedChannel) -> Bool {
+        if let nm = ch.wavelengthNm, nm > 0 { return nm < 450 }
+        let lower = ch.label.lowercased()
+        let tokens = Set(lower.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+        if lower.contains("dapi") || lower.contains("hoechst") || lower.contains("405") {
+            return true
+        }
+        if lower.contains("brightfield") || lower.contains("transmitted")
+            || tokens.contains("bf") || tokens.contains("dic") || tokens.contains("phase") {
+            return true
+        }
+        return false
+    }
+
+    private static func preferredColocChannelPair(in bundle: ChannelBundle) -> (Int, Int)? {
+        guard bundle.channels.count >= 2 else { return nil }
+        let visibleNonNuclear = bundle.channels.indices.filter { idx in
+            let ch = bundle.channels[idx]
+            return ch.display.isVisible && !isNuclearOrBrightfieldChannel(ch)
+        }
+        if visibleNonNuclear.count >= 2 {
+            return (visibleNonNuclear[0], visibleNonNuclear[1])
+        }
+        let visibleAll = bundle.channels.indices.filter { bundle.channels[$0].display.isVisible }
+        if visibleAll.count >= 2 {
+            return (visibleAll[0], visibleAll[1])
+        }
+        let nonNuclearAll = bundle.channels.indices.filter { !isNuclearOrBrightfieldChannel(bundle.channels[$0]) }
+        if nonNuclearAll.count >= 2 {
+            return (nonNuclearAll[0], nonNuclearAll[1])
+        }
+        return (0, 1)
+    }
+
     private func initializeSmartDefaults() {
         guard let b = model.bundle else { return }
         if !didInitLiveAutoCount {
             didInitLiveAutoCount = true
             liveAutoCount = activeScopePixelCount <= Self.liveCountPixelLimit
         }
-        if !didInitColocDefaults {
+        if model.analysisStudioTab == .colocalization && !didInitColocDefaults {
             didInitColocDefaults = true
-            colocChannelA = 0
-            if b.channels.count >= 2 {
+            if let pair = Self.preferredColocChannelPair(in: b) {
                 colocUsePartnerB = false
-                colocChannelB = 1
+                colocChannelA = pair.0
+                colocChannelB = pair.1
             } else if let p = model.compareBundle, !p.channels.isEmpty {
+                colocChannelA = 0
                 colocUsePartnerB = true
                 colocChannelB = 0
             } else {
+                colocChannelA = 0
                 colocUsePartnerB = false
                 colocChannelB = 0
             }
@@ -473,6 +511,7 @@ struct AnalysisToolsView: View {
     }
 
     private func recomputeColocalization() {
+        guard model.analysisStudioTab == .colocalization else { return }
         guard let b = model.bundle, !b.channels.isEmpty else { return }
         let hasPartner = !(model.compareBundle?.channels.isEmpty ?? true)
         guard b.channels.count >= 2 || hasPartner else {
@@ -540,8 +579,7 @@ struct AnalysisToolsView: View {
     }
 
     private var topTabBar: some View {
-        let isPinned = model.isSubwindowFloating(.analysisStudio)
-        return HStack(spacing: 10) {
+        HStack(spacing: 10) {
             HStack(spacing: 7) {
                 Image(systemName: "waveform.path.ecg.rectangle")
                     .font(.system(size: 13, weight: .medium))
@@ -592,21 +630,7 @@ struct AnalysisToolsView: View {
                 .background(Darkroom.card)
             }
 
-            Button {
-                model.toggleSubwindowFloating(.analysisStudio)
-            } label: {
-                Image(systemName: isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 11))
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: isPinned))
-            .help(isPinned ? "Unpin window" : "Keep window above canvas")
-
-            Button("Done") {
-                model.closeSubwindow(.analysisStudio)
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .keyboardShortcut(.cancelAction)
-            .help("Close Analysis (Esc)")
+            WorkbenchWindowTrailingControls(model: model, kind: .analysisStudio, showPin: true, onClose: nil)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
@@ -639,7 +663,10 @@ struct AnalysisToolsView: View {
     }
 
     private var unifiedScopeBar: some View {
-        let hasCrop = (model.spotROIRect?.width ?? 0) >= AppModel.minROISizePx
+        let hasCrop: Bool = {
+            guard let r = model.spotROIRect else { return false }
+            return r.width >= AppModel.minROISizePx && r.height >= AppModel.minROISizePx
+        }()
         return HStack(spacing: 8) {
             Text("Scope")
                 .font(.system(size: 11.5, weight: .medium))
@@ -797,13 +824,13 @@ struct AnalysisToolsView: View {
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                Button {
+                DarkroomEyeToggle(
+                    isVisible: model.thresholdEnabled,
+                    label: "Overlay",
+                    helpText: "Show or hide live threshold overlay on the canvas"
+                ) {
                     model.toggleThresholdOverlay()
-                } label: {
-                    Label(model.thresholdEnabled ? "Overlay On" : "Show Overlay",
-                          systemImage: model.thresholdEnabled ? "eye.fill" : "eye")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.thresholdEnabled))
 
                 Picker("", selection: Binding(
                     get: { model.thresholdChannelIndex },
@@ -882,23 +909,12 @@ struct AnalysisToolsView: View {
     private func thresholdRangeCard(activeCh: LoadedChannel?, cov: (foreground: Int, total: Int, percent: Double)) -> some View {
         let displayStats = activeThresholdStats(for: activeCh)
         let showingRawHistogram = model.showRaw && activeCh?.rawPlane != nil
-        let domainMin = min(Double(model.thresholdLower), Double(displayStats?.minValue ?? 0), 0.0)
-        let domainMax = max(
-            Double(model.thresholdUpper),
-            Double(max(Int(displayStats?.maxValue ?? 65535), Int(displayStats?.adaptiveDomainMax ?? 1000) + 1))
-        )
-        let smartAdaptiveMax: Double = {
-            if let stats = displayStats {
-                return Double(max(Int(stats.adaptiveDomainMax), Int(stats.minValue) + 1))
-            }
-            return 65535.0
-        }()
-        let lowerDomainMax: Double = {
-            if model.thresholdUpper == UInt16.max {
-                return max(Double(model.thresholdLower), smartAdaptiveMax, domainMin + 1)
-            }
-            return max(Double(model.thresholdLower), Double(model.thresholdUpper), smartAdaptiveMax, domainMin + 1)
-        }()
+        let histDomainMin: UInt16 = thresholdFullDomain ? 0 : (displayStats?.adaptiveDomainMin ?? 0)
+        let histDomainMax: UInt16 = thresholdFullDomain
+            ? UInt16.max
+            : UInt16(min(Int(UInt16.max), max(Int(displayStats?.adaptiveDomainMax ?? UInt16.max), Int(histDomainMin) + 1)))
+        let sliderMin = Double(histDomainMin)
+        let sliderMax = Double(max(Int(histDomainMax), Int(histDomainMin) + 1))
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
@@ -927,67 +943,115 @@ struct AnalysisToolsView: View {
             }
 
             if let stats = displayStats {
+                HStack(spacing: 6) {
+                    if model.analysisScope != .fullImage {
+                        HStack(spacing: 4) {
+                            Image(systemName: "info.circle")
+                                .font(.system(size: 10))
+                            Text("Full-image histogram")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(Darkroom.tertiary)
+                        .help("Histogram displays full-image intensity distribution while area coverage and object counts use the active ROI/Crop scope")
+                    }
+                    Spacer(minLength: 4)
+                    HStack(spacing: 2) {
+                        Button("Data") {
+                            thresholdFullDomain = false
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: !thresholdFullDomain))
+                        .help("Fit histogram and both Lower/Upper sliders to the channel's active data range")
+
+                        Button("Full") {
+                            thresholdFullDomain = true
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: thresholdFullDomain))
+                        .help("Show full 16-bit range (0–65,535) on histogram and both sliders")
+                    }
+                    .padding(2)
+                    .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Color.black.opacity(0.28)))
+                    .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(Darkroom.hairline))
+                }
+
                 ThresholdHistogramView(
                     stats: stats,
                     lower: model.thresholdLower,
                     upper: model.thresholdUpper,
                     overlayMode: model.thresholdOverlayMode,
+                    useFullDomain: thresholdFullDomain,
                     onDragRange: { lo, hi in model.setManualThreshold(lower: lo, upper: hi) }
                 )
-                .frame(height: 86)
+                .frame(height: 92)
 
                 HStack {
-                    Text(verbatim: Fmt.grouped(stats.adaptiveDomainMin))
+                    Text(verbatim: Fmt.grouped(histDomainMin))
                     Spacer()
-                    let mid = (Int(stats.adaptiveDomainMin) + Int(stats.adaptiveDomainMax)) / 2
+                    let mid = (Int(histDomainMin) + Int(histDomainMax)) / 2
                     Text(verbatim: Fmt.grouped(mid))
                     Spacer()
-                    Text(verbatim: Fmt.grouped(stats.adaptiveDomainMax))
+                    Text(verbatim: Fmt.grouped(histDomainMax))
                 }
                 .font(.system(size: 10, design: .monospaced))
+                .monospacedDigit()
                 .foregroundStyle(Darkroom.tertiary)
             }
 
-            // Lower slider + exact uint16 numeric field
+            // Lower slider + exact uint16 numeric field (unified domain with histogram & Upper slider)
             HStack(spacing: 8) {
                 Text("Lower")
                     .font(.system(size: 11.5))
                     .foregroundStyle(Darkroom.secondary)
                     .frame(width: 42, alignment: .leading)
                 Slider(value: Binding(
-                    get: { Double(model.thresholdLower) },
+                    get: { min(max(Double(model.thresholdLower), sliderMin), sliderMax) },
                     set: {
                         let lo = UInt16(clamping: Int($0.rounded()))
                         model.setManualThreshold(lower: lo, upper: max(lo, model.thresholdUpper))
                     }
-                ), in: domainMin...max(domainMin + 1, lowerDomainMax))
+                ), in: sliderMin...sliderMax)
                 .controlSize(.mini)
-                TextField("0", text: $lowerText, onCommit: commitLowerField)
+                TextField("0", text: $lowerText)
                     .textFieldStyle(.roundedBorder)
                     .font(Darkroom.mono)
                     .multilineTextAlignment(.trailing)
                     .frame(width: 68)
+                    .onSubmit {
+                        commitLowerField()
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                    }
+                    .onExitCommand {
+                        syncThresholdTextFields()
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                    }
             }
 
-            // Upper slider + exact uint16 numeric field
+            // Upper slider + exact uint16 numeric field (unified domain with histogram & Lower slider)
             HStack(spacing: 8) {
                 Text("Upper")
                     .font(.system(size: 11.5))
                     .foregroundStyle(Darkroom.secondary)
                     .frame(width: 42, alignment: .leading)
                 Slider(value: Binding(
-                    get: { Double(model.thresholdUpper) },
+                    get: { min(max(Double(model.thresholdUpper), sliderMin), sliderMax) },
                     set: {
                         let hi = UInt16(clamping: Int($0.rounded()))
                         model.setManualThreshold(lower: min(hi, model.thresholdLower), upper: hi)
                     }
-                ), in: domainMin...max(domainMax, 65535))
+                ), in: sliderMin...sliderMax)
                 .controlSize(.mini)
-                TextField("65535", text: $upperText, onCommit: commitUpperField)
+                TextField("65535", text: $upperText)
                     .textFieldStyle(.roundedBorder)
                     .font(Darkroom.mono)
                     .multilineTextAlignment(.trailing)
                     .frame(width: 68)
+                    .onSubmit {
+                        commitUpperField()
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                    }
+                    .onExitCommand {
+                        syncThresholdTextFields()
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                    }
             }
 
             HStack(spacing: 6) {
@@ -1018,7 +1082,7 @@ struct AnalysisToolsView: View {
                     } label: {
                         HStack(spacing: 3.5) {
                             Image(systemName: "clock.arrow.circlepath")
-                                .font(.system(size: 9.5, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold))
                             Text("Stale — click Count")
                                 .font(.system(size: 10, weight: .semibold))
                         }
@@ -1027,6 +1091,7 @@ struct AnalysisToolsView: View {
                         .padding(.vertical, 2)
                         .background(Darkroom.amber.opacity(0.14), in: Capsule())
                         .overlay(Capsule().strokeBorder(Darkroom.amber.opacity(0.35), lineWidth: 0.7))
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
@@ -1059,13 +1124,18 @@ struct AnalysisToolsView: View {
                     Text("Max px")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Darkroom.secondary)
-                    TextField("∞", text: $maxParticleAreaText, onCommit: {
-                        scheduleLiveParticleCount(immediate: true)
-                    })
-                    .textFieldStyle(.roundedBorder)
-                    .font(Darkroom.mono)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 68)
+                    TextField("∞", text: $maxParticleAreaText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(Darkroom.mono)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 68)
+                        .onSubmit {
+                            scheduleLiveParticleCount(immediate: true)
+                            NSApp.keyWindow?.makeFirstResponder(nil)
+                        }
+                        .onExitCommand {
+                            NSApp.keyWindow?.makeFirstResponder(nil)
+                        }
                 }
             }
 
@@ -1318,7 +1388,7 @@ struct AnalysisToolsView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 9.5))
+                                .font(.system(size: 10))
                             Text("Stale — click Count")
                                 .font(.system(size: 10.5, weight: .semibold))
                         }
@@ -1327,6 +1397,7 @@ struct AnalysisToolsView: View {
                         .padding(.vertical, 2.5)
                         .background(Darkroom.amber.opacity(0.14), in: Capsule())
                         .overlay(Capsule().strokeBorder(Darkroom.amber.opacity(0.35), lineWidth: 0.7))
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
@@ -1495,7 +1566,7 @@ struct AnalysisToolsView: View {
                     Text("Colocalization requires at least two channels")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(Darkroom.text)
-                    Text("Open a multi-channel stack, load sibling channel files (⌘L), or compare with a partner image (⌘D).")
+                    Text("Open a multi-channel stack, load sibling channel files (⌘L), or compare with a partner image (⌃⌘D).")
                         .font(.system(size: 12))
                         .foregroundStyle(Darkroom.secondary)
                         .multilineTextAlignment(.center)
@@ -1503,7 +1574,7 @@ struct AnalysisToolsView: View {
                     Button {
                         model.presentComparePartnerPanel()
                     } label: {
-                        Label("Compare with… (⌘D)", systemImage: "doc.badge.plus")
+                        Label("Compare with… (⌃⌘D)", systemImage: "doc.badge.plus")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true))
                 }
@@ -1683,17 +1754,31 @@ struct AnalysisToolsView: View {
                         HStack(spacing: 10) {
                             HStack(spacing: 5) {
                                 Text("tA").font(Darkroom.mono).foregroundStyle(Darkroom.secondary)
-                                TextField("0", text: $manualThreshAText, onCommit: recomputeColocalization)
+                                TextField("0", text: $manualThreshAText)
                                     .textFieldStyle(.roundedBorder)
                                     .font(Darkroom.mono)
                                     .multilineTextAlignment(.trailing)
+                                    .onSubmit {
+                                        recomputeColocalization()
+                                        NSApp.keyWindow?.makeFirstResponder(nil)
+                                    }
+                                    .onExitCommand {
+                                        NSApp.keyWindow?.makeFirstResponder(nil)
+                                    }
                             }
                             HStack(spacing: 5) {
                                 Text("tB").font(Darkroom.mono).foregroundStyle(Darkroom.secondary)
-                                TextField("0", text: $manualThreshBText, onCommit: recomputeColocalization)
+                                TextField("0", text: $manualThreshBText)
                                     .textFieldStyle(.roundedBorder)
                                     .font(Darkroom.mono)
                                     .multilineTextAlignment(.trailing)
+                                    .onSubmit {
+                                        recomputeColocalization()
+                                        NSApp.keyWindow?.makeFirstResponder(nil)
+                                    }
+                                    .onExitCommand {
+                                        NSApp.keyWindow?.makeFirstResponder(nil)
+                                    }
                             }
                             Button("Apply") { recomputeColocalization() }
                                 .buttonStyle(DarkroomButtonStyle(compact: true))
@@ -1950,7 +2035,8 @@ struct AnalysisToolsView: View {
         let panel = NSSavePanel()
         panel.title = "Save 2D Cytofluorogram (PNG)"
         panel.allowedContentTypes = [.png]
-        let stem = model.bundle?.title.replacingOccurrences(of: " ", with: "_") ?? "fieldglass"
+        panel.directoryURL = model.bundle?.sourceDirectory
+        let stem = FilenameSlugifier.slug(from: model.bundle?.title ?? "fieldglass", fallback: "fieldglass")
         panel.nameFieldStringValue = "\(stem)_cytofluorogram.png"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
@@ -2030,17 +2116,26 @@ private struct ThresholdHistogramView: View {
     let lower: UInt16
     let upper: UInt16
     let overlayMode: Int
+    let useFullDomain: Bool
     let onDragRange: (UInt16, UInt16) -> Void
     @ViewState private var draggingLower: Bool? = nil
+    @ViewState private var hoverX: CGFloat? = nil
 
     var body: some View {
-        let domLo = Double(stats.adaptiveDomainMin)
-        let domHi = Double(max(Int(stats.adaptiveDomainMax), Int(stats.adaptiveDomainMin) + 1))
-        let bins = stats.adaptiveBins
-        let linBins = stats.adaptiveLinearBins
+        let domLo = useFullDomain ? 0.0 : Double(stats.adaptiveDomainMin)
+        let domHi = useFullDomain
+            ? 65535.0
+            : Double(max(Int(stats.adaptiveDomainMax), Int(stats.adaptiveDomainMin) + 1))
+        let bins = useFullDomain ? stats.displayBins : stats.adaptiveBins
+        let linBins = useFullDomain ? stats.displayLinearBins : stats.adaptiveLinearBins
+        let isOverUnder = (overlayMode == 1)
+        let underBlue = Color(red: 0.14, green: 0.44, blue: 1.0)
+        let overRed = Color(red: 1.0, green: 0.22, blue: 0.18)
         let accent: Color = overlayMode == 2
             ? Color(red: 0.16, green: 0.90, blue: 0.96)
             : Color(red: 1.0, green: 0.30, blue: 0.28)
+        let loColor = isOverUnder ? underBlue : accent
+        let hiColor = isOverUnder ? overRed : Color.white.opacity(0.85)
 
         GeometryReader { geo in
             let w = max(1, geo.size.width)
@@ -2057,45 +2152,140 @@ private struct ThresholdHistogramView: View {
                     let n = bins.count
                     guard n > 0 else { return }
                     let bw = size.width / CGFloat(n)
+                    let topReserve: CGFloat = 16
+                    let barMaxH = max(8, size.height - topReserve)
+
+                    // Region shading matched 1:1 to MetalCompositorView (Over/Under: < xLo blue, > xHi red; Fill/Outline: inside accented)
+                    if isOverUnder {
+                        if xLo > 0.5 {
+                            ctx.fill(Path(CGRect(x: 0, y: 0, width: xLo, height: size.height)),
+                                     with: .color(underBlue.opacity(0.18)))
+                        }
+                        if size.width - xHi > 0.5 {
+                            ctx.fill(Path(CGRect(x: xHi, y: 0, width: size.width - xHi, height: size.height)),
+                                     with: .color(overRed.opacity(0.18)))
+                        }
+                    } else if xHi > xLo {
+                        ctx.fill(Path(CGRect(x: xLo, y: 0, width: xHi - xLo, height: size.height)),
+                                 with: .color(accent.opacity(0.14)))
+                    }
+
                     for i in 0..<n {
                         let x = CGFloat(i) * bw
-                        let logH = CGFloat(bins[i]) * (size.height - 8)
+                        let bx = x + bw * 0.5
+                        let logH = CGFloat(bins[i]) * barMaxH
                         if logH > 0.5 {
                             ctx.fill(Path(CGRect(x: x, y: size.height - logH, width: ceil(bw), height: logH)),
                                      with: .color(Color.white.opacity(0.14)))
                         }
-                        let linH = CGFloat(i < linBins.count ? linBins[i] : 0) * (size.height - 8)
+                        let linH = CGFloat(i < linBins.count ? linBins[i] : 0) * barMaxH
                         if linH > 0.5 {
-                            let inside = (x >= xLo && x <= xHi)
+                            let barColor: Color
+                            if isOverUnder {
+                                if bx < xLo {
+                                    barColor = underBlue.opacity(0.78)
+                                } else if bx > xHi {
+                                    barColor = overRed.opacity(0.84)
+                                } else {
+                                    barColor = Color.white.opacity(0.32)
+                                }
+                            } else {
+                                let inside = (bx >= xLo && bx <= xHi)
+                                barColor = inside ? accent.opacity(0.72) : Color.white.opacity(0.30)
+                            }
                             ctx.fill(Path(CGRect(x: x, y: size.height - linH, width: ceil(bw), height: linH)),
-                                     with: .color(inside ? accent.opacity(0.72) : Color.white.opacity(0.30)))
+                                     with: .color(barColor))
                         }
                     }
 
-                    if xHi > xLo {
-                        ctx.fill(Path(CGRect(x: xLo, y: 0, width: xHi - xLo, height: size.height)),
-                                 with: .color(accent.opacity(0.14)))
+                    // Hover crosshair + intensity readout pill
+                    if let hx = hoverX, hx >= 0, hx <= size.width {
+                        var hLine = Path()
+                        hLine.move(to: CGPoint(x: hx, y: 0))
+                        hLine.addLine(to: CGPoint(x: hx, y: size.height))
+                        ctx.stroke(hLine, with: .color(Color.white.opacity(0.45)),
+                                   style: StrokeStyle(lineWidth: 1.0, dash: [3, 2]))
+
+                        let hoverVal = UInt16(clamping: Int((domLo + Double(hx / max(1, size.width)) * (domHi - domLo)).rounded()))
+                        let label = ctx.resolve(
+                            Text(verbatim: "I \(Fmt.grouped(hoverVal))")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundColor(Color.white.opacity(0.92))
+                        )
+                        let ls = label.measure(in: size)
+                        let pw = ls.width + 10
+                        let ph = ls.height + 4
+                        let placeLeft = hx > size.width * 0.55
+                        let px = placeLeft ? 6 : max(6, size.width - pw - 6)
+                        let py: CGFloat = 18
+                        let pillRect = CGRect(x: px, y: py, width: pw, height: ph)
+                        let pillPath = Path(roundedRect: pillRect, cornerRadius: 4)
+                        ctx.fill(pillPath, with: .color(Color.black.opacity(0.78)))
+                        ctx.stroke(pillPath, with: .color(Color.white.opacity(0.20)), lineWidth: 0.7)
+                        ctx.draw(label, at: CGPoint(x: pillRect.midX, y: pillRect.midY), anchor: .center)
                     }
 
                     var loLine = Path()
                     loLine.move(to: CGPoint(x: xLo, y: 0))
                     loLine.addLine(to: CGPoint(x: xLo, y: size.height))
-                    ctx.stroke(loLine, with: .color(accent), lineWidth: 1.8)
+                    ctx.stroke(loLine, with: .color(loColor), lineWidth: 1.8)
 
                     var hiLine = Path()
                     hiLine.move(to: CGPoint(x: xHi, y: 0))
                     hiLine.addLine(to: CGPoint(x: xHi, y: size.height))
-                    ctx.stroke(hiLine, with: .color(Color.white.opacity(0.72)), lineWidth: 1.4)
+                    ctx.stroke(hiLine, with: .color(hiColor), lineWidth: 1.5)
 
-                    // Subtle top handle grips indicating direct dragging
-                    let loGrip = CGRect(x: max(1, min(size.width - 9, xLo - 4)), y: 2, width: 8, height: 10)
-                    ctx.fill(Path(roundedRect: loGrip, cornerRadius: 2), with: .color(accent))
-                    let hiGrip = CGRect(x: max(1, min(size.width - 9, xHi - 4)), y: 2, width: 8, height: 10)
-                    ctx.fill(Path(roundedRect: hiGrip, cornerRadius: 2), with: .color(Color.white.opacity(0.85)))
+                    // Top handle grips + non-colliding L / U micro-labels (10 pt)
+                    let loGripX = max(1, min(size.width - 9, xLo - 4))
+                    let hiGripX = max(1, min(size.width - 9, xHi - 4))
+                    let loGrip = CGRect(x: loGripX, y: 2, width: 8, height: 10)
+                    ctx.fill(Path(roundedRect: loGrip, cornerRadius: 2), with: .color(loColor))
+                    let hiGrip = CGRect(x: hiGripX, y: 2, width: 8, height: 10)
+                    ctx.fill(Path(roundedRect: hiGrip, cornerRadius: 2), with: .color(hiColor))
+
+                    var labelLX: CGFloat
+                    var labelUX: CGFloat
+                    let minSep: CGFloat = 16
+                    if xHi - xLo >= 32 {
+                        labelLX = min(size.width - 10, max(10, xLo + 11))
+                        labelUX = max(10, min(size.width - 10, xHi - 11))
+                    } else if xLo > 22 && xHi < size.width - 22 {
+                        labelLX = xLo - 11
+                        labelUX = xHi + 11
+                    } else if xLo <= 22 {
+                        labelLX = max(12, xLo + 11)
+                        labelUX = min(size.width - 8, labelLX + minSep)
+                    } else {
+                        labelUX = min(size.width - 12, xHi - 11)
+                        labelLX = max(8, labelUX - minSep)
+                    }
+                    if labelUX - labelLX < minSep {
+                        let mid = (labelLX + labelUX) * 0.5
+                        labelLX = max(8, min(size.width - 8 - minSep, mid - minSep * 0.5))
+                        labelUX = min(size.width - 8, labelLX + minSep)
+                    }
+                    ctx.draw(
+                        Text("L").font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(loColor),
+                        at: CGPoint(x: labelLX, y: 7),
+                        anchor: .center
+                    )
+                    ctx.draw(
+                        Text("U").font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(hiColor),
+                        at: CGPoint(x: labelUX, y: 7),
+                        anchor: .center
+                    )
                 }
             }
             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
             .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let pt):
+                    hoverX = min(max(0, pt.x), w)
+                case .ended:
+                    hoverX = nil
+                }
+            }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { val in
@@ -2127,20 +2317,24 @@ private struct CytofluorogramCanvas: View {
     let colorA: Color
     let colorB: Color
     @ViewState private var hoverNorm: CGPoint? = nil
+    @ViewState private var cachedLogDenom: Double = 0
 
-    private let leftPad: CGFloat = 50
-    private let rightPad: CGFloat = 40
-    private let topPad: CGFloat = 14
-    private let bottomPad: CGFloat = 34
+    private let leftPad: CGFloat = 62
+    private let rightPad: CGFloat = 58
+    private let topPad: CGFloat = 24
+    private let bottomPad: CGFloat = 46
 
     var body: some View {
         VStack(spacing: 0) {
             GeometryReader { geo in
+                let side = max(48, min(geo.size.width - leftPad - rightPad, geo.size.height - topPad - bottomPad))
+                let totalW = leftPad + side + rightPad
+                let totalH = topPad + side + bottomPad
                 let plotRect = CGRect(
-                    x: leftPad,
-                    y: topPad,
-                    width: max(40, geo.size.width - leftPad - rightPad),
-                    height: max(40, geo.size.height - topPad - bottomPad)
+                    x: floor((geo.size.width - totalW) * 0.5) + leftPad,
+                    y: floor((geo.size.height - totalH) * 0.5) + topPad,
+                    width: side,
+                    height: side
                 )
                 Canvas { ctx, size in
                     drawPlot(ctx: ctx, size: size, plotRect: plotRect)
@@ -2173,18 +2367,26 @@ private struct CytofluorogramCanvas: View {
                     let gx = min(result.gridSize - 1, max(0, Int((Double(h.x) * Double(result.gridSize - 1)).rounded())))
                     let gy = min(result.gridSize - 1, max(0, Int((Double(h.y) * Double(result.gridSize - 1)).rounded())))
                     let dens = result.cytofluorogram[gy * result.gridSize + gx]
-                    Text(verbatim: "\(result.channelALabel): \(Fmt.grouped(valA))   ·   \(result.channelBLabel): \(Fmt.grouped(valB))   ·   log density \(String(format: "%.2f", dens))")
+                    let binPx: Int = dens > 0 && cachedLogDenom > 0
+                        ? max(1, Int((exp(cachedLogDenom * Double(dens)) - 1.0).rounded()))
+                        : 0
+                    Text(verbatim: "\(result.channelALabel): \(Fmt.grouped(valA))  ·  \(result.channelBLabel): \(Fmt.grouped(valB))  ·  \(Fmt.grouped(binPx)) px (log \(String(format: "%.2f", dens)))")
                         .font(.system(size: 10.5, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundStyle(Darkroom.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 } else {
                     HStack(spacing: 5) {
                         Circle().fill(colorA).frame(width: 6, height: 6)
                         Text(verbatim: "X: \(result.channelALabel) [\(Fmt.grouped(result.axisAMin))–\(Fmt.grouped(result.axisAMax))]")
+                            .lineLimit(1)
                     }
                     Spacer()
                     HStack(spacing: 5) {
                         Circle().fill(colorB).frame(width: 6, height: 6)
                         Text(verbatim: "Y: \(result.channelBLabel) [\(Fmt.grouped(result.axisBMin))–\(Fmt.grouped(result.axisBMax))]")
+                            .lineLimit(1)
                     }
                 }
             }
@@ -2194,12 +2396,48 @@ private struct CytofluorogramCanvas: View {
             .padding(.vertical, 7)
             .background(Color.black.opacity(0.28))
         }
+        .onAppear {
+            cachedLogDenom = Self.solveLogDenom(cyto: result.cytofluorogram, totalPixels: result.pixelCount)
+        }
+        .onChange(of: result) { _, next in
+            cachedLogDenom = Self.solveLogDenom(cyto: next.cytofluorogram, totalPixels: next.pixelCount)
+        }
+    }
+
+    /// Exact inversion of `ColocalizationEngine`'s `v_i = log(c_i + 1) / log(M + 1)` under `sum(c_i) == totalPixels`
+    /// so bin pixel counts recover accurately without altering the core struct.
+    private static func solveLogDenom(cyto: [Float], totalPixels: Int) -> Double {
+        guard totalPixels > 0 else { return 0 }
+        let nonZero = cyto.filter { $0 > 0 }.map(Double.init)
+        guard !nonZero.isEmpty else { return 0 }
+        let target = Double(totalPixels)
+        if nonZero.allSatisfy({ abs($0 - 1.0) < 1e-6 }) {
+            let perBin = max(1.0, target / Double(nonZero.count))
+            return log(perBin + 1.0)
+        }
+        var lo = log(2.0)
+        var hi = log(target + 1.0)
+        for _ in 0..<48 {
+            let mid = 0.5 * (lo + hi)
+            var sum = 0.0
+            for v in nonZero {
+                sum += exp(mid * v) - 1.0
+                if sum > target * 2.0 { break }
+            }
+            if sum < target {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        return 0.5 * (lo + hi)
     }
 
     private func drawPlot(ctx: GraphicsContext, size: CGSize, plotRect: CGRect) {
         let n = result.gridSize
         let cw = plotRect.width / CGFloat(n)
         let ch = plotRect.height / CGFloat(n)
+        let threshCyan = Color(red: 0.22, green: 0.86, blue: 0.98)
 
         // Plot frame background & subtle gridlines
         ctx.fill(Path(plotRect), with: .color(Color.black.opacity(0.55)))
@@ -2246,10 +2484,10 @@ private struct CytofluorogramCanvas: View {
             var regPath = Path()
             regPath.move(to: CGPoint(x: x0, y: y0))
             regPath.addLine(to: CGPoint(x: x1, y: y1))
-            ctx.stroke(regPath, with: .color(Darkroom.amber.opacity(0.9)), lineWidth: 1.6)
+            ctx.stroke(regPath, with: .color(Darkroom.amber.opacity(0.92)), lineWidth: 1.6)
         }
 
-        // Costes / Manual threshold crosshairs (cyan dashed)
+        // Costes / Manual threshold crosshairs (cyan dashed) + intersection dot
         let tx = plotRect.minX + CGFloat(min(1, max(0, Double(Int(result.thresholdA) - Int(result.axisAMin)) / spanA))) * plotRect.width
         let ty = plotRect.maxY - CGFloat(min(1, max(0, Double(Int(result.thresholdB) - Int(result.axisBMin)) / spanB))) * plotRect.height
         var cross = Path()
@@ -2257,8 +2495,9 @@ private struct CytofluorogramCanvas: View {
         cross.addLine(to: CGPoint(x: tx, y: plotRect.maxY))
         cross.move(to: CGPoint(x: plotRect.minX, y: ty))
         cross.addLine(to: CGPoint(x: plotRect.maxX, y: ty))
-        ctx.stroke(cross, with: .color(Color(red: 0.22, green: 0.86, blue: 0.98).opacity(0.85)),
+        ctx.stroke(cross, with: .color(threshCyan.opacity(0.85)),
                    style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+        ctx.fill(Path(ellipseIn: CGRect(x: tx - 3, y: ty - 3, width: 6, height: 6)), with: .color(threshCyan))
 
         // Quadrant A+B+ badge in upper-right corner of plot with dark semi-transparent pill background
         let resolvedBadge = ctx.resolve(
@@ -2269,49 +2508,109 @@ private struct CytofluorogramCanvas: View {
         let badgeSize = resolvedBadge.measure(in: plotRect.size)
         let pillW = badgeSize.width + 12
         let pillH = badgeSize.height + 6
-        let pillRect = CGRect(
+        let apbpRect = CGRect(
             x: plotRect.maxX - pillW - 6,
             y: plotRect.minY + 6,
             width: pillW,
             height: pillH
         )
-        let pillPath = Path(roundedRect: pillRect, cornerRadius: pillH * 0.5)
-        ctx.fill(pillPath, with: .color(Color.black.opacity(0.76)))
-        ctx.stroke(pillPath, with: .color(Color.white.opacity(0.18)), lineWidth: 0.75)
-        ctx.draw(resolvedBadge, at: CGPoint(x: pillRect.midX, y: pillRect.midY), anchor: .center)
+        let apbpPath = Path(roundedRect: apbpRect, cornerRadius: pillH * 0.5)
+        ctx.fill(apbpPath, with: .color(Color.black.opacity(0.76)))
+        ctx.stroke(apbpPath, with: .color(Color.white.opacity(0.18)), lineWidth: 0.75)
+        ctx.draw(resolvedBadge, at: CGPoint(x: apbpRect.midX, y: apbpRect.midY), anchor: .center)
+
+        // Threshold intersection badges (tA & tB)
+        let tAText = ctx.resolve(
+            Text(verbatim: "tA \(compactTick(Int(result.thresholdA)))")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundColor(threshCyan)
+        )
+        let tASz = tAText.measure(in: plotRect.size)
+        let tAW = tASz.width + 8
+        let tAH = tASz.height + 4
+        let tAX = min(max(plotRect.minX + 4, tx - tAW * 0.5), plotRect.maxX - tAW - 4)
+        let tARect = CGRect(x: tAX, y: plotRect.maxY - tAH - 5, width: tAW, height: tAH)
+        let tAPath = Path(roundedRect: tARect, cornerRadius: 4)
+        ctx.fill(tAPath, with: .color(Color.black.opacity(0.78)))
+        ctx.stroke(tAPath, with: .color(threshCyan.opacity(0.45)), lineWidth: 0.75)
+        ctx.draw(tAText, at: CGPoint(x: tARect.midX, y: tARect.midY), anchor: .center)
+
+        let tBText = ctx.resolve(
+            Text(verbatim: "tB \(compactTick(Int(result.thresholdB)))")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundColor(threshCyan)
+        )
+        let tBSz = tBText.measure(in: plotRect.size)
+        let tBW = tBSz.width + 8
+        let tBH = tBSz.height + 4
+        let tBY = min(max(plotRect.minY + 5, ty - tBH * 0.5), plotRect.maxY - tBH - 5)
+        var tBRect = CGRect(x: plotRect.minX + 5, y: tBY, width: tBW, height: tBH)
+        if tBRect.intersects(tARect) {
+            tBRect.origin.y = max(plotRect.minY + 5, tARect.minY - tBH - 4)
+        }
+        let tBPath = Path(roundedRect: tBRect, cornerRadius: 4)
+        ctx.fill(tBPath, with: .color(Color.black.opacity(0.78)))
+        ctx.stroke(tBPath, with: .color(threshCyan.opacity(0.45)), lineWidth: 0.75)
+        ctx.draw(tBText, at: CGPoint(x: tBRect.midX, y: tBRect.midY), anchor: .center)
 
         // Plot border
-        ctx.stroke(Path(plotRect), with: .color(Color.white.opacity(0.22)), lineWidth: 1)
+        ctx.stroke(Path(plotRect), with: .color(Color.white.opacity(0.24)), lineWidth: 1)
 
-        // Axis ticks (min, mid, max)
-        let tickFont = Font.system(size: 9.5, design: .monospaced)
-        let midA = (Int(result.axisAMin) + Int(result.axisAMax)) / 2
-        let midB = (Int(result.axisBMin) + Int(result.axisBMax)) / 2
-        let xTicks: [(CGFloat, String)] = [
-            (0.0, compactTick(Int(result.axisAMin))),
-            (0.5, compactTick(midA)),
-            (1.0, compactTick(Int(result.axisAMax))),
-        ]
-        for (frac, label) in xTicks {
+        // Crisp 4-px outward ticks at 0 / 25 / 50 / 75 / 100% + axis value labels
+        let tickFont = Font.system(size: 10, design: .monospaced)
+        let fracs: [CGFloat] = [0.0, 0.25, 0.5, 0.75, 1.0]
+        let showQuarterLabels = plotRect.width >= 210
+        var tickMarks = Path()
+
+        for frac in fracs {
             let x = plotRect.minX + plotRect.width * frac
-            let anchor: UnitPoint = frac == 0 ? .topLeading : (frac == 1 ? .topTrailing : .top)
-            ctx.draw(Text(verbatim: label).font(tickFont).foregroundColor(Darkroom.tertiary),
-                     at: CGPoint(x: x, y: plotRect.maxY + 5), anchor: anchor)
-        }
-        let yTicks: [(CGFloat, String)] = [
-            (0.0, compactTick(Int(result.axisBMin))),
-            (0.5, compactTick(midB)),
-            (1.0, compactTick(Int(result.axisBMax))),
-        ]
-        for (frac, label) in yTicks {
+            tickMarks.move(to: CGPoint(x: x, y: plotRect.maxY))
+            tickMarks.addLine(to: CGPoint(x: x, y: plotRect.maxY + 4))
+            if showQuarterLabels || frac == 0.0 || frac == 0.5 || frac == 1.0 {
+                let valA = Int((Double(result.axisAMin) + Double(frac) * spanA).rounded())
+                let anchor: UnitPoint = frac == 0 ? .topLeading : (frac == 1 ? .topTrailing : .top)
+                ctx.draw(Text(verbatim: compactTick(valA)).font(tickFont).foregroundColor(Darkroom.tertiary),
+                         at: CGPoint(x: x, y: plotRect.maxY + 6), anchor: anchor)
+            }
+
             let y = plotRect.maxY - plotRect.height * frac
-            let anchor: UnitPoint = frac == 0 ? .bottomTrailing : (frac == 1 ? .topTrailing : .trailing)
-            ctx.draw(Text(verbatim: label).font(tickFont).foregroundColor(Darkroom.tertiary),
-                     at: CGPoint(x: plotRect.minX - 6, y: y), anchor: anchor)
+            tickMarks.move(to: CGPoint(x: plotRect.minX - 4, y: y))
+            tickMarks.addLine(to: CGPoint(x: plotRect.minX, y: y))
+            if showQuarterLabels || frac == 0.0 || frac == 0.5 || frac == 1.0 {
+                let valB = Int((Double(result.axisBMin) + Double(frac) * spanB).rounded())
+                let anchor: UnitPoint = frac == 0 ? .bottomTrailing : (frac == 1 ? .topTrailing : .trailing)
+                ctx.draw(Text(verbatim: compactTick(valB)).font(tickFont).foregroundColor(Darkroom.tertiary),
+                         at: CGPoint(x: plotRect.minX - 7, y: y), anchor: anchor)
+            }
+        }
+        ctx.stroke(tickMarks, with: .color(Color.white.opacity(0.38)), lineWidth: 1)
+
+        // Channel axis titles directly along X & Y edges
+        let axisFont = Font.system(size: 10.5, weight: .semibold)
+        let xTitleResolved = ctx.resolve(
+            Text(verbatim: result.channelALabel).font(axisFont).foregroundColor(Darkroom.secondary)
+        )
+        let xTitleSz = xTitleResolved.measure(in: CGSize(width: plotRect.width, height: 18))
+        let xTitleY = plotRect.maxY + 30
+        let xDotX = plotRect.midX - xTitleSz.width * 0.5 - 9
+        ctx.fill(Path(ellipseIn: CGRect(x: xDotX - 3, y: xTitleY - 3, width: 6, height: 6)), with: .color(colorA))
+        ctx.draw(xTitleResolved, at: CGPoint(x: plotRect.midX + 3, y: xTitleY), anchor: .center)
+
+        let yTitleResolved = ctx.resolve(
+            Text(verbatim: result.channelBLabel).font(axisFont).foregroundColor(Darkroom.secondary)
+        )
+        let yTitleSz = yTitleResolved.measure(in: CGSize(width: plotRect.height, height: 18))
+        ctx.drawLayer { layer in
+            layer.translateBy(x: plotRect.minX - 48, y: plotRect.midY)
+            layer.rotate(by: .degrees(-90))
+            let yDotX = -yTitleSz.width * 0.5 - 9
+            layer.fill(Path(ellipseIn: CGRect(x: yDotX - 3, y: -3, width: 6, height: 6)), with: .color(colorB))
+            layer.draw(yTitleResolved, at: CGPoint(x: 3, y: 0), anchor: .center)
         }
 
-        // Right-edge compact Fire log-density colorbar
-        let barRect = CGRect(x: plotRect.maxX + 10, y: plotRect.minY + 14, width: 10, height: max(24, plotRect.height - 28))
+        // Right-edge compact Fire log-density colorbar with "Density (log)" header
+        let barCenterX = plotRect.maxX + 26
+        let barRect = CGRect(x: barCenterX - 5, y: plotRect.minY + 18, width: 10, height: max(24, plotRect.height - 36))
         let steps = 48
         let stepH = barRect.height / CGFloat(steps)
         for i in 0..<steps {
@@ -2320,10 +2619,16 @@ private struct CytofluorogramCanvas: View {
             let r = CGRect(x: barRect.minX, y: barRect.minY + CGFloat(i) * stepH, width: barRect.width, height: ceil(stepH + 0.5))
             ctx.fill(Path(r), with: .color(Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z))))
         }
-        ctx.stroke(Path(barRect), with: .color(Color.white.opacity(0.22)), lineWidth: 0.8)
-        ctx.draw(Text("Hi").font(.system(size: 8.5, design: .monospaced)).foregroundColor(Darkroom.tertiary),
+        ctx.stroke(Path(barRect), with: .color(Color.white.opacity(0.24)), lineWidth: 0.8)
+        let headerCenterX = min(size.width - 28, barCenterX + 2)
+        ctx.draw(
+            Text("Density (log)").font(.system(size: 10, weight: .semibold)).foregroundColor(Darkroom.secondary),
+            at: CGPoint(x: headerCenterX, y: plotRect.minY - 4),
+            anchor: .bottom
+        )
+        ctx.draw(Text("Hi").font(.system(size: 10, design: .monospaced)).foregroundColor(Darkroom.tertiary),
                  at: CGPoint(x: barRect.midX, y: barRect.minY - 3), anchor: .bottom)
-        ctx.draw(Text("Lo").font(.system(size: 8.5, design: .monospaced)).foregroundColor(Darkroom.tertiary),
+        ctx.draw(Text("Lo").font(.system(size: 10, design: .monospaced)).foregroundColor(Darkroom.tertiary),
                  at: CGPoint(x: barRect.midX, y: barRect.maxY + 3), anchor: .top)
 
         // Interactive hover crosshair
@@ -2350,7 +2655,7 @@ private struct CytofluorogramCanvas: View {
 private enum CytofluorogramPNGExporter {
     @MainActor
     static func renderPNGData(result: ColocalizationResult, scopeLabel: String) -> Data? {
-        let width = 1040
+        let width = 920
         let height = 860
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(
@@ -2359,11 +2664,12 @@ private enum CytofluorogramPNGExporter {
                 space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else { return nil }
 
-        // Flip to top-left origin for crisp text + layout math
+        // Darkroom background
         ctx.setFillColor(red: 0.043, green: 0.055, blue: 0.075, alpha: 1)
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
 
-        let plot = CGRect(x: 112, y: 92, width: 790, height: 640)
+        // Strict 1:1 square 640×640 plot rect so visual y = x slope is undistorted
+        let plot = CGRect(x: 124, y: 102, width: 640, height: 640)
 
         // Draw heatmap (CoreGraphics y=0 is bottom, so gy=0 maps directly to plot.minY!)
         let n = result.gridSize
@@ -2372,7 +2678,7 @@ private enum CytofluorogramPNGExporter {
         ctx.setFillColor(red: 0.02, green: 0.025, blue: 0.035, alpha: 1)
         ctx.fill(plot)
 
-        // Subtle gridlines
+        // Subtle gridlines at 25 / 50 / 75%
         ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.08)
         ctx.setLineWidth(1)
         for frac in [0.25, 0.5, 0.75] {
@@ -2418,7 +2724,7 @@ private enum CytofluorogramPNGExporter {
             ctx.strokePath()
         }
 
-        // Threshold crosshairs
+        // Threshold crosshairs + intersection dot
         let tx = plot.minX + CGFloat(min(1, max(0, Double(Int(result.thresholdA) - Int(result.axisAMin)) / spanA))) * plot.width
         let ty = plot.minY + CGFloat(min(1, max(0, Double(Int(result.thresholdB) - Int(result.axisBMin)) / spanB))) * plot.height
         ctx.saveGState()
@@ -2429,14 +2735,25 @@ private enum CytofluorogramPNGExporter {
         ctx.move(to: CGPoint(x: plot.minX, y: ty)); ctx.addLine(to: CGPoint(x: plot.maxX, y: ty))
         ctx.strokePath()
         ctx.restoreGState()
+        ctx.setFillColor(red: 0.22, green: 0.86, blue: 0.98, alpha: 0.95)
+        ctx.fillEllipse(in: CGRect(x: tx - 4, y: ty - 4, width: 8, height: 8))
 
-        // Plot border
-        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.32)
+        // Plot border + crisp 4-px (6-px export) outward axis ticks at 0 / 25 / 50 / 75 / 100%
+        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.34)
         ctx.setLineWidth(1.5)
         ctx.stroke(plot)
+        for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let x = plot.minX + plot.width * frac
+            ctx.move(to: CGPoint(x: x, y: plot.minY))
+            ctx.addLine(to: CGPoint(x: x, y: plot.minY - 6))
+            let y = plot.minY + plot.height * frac
+            ctx.move(to: CGPoint(x: plot.minX - 6, y: y))
+            ctx.addLine(to: CGPoint(x: plot.minX, y: y))
+        }
+        ctx.strokePath()
 
         // Colorbar
-        let bar = CGRect(x: plot.maxX + 26, y: plot.minY + 36, width: 22, height: plot.height - 72)
+        let bar = CGRect(x: plot.maxX + 46, y: plot.minY + 34, width: 22, height: plot.height - 84)
         let steps = 64
         let sh = bar.height / CGFloat(steps)
         for i in 0..<steps {
@@ -2454,50 +2771,115 @@ private enum CytofluorogramPNGExporter {
         defer { NSGraphicsContext.current = prevGfx }
 
         let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 22, weight: .semibold),
+            .font: NSFont.systemFont(ofSize: 21, weight: .semibold),
             .foregroundColor: NSColor(white: 0.94, alpha: 1),
         ]
         let subAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 15, weight: .regular),
+            .font: NSFont.monospacedSystemFont(ofSize: 14, weight: .regular),
             .foregroundColor: NSColor(white: 0.72, alpha: 1),
         ]
         let tickAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 14, weight: .regular),
-            .foregroundColor: NSColor(white: 0.65, alpha: 1),
+            .font: NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular),
+            .foregroundColor: NSColor(white: 0.68, alpha: 1),
         ]
         let axisAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 16, weight: .medium),
-            .foregroundColor: NSColor(white: 0.86, alpha: 1),
+            .foregroundColor: NSColor(white: 0.88, alpha: 1),
+        ]
+        let badgeAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 13.5, weight: .semibold),
+            .foregroundColor: NSColor(red: 0.22, green: 0.86, blue: 0.98, alpha: 1),
+        ]
+        let whiteBadgeAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 13.5, weight: .semibold),
+            .foregroundColor: NSColor(white: 0.94, alpha: 1),
         ]
 
-        let titleStr = "2D Colocalization — \(result.channelALabel) vs \(result.channelBLabel) (\(scopeLabel))" as NSString
-        titleStr.draw(at: NSPoint(x: plot.minX, y: CGFloat(height) - 46), withAttributes: titleAttrs)
+        func drawTruncated(_ text: String, at origin: NSPoint, maxWidth: CGFloat, attrs: [NSAttributedString.Key: Any]) {
+            let full = text as NSString
+            if full.size(withAttributes: attrs).width <= maxWidth {
+                full.draw(at: origin, withAttributes: attrs)
+                return
+            }
+            var lo = 0
+            var hi = text.count
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                let cand = (String(text.prefix(mid)) + "…") as NSString
+                if cand.size(withAttributes: attrs).width <= maxWidth {
+                    lo = mid
+                } else {
+                    hi = mid - 1
+                }
+            }
+            ((String(text.prefix(lo)) + "…") as NSString).draw(at: origin, withAttributes: attrs)
+        }
+
+        // Clamped title & metrics so long dataset/scope names NEVER clip off right edge
+        let maxHeaderW = CGFloat(width) - plot.minX - 24
+        let titleStr = "2D Colocalization — \(result.channelALabel) vs \(result.channelBLabel) (\(scopeLabel))"
+        drawTruncated(titleStr, at: NSPoint(x: plot.minX, y: CGFloat(height) - 48), maxWidth: maxHeaderW, attrs: titleAttrs)
 
         let metricsStr = String(
             format: "r = %.3f   r(>thr) = %.3f   M1 = %.3f   M2 = %.3f   ICQ = %+.3f   A+B+ = %.1f%%",
             result.pearsonR, result.pearsonAboveThreshold, result.mandersM1, result.mandersM2, result.liICQ, result.doublePositivePercent
-        ) as NSString
-        metricsStr.draw(at: NSPoint(x: plot.minX, y: CGFloat(height) - 74), withAttributes: subAttrs)
+        )
+        drawTruncated(metricsStr, at: NSPoint(x: plot.minX, y: CGFloat(height) - 76), maxWidth: maxHeaderW, attrs: subAttrs)
 
-        // X ticks & axis title
-        let midA = (Int(result.axisAMin) + Int(result.axisAMax)) / 2
-        let midB = (Int(result.axisBMin) + Int(result.axisBMax)) / 2
-        for (frac, val) in [(0.0, Int(result.axisAMin)), (0.5, midA), (1.0, Int(result.axisAMax))] {
-            let s = "\(val)" as NSString
+        // Plot corner & threshold pills (A+B+, tA, tB)
+        func drawExportPill(_ text: String, attrs: [NSAttributedString.Key: Any], border: (CGFloat, CGFloat, CGFloat, CGFloat), rect: CGRect) {
+            let p = CGPath(roundedRect: rect, cornerWidth: 6, cornerHeight: 6, transform: nil)
+            ctx.setFillColor(red: 0.03, green: 0.04, blue: 0.06, alpha: 0.82)
+            ctx.addPath(p); ctx.fillPath()
+            ctx.setStrokeColor(red: border.0, green: border.1, blue: border.2, alpha: border.3)
+            ctx.setLineWidth(1.0)
+            ctx.addPath(p); ctx.strokePath()
+            let ns = text as NSString
+            let sz = ns.size(withAttributes: attrs)
+            ns.draw(at: NSPoint(x: rect.midX - sz.width * 0.5, y: rect.midY - sz.height * 0.5), withAttributes: attrs)
+        }
+
+        let apbpText = String(format: "A+B+ %.1f%%", result.doublePositivePercent)
+        let apbpSz = (apbpText as NSString).size(withAttributes: whiteBadgeAttrs)
+        let apbpRect = CGRect(x: plot.maxX - apbpSz.width - 26, y: plot.maxY - apbpSz.height - 20, width: apbpSz.width + 16, height: apbpSz.height + 10)
+        drawExportPill(apbpText, attrs: whiteBadgeAttrs, border: (1, 1, 1, 0.24), rect: apbpRect)
+
+        let tALabel = "tA \(result.thresholdA)"
+        let tASz = (tALabel as NSString).size(withAttributes: badgeAttrs)
+        let tAW = tASz.width + 14
+        let tAH = tASz.height + 8
+        let tARect = CGRect(x: min(max(plot.minX + 8, tx - tAW * 0.5), plot.maxX - tAW - 8), y: plot.minY + 10, width: tAW, height: tAH)
+        drawExportPill(tALabel, attrs: badgeAttrs, border: (0.22, 0.86, 0.98, 0.5), rect: tARect)
+
+        let tBLabel = "tB \(result.thresholdB)"
+        let tBSz = (tBLabel as NSString).size(withAttributes: badgeAttrs)
+        let tBW = tBSz.width + 14
+        let tBH = tBSz.height + 8
+        var tBRect = CGRect(x: plot.minX + 10, y: min(max(plot.minY + 10, ty - tBH * 0.5), plot.maxY - tBH - 10), width: tBW, height: tBH)
+        if tBRect.intersects(tARect) {
+            tBRect.origin.y = min(plot.maxY - tBH - 10, tARect.maxY + 8)
+        }
+        drawExportPill(tBLabel, attrs: badgeAttrs, border: (0.22, 0.86, 0.98, 0.5), rect: tBRect)
+
+        // X ticks (0 / 25 / 50 / 75 / 100%) & axis title
+        for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let valA = Int((Double(result.axisAMin) + frac * spanA).rounded())
+            let s = "\(valA)" as NSString
             let sz = s.size(withAttributes: tickAttrs)
-            let x = plot.minX + plot.width * frac - sz.width * frac
-            s.draw(at: NSPoint(x: x, y: plot.minY - 26), withAttributes: tickAttrs)
+            let x = plot.minX + plot.width * frac - sz.width * (frac == 0 ? 0.0 : (frac == 1 ? 1.0 : 0.5))
+            s.draw(at: NSPoint(x: x, y: plot.minY - 28), withAttributes: tickAttrs)
         }
         let xTitle = "\(result.channelALabel) (uint16)" as NSString
         let xSz = xTitle.size(withAttributes: axisAttrs)
-        xTitle.draw(at: NSPoint(x: plot.midX - xSz.width * 0.5, y: 24), withAttributes: axisAttrs)
+        xTitle.draw(at: NSPoint(x: plot.midX - xSz.width * 0.5, y: 26), withAttributes: axisAttrs)
 
-        // Y ticks & rotated Y title
-        for (frac, val) in [(0.0, Int(result.axisBMin)), (0.5, midB), (1.0, Int(result.axisBMax))] {
-            let s = "\(val)" as NSString
+        // Y ticks (0 / 25 / 50 / 75 / 100%) & rotated Y title
+        for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let valB = Int((Double(result.axisBMin) + frac * spanB).rounded())
+            let s = "\(valB)" as NSString
             let sz = s.size(withAttributes: tickAttrs)
             let y = plot.minY + plot.height * frac - sz.height * 0.5
-            s.draw(at: NSPoint(x: plot.minX - sz.width - 10, y: y), withAttributes: tickAttrs)
+            s.draw(at: NSPoint(x: plot.minX - sz.width - 12, y: y), withAttributes: tickAttrs)
         }
         ctx.saveGState()
         ctx.translateBy(x: 34, y: plot.midY)
@@ -2507,18 +2889,24 @@ private enum CytofluorogramPNGExporter {
         yTitle.draw(at: NSPoint(x: -ySz.width * 0.5, y: -ySz.height * 0.5), withAttributes: axisAttrs)
         ctx.restoreGState()
 
-        // Colorbar labels
-        ("High" as NSString).draw(at: NSPoint(x: bar.minX - 4, y: bar.maxY + 8), withAttributes: tickAttrs)
-        ("Low" as NSString).draw(at: NSPoint(x: bar.minX - 2, y: bar.minY - 22), withAttributes: tickAttrs)
+        // Colorbar "Density (log)" header + High/Low labels
+        let densHeader = "Density (log)" as NSString
+        let dhAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13.5, weight: .semibold),
+            .foregroundColor: NSColor(white: 0.80, alpha: 1),
+        ]
+        let dhSz = densHeader.size(withAttributes: dhAttrs)
+        let dhX = min(CGFloat(width) - dhSz.width - 12, max(plot.maxX + 12, bar.midX - dhSz.width * 0.5))
+        densHeader.draw(at: NSPoint(x: dhX, y: plot.maxY - 14), withAttributes: dhAttrs)
+        let hiStr = "High" as NSString
+        let hiSz = hiStr.size(withAttributes: tickAttrs)
+        hiStr.draw(at: NSPoint(x: bar.midX - hiSz.width * 0.5, y: bar.maxY + 6), withAttributes: tickAttrs)
+        let loStr = "Low" as NSString
+        let loSz = loStr.size(withAttributes: tickAttrs)
+        loStr.draw(at: NSPoint(x: bar.midX - loSz.width * 0.5, y: bar.minY - 22), withAttributes: tickAttrs)
 
         guard let cgImg = ctx.makeImage() else { return nil }
-        let data = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
-            return nil
-        }
-        CGImageDestinationAddImage(dest, cgImg, nil)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-        return data as Data
+        return HeadlessExporter.encodePNGData(cgImg, dpi: 300)
     }
 }
 

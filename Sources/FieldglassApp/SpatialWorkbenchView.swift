@@ -7,6 +7,7 @@ import FieldglassCore
 struct SpatialWorkbenchView: View {
     let model: AppModel
     @ViewState private var geneSearch: String = ""
+    @FocusState private var isGeneFilterFocused: Bool
     @ViewState private var verdictNote: String = ""
     @ViewState private var bigWarpSortSpec: ScientificSortSpec? = nil
     @ViewState private var selectedBigWarpID: String? = nil
@@ -15,6 +16,7 @@ struct SpatialWorkbenchView: View {
     @ViewState private var fragileSortSpec: ScientificSortSpec? = nil
     @ViewState private var selectedFragileID: String? = nil
     @ViewState private var priorityROISortSpec: ScientificSortSpec? = nil
+    @ViewState private var pointsAnalytics: SpatialPointsAnalyticsCache = .empty
 
     var body: some View {
         VStack(spacing: 0) {
@@ -38,8 +40,24 @@ struct SpatialWorkbenchView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
+        .onAppear {
+            refreshPointsAnalyticsIfNeeded()
+        }
+        .onChange(of: model.spatialGeneration) { _, _ in
+            refreshPointsAnalyticsIfNeeded()
+        }
         .onChange(of: model.selectedPriorityROIID) { _, _ in
             verdictNote = ""
+        }
+        .onChange(of: model.focusSearchSignal) { _, _ in
+            guard model.focusSearchTargetKind == .spatialCompanion else { return }
+            if model.activeSpatialTab != .segmentation {
+                model.activeSpatialTab = .segmentation
+            }
+            isGeneFilterFocused = true
+            Task { @MainActor in
+                isGeneFilterFocused = true
+            }
         }
     }
 
@@ -85,8 +103,7 @@ struct SpatialWorkbenchView: View {
     }
 
     private var headerBar: some View {
-        let isPinned = model.isSubwindowFloating(.spatialCompanion)
-        return HStack(spacing: 8) {
+        HStack(spacing: 8) {
             Image(systemName: "point.3.filled.connected.trianglepath.dotted")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.00))
@@ -146,23 +163,10 @@ struct SpatialWorkbenchView: View {
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .help("Open a .fgspatial bundle (⇧⌘B)")
 
-            Button {
-                model.toggleSubwindowFloating(.spatialCompanion)
-            } label: {
-                Image(systemName: isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 11))
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: isPinned))
-            .help(isPinned ? "Pinned above canvas" : "Pin Spatial Imaging above canvas")
-
-            Button("Done") {
-                model.closeSubwindow(.spatialCompanion)
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .help("Close Spatial Imaging (Esc)")
+            WorkbenchWindowTrailingControls(model: model, kind: .spatialCompanion, showPin: true, onClose: nil)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 9)
         .background(Darkroom.sidebar)
     }
 
@@ -183,7 +187,7 @@ struct SpatialWorkbenchView: View {
                         Button {
                             model.presentComparePartnerPanel()
                         } label: {
-                            Label("Compare with… ⌘D", systemImage: "doc.badge.plus")
+                            Label("Compare with… ⌃⌘D", systemImage: "doc.badge.plus")
                         }
                         .buttonStyle(DarkroomButtonStyle(compact: true, prominent: model.spatialBundle == nil && model.compareSource != .externalPartner))
                         if model.compareSource == .externalPartner {
@@ -241,14 +245,12 @@ struct SpatialWorkbenchView: View {
                         VStack(spacing: 6) {
                             ForEach(model.partnerChannelStates) { ch in
                                 HStack(spacing: 8) {
-                                    Button {
+                                    DarkroomEyeToggle(
+                                        isVisible: ch.isVisible,
+                                        helpText: ch.isVisible ? "Hide \(ch.label)" : "Show \(ch.label)"
+                                    ) {
                                         model.setPartnerChannelVisible(ch.id, !ch.isVisible)
-                                    } label: {
-                                        Image(systemName: ch.isVisible ? "eye.fill" : "eye.slash")
-                                            .font(.system(size: 10.5))
-                                            .foregroundStyle(ch.isVisible ? Darkroom.text : Darkroom.tertiary)
                                     }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true, active: ch.isVisible))
 
                                     Circle()
                                         .fill(ch.tint.color)
@@ -396,15 +398,13 @@ struct SpatialWorkbenchView: View {
                 sectionCard(title: "BigWarp Landmarks (Fiji CSV)", icon: "mappin.and.ellipse") {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
-                            Button {
+                            DarkroomEyeToggle(
+                                isVisible: model.showBigWarpLandmarks,
+                                label: "Landmarks",
+                                helpText: "Show or hide BigWarp landmarks on the canvas"
+                            ) {
                                 model.toggleBigWarpLandmarks()
-                            } label: {
-                                Label(
-                                    model.showBigWarpLandmarks ? "Hide on Canvas" : "Show on Canvas",
-                                    systemImage: model.showBigWarpLandmarks ? "eye" : "eye.slash"
-                                )
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showBigWarpLandmarks))
                             .disabled(model.bigWarpLandmarks.isEmpty)
 
                             Button {
@@ -695,15 +695,13 @@ struct SpatialWorkbenchView: View {
 
                     if let em = model.spatialBundle?.errorMap {
                         HStack(spacing: 10) {
-                            Button {
+                            DarkroomEyeToggle(
+                                isVisible: model.showRegistrationErrorHeatmap,
+                                label: "Error Heatmap",
+                                helpText: "Show or hide registration error heatmap overlay"
+                            ) {
                                 model.toggleRegistrationErrorHeatmap()
-                            } label: {
-                                Label(
-                                    model.showRegistrationErrorHeatmap ? "Heatmap On" : "Show Error Heatmap",
-                                    systemImage: "thermometer.medium"
-                                )
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showRegistrationErrorHeatmap))
 
                             Text("Opacity")
                                 .font(.system(size: 10.5))
@@ -731,12 +729,12 @@ struct SpatialWorkbenchView: View {
                         }
 
                         HStack(spacing: 8) {
-                            Text("0 µm").font(.system(size: 9.5, design: .monospaced)).foregroundStyle(Darkroom.secondary)
+                            Text("0 µm").font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.secondary)
                             LUTSwatch(lut: .fire).frame(height: 8)
                             Text(verbatim: String(format: "≥ %.2f µm", model.registrationErrorMaxUm))
-                                .font(.system(size: 9.5, design: .monospaced)).foregroundStyle(Darkroom.amber)
+                                .font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.amber)
                             Text(verbatim: "· Grid \(em.width)×\(em.height) · P95 \(String(format: "%.2f", em.p95ErrorUm)) µm · Max \(String(format: "%.2f", em.maxErrorUm)) µm")
-                                .font(.system(size: 9.5, design: .monospaced))
+                                .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(Darkroom.tertiary)
                         }
                     } else {
@@ -907,7 +905,9 @@ struct SpatialWorkbenchView: View {
                                         }
                                     }
                                     .labelsHidden()
+                                    .frame(maxWidth: .infinity)
                                 }
+                                .frame(maxWidth: .infinity, alignment: .leading)
 
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text("Mask B (Gold Outline)")
@@ -923,19 +923,19 @@ struct SpatialWorkbenchView: View {
                                         }
                                     }
                                     .labelsHidden()
+                                    .frame(maxWidth: .infinity)
                                 }
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
 
                             HStack(spacing: 10) {
-                                Button {
+                                DarkroomEyeToggle(
+                                    isVisible: model.showDualMaskOverlay,
+                                    label: "Dual-Mask Disagreement",
+                                    helpText: "Show or hide dual-mask disagreement overlay"
+                                ) {
                                     model.toggleDualMaskOverlay()
-                                } label: {
-                                    Label(
-                                        model.showDualMaskOverlay ? "Dual-Mask Overlay On" : "Show Dual-Mask Disagreement",
-                                        systemImage: "square.2.layers.3d"
-                                    )
                                 }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showDualMaskOverlay))
                                 .disabled(!model.canShowDualMask)
 
                                 legendDot(Color(red: 0.14, green: 0.92, blue: 1.00), "Mask A")
@@ -968,12 +968,13 @@ struct SpatialWorkbenchView: View {
                     // Transcript Point Cloud Controls
                     sectionCard(title: "Transcript Point Cloud", icon: "sparkles") {
                         HStack(spacing: 8) {
-                            Button {
+                            DarkroomEyeToggle(
+                                isVisible: model.showSpatialPoints && model.canShowSpatialPoints,
+                                label: "Points",
+                                helpText: "Show or hide spatial transcript points on the canvas"
+                            ) {
                                 model.toggleSpatialPoints()
-                            } label: {
-                                Label(model.showSpatialPoints ? "Points On" : "Show Points", systemImage: "circle.dotted")
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpatialPoints && model.canShowSpatialPoints))
                             .disabled(!model.canShowSpatialPoints)
 
                             HStack(spacing: 4) {
@@ -1039,19 +1040,29 @@ struct SpatialWorkbenchView: View {
                             }
 
                             HStack(spacing: 10) {
-                                Text("Size").font(.system(size: 10)).foregroundStyle(Darkroom.secondary)
+                                Text("Size").font(.system(size: 10.5)).foregroundStyle(Darkroom.secondary)
                                 Slider(value: Binding(
                                     get: { Double(model.spatialPointRadiusPx) },
                                     set: { model.spatialPointRadiusPx = Float($0); model.requestRedraw() }
                                 ), in: 1.5...8.0)
                                 .frame(width: 96)
+                                Text(verbatim: String(format: "%.1f px", model.spatialPointRadiusPx))
+                                    .font(Darkroom.mono)
+                                    .monospacedDigit()
+                                    .foregroundStyle(Darkroom.text)
+                                    .frame(width: 42, alignment: .trailing)
 
-                                Text("Alpha").font(.system(size: 10)).foregroundStyle(Darkroom.secondary)
+                                Text("Alpha").font(.system(size: 10.5)).foregroundStyle(Darkroom.secondary)
                                 Slider(value: Binding(
                                     get: { Double(model.spatialPointOpacity) },
                                     set: { model.spatialPointOpacity = Float($0); model.requestRedraw() }
                                 ), in: 0.15...1.0)
                                 .frame(width: 96)
+                                Text(verbatim: "\(Int((model.spatialPointOpacity * 100).rounded()))%")
+                                    .font(Darkroom.mono)
+                                    .monospacedDigit()
+                                    .foregroundStyle(Darkroom.text)
+                                    .frame(width: 36, alignment: .trailing)
 
                                 Spacer(minLength: 0)
                             }
@@ -1059,9 +1070,20 @@ struct SpatialWorkbenchView: View {
                         .font(.system(size: 11))
                     }
 
-                    // High-Fragility & Mixed-State Cells (full sortable ScientificDataTable, zero truncation cap!)
-                    if let fragile = model.spatialBundle?.maskDiff?.topFragileCells, !fragile.isEmpty {
-                        sectionCard(title: "High-Fragility & Mixed-State Cells (\(Fmt.grouped(fragile.count)))", icon: "exclamationmark.triangle") {
+                    // Primary Live Visual Card: Transcript Stability & Assignment Breakdown
+                    transcriptStabilityBreakdownCard
+
+                    // High-Fragility & Mixed-State Cells (bundle summary or fast cached point-derived fallback!)
+                    let bundleFragile = model.spatialBundle?.maskDiff?.topFragileCells ?? []
+                    let fragile = !bundleFragile.isEmpty ? bundleFragile : pointsAnalytics.derivedFragileCells
+                    let isDerivedFragile = bundleFragile.isEmpty && !fragile.isEmpty
+                    if !fragile.isEmpty {
+                        sectionCard(
+                            title: isDerivedFragile
+                                ? "High-Fragility & Mixed-State Cells (\(Fmt.grouped(fragile.count)) · from points)"
+                                : "High-Fragility & Mixed-State Cells (\(Fmt.grouped(fragile.count)))",
+                            icon: "exclamationmark.triangle"
+                        ) {
                             let fCols: [ScientificTableColumn] = [
                                 ScientificTableColumn(id: "cell", title: "Cell", width: .fixed(92), alignment: .leading),
                                 ScientificTableColumn(id: "class", title: "Class", width: .fixed(96), alignment: .leading),
@@ -1166,24 +1188,39 @@ struct SpatialWorkbenchView: View {
                 TextField("Filter genes…", text: $geneSearch)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
+                    .focused($isGeneFilterFocused)
+                    .onSubmit {
+                        isGeneFilterFocused = false
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                    }
+                    .onExitCommand {
+                        isGeneFilterFocused = false
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                    }
 
                 let allGenes = model.spatialBundle?.genes ?? []
                 let needle = geneSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let shownGenes = needle.isEmpty ? allGenes : allGenes.filter { $0.name.lowercased().contains(needle) }
+                let maxGeneCount = max(1, allGenes.map(\.totalCount).max() ?? 1)
+                let activeGenesCount = allGenes.reduce(0) { $0 + (model.spatialHiddenGeneIDs.contains($1.id) ? 0 : 1) }
+                let activeGeneTxCount = allGenes.reduce(0) { $0 + (model.spatialHiddenGeneIDs.contains($1.id) ? 0 : $1.totalCount) }
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(shownGenes) { gene in
                             let visible = !model.spatialHiddenGeneIDs.contains(gene.id)
+                            let barFrac = min(1.0, max(0.0, CGFloat(gene.totalCount) / CGFloat(maxGeneCount)))
+                            let geneColor = Color(hex: gene.colorHex)
                             Button {
                                 model.toggleSpatialGene(id: gene.id)
                             } label: {
                                 HStack(spacing: 7) {
-                                    Image(systemName: visible ? "checkmark.square.fill" : "square")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(visible ? WorkbenchPalette.emerald : Darkroom.tertiary)
+                                    Image(systemName: visible ? "eye" : "eye.slash")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(visible ? Darkroom.text : Darkroom.tertiary)
+                                        .frame(width: 14)
                                     Circle()
-                                        .fill(Color(hex: gene.colorHex))
+                                        .fill(geneColor)
                                         .frame(width: 8, height: 8)
                                     Text(verbatim: gene.name)
                                         .font(.system(size: 11, weight: .medium))
@@ -1191,16 +1228,44 @@ struct SpatialWorkbenchView: View {
                                         .lineLimit(1)
                                     Spacer()
                                     Text(verbatim: Fmt.grouped(gene.totalCount))
-                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .monospacedDigit()
                                         .foregroundStyle(Darkroom.secondary)
                                 }
                                 .padding(.horizontal, 6).padding(.vertical, 4)
-                                .background(RoundedRectangle(cornerRadius: 5).fill(visible ? Darkroom.card.opacity(0.65) : Color.clear))
+                                .background {
+                                    ZStack(alignment: .leading) {
+                                        RoundedRectangle(cornerRadius: 5)
+                                            .fill(visible ? Darkroom.card.opacity(0.65) : Color.clear)
+                                        GeometryReader { barGeo in
+                                            RoundedRectangle(cornerRadius: 5)
+                                                .fill(geneColor.opacity(visible ? 0.18 : 0.05))
+                                                .frame(width: max(2, barGeo.size.width * barFrac))
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                                    }
+                                }
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
                     }
                 }
+
+                Rectangle().fill(Darkroom.hairline).frame(height: 1)
+
+                HStack(spacing: 6) {
+                    Text(verbatim: "\(Fmt.grouped(activeGenesCount)) / \(Fmt.grouped(allGenes.count)) genes")
+                        .foregroundStyle(Darkroom.text)
+                    Text("·")
+                        .foregroundStyle(Darkroom.tertiary)
+                    Text(verbatim: "\(Fmt.grouped(activeGeneTxCount)) tx active")
+                        .foregroundStyle(WorkbenchPalette.emerald)
+                    Spacer(minLength: 0)
+                }
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+                .padding(.top, 2)
             }
             .padding(12)
             .frame(width: 280)
@@ -1491,6 +1556,8 @@ struct SpatialWorkbenchView: View {
                     TextField("Optional note (e.g. stacked nuclei in Z)…", text: $verdictNote)
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
+                        .onSubmit { NSApp.keyWindow?.makeFirstResponder(nil) }
+                        .onExitCommand { NSApp.keyWindow?.makeFirstResponder(nil) }
 
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                         ForEach(SpatialAdjudicationVerdict.allCases, id: \.self) { verdict in
@@ -1547,7 +1614,7 @@ struct SpatialWorkbenchView: View {
                                             }
                                             Spacer()
                                             Text(verbatim: String(rec.timestamp.prefix(19)))
-                                                .font(.system(size: 9, design: .monospaced))
+                                                .font(.system(size: 10, design: .monospaced))
                                                 .foregroundStyle(Darkroom.tertiary)
                                         }
                                         if let note = rec.note, !note.isEmpty {
@@ -1572,6 +1639,397 @@ struct SpatialWorkbenchView: View {
         }
             }
         }
+    }
+
+    // MARK: - Transcript Stability & Assignment Breakdown (Cached Single-Pass Analytics)
+
+    private struct SpatialPointsAnalyticsCache: Equatable {
+        let generation: Int
+        let bundleURL: URL?
+        let totalPoints: Int
+        let reassignedCount: Int
+        let zConflictCount: Int
+        let meanStability: Double
+        let stabilityBins: [Int]
+        let reassignedBins: [Int]
+        let zConflictBins: [Int]
+        let reassignedZConflictBins: [Int]
+        let derivedFragileCells: [SpatialFragileCell]
+
+        static let empty = SpatialPointsAnalyticsCache(
+            generation: -1,
+            bundleURL: nil,
+            totalPoints: 0,
+            reassignedCount: 0,
+            zConflictCount: 0,
+            meanStability: 1.0,
+            stabilityBins: Array(repeating: 0, count: 50),
+            reassignedBins: Array(repeating: 0, count: 50),
+            zConflictBins: Array(repeating: 0, count: 50),
+            reassignedZConflictBins: Array(repeating: 0, count: 50),
+            derivedFragileCells: []
+        )
+    }
+
+    private func refreshPointsAnalyticsIfNeeded() {
+        let gen = model.spatialGeneration
+        let url = model.spatialBundle?.bundleURL
+        if pointsAnalytics.generation == gen && pointsAnalytics.bundleURL == url {
+            return
+        }
+        guard let mapped = model.spatialBundle?.points, mapped.pointCount > 0 else {
+            pointsAnalytics = SpatialPointsAnalyticsCache(
+                generation: gen,
+                bundleURL: url,
+                totalPoints: 0,
+                reassignedCount: 0,
+                zConflictCount: 0,
+                meanStability: 1.0,
+                stabilityBins: Array(repeating: 0, count: 50),
+                reassignedBins: Array(repeating: 0, count: 50),
+                zConflictBins: Array(repeating: 0, count: 50),
+                reassignedZConflictBins: Array(repeating: 0, count: 50),
+                derivedFragileCells: []
+            )
+            return
+        }
+
+        let binCount = 50
+        var allBins = [Int](repeating: 0, count: binCount)
+        var reassBins = [Int](repeating: 0, count: binCount)
+        var zBins = [Int](repeating: 0, count: binCount)
+        var bothBins = [Int](repeating: 0, count: binCount)
+        var reassignedTotal = 0
+        var zConflictTotal = 0
+        var stabSum = 0.0
+
+        struct CellAccum {
+            var count: Int = 0
+            var reassigned: Int = 0
+            var sumStab: Double = 0
+            var sumX: Double = 0
+            var sumY: Double = 0
+            var firstCellB: UInt32 = 0
+            var multiCellB: Bool = false
+        }
+
+        let needDerivedFragile = (model.spatialBundle?.maskDiff?.topFragileCells.isEmpty ?? true)
+        var cells: [UInt32: CellAccum] = [:]
+        if needDerivedFragile {
+            cells.reserveCapacity(min(8192, max(64, mapped.pointCount / 16)))
+        }
+        let cellStride = mapped.pointCount > 1_000_000 ? max(1, mapped.pointCount / 500_000) : 1
+
+        mapped.withRawPointBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let n = min(mapped.pointCount, raw.count / SpatialMappedPoints.recordSize)
+            for i in 0..<n {
+                let p = base.advanced(by: i * SpatialMappedPoints.recordSize)
+                let cellA = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 16, as: UInt32.self))
+                let cellB = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 20, as: UInt32.self))
+                let stab1000 = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 24, as: UInt16.self))
+                let flags = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 26, as: UInt16.self))
+
+                let clampedStab = min(1000, Int(stab1000))
+                let stab = Double(clampedStab) / 1000.0
+                stabSum += stab
+                let bi = min(binCount - 1, max(0, clampedStab / 20))
+                let isReass = (flags & SpatialPointGPU.flagReassigned) != 0 || cellA != cellB
+                let isZConf = (flags & SpatialPointGPU.flagVerticalZConflict) != 0
+
+                allBins[bi] += 1
+                if isReass {
+                    reassignedTotal += 1
+                    reassBins[bi] += 1
+                }
+                if isZConf {
+                    zConflictTotal += 1
+                    zBins[bi] += 1
+                }
+                if isReass && isZConf {
+                    bothBins[bi] += 1
+                }
+
+                if needDerivedFragile && cellA > 0 && (cellStride == 1 || i % cellStride == 0) {
+                    let xBits = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
+                    let yBits = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
+                    let px = Double(Float(bitPattern: xBits))
+                    let py = Double(Float(bitPattern: yBits))
+                    var acc = cells[cellA] ?? CellAccum()
+                    acc.count += 1
+                    if isReass { acc.reassigned += 1 }
+                    acc.sumStab += stab
+                    acc.sumX += px
+                    acc.sumY += py
+                    if cellB > 0 {
+                        if acc.firstCellB == 0 {
+                            acc.firstCellB = cellB
+                        } else if acc.firstCellB != cellB {
+                            acc.multiCellB = true
+                        }
+                    }
+                    cells[cellA] = acc
+                }
+            }
+        }
+
+        var derived: [SpatialFragileCell] = []
+        if needDerivedFragile && !cells.isEmpty {
+            derived.reserveCapacity(cells.count)
+            for (cid, acc) in cells where acc.count > 0 {
+                let cDouble = Double(acc.count)
+                let rFrac = Double(acc.reassigned) / cDouble
+                let mStab = acc.sumStab / cDouble
+                let matchClass: String
+                if acc.multiCellB {
+                    matchClass = "Split"
+                } else if rFrac >= 0.25 {
+                    matchClass = "Reassigned"
+                } else if mStab < 0.70 {
+                    matchClass = "Fragile"
+                } else {
+                    matchClass = "1:1"
+                }
+                derived.append(
+                    SpatialFragileCell(
+                        cellId: cid,
+                        xPx: acc.sumX / cDouble,
+                        yPx: acc.sumY / cDouble,
+                        matchClass: matchClass,
+                        reassignedFraction: rFrac,
+                        meanStability: mStab,
+                        transcriptCount: acc.count * cellStride
+                    )
+                )
+            }
+            let nonTrivial = derived.filter { $0.reassignedFraction > 0 || $0.meanStability < 0.98 }
+            let pool = nonTrivial.isEmpty ? derived : nonTrivial
+            derived = Array(
+                pool.sorted { a, b in
+                    if abs(a.reassignedFraction - b.reassignedFraction) > 1e-6 {
+                        return a.reassignedFraction > b.reassignedFraction
+                    }
+                    if abs(a.meanStability - b.meanStability) > 1e-6 {
+                        return a.meanStability < b.meanStability
+                    }
+                    if a.transcriptCount != b.transcriptCount {
+                        return a.transcriptCount > b.transcriptCount
+                    }
+                    return a.cellId < b.cellId
+                }
+                .prefix(200)
+            )
+        }
+
+        let total = mapped.pointCount
+        pointsAnalytics = SpatialPointsAnalyticsCache(
+            generation: gen,
+            bundleURL: url,
+            totalPoints: total,
+            reassignedCount: reassignedTotal,
+            zConflictCount: zConflictTotal,
+            meanStability: total > 0 ? (stabSum / Double(total)) : 1.0,
+            stabilityBins: allBins,
+            reassignedBins: reassBins,
+            zConflictBins: zBins,
+            reassignedZConflictBins: bothBins,
+            derivedFragileCells: derived
+        )
+    }
+
+    private func liveFilteredStabilityBins() -> (bins: [Int], activeCount: Int, totalCount: Int) {
+        let binCount = 50
+        let minS = model.spatialMinStability
+        let maxS = model.spatialMaxStability
+        let minQV = model.spatialMinQV
+        let onlyReass = model.spatialOnlyReassigned
+        let onlyZ = model.spatialOnlyZConflict
+        let hiddenGenes = model.spatialHiddenGeneIDs
+
+        let total = pointsAnalytics.totalPoints
+        guard total > 0 else {
+            return (Array(repeating: 0, count: binCount), 0, 0)
+        }
+
+        let baseBins: [Int]
+        if minQV <= 0.001 && hiddenGenes.isEmpty {
+            if onlyReass && onlyZ {
+                baseBins = pointsAnalytics.reassignedZConflictBins
+            } else if onlyReass {
+                baseBins = pointsAnalytics.reassignedBins
+            } else if onlyZ {
+                baseBins = pointsAnalytics.zConflictBins
+            } else {
+                baseBins = pointsAnalytics.stabilityBins
+            }
+        } else if let mapped = model.spatialBundle?.points, mapped.pointCount > 0 {
+            var filtered = [Int](repeating: 0, count: binCount)
+            let qvMin100 = UInt16(clamping: Int((minQV * 100.0).rounded()))
+            let strideStep = mapped.pointCount > 250_000 ? max(1, mapped.pointCount / 250_000) : 1
+            mapped.withRawPointBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                let n = min(mapped.pointCount, raw.count / SpatialMappedPoints.recordSize)
+                var i = 0
+                while i < n {
+                    let p = base.advanced(by: i * SpatialMappedPoints.recordSize)
+                    let geneId = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 12, as: UInt16.self))
+                    if !hiddenGenes.contains(geneId) {
+                        let qv100 = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 14, as: UInt16.self))
+                        if qv100 >= qvMin100 {
+                            let cellA = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 16, as: UInt32.self))
+                            let cellB = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 20, as: UInt32.self))
+                            let flags = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 26, as: UInt16.self))
+                            let isReass = (flags & SpatialPointGPU.flagReassigned) != 0 || cellA != cellB
+                            let isZConf = (flags & SpatialPointGPU.flagVerticalZConflict) != 0
+                            if (!onlyReass || isReass) && (!onlyZ || isZConf) {
+                                let stab1000 = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 24, as: UInt16.self))
+                                let bi = min(binCount - 1, max(0, min(1000, Int(stab1000)) / 20))
+                                filtered[bi] += strideStep
+                            }
+                        }
+                    }
+                    i += strideStep
+                }
+            }
+            baseBins = filtered
+        } else {
+            baseBins = pointsAnalytics.stabilityBins
+        }
+
+        var activeCount = 0
+        for i in 0..<binCount {
+            let center = (Double(i) + 0.5) / Double(binCount)
+            let inside = (center >= minS - 1e-6 && center <= maxS + 1e-6)
+                || (minS == 0 && maxS == 0 && i == 0)
+            if inside {
+                activeCount += baseBins[i]
+            }
+        }
+        return (baseBins, min(total, activeCount), total)
+    }
+
+    private var transcriptStabilityBreakdownCard: some View {
+        let diff = model.spatialBundle?.maskDiff
+        let cyan = Color(red: 0.14, green: 0.92, blue: 1.00)
+        let reassignedColor = Color(red: 1.00, green: 0.52, blue: 0.24)
+
+        let match1to1 = diff?.matched1to1 ?? 0
+        let splits = diff?.splitCount ?? 0
+        let merges = diff?.mergeCount ?? 0
+        let totalCells = match1to1 + splits + merges
+
+        let totalTx = (diff?.totalTranscripts ?? 0) > 0 ? (diff?.totalTranscripts ?? 0) : pointsAnalytics.totalPoints
+        let reassignedTx = (diff?.totalTranscripts ?? 0) > 0 ? (diff?.reassignedTranscripts ?? 0) : pointsAnalytics.reassignedCount
+        let invariantTx = max(0, totalTx - reassignedTx)
+
+        let liveHist = liveFilteredStabilityBins()
+        let shownPct = liveHist.totalCount > 0
+            ? (Double(liveHist.activeCount) / Double(liveHist.totalCount)) * 100.0
+            : 0.0
+
+        return sectionCard(title: "Transcript Stability & Assignment Breakdown", icon: "chart.bar.xaxis") {
+            if totalCells > 0 {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text("Cell Match")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.secondary)
+                        Spacer(minLength: 4)
+                        HStack(spacing: 10) {
+                            legendDot(WorkbenchPalette.emerald, "1:1 \(Fmt.grouped(match1to1)) (\(String(format: "%.0f%%", Double(match1to1) / Double(totalCells) * 100)))")
+                            legendDot(cyan, "Splits \(Fmt.grouped(splits))")
+                            legendDot(Darkroom.amber, "Merges \(Fmt.grouped(merges))")
+                        }
+                        .font(.system(size: 10, design: .monospaced))
+                        .monospacedDigit()
+                    }
+                    stackedProportionalBar(segments: [
+                        (Double(match1to1), WorkbenchPalette.emerald),
+                        (Double(splits), cyan),
+                        (Double(merges), Darkroom.amber),
+                    ])
+                }
+            }
+
+            if totalTx > 0 {
+                let invPct = Double(invariantTx) / Double(totalTx) * 100.0
+                let reassPct = Double(reassignedTx) / Double(totalTx) * 100.0
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text("Assignment")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.secondary)
+                        Spacer(minLength: 4)
+                        HStack(spacing: 10) {
+                            legendDot(WorkbenchPalette.emerald, "Invariant \(Fmt.grouped(invariantTx)) (\(String(format: "%.1f%%", invPct)))")
+                            legendDot(reassignedColor, "Reassigned \(Fmt.grouped(reassignedTx)) (\(String(format: "%.1f%%", reassPct)))")
+                        }
+                        .font(.system(size: 10, design: .monospaced))
+                        .monospacedDigit()
+                    }
+                    stackedProportionalBar(segments: [
+                        (Double(invariantTx), WorkbenchPalette.emerald),
+                        (Double(reassignedTx), reassignedColor),
+                    ])
+                }
+            }
+
+            if pointsAnalytics.totalPoints > 0 {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("S_mc Stability Histogram")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.secondary)
+                        Spacer(minLength: 4)
+                        Text(verbatim: String(
+                            format: "Showing %@ / %@ tx (%.1f%%)",
+                            Fmt.grouped(liveHist.activeCount),
+                            Fmt.grouped(liveHist.totalCount),
+                            shownPct
+                        ))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(cyan)
+                    }
+
+                    SpatialStabilityHistogramCanvas(
+                        bins: liveHist.bins,
+                        minStability: model.spatialMinStability,
+                        maxStability: model.spatialMaxStability
+                    )
+                    .frame(height: 92)
+                }
+                .padding(.top, 2)
+            } else {
+                Text("No mapped transcript points in this bundle. Load a .fgspatial bundle containing points.fgpts to inspect the live S_mc stability distribution.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+        }
+    }
+
+    private func stackedProportionalBar(segments: [(value: Double, color: Color)]) -> some View {
+        let total = segments.reduce(0.0) { $0 + max(0, $1.value) }
+        return GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let nonZero = segments.filter { $0.value > 0 }
+            let gapCount = max(0, nonZero.count - 1)
+            let gapW: CGFloat = 1.5
+            let usableW = max(1, w - CGFloat(gapCount) * gapW)
+            HStack(spacing: gapW) {
+                ForEach(Array(nonZero.enumerated()), id: \.offset) { _, seg in
+                    let frac = total > 0 ? CGFloat(seg.value / total) : 0
+                    Rectangle()
+                        .fill(seg.color.opacity(0.88))
+                        .frame(width: max(2, usableW * frac))
+                }
+            }
+            .frame(width: w, height: geo.size.height, alignment: .leading)
+            .background(Color.black.opacity(0.38))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.7))
+        }
+        .frame(height: 10)
     }
 
     // MARK: - Small UI Helpers
@@ -1642,5 +2100,137 @@ struct SpatialWorkbenchView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 9).fill(Darkroom.card.opacity(0.85)))
         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Darkroom.hairline))
+    }
+}
+
+private struct SpatialStabilityHistogramCanvas: View {
+    let bins: [Int]
+    let minStability: Double
+    let maxStability: Double
+
+    var body: some View {
+        Canvas { ctx, size in
+            let bgRect = CGRect(origin: .zero, size: size)
+            let bgPath = Path(roundedRect: bgRect, cornerRadius: 6)
+            ctx.fill(bgPath, with: .color(Color.black.opacity(0.45)))
+
+            let padL: CGFloat = 40
+            let padR: CGFloat = 10
+            let padT: CGFloat = 10
+            let padB: CGFloat = 20
+            let plotW = max(1, size.width - padL - padR)
+            let plotH = max(1, size.height - padT - padB)
+            let binCount = max(1, bins.count)
+            let maxCount = max(1, bins.max() ?? 1)
+            let cyan = Color(red: 0.14, green: 0.92, blue: 1.00)
+
+            // Subtle horizontal gridlines
+            for frac in [0.5, 1.0] {
+                let gy = padT + plotH * CGFloat(1.0 - frac)
+                var gPath = Path()
+                gPath.move(to: CGPoint(x: padL, y: gy))
+                gPath.addLine(to: CGPoint(x: padL + plotW, y: gy))
+                ctx.stroke(gPath, with: .color(Color.white.opacity(0.07)), lineWidth: 0.75)
+            }
+
+            // Active stability range highlight band
+            let xLo = padL + CGFloat(min(1, max(0, minStability))) * plotW
+            let xHi = padL + CGFloat(min(1, max(0, maxStability))) * plotW
+            if xHi > xLo {
+                ctx.fill(
+                    Path(CGRect(x: xLo, y: padT, width: xHi - xLo, height: plotH)),
+                    with: .color(cyan.opacity(0.11))
+                )
+            }
+
+            // Histogram bars
+            let barW = plotW / CGFloat(binCount)
+            for i in 0..<binCount {
+                let c = bins[i]
+                guard c > 0 else { continue }
+                let frac = CGFloat(c) / CGFloat(maxCount)
+                let h = max(2, frac * plotH)
+                let center = (Double(i) + 0.5) / Double(binCount)
+                let inside = (center >= minStability - 1e-6 && center <= maxStability + 1e-6)
+                    || (minStability == 0 && maxStability == 0 && i == 0)
+                let activeColor: Color
+                if center < 0.40 {
+                    activeColor = Darkroom.amber
+                } else if center < 0.75 {
+                    activeColor = cyan
+                } else {
+                    activeColor = WorkbenchPalette.emerald
+                }
+                let rect = CGRect(
+                    x: padL + CGFloat(i) * barW + 0.6,
+                    y: padT + plotH - h,
+                    width: max(1.2, barW - 1.2),
+                    height: h
+                )
+                ctx.fill(
+                    Path(roundedRect: rect, cornerRadius: 1.2),
+                    with: .color(inside ? activeColor.opacity(0.86) : Color.white.opacity(0.16))
+                )
+            }
+
+            // Baseline axis
+            var basePath = Path()
+            basePath.move(to: CGPoint(x: padL, y: padT + plotH))
+            basePath.addLine(to: CGPoint(x: padL + plotW, y: padT + plotH))
+            ctx.stroke(basePath, with: .color(Color.white.opacity(0.18)), lineWidth: 0.8)
+
+            // Active S_mc min/max vertical markers
+            var loLine = Path()
+            loLine.move(to: CGPoint(x: xLo, y: padT - 2))
+            loLine.addLine(to: CGPoint(x: xLo, y: padT + plotH))
+            ctx.stroke(loLine, with: .color(cyan.opacity(0.92)), lineWidth: 1.5)
+
+            var hiLine = Path()
+            hiLine.move(to: CGPoint(x: xHi, y: padT - 2))
+            hiLine.addLine(to: CGPoint(x: xHi, y: padT + plotH))
+            ctx.stroke(hiLine, with: .color(WorkbenchPalette.gold.opacity(0.92)), lineWidth: 1.5)
+
+            // Y-axis count ticks
+            let tickFont = Font.system(size: 10, design: .monospaced)
+            ctx.draw(
+                Text(verbatim: compactCount(maxCount)).font(tickFont).foregroundStyle(Darkroom.tertiary),
+                at: CGPoint(x: padL - 5, y: padT),
+                anchor: .topTrailing
+            )
+            ctx.draw(
+                Text("0").font(tickFont).foregroundStyle(Darkroom.tertiary),
+                at: CGPoint(x: padL - 5, y: padT + plotH),
+                anchor: .bottomTrailing
+            )
+
+            // X-axis ticks (0.00, 0.25, 0.50, 0.75, 1.00)
+            let xTicks: [(CGFloat, String, UnitPoint)] = [
+                (0.0, "0.00", .topLeading),
+                (0.25, "0.25", .top),
+                (0.5, "0.50", .top),
+                (0.75, "0.75", .top),
+                (1.0, "1.00", .topTrailing),
+            ]
+            for (frac, lbl, anchor) in xTicks {
+                let tx = padL + frac * plotW
+                var tick = Path()
+                tick.move(to: CGPoint(x: tx, y: padT + plotH))
+                tick.addLine(to: CGPoint(x: tx, y: padT + plotH + 3))
+                ctx.stroke(tick, with: .color(Color.white.opacity(0.28)), lineWidth: 0.8)
+                ctx.draw(
+                    Text(verbatim: lbl).font(tickFont).foregroundStyle(Darkroom.tertiary),
+                    at: CGPoint(x: tx, y: padT + plotH + 4),
+                    anchor: anchor
+                )
+            }
+
+            ctx.stroke(bgPath, with: .color(Darkroom.hairline), lineWidth: 1)
+        }
+    }
+
+    private func compactCount(_ value: Int) -> String {
+        if value >= 1_000_000 { return String(format: "%.1fM", Double(value) / 1_000_000.0) }
+        if value >= 1_000 { return String(format: "%.1fk", Double(value) / 1_000.0) }
+        return "\(value)"
     }
 }

@@ -2690,6 +2690,15 @@ struct MultimodalFijiAndUniversalFormatsTests {
                 #expect(groups.contains("488+ · Nuclei") && groups.contains("488+ · Cytoplasm"))
                 #expect(groups.contains("488- · Nuclei"))
                 #expect(groups.contains("488+ · Nuclei · 488 GFP") && groups.contains("488- · Nuclei · 405 DAPI"))
+            case .perROIPivot, .perMaskLayerPivot:
+                #expect(tbl.effectiveGrouping == .perMaskLayerPivot)
+                #expect(groups == ["Nuclei", "Cytoplasm"])
+                #expect(tbl.rows.count == 2)
+                #expect(tbl.columns.contains(where: { $0.id == "layer" }) && tbl.columns.contains(where: { $0.id == "objects" }))
+            case .perMaskObjectPivot:
+                #expect(tbl.effectiveGrouping == .perMaskObjectPivot)
+                #expect(tbl.rows.count == 3)
+                #expect(tbl.columns.contains(where: { $0.id == "cell_id" }))
             }
         }
 
@@ -2824,6 +2833,109 @@ struct MultimodalFijiAndUniversalFormatsTests {
         let longCSV = try String(contentsOf: outDir.appendingPathComponent("roi_measurements_long.csv"), encoding: .utf8)
         #expect(longCSV.contains("R1,Rectangle,405 DAPI,Primary,Channel_Spots,0"))
         #expect(longCSV.contains("R1,Rectangle,488 GFP,Primary,Channel_Spots,2"))
+    }
+
+    @Test func waveWXSmartPalettesExternalLegendROICoordsAndWidePivots() throws {
+        // 1. Reversed-wavelength 4-channel stack (637, 561, 488, 405 DAPI) — nuclear-role aware & collision-free
+        let hints = [
+            ChannelOpticalHint(label: "637 nm", wavelengthNm: 637),
+            ChannelOpticalHint(label: "561 nm", wavelengthNm: 561),
+            ChannelOpticalHint(label: "488 nm", wavelengthNm: 488),
+            ChannelOpticalHint(label: "405 nm", wavelengthNm: 405),
+        ]
+        let cym = ColorHarmonyPalette.nuclearGrayCYM.assignTints(for: hints)
+        #expect(cym.count == 4)
+        #expect(cym[3] == .gray)
+        #expect(Set(cym.map(\.name)).count == 4)
+        #expect(ColorHarmonyPalette.detectMergeCollisionWarning(tints: cym, visibleIndices: [0, 1, 2, 3]) == nil)
+
+        let badWarn = ColorHarmonyPalette.detectMergeCollisionWarning(
+            tints: [.cyan, .magenta, .green, .blue],
+            visibleIndices: [0, 1, 2, 3]
+        )
+        #expect(badWarn != nil)
+
+        // 2. ROI Coordinate Exporter (CSV + GeoJSON)
+        let rectROI = ImageJROI.rectangle(name: "Nucleus-1", rect: CGRect(x: 10, y: 20, width: 30, height: 40))
+        let polyROI = ImageJROI.polygon(name: "Cell-7", points: [CGPoint(x: 5, y: 5), CGPoint(x: 25, y: 5), CGPoint(x: 15, y: 25)], closed: true)
+        let coordCSV = ROICoordinateExporter.formatTable(rois: [rectROI, polyROI], physicalSizeXUm: 0.12, physicalSizeYUm: 0.12, delimiter: ",")
+        #expect(coordCSV.contains("ROI_Name,ROI_ID,Type,Closed,Vertex_Index,X_px,Y_px,X_um,Y_um"))
+        #expect(coordCSV.contains("Nucleus-1"))
+        #expect(coordCSV.contains("Cell-7"))
+
+        let geoJSON = ROICoordinateExporter.formatGeoJSON(rois: [rectROI, polyROI], imageWidth: 128, imageHeight: 128, physicalSizeXUm: 0.12, physicalSizeYUm: 0.12)
+        #expect(geoJSON.contains("\"FeatureCollection\""))
+        #expect(geoJSON.contains("\"Nucleus-1\""))
+        #expect(geoJSON.contains("\"image_pixels_top_left_origin\""))
+
+        // 3. External Legend & Scale Bar Margin Strip + Crisp Integer Upscale Floor + Exact predictedOutputLayout
+        let tmp = try TempDir()
+        defer { try? FileManager.default.removeItem(at: tmp.url) }
+        let w = 160, h = 140
+        let pxA = [UInt16](repeating: 2000, count: w * h)
+        let pxB = [UInt16](repeating: 4500, count: w * h)
+        let urlA = tmp.url.appendingPathComponent("tiny_637.tif")
+        let urlB = tmp.url.appendingPathComponent("tiny_405.tif")
+        try TIFFBytes.grayscale(width: w, height: h, samples: pxA).data.write(to: urlA)
+        try TIFFBytes.grayscale(width: w, height: h, samples: pxB).data.write(to: urlB)
+        let chA = LoadedChannel(index: 0, label: "637 nm", wavelengthNm: 637,
+                                plane: TIFFPlane(url: urlA, metadata: TIFFMetadata(width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1, compression: 1, photometricInterpretation: 1, isBigEndian: false, ifdOffset: 0, imageDescription: nil, pageIndex: 0, totalPages: 1, channelName: "637 nm", omeColorRGBA: nil, physicalSizeXUm: 0.12, physicalSizeYUm: 0.12), pixels: pxA),
+                                stats: HistogramMath.computeStats(pixels: pxA), rawSiblingURL: nil, rawPlane: nil,
+                                display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 6000, gamma: 1.0, tint: .magenta, lut: .tint))
+        let chB = LoadedChannel(index: 1, label: "405 nm", wavelengthNm: 405,
+                                plane: TIFFPlane(url: urlB, metadata: TIFFMetadata(width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1, compression: 1, photometricInterpretation: 1, isBigEndian: false, ifdOffset: 0, imageDescription: nil, pageIndex: 0, totalPages: 1, channelName: "405 nm", omeColorRGBA: nil, physicalSizeXUm: 0.12, physicalSizeYUm: 0.12), pixels: pxB),
+                                stats: HistogramMath.computeStats(pixels: pxB), rawSiblingURL: nil, rawPlane: nil,
+                                display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 6000, gamma: 1.0, tint: .gray, lut: .tint))
+        let tinyBundle = ChannelBundle(title: "tiny_crop", sourceDirectory: tmp.url, width: w, height: h, channels: [chA, chB], physicalSizeXUm: 0.12, physicalSizeYUm: 0.12)
+
+        var cfg = ExportConfiguration()
+        cfg.showScaleBar = true
+        cfg.showChannelLegend = true
+        cfg.channelLegendPlacement = .bottomStrip
+        cfg.scaleBarInExternalStrip = true
+        cfg.minOutputEdgePx = 560
+
+        let pred = HeadlessExporter.predictedOutputLayout(bundle: tinyBundle, config: cfg)
+        let rendered = try HeadlessExporter.renderConfiguredCGImage(bundle: tinyBundle, config: cfg)
+        #expect(pred.width == rendered.width)
+        #expect(pred.height == rendered.height)
+        #expect(rendered.width == 160 * 4)
+        #expect(rendered.height > 140 * 4)
+
+        // 4. Wide Per-ROI Pivot & Display Preset Label + Multi-Pair Colocalization + ROI Coordinates Bundle
+        var pivotCfg = SummaryConfig.publication
+        #expect(pivotCfg.displayPresetLabel == "Mean ± SD")
+        pivotCfg.grouping = .perROIPivot
+        let measured = ROIMeasurementEngine.measure(rois: [rectROI, polyROI], in: tinyBundle)
+        let pivotSummary = SummaryTableEngine.summarizeROIs(measured, config: pivotCfg)
+        #expect(pivotSummary.effectiveGrouping == SummaryGrouping.perROIPivot)
+        #expect(pivotSummary.rows.count == 2)
+        let has637Col = pivotSummary.columns.contains { $0.title.contains("637 nm") }
+        #expect(has637Col)
+
+        let coloc1 = try #require(ColocalizationEngine.analyze(planeA: chA.plane, labelA: "637 nm", planeB: chB.plane, labelB: "405 nm"))
+        let coloc2 = try #require(ColocalizationEngine.analyze(planeA: chB.plane, labelA: "405 nm", planeB: chA.plane, labelB: "637 nm"))
+        let exportInput = DataExportInput(
+            bundle: tinyBundle,
+            managedROIs: [rectROI, polyROI],
+            roiMeasurements: measured,
+            colocalizations: [coloc1, coloc2]
+        )
+        var sel = DataExportSelection(
+            includedKinds: [.colocalization, .roiCoordinates, .customSummary],
+            includeManifest: true,
+            summaryConfig: pivotCfg
+        )
+        sel.includeTidyLongFormROI = false
+        let outDir = tmp.url.appendingPathComponent("wx_bundle", isDirectory: true)
+        let written = try DataStatsExporter.exportBundle(input: exportInput, selection: sel, to: outDir)
+        let names = Set(written.map { $0.lastPathComponent })
+        #expect(names.contains("roi_coordinates.csv"))
+        #expect(names.contains("rois.geojson"))
+        #expect(names.contains("colocalization.csv"))
+        let colocText = try String(contentsOf: outDir.appendingPathComponent("colocalization.csv"), encoding: .utf8)
+        let colocLines = colocText.split(separator: "\n")
+        #expect(colocLines.count == 3)
     }
 }
 

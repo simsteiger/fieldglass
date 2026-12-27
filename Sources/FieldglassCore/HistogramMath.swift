@@ -8,10 +8,10 @@ public enum HistogramMath {
         histogram(pixels)
     }
 
-    private static func histogram(_ pixels: [UInt16]) -> [Int] {
+    private static func histogram(_ pixels: [UInt16], parallel: Bool = true) -> [Int] {
         let n = pixels.count
         guard n > 0 else { return [Int](repeating: 0, count: 65536) }
-        if n >= 4_194_304 {
+        if parallel && n >= 4_194_304 {
             let chunks = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
             let chunkSize = (n + chunks - 1) / chunks
             let partials = UnsafeMutablePointer<[UInt32]>.allocate(capacity: chunks)
@@ -103,8 +103,8 @@ public enum HistogramMath {
         return 0
     }
 
-    public static func computeStats(pixels: [UInt16]) -> ChannelStats {
-        let counts = histogram(pixels)
+    public static func computeStats(pixels: [UInt16], parallel: Bool = true) -> ChannelStats {
+        let counts = histogram(pixels, parallel: parallel)
         // All seven nearest-rank statistics share one cumulative scan.
         let ranks = [0.0, 0.1, 1, 50, 99, 99.9, 100].map { max(1, Int(ceil($0 * Double(pixels.count) / 100))) }
         var values = [UInt16](repeating: 0, count: ranks.count)

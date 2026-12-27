@@ -56,9 +56,57 @@ public struct ExportOverlayMetrics: Sendable, Equatable {
         self.badgeFont = max(9.0, (0.022 * s * mult).rounded())
         self.legendFont = max(8.5, (0.020 * s * mult).rounded())
         self.margin = max(4.0, (0.018 * s).rounded())
-        self.barThickness = max(2.5, (0.0065 * s * mult).rounded())
+        self.barThickness = max(3.0, (0.0065 * s * mult).rounded())
         self.strokeHalo = max(1.5, (0.14 * self.scaleBarFont).rounded())
-        self.spotRingRadius = max(2.8, (0.0045 * l).rounded())
+        self.spotRingRadius = min(14.0, max(2.8, (0.0045 * l).rounded()))
+    }
+}
+
+public struct PredictedOutputLayout: Sendable, Equatable {
+    public let width: Int
+    public let height: Int
+    public let gridCols: Int?
+    public let gridRows: Int?
+
+    public init(width: Int, height: Int, gridCols: Int? = nil, gridRows: Int? = nil) {
+        self.width = width
+        self.height = height
+        self.gridCols = gridCols
+        self.gridRows = gridRows
+    }
+}
+
+public struct ExportSpotLayerSpec: Sendable, Equatable {
+    public let name: String
+    public let spots: [SpotiflowSpot]
+    public let layerColorARGB: UInt32
+    public let markerStyle: Int // 0 ring, 1 dot, 2 cross
+    public let colorModeRaw: String // "By Channel", "By Layer", "By Prob"
+    public let isActiveLayer: Bool
+    public let compareSharedIDs: Set<Int>?
+    public let compareOnlyBSpots: [SpotiflowSpot]?
+    public let compareFilterRaw: String? // "All", "Consensus", "A Only", "B Only"
+
+    public init(
+        name: String,
+        spots: [SpotiflowSpot],
+        layerColorARGB: UInt32,
+        markerStyle: Int = 0,
+        colorModeRaw: String = "By Channel",
+        isActiveLayer: Bool = true,
+        compareSharedIDs: Set<Int>? = nil,
+        compareOnlyBSpots: [SpotiflowSpot]? = nil,
+        compareFilterRaw: String? = nil
+    ) {
+        self.name = name
+        self.spots = spots
+        self.layerColorARGB = layerColorARGB
+        self.markerStyle = markerStyle
+        self.colorModeRaw = colorModeRaw
+        self.isActiveLayer = isActiveLayer
+        self.compareSharedIDs = compareSharedIDs
+        self.compareOnlyBSpots = compareOnlyBSpots
+        self.compareFilterRaw = compareFilterRaw
     }
 }
 
@@ -96,6 +144,8 @@ public struct ExportThresholdSpec: Sendable, Equatable {
     public var opacity: Float
     /// Optional ROI bounding box in image pixel coordinates (clipped strictly to this rectangle when set).
     public var roiBounds: ExportCropRect?
+    /// Optional exact ROI shape (`.oval`, `.polygon`, `.freehand`, `.traced`, `.rect`) for exact threshold clipping.
+    public var roiShape: ImageJROI?
 
     public init(
         channelIndex: Int,
@@ -103,7 +153,8 @@ public struct ExportThresholdSpec: Sendable, Equatable {
         upper: UInt16 = 65535,
         mode: Int = 0,
         opacity: Float = 0.55,
-        roiBounds: ExportCropRect? = nil
+        roiBounds: ExportCropRect? = nil,
+        roiShape: ImageJROI? = nil
     ) {
         self.channelIndex = channelIndex
         self.lower = lower
@@ -111,6 +162,7 @@ public struct ExportThresholdSpec: Sendable, Equatable {
         self.mode = mode
         self.opacity = opacity
         self.roiBounds = roiBounds
+        self.roiShape = roiShape
     }
 }
 
@@ -226,6 +278,26 @@ public enum HeadlessExporter {
         return SIMD4(SIMD3<UInt8>(clamped * 255 + 0.5), 255)
     }
 
+    static func labelPixel32(_ labels: [UInt32], at i: Int, width: Int, over base: SIMD3<Float>? = nil) -> SIMD4<UInt8> {
+        let id = labels[i]
+        let color: SIMD3<Float>
+        if id == 0 {
+            color = base ?? obsidianBG
+        } else {
+            let edge = isMaskBorder32(labels, at: i, id: id, width: width)
+            let paletteIdx = Int(id <= UInt32(UInt16.max) ? id : ((id - 1) % 65535) + 1)
+            let label = palette[paletteIdx]
+            if let base {
+                let alpha: Float = edge ? 0.90 : 0.14
+                color = base * (1 - alpha) + label * alpha
+            } else {
+                color = edge ? (label * 0.65 + SIMD3(repeating: 0.35)) : (label * 0.78)
+            }
+        }
+        let clamped = simd_clamp(color, .zero, SIMD3(repeating: 1))
+        return SIMD4(SIMD3<UInt8>(clamped * 255 + 0.5), 255)
+    }
+
     @inline(__always)
     private static func applyMaskLayers(
         _ baseRGB: SIMD3<Float>,
@@ -250,7 +322,7 @@ public enum HeadlessExporter {
             }
             let paletteIdx = Int(id32 <= UInt32(UInt16.max) ? id32 : ((id32 - 1) % 65535) + 1)
             let tint = layer.colorARGB == 0 ? palette[paletteIdx] : argbToRGB(layer.colorARGB)
-            let k = min(1.0, max(0.0, layer.opacity / 0.85))
+            let k = min(1.0, max(0.0, layer.opacity))
             switch layer.style {
             case 1: // Outlines only
                 if edge {
@@ -274,6 +346,70 @@ public enum HeadlessExporter {
         return simd_clamp(color, .zero, SIMD3(repeating: 1))
     }
 
+    private enum ThresholdROIClip: Sendable {
+        case none
+        case rect(x0: Int, y0: Int, x1: Int, y1: Int)
+        case oval(cx: Double, cy: Double, invRx2: Double, invRy2: Double, x0: Int, y0: Int, x1: Int, y1: Int)
+        case bitmap([UInt8])
+
+        @inline(__always)
+        func contains(x: Int, y: Int, index: Int) -> Bool {
+            switch self {
+            case .none:
+                return true
+            case .rect(let x0, let y0, let x1, let y1):
+                return x >= x0 && x < x1 && y >= y0 && y < y1
+            case .oval(let cx, let cy, let invRx2, let invRy2, let x0, let y0, let x1, let y1):
+                guard x >= x0 && x < x1 && y >= y0 && y < y1 else { return false }
+                let dx = (Double(x) + 0.5) - cx
+                let dy = (Double(y) + 0.5) - cy
+                return dx * dx * invRx2 + dy * dy * invRy2 <= 1.0
+            case .bitmap(let mask):
+                return index >= 0 && index < mask.count && mask[index] != 0
+            }
+        }
+
+        static func build(from spec: ExportThresholdSpec, width: Int, height: Int) -> ThresholdROIClip {
+            if let roi = spec.roiShape {
+                switch roi.type {
+                case .oval:
+                    let cx = Double(roi.bounds.midX)
+                    let cy = Double(roi.bounds.midY)
+                    let rx = max(0.5, Double(roi.bounds.width) * 0.5)
+                    let ry = max(0.5, Double(roi.bounds.height) * 0.5)
+                    let x0 = max(0, min(width, Int(floor(roi.bounds.minX))))
+                    let y0 = max(0, min(height, Int(floor(roi.bounds.minY))))
+                    let x1 = max(x0, min(width, Int(ceil(roi.bounds.maxX))))
+                    let y1 = max(y0, min(height, Int(ceil(roi.bounds.maxY))))
+                    return .oval(cx: cx, cy: cy, invRx2: 1.0 / (rx * rx), invRy2: 1.0 / (ry * ry), x0: x0, y0: y0, x1: x1, y1: y1)
+                case .polygon, .freehand, .traced:
+                    var mask = [UInt8](repeating: 0, count: width * height)
+                    let indices = ROIMeasurementEngine.samplePixelIndices(for: roi, width: width, height: height)
+                    mask.withUnsafeMutableBufferPointer { buf in
+                        guard let ptr = buf.baseAddress else { return }
+                        let total = buf.count
+                        for idx in indices where idx >= 0 && idx < total {
+                            ptr[idx] = 1
+                        }
+                    }
+                    return .bitmap(mask)
+                case .rect:
+                    let x0 = max(0, min(width, Int(floor(roi.bounds.minX))))
+                    let y0 = max(0, min(height, Int(floor(roi.bounds.minY))))
+                    let x1 = max(x0, min(width, Int(ceil(roi.bounds.maxX))))
+                    let y1 = max(y0, min(height, Int(ceil(roi.bounds.maxY))))
+                    return .rect(x0: x0, y0: y0, x1: x1, y1: y1)
+                default:
+                    break
+                }
+            }
+            if let roi = spec.roiBounds {
+                return .rect(x0: roi.x, y0: roi.y, x1: roi.x + roi.width, y1: roi.y + roi.height)
+            }
+            return .none
+        }
+    }
+
     @inline(__always)
     private static func applyThresholdOverlay(
         _ baseRGB: SIMD3<Float>,
@@ -283,12 +419,11 @@ public enum HeadlessExporter {
         width: Int,
         height: Int,
         plane: [UInt16],
-        spec: ExportThresholdSpec
+        spec: ExportThresholdSpec,
+        roiClip: ThresholdROIClip
     ) -> SIMD3<Float> {
-        if let roi = spec.roiBounds {
-            if x < roi.x || x >= roi.x + roi.width || y < roi.y || y >= roi.y + roi.height {
-                return baseRGB
-            }
+        guard roiClip.contains(x: x, y: y, index: i) else {
+            return baseRGB
         }
         let lo = min(spec.lower, spec.upper)
         let hi = max(spec.lower, spec.upper)
@@ -307,10 +442,20 @@ public enum HeadlessExporter {
         case 2: // Cyan boundary outline
             guard rawV >= lo && rawV <= hi else { return baseRGB }
             var edge = false
-            if x > 0 { let nv = plane[i - 1]; if nv < lo || nv > hi { edge = true } }
-            if !edge && x + 1 < width { let nv = plane[i + 1]; if nv < lo || nv > hi { edge = true } }
-            if !edge && y > 0 { let nv = plane[i - width]; if nv < lo || nv > hi { edge = true } }
-            if !edge && y + 1 < height { let nv = plane[i + width]; if nv < lo || nv > hi { edge = true } }
+            if x == 0 || !roiClip.contains(x: x - 1, y: y, index: i - 1) { edge = true }
+            else { let nv = plane[i - 1]; if nv < lo || nv > hi { edge = true } }
+            if !edge {
+                if x + 1 >= width || !roiClip.contains(x: x + 1, y: y, index: i + 1) { edge = true }
+                else { let nv = plane[i + 1]; if nv < lo || nv > hi { edge = true } }
+            }
+            if !edge {
+                if y == 0 || !roiClip.contains(x: x, y: y - 1, index: i - width) { edge = true }
+                else { let nv = plane[i - width]; if nv < lo || nv > hi { edge = true } }
+            }
+            if !edge {
+                if y + 1 >= height || !roiClip.contains(x: x, y: y + 1, index: i + width) { edge = true }
+                else { let nv = plane[i + width]; if nv < lo || nv > hi { edge = true } }
+            }
             let a = edge ? min(1.0, op * 1.45) : (op * 0.18)
             return baseRGB * (1 - a) + SIMD3<Float>(0.10, 0.94, 0.96) * a
         default: // 0: Red fill
@@ -513,14 +658,25 @@ public enum HeadlessExporter {
             throw FieldglassError.exportFailed("Invalid image dimensions.")
         }
         let count = width * height
+        let standaloneMask32: MaskPlane? = bundle.isLabelMask
+            ? maskLayers.first(where: {
+                guard let m32 = $0.mask32 else { return false }
+                return m32.width == width && m32.height == height && m32.labels.count == count
+            })?.mask32
+            : nil
         let standaloneLabels = bundle.isLabelMask ? bundle.channels.first?.plane : nil
-        if bundle.isLabelMask {
+        if bundle.isLabelMask && standaloneMask32 == nil {
             guard let sl = standaloneLabels, sl.width == width, sl.height == height, sl.pixels.count == count else {
                 throw FieldglassError.exportFailed("Missing or mismatched label plane.")
             }
         }
         let validCustomMaskLayers: [ExportMaskLayerSpec] = showMasks
-            ? maskLayers.filter { $0.plane.width == width && $0.plane.height == height && $0.plane.pixels.count == count }
+            ? maskLayers.filter {
+                if let m32 = $0.mask32, m32.width == width, m32.height == height, m32.labels.count == count {
+                    return true
+                }
+                return $0.plane.width == width && $0.plane.height == height && $0.plane.pixels.count == count
+            }
             : []
         let legacyMaskPlane: TIFFPlane? = (showMasks && !bundle.isLabelMask && validCustomMaskLayers.isEmpty) ? bundle.maskPlane : nil
         if let lm = legacyMaskPlane {
@@ -572,12 +728,16 @@ public enum HeadlessExporter {
         let cropOY = Float(effectivePartnerSpec?.cropOriginY ?? 0)
         let partnerIsFullUnCropped = (partnerLayers.first.map { $0.width != width || $0.height != height } ?? false)
 
-        // Optional threshold plane
+        // Optional threshold plane + exact ROI clip shape (oval/polygon/rect)
         let thresholdPlane: [UInt16]? = {
             guard let th = thresholdOverlay, !bundle.isLabelMask, bundle.channels.indices.contains(th.channelIndex) else { return nil }
             let ch = bundle.channels[th.channelIndex]
             let p = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
             return p.pixels.count == count ? p.pixels : nil
+        }()
+        let thresholdROIClip: ThresholdROIClip = {
+            guard let th = thresholdOverlay, thresholdPlane != nil else { return .none }
+            return ThresholdROIClip.build(from: th, width: width, height: height)
         }()
 
         var data = Data(count: count * 4)
@@ -594,11 +754,18 @@ public enum HeadlessExporter {
                     let start = block * chunk
                     let end = min(start + chunk, count)
 
-                    if bundle.isLabelMask, let sl = standaloneLabels {
-                        for i in start..<end {
-                            output[i] = labelPixel(sl.pixels, at: i, width: width)
+                    if bundle.isLabelMask {
+                        if let m32 = standaloneMask32 {
+                            for i in start..<end {
+                                output[i] = labelPixel32(m32.labels, at: i, width: width)
+                            }
+                            continue
+                        } else if let sl = standaloneLabels {
+                            for i in start..<end {
+                                output[i] = labelPixel(sl.pixels, at: i, width: width)
+                            }
+                            continue
                         }
-                        continue
                     }
 
                     for i in start..<end {
@@ -699,7 +866,10 @@ public enum HeadlessExporter {
 
                         // Apply live threshold overlay if enabled
                         if let th = thresholdOverlay, let tPlane = thresholdPlane {
-                            rgb = applyThresholdOverlay(rgb, at: i, x: x, y: y, width: width, height: height, plane: tPlane, spec: th)
+                            rgb = applyThresholdOverlay(
+                                rgb, at: i, x: x, y: y, width: width, height: height,
+                                plane: tPlane, spec: th, roiClip: thresholdROIClip
+                            )
                         }
 
                         // Clipping overlay (matches Metal's priority)
@@ -725,7 +895,14 @@ public enum HeadlessExporter {
             scalePxPerImagePx: 1.0,
             physicalSizeXUm: bundle.physicalSizeXUm
         ) {
-            try drawScaleBar(spec, width: width, height: height, data: &data, labelSize: labelSize)
+            try drawScaleBar(
+                spec,
+                width: width,
+                height: height,
+                data: &data,
+                labelSize: labelSize,
+                invertedLightBackground: isPureInvertedGray(bundle: bundle)
+            )
         }
         guard let provider = CGDataProvider(data: data as CFData),
               let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -796,6 +973,135 @@ public enum HeadlessExporter {
         return ScaleBarSpec(lengthUm: um, lengthImagePixels: imgPx, lengthDisplayPixels: dispPx, label: label)
     }
 
+    static func scaleBarEdgeMargin(for rect: CGRect) -> CGFloat {
+        let minEdge = min(rect.width, rect.height)
+        if minEdge < 100 {
+            return max(6.0, (minEdge * 0.06).rounded())
+        }
+        return CGFloat(max(12, min(48, Int((Double(minEdge) * 0.032).rounded()))))
+    }
+
+    private struct ScaleBarLayoutGeometry {
+        let spec: ScaleBarSpec
+        let barRect: CGRect
+        let labelLine: CTLine?
+        let labelOrigin: CGPoint
+        let labelRect: CGRect?
+        let pillRect: CGRect
+        let metrics: ExportOverlayMetrics
+    }
+
+    private static func layoutScaleBar(
+        spec rawSpec: ScaleBarSpec,
+        in rect: CGRect,
+        scalePxPerImagePx: Double? = nil,
+        physicalSizeXUm: Double? = nil,
+        corner: ExportScaleBarCorner,
+        showLabel: Bool,
+        labelSize: ExportLabelSize
+    ) -> ScaleBarLayoutGeometry {
+        let m = ExportOverlayMetrics(width: rect.width, height: rect.height, labelSize: labelSize)
+        let margin = scaleBarEdgeMargin(for: rect)
+        let availW = max(16.0, rect.width - margin * 2.0)
+
+        // Never silently clamp bar length without changing its label! Recompute a smaller clean step if needed.
+        var spec = rawSpec
+        if spec.lengthDisplayPixels > Double(availW),
+           let sp = scalePxPerImagePx, let um = physicalSizeXUm,
+           let smaller = computeAdaptiveScaleBar(
+               viewportWidthPx: Double(rect.width),
+               scalePxPerImagePx: sp,
+               physicalSizeXUm: um,
+               maxFraction: Double(availW / max(1, rect.width))
+           ) {
+            spec = smaller
+        }
+
+        let length = CGFloat(spec.lengthDisplayPixels).rounded()
+        let thickness = m.barThickness
+        let size = m.scaleBarFont
+        let isTop = (corner == .topLeft || corner == .topRight)
+        let isLeft = (corner == .bottomLeft || corner == .topLeft)
+
+        let rawBarX: CGFloat = isLeft ? (rect.minX + margin) : (rect.maxX - margin - length)
+        let barX = max(rect.minX + margin, min(rawBarX, rect.maxX - margin - length))
+        // CGContext origin is bottom-left!
+        // For top corners, place bar cleanly at top margin and label BELOW the bar so top margins match optically.
+        let barY: CGFloat = isTop ? (rect.maxY - margin - thickness) : (rect.minY + margin)
+        let bar = CGRect(
+            x: barX.rounded(),
+            y: max(rect.minY + 2, min(barY.rounded(), rect.maxY - thickness - 2)),
+            width: length,
+            height: thickness
+        )
+
+        var labelLine: CTLine?
+        var labelOrigin: CGPoint = .zero
+        var labelRect: CGRect?
+        var contentRect = bar
+
+        if showLabel {
+            let font = CTFontCreateWithName("Menlo-Bold" as CFString, size, nil)
+            let label = NSAttributedString(string: spec.label, attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true
+            ])
+            let line = CTLineCreateWithAttributedString(label)
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            let labelWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
+
+            // If label is wider than the bar, align flush with the bar's outer edge instead of overflowing off the border.
+            let rawLabelX: CGFloat
+            if labelWidth > length {
+                rawLabelX = isLeft ? bar.minX : (bar.maxX - labelWidth)
+            } else {
+                rawLabelX = bar.midX - labelWidth * 0.5
+            }
+            let clampedLabelX = max(rect.minX + margin, min(rawLabelX, rect.maxX - margin - labelWidth))
+            let gap = max(3.0, (size * 0.36).rounded())
+            let rawBaselineY: CGFloat = isTop
+                ? (bar.minY - gap - ascent)
+                : (bar.maxY + gap + descent)
+            let clampedBaselineY = max(rect.minY + margin + descent, min(rawBaselineY, rect.maxY - margin - ascent))
+            let baseline = CGPoint(x: clampedLabelX.rounded(), y: clampedBaselineY.rounded())
+            let lRect = CGRect(
+                x: baseline.x,
+                y: (baseline.y - descent).rounded(),
+                width: labelWidth.rounded(.up),
+                height: (ascent + descent).rounded(.up)
+            )
+            labelLine = line
+            labelOrigin = baseline
+            labelRect = lRect
+            contentRect = contentRect.union(lRect)
+        }
+
+        let pillPadX = min(max(4.0, (margin * 0.45).rounded()), max(5.0, (size * 0.54).rounded()))
+        let pillPadY = min(max(3.0, (margin * 0.35).rounded()), max(4.0, (size * 0.38).rounded()))
+        let minOuter = max(3.0, min(6.0, (margin * 0.45).rounded()))
+        let safeBounds = rect.insetBy(dx: minOuter, dy: minOuter)
+        let rawPill = contentRect.insetBy(dx: -pillPadX, dy: -pillPadY)
+        let intersected = rawPill.intersection(safeBounds)
+        let clampedPill = (safeBounds.isNull || safeBounds.isEmpty || intersected.isNull) ? rawPill : intersected
+        let pillRect = CGRect(
+            x: clampedPill.minX.rounded(),
+            y: clampedPill.minY.rounded(),
+            width: clampedPill.width.rounded(),
+            height: clampedPill.height.rounded()
+        )
+
+        return ScaleBarLayoutGeometry(
+            spec: spec,
+            barRect: bar,
+            labelLine: labelLine,
+            labelOrigin: labelOrigin,
+            labelRect: labelRect,
+            pillRect: pillRect,
+            metrics: m
+        )
+    }
+
     static func measureScaleBarRect(
         _ spec: ScaleBarSpec,
         in rect: CGRect,
@@ -803,27 +1109,28 @@ public enum HeadlessExporter {
         showLabel: Bool,
         labelSize: ExportLabelSize = .standard
     ) -> CGRect {
-        let m = ExportOverlayMetrics(width: rect.width, height: rect.height, labelSize: labelSize)
-        let length = spec.lengthDisplayPixels.rounded()
-        var boxW = length
-        var boxH = m.barThickness
-        if showLabel {
-            let font = CTFontCreateWithName("Menlo-Bold" as CFString, m.scaleBarFont, nil)
-            let attr = NSAttributedString(string: spec.label, attributes: [
-                NSAttributedString.Key(kCTFontAttributeName as String): font
-            ])
-            let line = CTLineCreateWithAttributedString(attr)
-            let labelW = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-            boxW = max(boxW, labelW)
-            boxH += (m.scaleBarFont * 1.38).rounded()
+        layoutScaleBar(
+            spec: spec,
+            in: rect,
+            corner: corner,
+            showLabel: showLabel,
+            labelSize: labelSize
+        ).pillRect
+    }
+
+    static func isPureInvertedGray(bundle: ChannelBundle, singleChannel: LoadedChannel? = nil) -> Bool {
+        guard !bundle.isLabelMask && !bundle.isStandardRGB else { return false }
+        let active: [LoadedChannel]
+        if let single = singleChannel {
+            active = [single]
+        } else {
+            active = bundle.channels.filter(\.display.isVisible)
         }
-        let x: CGFloat = (corner == .bottomLeft || corner == .topLeft)
-            ? (rect.minX + m.margin)
-            : (rect.maxX - m.margin - boxW)
-        let y: CGFloat = (corner == .topLeft || corner == .topRight)
-            ? (rect.maxY - m.margin - boxH)
-            : (rect.minY + m.margin)
-        return CGRect(x: x.rounded(), y: y.rounded(), width: boxW.rounded(), height: boxH.rounded())
+        guard !active.isEmpty else { return false }
+        return active.allSatisfy { ch in
+            FijiLUTLibrary.lookup(name: ch.display.customLUTName, path: ch.display.customLUTPath) == nil
+                && ch.display.lut == .invertedGray
+        }
     }
 
     @discardableResult
@@ -835,82 +1142,71 @@ public enum HeadlessExporter {
         physicalSizeXUm: Double? = nil,
         corner: ExportScaleBarCorner = .bottomRight,
         showLabel: Bool = true,
-        labelSize: ExportLabelSize = .standard
+        labelSize: ExportLabelSize = .standard,
+        invertedLightBackground: Bool = false
     ) -> CGRect {
-        let m = ExportOverlayMetrics(width: rect.width, height: rect.height, labelSize: labelSize)
-        let availW = max(16.0, rect.width - m.margin * 2.0)
-        // Never silently clamp bar length without changing its label! Recompute a smaller clean step if needed.
-        var spec = rawSpec
-        if spec.lengthDisplayPixels > availW,
-           let sp = scalePxPerImagePx, let um = physicalSizeXUm,
-           let smaller = computeAdaptiveScaleBar(
-               viewportWidthPx: Double(rect.width),
-               scalePxPerImagePx: sp,
-               physicalSizeXUm: um,
-               maxFraction: Double(availW / max(1, rect.width))
-           ) {
-            spec = smaller
-        }
-
-        let length = spec.lengthDisplayPixels.rounded()
-        let thickness = m.barThickness
-        let size = m.scaleBarFont
-        let margin = m.margin
-        let isTop = (corner == .topLeft || corner == .topRight)
-        let isLeft = (corner == .bottomLeft || corner == .topLeft)
-
-        let barX: CGFloat = isLeft ? (rect.minX + margin) : (rect.maxX - margin - length)
-        // CGContext origin is bottom-left!
-        // For top corners, place bar cleanly at top margin and label BELOW the bar so top margins match optically.
-        let barY: CGFloat = isTop ? (rect.maxY - margin - thickness) : (rect.minY + margin)
-        let bar = CGRect(x: barX.rounded(), y: max(rect.minY + 2, barY.rounded()), width: length, height: thickness)
-
-        let white = CGColor(gray: 1, alpha: 1)
-        let dark = CGColor(gray: 0, alpha: 0.86)
-        let radius = thickness / 2.0
-        let path = CGPath(roundedRect: bar, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        let geom = layoutScaleBar(
+            spec: rawSpec,
+            in: rect,
+            scalePxPerImagePx: scalePxPerImagePx,
+            physicalSizeXUm: physicalSizeXUm,
+            corner: corner,
+            showLabel: showLabel,
+            labelSize: labelSize
+        )
+        let m = geom.metrics
+        let bar = geom.barRect
+        let pill = geom.pillRect
+        let fgColor = invertedLightBackground ? CGColor(gray: 0.04, alpha: 1) : CGColor(gray: 1, alpha: 1)
+        let haloColor = invertedLightBackground ? CGColor(gray: 1, alpha: 0.88) : CGColor(gray: 0, alpha: 0.82)
 
         ctx.saveGState()
-        ctx.setStrokeColor(dark)
-        ctx.setLineWidth(m.strokeHalo)
-        ctx.addPath(path)
+
+        // Publication-clean translucent backing pill for guaranteed legibility over bright fluorescence or ROI borders.
+        if pill.width > 4, pill.height > 4 {
+            let pillCornerR = min(min(pill.width, pill.height) * 0.45, max(5.0, m.scaleBarFont * 0.45))
+            let pillPath = CGPath(roundedRect: pill, cornerWidth: pillCornerR, cornerHeight: pillCornerR, transform: nil)
+            if invertedLightBackground {
+                ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.72)
+                ctx.addPath(pillPath)
+                ctx.fillPath()
+                ctx.setStrokeColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.12)
+            } else {
+                ctx.setFillColor(red: 8.0 / 255.0, green: 10.0 / 255.0, blue: 15.0 / 255.0, alpha: 0.56)
+                ctx.addPath(pillPath)
+                ctx.fillPath()
+                ctx.setStrokeColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.10)
+            }
+            ctx.setLineWidth(0.75)
+            ctx.addPath(pillPath)
+            ctx.strokePath()
+        }
+
+        let radius = min(bar.height / 2.0, 2.0)
+        let barPath = CGPath(roundedRect: bar, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        ctx.setStrokeColor(haloColor)
+        ctx.setLineWidth(max(1.2, m.strokeHalo * 0.85))
+        ctx.addPath(barPath)
         ctx.strokePath()
-        ctx.setFillColor(white)
-        ctx.addPath(path)
+        ctx.setFillColor(fgColor)
+        ctx.addPath(barPath)
         ctx.fillPath()
 
-        var occupied = bar
-        if showLabel {
-            let font = CTFontCreateWithName("Menlo-Bold" as CFString, size, nil)
-            let label = NSAttributedString(string: spec.label, attributes: [
-                NSAttributedString.Key(kCTFontAttributeName as String): font,
-                NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true
-            ])
-            let line = CTLineCreateWithAttributedString(label)
-            var ascent: CGFloat = 0
-            var descent: CGFloat = 0
-            let labelWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
-            let x = max(rect.minX + margin, min(bar.midX - labelWidth / 2.0, rect.maxX - labelWidth - margin))
-            let gap = max(2.0, (size * 0.34).rounded())
-            let baselineY: CGFloat = isTop
-                ? (bar.minY - gap - ascent)
-                : (bar.maxY + gap + descent)
-            let baseline = CGPoint(x: x.rounded(), y: baselineY.rounded())
+        if let line = geom.labelLine {
             ctx.setLineJoin(.round)
-            ctx.setLineWidth(m.strokeHalo)
-            ctx.setStrokeColor(dark)
-            ctx.setFillColor(white)
+            ctx.setLineWidth(max(1.2, m.strokeHalo * 0.85))
+            ctx.setStrokeColor(haloColor)
+            ctx.setFillColor(fgColor)
             ctx.setTextDrawingMode(.stroke)
-            ctx.textPosition = baseline
+            ctx.textPosition = geom.labelOrigin
             CTLineDraw(line, ctx)
             ctx.setTextDrawingMode(.fill)
-            ctx.textPosition = baseline
+            ctx.textPosition = geom.labelOrigin
             CTLineDraw(line, ctx)
-            let labelRect = CGRect(x: baseline.x, y: baseline.y - descent, width: labelWidth, height: ascent + descent)
-            occupied = occupied.union(labelRect)
         }
+
         ctx.restoreGState()
-        return occupied
+        return pill
     }
 
     static func drawScaleBar(
@@ -920,7 +1216,8 @@ public enum HeadlessExporter {
         data: inout Data,
         corner: ExportScaleBarCorner = .bottomRight,
         showLabel: Bool = true,
-        labelSize: ExportLabelSize = .standard
+        labelSize: ExportLabelSize = .standard,
+        invertedLightBackground: Bool = false
     ) throws {
         try data.withUnsafeMutableBytes { bytes in
             guard let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -934,7 +1231,8 @@ public enum HeadlessExporter {
                 in: CGRect(x: 0, y: 0, width: width, height: height),
                 corner: corner,
                 showLabel: showLabel,
-                labelSize: labelSize
+                labelSize: labelSize,
+                invertedLightBackground: invertedLightBackground
             )
         }
     }
@@ -1116,6 +1414,141 @@ public enum HeadlessExporter {
         try writePNG(image: image, to: outputURL)
     }
 
+    static func drawStitchSeams(
+        ctx: CGContext,
+        overlay: DIPSStitchOverlay,
+        fullWidth: Int,
+        fullHeight: Int,
+        cropOrigin: CGPoint,
+        pxScale: Double,
+        canvasRect: CGRect,
+        labelSize: ExportLabelSize = .standard
+    ) {
+        guard fullWidth > 0, fullHeight > 0 else { return }
+        let s = CGFloat(pxScale)
+        let fw = Double(fullWidth)
+        let fh = Double(fullHeight)
+        let m = ExportOverlayMetrics(width: canvasRect.width, height: canvasRect.height, labelSize: labelSize)
+        let lineWidth = max(1.6, min(5.0, canvasRect.width / 620.0))
+        let fontSize = min(24.0, max(9.5, (m.badgeFont * 0.78).rounded()))
+        let font = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
+        let tileFont = CTFontCreateWithName("Menlo-Bold" as CFString, max(9.0, (fontSize * 0.85).rounded()), nil)
+
+        func mapPoint(nx: Double, ny: Double) -> CGPoint {
+            let ix = nx * fw - Double(cropOrigin.x)
+            let iy = ny * fh - Double(cropOrigin.y)
+            return CGPoint(
+                x: canvasRect.minX + CGFloat(ix) * s,
+                y: canvasRect.maxY - CGFloat(iy) * s
+            )
+        }
+
+        func mapNormRect(nx: Double, ny: Double, nw: Double, nh: Double) -> CGRect {
+            let x = canvasRect.minX + CGFloat(nx * fw - Double(cropOrigin.x)) * s
+            let w = CGFloat(nw * fw) * s
+            let h = CGFloat(nh * fh) * s
+            let y = canvasRect.maxY - CGFloat((ny + nh) * fh - Double(cropOrigin.y)) * s
+            return CGRect(x: x, y: y, width: w, height: h)
+        }
+
+        ctx.saveGState()
+        ctx.clip(to: canvasRect)
+
+        // 1. Subtle tile footprints & F0..Fn corner tags
+        for tile in overlay.tiles {
+            let rect = mapNormRect(nx: tile.normX, ny: tile.normY, nw: tile.normW, nh: tile.normH)
+            guard rect.intersects(canvasRect) else { continue }
+            ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.22)
+            ctx.setLineWidth(max(1.0, lineWidth * 0.45))
+            ctx.stroke(rect)
+
+            let tag = "F\(tile.id)"
+            let attr = NSAttributedString(string: tag, attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): tileFont,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0.92, alpha: 0.9)
+            ])
+            let ctLine = CTLineCreateWithAttributedString(attr)
+            let tw = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+            let pad: CGFloat = 5
+            let badge = CGRect(x: rect.minX + 10, y: rect.maxY - fontSize * 1.25 - 10, width: tw + pad * 2, height: fontSize * 1.25)
+            if badge.intersects(canvasRect) {
+                ctx.setFillColor(red: 0.04, green: 0.06, blue: 0.09, alpha: 0.72)
+                ctx.addPath(CGPath(roundedRect: badge, cornerWidth: 4, cornerHeight: 4, transform: nil))
+                ctx.fillPath()
+                ctx.textPosition = CGPoint(x: badge.minX + pad, y: badge.minY + fontSize * 0.24)
+                CTLineDraw(ctLine, ctx)
+            }
+        }
+
+        // 2. Exact pixel overlap corridors (tileA ∩ tileB)
+        for seam in overlay.seams where seam.hasOverlapRect {
+            let ovRect = mapNormRect(nx: seam.overlapX, ny: seam.overlapY, nw: seam.overlapW, nh: seam.overlapH)
+            guard ovRect.intersects(canvasRect) else { continue }
+            let (r, g, b): (CGFloat, CGFloat, CGFloat) = switch seam.qualityBucket {
+            case "excellent": (0.20, 0.86, 0.52)
+            case "good":      (0.98, 0.78, 0.22)
+            case "fair":      (1.00, 0.54, 0.16)
+            default:          (1.00, 0.24, 0.16)
+            }
+            ctx.setFillColor(red: r, green: g, blue: b, alpha: 0.14)
+            ctx.fill(ovRect)
+            ctx.saveGState()
+            ctx.setStrokeColor(red: r, green: g, blue: b, alpha: 0.55)
+            ctx.setLineWidth(max(1.0, lineWidth * 0.55))
+            ctx.setLineDash(phase: 0, lengths: [6, 4])
+            ctx.stroke(ovRect)
+            ctx.restoreGState()
+        }
+
+        // 3. Blend centerlines & confidence/residual pills
+        ctx.setLineWidth(lineWidth)
+        ctx.setLineCap(.round)
+        for seam in overlay.seams {
+            let p1 = mapPoint(nx: seam.x1, ny: seam.y1)
+            let p2 = mapPoint(nx: seam.x2, ny: seam.y2)
+            let segBounds = CGRect(
+                x: min(p1.x, p2.x) - lineWidth,
+                y: min(p1.y, p2.y) - lineWidth,
+                width: abs(p2.x - p1.x) + lineWidth * 2,
+                height: abs(p2.y - p1.y) + lineWidth * 2
+            )
+            guard segBounds.intersects(canvasRect) else { continue }
+            let color: CGColor = switch seam.qualityBucket {
+            case "excellent": CGColor(red: 0.20, green: 0.86, blue: 0.52, alpha: 0.92)
+            case "good":      CGColor(red: 0.98, green: 0.78, blue: 0.22, alpha: 0.92)
+            case "fair":      CGColor(red: 1.00, green: 0.54, blue: 0.16, alpha: 0.95)
+            default:          CGColor(red: 1.00, green: 0.24, blue: 0.16, alpha: 0.98)
+            }
+            ctx.setStrokeColor(color)
+            ctx.move(to: p1)
+            ctx.addLine(to: p2)
+            ctx.strokePath()
+
+            // Anchor label pill on the visible portion of the seam inside canvasRect
+            let clampedP1 = CGPoint(x: min(max(p1.x, canvasRect.minX), canvasRect.maxX), y: min(max(p1.y, canvasRect.minY), canvasRect.maxY))
+            let clampedP2 = CGPoint(x: min(max(p2.x, canvasRect.minX), canvasRect.maxX), y: min(max(p2.y, canvasRect.minY), canvasRect.maxY))
+            let mid = CGPoint(x: (clampedP1.x + clampedP2.x) * 0.5, y: (clampedP1.y + clampedP2.y) * 0.5)
+            let label = String(format: "%.2f · Δ%.1fpx", seam.confidence, seam.residualPx)
+            let attr = NSAttributedString(string: label, attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): color
+            ])
+            let ctLine = CTLineCreateWithAttributedString(attr)
+            let tw = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+            let pillW = tw + 12
+            let pillH = fontSize * 1.4
+            let pillX = max(canvasRect.minX + 4, min(mid.x - pillW * 0.5, canvasRect.maxX - pillW - 4))
+            let pillY = max(canvasRect.minY + 4, min(mid.y - pillH * 0.5, canvasRect.maxY - pillH - 4))
+            let pill = CGRect(x: pillX.rounded(), y: pillY.rounded(), width: pillW.rounded(), height: pillH.rounded())
+            ctx.setFillColor(red: 0.04, green: 0.06, blue: 0.09, alpha: 0.85)
+            ctx.addPath(CGPath(roundedRect: pill, cornerWidth: 5, cornerHeight: 5, transform: nil))
+            ctx.fillPath()
+            ctx.textPosition = CGPoint(x: pill.minX + 6, y: pill.minY + fontSize * 0.25)
+            CTLineDraw(ctLine, ctx)
+        }
+        ctx.restoreGState()
+    }
+
     static func drawStitchSeams(_ overlay: DIPSStitchOverlay, width: Int, height: Int, data: inout Data) {
         data.withUnsafeMutableBytes { bytes in
             guard let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -1123,95 +1556,16 @@ public enum HeadlessExporter {
                                       bitsPerComponent: 8, bytesPerRow: width * 4, space: space,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
             else { return }
-            let lineWidth = max(2.0, CGFloat(width) / 700.0)
-            let fontSize = min(28, max(12, CGFloat(width) / 110.0))
-            let font = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
-            let tileFont = CTFontCreateWithName("Menlo-Bold" as CFString, max(11, fontSize * 0.85), nil)
-
-            // 1. Subtle tile footprints & F0..Fn corner tags
-            for tile in overlay.tiles {
-                let rect = CGRect(
-                    x: tile.normX * Double(width),
-                    y: (1.0 - tile.normY - tile.normH) * Double(height),
-                    width: tile.normW * Double(width),
-                    height: tile.normH * Double(height)
-                )
-                ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.22)
-                ctx.setLineWidth(max(1.0, lineWidth * 0.45))
-                ctx.stroke(rect)
-
-                let tag = "F\(tile.id)"
-                let attr = NSAttributedString(string: tag, attributes: [
-                    NSAttributedString.Key(kCTFontAttributeName as String): tileFont,
-                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0.92, alpha: 0.9)
-                ])
-                let ctLine = CTLineCreateWithAttributedString(attr)
-                let tw = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
-                let pad: CGFloat = 5
-                let badge = CGRect(x: rect.minX + 10, y: rect.maxY - fontSize * 1.25 - 10, width: tw + pad * 2, height: fontSize * 1.25)
-                ctx.setFillColor(red: 0.04, green: 0.06, blue: 0.09, alpha: 0.72)
-                ctx.addPath(CGPath(roundedRect: badge, cornerWidth: 4, cornerHeight: 4, transform: nil))
-                ctx.fillPath()
-                ctx.textPosition = CGPoint(x: badge.minX + pad, y: badge.minY + fontSize * 0.24)
-                CTLineDraw(ctLine, ctx)
-            }
-
-            // 2. Exact pixel overlap corridors (tileA ∩ tileB)
-            for seam in overlay.seams where seam.hasOverlapRect {
-                let (r, g, b): (CGFloat, CGFloat, CGFloat) = switch seam.qualityBucket {
-                case "excellent": (0.20, 0.86, 0.52)
-                case "good":      (0.98, 0.78, 0.22)
-                case "fair":      (1.00, 0.54, 0.16)
-                default:          (1.00, 0.24, 0.16)
-                }
-                let ovRect = CGRect(
-                    x: seam.overlapX * Double(width),
-                    y: (1.0 - seam.overlapY - seam.overlapH) * Double(height),
-                    width: seam.overlapW * Double(width),
-                    height: seam.overlapH * Double(height)
-                )
-                ctx.setFillColor(red: r, green: g, blue: b, alpha: 0.14)
-                ctx.fill(ovRect)
-                ctx.saveGState()
-                ctx.setStrokeColor(red: r, green: g, blue: b, alpha: 0.55)
-                ctx.setLineWidth(max(1.0, lineWidth * 0.55))
-                ctx.setLineDash(phase: 0, lengths: [6, 4])
-                ctx.stroke(ovRect)
-                ctx.restoreGState()
-            }
-
-            // 3. Blend centerlines & confidence/residual pills
-            ctx.setLineWidth(lineWidth)
-            ctx.setLineCap(.round)
-            for seam in overlay.seams {
-                let color: CGColor = switch seam.qualityBucket {
-                case "excellent": CGColor(red: 0.20, green: 0.86, blue: 0.52, alpha: 0.92)
-                case "good":      CGColor(red: 0.98, green: 0.78, blue: 0.22, alpha: 0.92)
-                case "fair":      CGColor(red: 1.00, green: 0.54, blue: 0.16, alpha: 0.95)
-                default:          CGColor(red: 1.00, green: 0.24, blue: 0.16, alpha: 0.98)
-                }
-                let p1 = CGPoint(x: seam.x1 * Double(width), y: (1.0 - seam.y1) * Double(height))
-                let p2 = CGPoint(x: seam.x2 * Double(width), y: (1.0 - seam.y2) * Double(height))
-                ctx.setStrokeColor(color)
-                ctx.move(to: p1)
-                ctx.addLine(to: p2)
-                ctx.strokePath()
-
-                let mid = CGPoint(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5)
-                let label = String(format: "%.2f · Δ%.1fpx", seam.confidence, seam.residualPx)
-                let attr = NSAttributedString(string: label, attributes: [
-                    NSAttributedString.Key(kCTFontAttributeName as String): font,
-                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): color
-                ])
-                let ctLine = CTLineCreateWithAttributedString(attr)
-                let tw = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
-                let pill = CGRect(x: mid.x - tw * 0.5 - 6, y: mid.y - fontSize * 0.65, width: tw + 12, height: fontSize * 1.4)
-                ctx.setFillColor(red: 0.04, green: 0.06, blue: 0.09, alpha: 0.85)
-                ctx.addPath(CGPath(roundedRect: pill, cornerWidth: 5, cornerHeight: 5, transform: nil))
-                ctx.fillPath()
-                ctx.textPosition = CGPoint(x: pill.minX + 6, y: pill.minY + fontSize * 0.25)
-                CTLineDraw(ctLine, ctx)
-            }
+            drawStitchSeams(
+                ctx: ctx,
+                overlay: overlay,
+                fullWidth: width,
+                fullHeight: height,
+                cropOrigin: .zero,
+                pxScale: 1.0,
+                canvasRect: CGRect(x: 0, y: 0, width: width, height: height),
+                labelSize: .standard
+            )
         }
     }
 
@@ -1338,19 +1692,122 @@ public enum HeadlessExporter {
         return pill
     }
 
-    private static func writePNG(image: CGImage, to outputURL: URL) throws {
+    /// Renders a publication-grade external `#0B0E13` header strip strictly above a figure panel or grid tile
+    /// (zero pixel occlusion, freeing `.topLeft` inside the image for Channel Legend or annotations).
+    static func drawExternalTileHeader(
+        _ ctx: CGContext,
+        in headerRect: CGRect,
+        title: String,
+        tint: ChannelTint,
+        isComposite: Bool,
+        display: ChannelDisplaySettings? = nil,
+        labelSize: ExportLabelSize = .standard,
+        accentDotRGB: (r: CGFloat, g: CGFloat, b: CGFloat)? = nil
+    ) {
+        guard headerRect.width > 4, headerRect.height > 4 else { return }
+        ctx.saveGState()
+        ctx.setFillColor(red: 0.0431, green: 0.0549, blue: 0.0745, alpha: 1.0)
+        ctx.fill(headerRect)
+
+        // Subtle crisp separator hairline between header strip and image pixels
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 0.12)
+        ctx.fill(CGRect(x: headerRect.minX, y: headerRect.minY, width: headerRect.width, height: 1.0))
+
+        ctx.clip(to: headerRect)
+
+        var fontSize = max(8.5, (headerRect.height * 0.54).rounded())
+        let padX = max(5.0, (headerRect.height * 0.30).rounded())
+        let useGrad = (!isComposite && (display?.usesGradientLUT ?? false))
+        let hasDot = !isComposite || accentDotRGB != nil
+        let swatchW: CGFloat = !hasDot ? 0 : (useGrad ? (fontSize * 1.45) : (fontSize * 0.62))
+        let swatchGap: CGFloat = !hasDot ? 0 : (fontSize * 0.38)
+        let maxTextW = max(12.0, headerRect.width - padX * 2.0 - swatchW - swatchGap)
+
+        func makeLine(_ sz: CGFloat) -> (CTLine, CGFloat, CGFloat, CGFloat) {
+            let font = CTFontCreateWithName("Menlo-Bold" as CFString, sz, nil)
+            let attr = NSAttributedString(string: title, attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0.96, alpha: 1)
+            ])
+            let line = CTLineCreateWithAttributedString(attr)
+            var asc: CGFloat = 0, desc: CGFloat = 0
+            let w = CGFloat(CTLineGetTypographicBounds(line, &asc, &desc, nil))
+            return (line, w, asc, desc)
+        }
+
+        var (line, textW, asc, desc) = makeLine(fontSize)
+        if textW > maxTextW {
+            fontSize = max(7.5, fontSize * max(0.72, maxTextW / max(1, textW)))
+            (line, textW, asc, desc) = makeLine(fontSize)
+            if textW > maxTextW {
+                let truncFont = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
+                let ellipsis = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: [
+                    NSAttributedString.Key(kCTFontAttributeName as String): truncFont,
+                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0.96, alpha: 1)
+                ]))
+                if let truncated = CTLineCreateTruncatedLine(line, Double(maxTextW), .end, ellipsis) {
+                    line = truncated
+                    _ = CTLineGetTypographicBounds(line, &asc, &desc, nil)
+                }
+            }
+        }
+
+        let centerY = headerRect.midY + 0.5
+        if hasDot {
+            if useGrad, let disp = display {
+                let barH = max(4.0, (fontSize * 0.48).rounded())
+                let barRect = CGRect(x: headerRect.minX + padX, y: centerY - barH * 0.5, width: swatchW, height: barH)
+                drawMiniGradientSwatch(ctx, in: barRect, stops: disp.gradientStopsRGB(count: 8))
+            } else {
+                let rgb = accentDotRGB ?? display?.representativeRGB() ?? (r: CGFloat(tint.r), g: CGFloat(tint.g), b: CGFloat(tint.b))
+                let dotR = max(2.5, swatchW * 0.46)
+                ctx.setFillColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1)
+                ctx.fillEllipse(in: CGRect(x: headerRect.minX + padX, y: centerY - dotR, width: dotR * 2, height: dotR * 2))
+            }
+        }
+        let baselineY = centerY - (asc - desc) * 0.5
+        ctx.textPosition = CGPoint(x: (headerRect.minX + padX + swatchW + swatchGap).rounded(), y: baselineY.rounded())
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
+    }
+
+    /// Encodes a `CGImage` as lossless PNG using adaptive compression filtering (significantly smaller than
+    /// unfiltered PNGs) with calibrated print DPI metadata (`pHYs`) embedded.
+    public static func encodePNGData(_ image: CGImage, dpi: Double = 300.0) -> Data? {
+        let safeDPI = (dpi.isFinite && dpi > 0) ? dpi : 300.0
+        let mutableData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            mutableData as CFMutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImagePropertyDPIWidth: safeDPI,
+            kCGImagePropertyDPIHeight: safeDPI
+        ]
+        CGImageDestinationAddImage(destination, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            return nil
+        }
+        return mutableData as Data
+    }
+
+    private static func writePNG(image: CGImage, to outputURL: URL, dpi: Double = 300.0) throws {
         do {
             try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         } catch {
             throw FieldglassError.exportFailed(error.localizedDescription)
         }
-        guard let destination = CGImageDestinationCreateWithURL(outputURL as CFURL, UTType.png.identifier as CFString, 1, nil) else {
-            throw FieldglassError.exportFailed("Could not create \(outputURL.lastPathComponent).")
+        guard let pngData = encodePNGData(image, dpi: dpi) else {
+            throw FieldglassError.exportFailed("Could not encode \(outputURL.lastPathComponent).")
         }
-        let options = [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGCompressionFilter: IMAGEIO_PNG_FILTER_NONE]]
-        CGImageDestinationAddImage(destination, image, options as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else {
-            throw FieldglassError.exportFailed("Could not write \(outputURL.lastPathComponent).")
+        do {
+            try pngData.write(to: outputURL, options: .atomic)
+        } catch {
+            throw FieldglassError.exportFailed(error.localizedDescription)
         }
     }
 }

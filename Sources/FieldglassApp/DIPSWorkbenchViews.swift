@@ -70,6 +70,7 @@ struct DIPSPipelineStepper: View {
                     ForEach(Array(overview.steps.enumerated()), id: \.element.id) { _, step in
                         Button { model.activate(step: step) } label: {
                             cell(step)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help(help(for: step))
@@ -172,8 +173,10 @@ struct DIPSPipelineStepper: View {
             }
             .frame(width: 14, height: 14)
             Text(verbatim: step.step.label)
-                .font(.system(size: 9.5, weight: step.isCurrent ? .bold : .medium))
+                .font(.system(size: 10, weight: step.isCurrent ? .bold : .medium))
                 .foregroundStyle(step.isCurrent ? Darkroom.text : (lit ? Darkroom.secondary : Darkroom.tertiary))
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
             Text(verbatim: step.badge ?? (lit ? "done" : "run"))
                 .font(.system(size: 8, design: .monospaced))
                 .foregroundStyle(lit ? WorkbenchPalette.emerald.opacity(0.9) : Darkroom.tertiary)
@@ -228,12 +231,13 @@ struct CellPopulationStrip: View {
                 Button { model.setSignalProfileFilter(nil) } label: {
                     Text(verbatim: "\(f) ✕")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .foregroundStyle(WorkbenchPalette.gold)
+                        .background(Capsule().fill(WorkbenchPalette.gold.opacity(0.16)))
+                        .overlay(Capsule().strokeBorder(WorkbenchPalette.gold.opacity(0.5)))
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .padding(.horizontal, 7).padding(.vertical, 3)
-                .foregroundStyle(WorkbenchPalette.gold)
-                .background(Capsule().fill(WorkbenchPalette.gold.opacity(0.16)))
-                .overlay(Capsule().strokeBorder(WorkbenchPalette.gold.opacity(0.5)))
                 .help("Clear the signal-profile filter")
             }
             Spacer(minLength: 0)
@@ -268,6 +272,7 @@ private struct PopulationPopover: View {
                                 .padding(.horizontal, 7).padding(.vertical, 3)
                                 .foregroundStyle(on ? Color.black.opacity(0.85) : Darkroom.text)
                                 .background(Capsule().fill(on ? WorkbenchPalette.gold : Color.white.opacity(0.08)))
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                     }
@@ -330,7 +335,18 @@ struct CellInspectorCard: View {
 
     var body: some View {
         let id16: UInt16? = id32 <= UInt32(UInt16.max) ? UInt16(id32) : nil
-        let stats = bundle.cellTable?.cellsByID32[id32] ?? id16.flatMap { bundle.cellTable?.cellsByID[$0] }
+        let activeLayer = model.activeMaskLayer
+        let isDIPSMask = (activeLayer == nil || activeLayer?.source == .dips)
+        let stats: DIPSCellStats? = isDIPSMask
+            ? (bundle.cellTable?.cellsByID32[id32] ?? id16.flatMap { bundle.cellTable?.cellsByID[$0] })
+            : nil
+        let matchingMaskStats: MaskStatsSummary? = {
+            guard !isDIPSMask, let layer = activeLayer,
+                  let s = model.lastMaskStats,
+                  s.layerName == layer.name else { return nil }
+            return s
+        }()
+        let maskObject: MaskObjectStat? = matchingMaskStats?.objects.first(where: { $0.id == id32 })
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 if let id16 {
@@ -352,32 +368,84 @@ struct CellInspectorCard: View {
                         .background(Capsule().fill(WorkbenchPalette.gold.opacity(0.14)))
                         .overlay(Capsule().strokeBorder(WorkbenchPalette.gold.opacity(0.4)))
                         .lineLimit(1)
+                } else if !isDIPSMask, let layer = activeLayer {
+                    Text(verbatim: layer.source.rawValue)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .foregroundStyle(Darkroom.secondary)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                        .overlay(Capsule().strokeBorder(Darkroom.hairline))
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 0)
                 Button { model.setSelectedCell(id32: nil) } label: {
-                    Image(systemName: "xmark").font(.system(size: 9.5, weight: .bold))
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Darkroom.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(Darkroom.secondary)
                 .help("Clear selection (Esc)")
             }
-            if bundle.cellTable == nil {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("No DIPS stats CSV found — run dips stats")
+            if isDIPSMask {
+                if bundle.cellTable == nil {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("No DIPS stats CSV found — run dips stats")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Darkroom.secondary)
+                        Button { model.openRunner(.stats) } label: {
+                            Label("Run dips stats…", systemImage: "play.rectangle")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                    }
+                } else if let stats {
+                    morphology(stats)
+                    if !stats.channels.isEmpty { channelTable(stats) }
+                } else {
+                    Text("Cell #\(id32) is not in \(bundle.cellTable?.csvURL.lastPathComponent ?? "the stats CSV")")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(Darkroom.secondary)
-                    Button { model.openRunner(.stats) } label: {
-                        Label("Run dips stats…", systemImage: "play.rectangle")
+                        .foregroundStyle(Darkroom.tertiary)
+                }
+            } else if let obj = maskObject {
+                maskObjectMorphology(obj)
+                if !obj.channels.isEmpty { maskObjectChannelTable(obj) }
+            } else {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: activeLayer?.name ?? "Active Mask Layer")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(verbatim: matchingMaskStats.map { "Outside measured scope (\($0.scopeLabel))" }
+                             ?? (model.isExtractingMaskStats ? "Measuring mask objects…" : "Layer not measured yet"))
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        if matchingMaskStats != nil {
+                            model.extractActiveMaskStats(scope: .fullImage)
+                        } else {
+                            model.extractActiveMaskStats()
+                        }
+                    } label: {
+                        if model.isExtractingMaskStats {
+                            HStack(spacing: 4) {
+                                ProgressView().controlSize(.mini)
+                                Text("Measuring…")
+                            }
+                        } else {
+                            Label("Measure Layer", systemImage: "ruler")
+                        }
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .fixedSize()
+                    .disabled(model.isExtractingMaskStats)
+                    .help("Measure area, circularity, and per-channel intensities for the active mask layer")
                 }
-            } else if let stats {
-                morphology(stats)
-                if !stats.channels.isEmpty { channelTable(stats) }
-            } else {
-                Text("Cell #\(id32) is not in \(bundle.cellTable?.csvURL.lastPathComponent ?? "the stats CSV")")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Darkroom.tertiary)
             }
             if model.effectiveSpotiflow != nil, let id16 {
                 let filtered = model.filteredSpotCounts(forCell: id16)
@@ -473,12 +541,13 @@ struct CellInspectorCard: View {
                 Button {
                     model.eraseMaskCellPermanently(cid32)
                 } label: {
-                    Image(systemName: "trash")
-                        .foregroundStyle(Darkroom.clipRed.opacity(0.9))
+                    Label("Erase", systemImage: "trash")
+                        .foregroundStyle(Darkroom.clipRed.opacity(0.92))
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
+                .fixedSize()
                 .disabled(id32 == 0)
-                .help("Erase Cell #\(id32) from the active mask layer")
+                .help("Erase cell from this mask layer (⌘Z to undo)")
 
                 Spacer(minLength: 2)
 
@@ -488,14 +557,67 @@ struct CellInspectorCard: View {
                     Label("→ ROI", systemImage: "selection.pin.in.out")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
+                .fixedSize()
                 .help("Trace exact contour of Cell #\(id32) into ROI Manager")
             }
         }
         .padding(10)
-        .frame(width: 300, alignment: .leading)
+        .frame(width: 316, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10).fill(Darkroom.card.opacity(0.95)))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(WorkbenchPalette.gold.opacity(0.35)))
         .shadow(color: .black.opacity(0.5), radius: 12, y: 4)
+    }
+
+    private func maskObjectMorphology(_ obj: MaskObjectStat) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            if let um2 = obj.areaUm2 {
+                metric("Area (µm²)", fmt(um2, 1))
+            } else {
+                metric("Area (px)", Fmt.grouped(obj.areaPx))
+            }
+            metric("Pixels", Fmt.grouped(obj.areaPx))
+            metric("Circ.", fmt(obj.circularity, 2))
+            metric("Perim (px)", fmt(obj.perimeterPx, 1))
+        }
+    }
+
+    private func maskObjectChannelTable(_ obj: MaskObjectStat) -> some View {
+        Grid(alignment: .trailing, horizontalSpacing: 8, verticalSpacing: 3) {
+            GridRow {
+                Text(verbatim: "Channel").gridColumnAlignment(.leading)
+                Text(verbatim: "Mean")
+                Text(verbatim: "Median")
+                Text(verbatim: "Max")
+            }
+            .font(.system(size: 8.5, weight: .medium))
+            .foregroundStyle(Darkroom.tertiary)
+            ForEach(obj.channels) { c in
+                GridRow {
+                    HStack(spacing: 4) {
+                        Circle().fill(maskChannelTint(for: c)).frame(width: 7, height: 7)
+                        Text(verbatim: c.channelLabel)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .gridColumnAlignment(.leading)
+                    Text(verbatim: fmt(c.mean, 0))
+                    Text(verbatim: fmt(c.median, 0))
+                    Text(verbatim: "\(c.maxValue)")
+                }
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(Darkroom.text)
+            }
+        }
+    }
+
+    private func maskChannelTint(for ch: MaskObjectChannelStat) -> Color {
+        if bundle.channels.indices.contains(ch.channelIndex) {
+            return bundle.channels[ch.channelIndex].display.tint.color
+        }
+        if let match = bundle.channels.first(where: { $0.label == ch.channelLabel }) {
+            return match.display.tint.color
+        }
+        return Color.white.opacity(0.5)
     }
 
     private func morphology(_ s: DIPSCellStats) -> some View {
@@ -576,6 +698,7 @@ struct StageWipeOverlay: View {
             let width = max(geo.size.width, 1)
             let height = max(geo.size.height, 1)
             let x = model.wipePosition * width
+            let handleX = min(max(12, x), max(12, width - 12))
             let labels = model.compareLabels
             let passThrough = drawToolActive
             ZStack(alignment: .topLeading) {
@@ -603,17 +726,17 @@ struct StageWipeOverlay: View {
                         Capsule()
                             .fill(.ultraThinMaterial)
                             .overlay(Capsule().strokeBorder(Color.white.opacity(passThrough ? 0.25 : 0.55), lineWidth: 1))
-                            .frame(width: 22, height: 44)
+                            .frame(width: 24, height: 44)
                             .shadow(color: .black.opacity(0.5), radius: 6, y: 2)
                         Text(verbatim: "◀▶")
-                            .font(.system(size: 8, weight: .bold))
+                            .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(Color.white.opacity(passThrough ? 0.45 : 0.95))
                     }
                     .opacity(passThrough ? 0.55 : 1.0)
                 }
                 .frame(width: 24, height: height)
                 .contentShape(Rectangle())
-                .position(x: x, y: height / 2)
+                .position(x: handleX, y: height / 2)
                 .allowsHitTesting(!passThrough)
                 .gesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .named("wipeSpace"))
@@ -664,50 +787,66 @@ struct StageWipeOverlay: View {
 struct DiffLegendOverlay: View {
     let model: AppModel
 
-    var body: some View {
+    private var legendPill: some View {
         let labels = model.compareLabels
+        return HStack(spacing: 8) {
+            Text(verbatim: "Δ \(labels.current) − \(labels.partner)")
+                .font(.system(size: 10, weight: .bold, design: .rounded))
+                .tracking(0.8)
+                .foregroundStyle(Darkroom.secondary)
+            Divider().frame(height: 12)
+            Text(verbatim: "− Removed").foregroundStyle(WorkbenchPalette.removed)
+            ZStack {
+                LinearGradient(colors: [WorkbenchPalette.removed, Color(hex: 0x0B0E13), WorkbenchPalette.amplified],
+                               startPoint: .leading, endPoint: .trailing)
+                    .frame(width: 84, height: 6)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
+                Rectangle().fill(Color.white.opacity(0.5)).frame(width: 1, height: 8)
+            }
+            Text(verbatim: "+ Amplified").foregroundStyle(WorkbenchPalette.amplified)
+            Text(verbatim: "·").foregroundStyle(Darkroom.tertiary)
+            Text(verbatim: "Gain \(Int(model.diffGain))×")
+                .foregroundStyle(Darkroom.text)
+                .monospacedDigit()
+            HStack(spacing: 2) {
+                Button { model.setDiffGain(model.diffGain - 1) } label: { Image(systemName: "minus") }
+                    .disabled(model.diffGain <= 1)
+                    .help("Lower residual gain")
+                Button { model.setDiffGain(model.diffGain + 1) } label: { Image(systemName: "plus") }
+                    .disabled(model.diffGain >= 10)
+                    .help("Raise residual gain (up to 10×)")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            Button { model.setCompare(.off) } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Darkroom.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Exit residual view (D / Esc)")
+        }
+        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(Capsule().fill(Color.black.opacity(0.7)))
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16)))
+        .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+        .fixedSize()
+    }
+
+    var body: some View {
         VStack {
             Spacer(minLength: 0)
-            HStack(spacing: 8) {
-                Text(verbatim: "Δ \(labels.current) − \(labels.partner)")
-                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                    .tracking(0.8)
-                    .foregroundStyle(Darkroom.secondary)
-                Divider().frame(height: 12)
-                Text(verbatim: "− Removed").foregroundStyle(WorkbenchPalette.removed)
-                ZStack {
-                    LinearGradient(colors: [WorkbenchPalette.removed, Color(hex: 0x0B0E13), WorkbenchPalette.amplified],
-                                   startPoint: .leading, endPoint: .trailing)
-                        .frame(width: 84, height: 6)
-                        .clipShape(Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
-                    Rectangle().fill(Color.white.opacity(0.5)).frame(width: 1, height: 8)
+            ViewThatFits(in: .horizontal) {
+                legendPill
+                ScrollView(.horizontal, showsIndicators: false) {
+                    legendPill
+                        .padding(.horizontal, 2)
                 }
-                Text(verbatim: "+ Amplified").foregroundStyle(WorkbenchPalette.amplified)
-                Text(verbatim: "·").foregroundStyle(Darkroom.tertiary)
-                Text(verbatim: "Gain \(Int(model.diffGain))×").foregroundStyle(Darkroom.text)
-                HStack(spacing: 2) {
-                    Button { model.setDiffGain(model.diffGain - 1) } label: { Image(systemName: "minus") }
-                        .disabled(model.diffGain <= 1)
-                        .help("Lower residual gain")
-                    Button { model.setDiffGain(model.diffGain + 1) } label: { Image(systemName: "plus") }
-                        .disabled(model.diffGain >= 10)
-                        .help("Raise residual gain (up to 10×)")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                Button { model.setCompare(.off) } label: {
-                    Image(systemName: "xmark").font(.system(size: 8.5, weight: .bold))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Darkroom.secondary)
-                .help("Exit residual view (D / Esc)")
             }
-            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-            .padding(.horizontal, 12).padding(.vertical, 6)
-            .background(Capsule().fill(Color.black.opacity(0.7)))
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16)))
-            .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
-            .fixedSize()
+            .padding(.horizontal, 10)
             .padding(.bottom, 14)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -801,7 +940,9 @@ struct StitchSeamOverlay: View {
                 }
 
                 // 5. Smart seam pills — shared visibility filter with `handleSeamPillClick` so rendering and hit-testing match 100%!
-                let pillBounds = bounds.insetBy(dx: 76, dy: 52)
+                let pillInsetX = min(76, bounds.width * 0.2)
+                let pillInsetY = min(52, bounds.height * 0.2)
+                let pillBounds = bounds.insetBy(dx: pillInsetX, dy: pillInsetY)
                 let visibleSeams = model.visibleSeamPills(in: overlay)
 
                 for seam in visibleSeams {
@@ -819,7 +960,7 @@ struct StitchSeamOverlay: View {
                     let fillSolid = seam.confidence < 0.85
                     let textColor = fillSolid ? Color.black.opacity(0.92) : Color.white.opacity(0.92)
                     let text = Text(label)
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(textColor)
                     let resolved = layerCtx.resolve(text)
                     let ts = resolved.measure(in: CGSize(width: 210, height: 20))
@@ -934,10 +1075,12 @@ struct StitchSeamTopRibbon: View {
             .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
             Button { model.toggleSeams() } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Darkroom.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(Darkroom.secondary)
             .help("Hide stitching seams overlay (S)")
         }
         .padding(.horizontal, 10).padding(.vertical, 5)
@@ -979,9 +1122,9 @@ struct DIPSRunnerSheet: View {
                     header
                     stepPicker
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Darkroom.sidebar)
 
                 Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
@@ -1085,20 +1228,7 @@ struct DIPSRunnerSheet: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Open this dataset and stage in DIPS Studio for full CLI options, multi-folder batching, and Remote SSH/Slurm GPU")
             }
-            Button {
-                model.toggleSubwindowFloating(.runner)
-            } label: {
-                let isPinned = model.isSubwindowFloating(.runner)
-                Image(systemName: isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 10.5))
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSubwindowFloating(.runner)))
-            .help(model.isSubwindowFloating(.runner) ? "Unpin Pipeline Runner" : "Pin Pipeline Runner above canvas")
-
-            Button("Done") { model.closeSubwindow(.runner) }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .keyboardShortcut(.cancelAction)
-                .help("Close Pipeline Runner (Esc — a running job keeps going)")
+            WorkbenchWindowTrailingControls(model: model, kind: .runner, showPin: true, onClose: nil)
         }
     }
 
@@ -1548,10 +1678,11 @@ struct DIPSRunnerSheet: View {
                             }
                         } label: {
                             Text(verbatim: opt.label)
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .padding(.horizontal, 5).padding(.vertical, 2)
                                 .foregroundStyle(on ? Color.black.opacity(0.88) : Darkroom.secondary)
                                 .background(RoundedRectangle(cornerRadius: 4).fill(on ? WorkbenchPalette.emerald : Color.white.opacity(0.08)))
+                                .contentShape(RoundedRectangle(cornerRadius: 4))
                         }
                         .buttonStyle(.plain)
                     }
@@ -1584,10 +1715,13 @@ struct DIPSRunnerSheet: View {
             .help("Save Spotiflow probability heatmap (*_spots_heatmap.tif)")
 
             Button { session.removeSpotiflowRun(id: run.id) } label: {
-                Image(systemName: "trash").font(.system(size: 10))
+                Image(systemName: "trash")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(Darkroom.tertiary)
             .help("Remove this run")
         }
         .padding(.horizontal, 7).padding(.vertical, 5)

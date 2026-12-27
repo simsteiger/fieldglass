@@ -98,22 +98,10 @@ struct IMSTileGridView: View {
                 Label("Run dips process…", systemImage: "play.rectangle")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
-            Button {
-                model.toggleSubwindowFloating(.imsTileGrid)
-            } label: {
-                let isPinned = model.isSubwindowFloating(.imsTileGrid)
-                Image(systemName: isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 10.5))
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSubwindowFloating(.imsTileGrid)))
-            .help(model.isSubwindowFloating(.imsTileGrid) ? "Unpin Tile Grid" : "Pin Tile Grid above canvas")
-
-            Button("Done") { model.closeSubwindow(.imsTileGrid) }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                .keyboardShortcut(.cancelAction)
-                .help("Close Raw .ims Tile Grid (Esc)")
+            WorkbenchWindowTrailingControls(model: model, kind: .imsTileGrid, showPin: true, onClose: nil)
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
         .background(Darkroom.sidebar)
     }
 
@@ -154,22 +142,25 @@ struct IMSTileGridView: View {
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            Button {
-                useMIP.toggle()
-                loadGrid(mip: useMIP)
-            } label: {
-                Label(useMIP ? "MIP (All Z)" : "Mid-Z Slice", systemImage: "square.3.layers.3d")
-                    .font(.system(size: 10, weight: .semibold))
+            DarkroomSegmentedSwitch(
+                options: [(false, "Mid-Z"), (true, "MIP")],
+                selection: useMIP,
+                helpText: "Switch between Mid-Z slice and fast pyramid Max Intensity Projection across all Z slices"
+            ) { next in
+                guard next != useMIP else { return }
+                useMIP = next
+                loadGrid(mip: next)
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: useMIP))
-            .help("Toggle fast pyramid Max Intensity Projection across all Z slices")
 
             if displayMode == .stageMosaic {
-                Button { showBorders.toggle() } label: {
-                    Label("Tile Borders", systemImage: "square.dashed")
-                        .font(.system(size: 10, weight: .semibold))
+                DarkroomEyeToggle(
+                    isVisible: showBorders,
+                    label: "Borders",
+                    bordered: true,
+                    helpText: showBorders ? "Tile borders visible — click to hide" : "Tile borders hidden — click to show"
+                ) {
+                    showBorders.toggle()
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: showBorders))
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
@@ -323,6 +314,7 @@ struct IMSTileGridView: View {
                             .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(
                                 hoveredTileID == tile.id ? WorkbenchPalette.emerald : Darkroom.hairline, lineWidth: hoveredTileID == tile.id ? 1.5 : 1
                             ))
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .onHover { inside in hoveredTileID = inside ? tile.id : (hoveredTileID == tile.id ? nil : hoveredTileID) }

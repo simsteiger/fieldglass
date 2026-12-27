@@ -301,35 +301,106 @@ extension ChannelDisplaySettings {
     }
 }
 
-// MARK: - Smart Color Harmony Stack Presets
+// MARK: - Smart Additive Fluorescence Color Palettes
+
+/// Optical hint describing a fluorescence or transmitted-light channel so `ColorHarmonyPalette`
+/// can assign non-colliding additive hues regardless of channel order in the stack.
+public struct ChannelOpticalHint: Sendable, Equatable {
+    public let label: String
+    public let wavelengthNm: Int?
+
+    public init(label: String, wavelengthNm: Int?) {
+        self.label = label
+        self.wavelengthNm = wavelengthNm
+    }
+}
 
 public enum ColorHarmonyPalette: String, CaseIterable, Sendable, Identifiable {
+    case nuclearGrayCYM = "Nuclear Gray + C·Y·M"
+    case nuclearGrayGMO = "Nuclear Gray + G·O·M"
     case classicConfocal = "Confocal Standard"
-    case okabeItoColorblind = "Colorblind-Safe (Okabe-Ito)"
     case publicationCYMG = "Publication C-Y-M-G"
+    case okabeItoColorblind = "Colorblind-Safe (Okabe-Ito)"
     case highContrastMultiplex = "High-Contrast Multiplex"
+    case allGrayscale = "All Grayscale (Split / Print)"
 
     public var id: String { rawValue }
 
+    /// Full user-facing title for palette popovers and menus.
+    public var displayName: String {
+        switch self {
+        case .nuclearGrayCYM: return "Nuclear Gray + C·Y·M"
+        case .nuclearGrayGMO: return "Nuclear Gray + G·O·M"
+        case .classicConfocal: return "Confocal Additive (B·G·O·M)"
+        case .publicationCYMG: return "Publication (Gray·G·M·C)"
+        case .okabeItoColorblind: return "Colorblind-Safe (B·C·Y·M)"
+        case .highContrastMultiplex: return "High-Contrast (B·G·Y·M)"
+        case .allGrayscale: return "All Grayscale"
+        }
+    }
+
     public var shortLabel: String {
         switch self {
-        case .classicConfocal: return "Confocal"
-        case .okabeItoColorblind: return "Okabe-Ito (CB-Safe)"
-        case .publicationCYMG: return "Publication C-Y-M-G"
-        case .highContrastMultiplex: return "High-Contrast"
+        case .nuclearGrayCYM: return "Nuclear Gray + C·Y·M"
+        case .nuclearGrayGMO: return "Nuclear Gray + G·O·M"
+        case .classicConfocal: return "Confocal Additive"
+        case .publicationCYMG: return "Publication (Gray·G·M·C)"
+        case .okabeItoColorblind: return "CB-Safe (B·C·Y·M)"
+        case .highContrastMultiplex: return "High-Contrast (B·G·Y·M)"
+        case .allGrayscale: return "All Grayscale"
+        }
+    }
+
+    /// Concise optical summary displayed below the palette name in UI pickers.
+    public var subtitle: String {
+        switch self {
+        case .nuclearGrayCYM: return "Gray DAPI · Cyan · Yellow · Magenta · CB-Safe"
+        case .nuclearGrayGMO: return "Gray DAPI · Green · Orange · Magenta"
+        case .classicConfocal: return "Blue DAPI · Green · Orange · Magenta"
+        case .publicationCYMG: return "Gray DAPI · Green · Magenta · Cyan"
+        case .okabeItoColorblind: return "Blue · Cyan · Yellow · Magenta · No Y+O clash"
+        case .highContrastMultiplex: return "Blue · Green · Yellow · Magenta · Max sep."
+        case .allGrayscale: return "Neutral Gray for split views & print"
+        }
+    }
+
+    /// True when this palette maps nuclear / DAPI (`< 450 nm`) channels to Neutral Gray by default,
+    /// eliminating additive Blue + Green → Cyan washout.
+    public var usesNeutralNuclearByDefault: Bool {
+        switch self {
+        case .nuclearGrayCYM, .nuclearGrayGMO, .publicationCYMG, .allGrayscale:
+            return true
+        case .classicConfocal, .okabeItoColorblind, .highContrastMultiplex:
+            return false
+        }
+    }
+
+    /// True when this palette avoids red-green confusion and preserves perceptual separation for color-vision deficiency.
+    public var isColorblindFriendly: Bool {
+        switch self {
+        case .nuclearGrayCYM, .okabeItoColorblind, .allGrayscale:
+            return true
+        case .nuclearGrayGMO, .classicConfocal, .publicationCYMG, .highContrastMultiplex:
+            return false
         }
     }
 
     public var orderedTints: [ChannelTint] {
         switch self {
+        case .nuclearGrayCYM:
+            return [.gray, .cyan, .yellow, .magenta, .orange, .teal, .violet, .coral, .lime, .rose, .green, .blue]
+        case .nuclearGrayGMO:
+            return [.gray, .green, .orange, .magenta, .cyan, .yellow, .violet, .teal, .coral, .lime, .rose, .blue]
         case .classicConfocal:
-            return [.blue, .green, .orange, .magenta, .cyan, .yellow, .teal, .violet, .coral, .lime, .rose, .gray]
-        case .okabeItoColorblind:
-            return [.cyan, .yellow, .magenta, .orange, .blue, .teal, .rose, .gray, .violet, .lime, .coral, .green]
+            return [.blue, .green, .orange, .magenta, .yellow, .violet, .coral, .teal, .lime, .rose, .cyan, .gray]
         case .publicationCYMG:
-            return [.cyan, .yellow, .magenta, .gray, .lime, .orange, .violet, .coral, .teal, .blue, .rose, .green]
+            return [.gray, .green, .magenta, .cyan, .yellow, .orange, .violet, .coral, .lime, .teal, .rose, .blue]
+        case .okabeItoColorblind:
+            return [.blue, .cyan, .yellow, .magenta, .gray, .teal, .orange, .rose, .violet, .coral, .lime, .green]
         case .highContrastMultiplex:
-            return [.blue, .lime, .rose, .cyan, .yellow, .violet, .coral, .teal, .magenta, .orange, .green, .gray]
+            return [.blue, .green, .yellow, .magenta, .orange, .violet, .teal, .coral, .lime, .rose, .cyan, .gray]
+        case .allGrayscale:
+            return [ChannelTint](repeating: .gray, count: 12)
         }
     }
 
@@ -337,73 +408,362 @@ public enum ColorHarmonyPalette: String, CaseIterable, Sendable, Identifiable {
         Array(orderedTints.prefix(4))
     }
 
-    /// Assigns `count` distinct, non-colliding `ChannelTint` values harmonized for this palette,
-    /// optionally aligning standard fluorescence emission/excitation wavelengths when available.
-    public func tints(count: Int, wavelengths: [Int?] = []) -> [ChannelTint] {
-        guard count > 0 else { return [] }
+    private enum OpticalChannelRole: Equatable {
+        case brightfield
+        case nuclear(Int)
+        case wavelength(Int)
+        case unknown
+
+        var inferredWavelengthNm: Int? {
+            switch self {
+            case .nuclear(let nm), .wavelength(let nm): return nm
+            case .brightfield, .unknown: return nil
+            }
+        }
+    }
+
+    private static func containsWavelengthNumber(_ text: String, _ target: Int) -> Bool {
+        let needle = String(target)
+        var searchStart = text.startIndex
+        while let range = text.range(of: needle, range: searchStart..<text.endIndex) {
+            let beforeOK: Bool = range.lowerBound == text.startIndex
+                || !text[text.index(before: range.lowerBound)].isNumber
+            let afterOK: Bool = range.upperBound == text.endIndex
+                || !text[range.upperBound].isNumber
+            if beforeOK && afterOK { return true }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
+    private static func inferOpticalRole(for hint: ChannelOpticalHint) -> OpticalChannelRole {
+        let lower = hint.label.lowercased()
+        let tokens = Set(lower.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+        let compact = String(lower.filter { $0.isLetter || $0.isNumber })
+
+        // 1. Explicit brightfield / DIC / phase / transmitted light (when no fluorescence wavelength is set)
+        let isExplicitBrightfield =
+            lower.contains("brightfield")
+            || lower.contains("bright field")
+            || lower.contains("transmitted")
+            || tokens.contains("bf")
+            || tokens.contains("dic")
+            || tokens.contains("phase")
+            || tokens.contains("trans")
+            || tokens.contains("tl")
+        if isExplicitBrightfield && (hint.wavelengthNm == nil || hint.wavelengthNm == 0) {
+            return .brightfield
+        }
+
+        // 2. Explicit numeric wavelength takes precedence (protects e.g. "Nucleolin 488" from nuclear match)
+        if let nm = hint.wavelengthNm, nm > 0 {
+            if nm < 450 { return .nuclear(nm) }
+            return .wavelength(nm)
+        }
+
+        // 3. Explicit fluorescence wavelength numbers or fluorophore names in label text
+        if containsWavelengthNumber(lower, 405)
+            || lower.contains("dapi")
+            || lower.contains("hoechst") {
+            return .nuclear(405)
+        }
+        if containsWavelengthNumber(lower, 488)
+            || compact.contains("alexa488")
+            || compact.contains("af488")
+            || lower.contains("gfp")
+            || lower.contains("fitc") {
+            return .wavelength(488)
+        }
+        if containsWavelengthNumber(lower, 555)
+            || containsWavelengthNumber(lower, 561)
+            || containsWavelengthNumber(lower, 568)
+            || containsWavelengthNumber(lower, 594)
+            || compact.contains("alexa555")
+            || compact.contains("alexa568")
+            || compact.contains("alexa594")
+            || compact.contains("af555")
+            || compact.contains("af568")
+            || compact.contains("af594")
+            || compact.contains("cy3")
+            || lower.contains("tritc")
+            || lower.contains("rfp")
+            || lower.contains("mcherry")
+            || lower.contains("tdtomato")
+            || tokens.contains("tmr")
+            || lower.contains("tamra") {
+            return .wavelength(561)
+        }
+        if containsWavelengthNumber(lower, 633)
+            || containsWavelengthNumber(lower, 637)
+            || containsWavelengthNumber(lower, 640)
+            || containsWavelengthNumber(lower, 647)
+            || containsWavelengthNumber(lower, 650)
+            || compact.contains("alexa647")
+            || compact.contains("af647")
+            || compact.contains("cy5")
+            || compact.contains("farred") {
+            return .wavelength(647)
+        }
+
+        // 4. Generic nuclear label fallback (excluding nucleolar proteins when not paired with 405)
+        if lower.contains("nucle")
+            && !lower.contains("nucleolin")
+            && !lower.contains("nucleophosmin")
+            && !lower.contains("nucleoporin") {
+            return .nuclear(405)
+        }
+
+        if isExplicitBrightfield {
+            return .brightfield
+        }
+        return .unknown
+    }
+
+    private func preferredTints(forWavelengthNm nm: Int) -> [ChannelTint] {
+        switch self {
+        case .nuclearGrayCYM:
+            if nm < 450 { return [.gray, .blue] }
+            if nm < 530 { return [.cyan, .teal, .green] }
+            if nm < 610 { return [.yellow, .orange, .coral] }
+            return [.magenta, .rose, .violet]
+        case .nuclearGrayGMO:
+            if nm < 450 { return [.gray, .blue] }
+            if nm < 530 { return [.green, .lime, .cyan] }
+            if nm < 610 { return [.orange, .yellow, .coral] }
+            return [.magenta, .rose, .violet]
+        case .classicConfocal:
+            if nm < 450 { return [.blue, .violet, .gray] }
+            if nm < 530 { return [.green, .lime, .teal] }
+            if nm < 610 { return [.orange, .yellow, .coral] }
+            return [.magenta, .rose, .cyan]
+        case .publicationCYMG:
+            if nm < 450 { return [.gray, .blue] }
+            if nm < 530 { return [.green, .yellow, .lime] }
+            if nm < 610 { return [.magenta, .orange, .rose] }
+            return [.cyan, .yellow, .violet]
+        case .okabeItoColorblind:
+            if nm < 450 { return [.blue, .gray, .violet] }
+            if nm < 530 { return [.cyan, .teal, .green] }
+            if nm < 610 { return [.yellow, .orange, .coral] }
+            return [.magenta, .rose, .gray]
+        case .highContrastMultiplex:
+            if nm < 450 { return [.blue, .gray, .violet] }
+            if nm < 530 { return [.green, .lime, .cyan] }
+            if nm < 610 { return [.yellow, .orange, .coral] }
+            return [.magenta, .rose, .cyan]
+        case .allGrayscale:
+            return [.gray]
+        }
+    }
+
+    /// Role- and wavelength-aware additive fluorescence tint assignment.
+    ///
+    /// Assigns brightfield & nuclear channels first so DAPI/Hoechst/405 nm always receives its optical role
+    /// (Neutral Gray or Blue according to `neutralNuclear ?? usesNeutralNuclearByDefault`) regardless of
+    /// channel order in the stack, and eliminates classic additive merge washouts (`Blue + Green = Cyan`).
+    public func assignTints(
+        for channels: [ChannelOpticalHint],
+        neutralNuclear: Bool? = nil
+    ) -> [ChannelTint] {
+        guard !channels.isEmpty else { return [] }
+        if self == .allGrayscale {
+            return [ChannelTint](repeating: .gray, count: channels.count)
+        }
+
+        let roles = channels.map(Self.inferOpticalRole(for:))
+        let useNeutralNuclear = neutralNuclear ?? usesNeutralNuclearByDefault
         let baseOrder = orderedTints
+
+        // 2-channel non-nuclear, non-brightfield optimization: maximum-separation orthogonal pair!
+        if channels.count == 2 {
+            let hasStructural = roles.contains { role in
+                if case .brightfield = role { return true }
+                if case .nuclear = role { return true }
+                return false
+            }
+            if !hasStructural {
+                let coolTint: ChannelTint = (self == .nuclearGrayCYM || self == .okabeItoColorblind) ? .cyan : .green
+                let warmTint: ChannelTint = .magenta
+                if let nm0 = roles[0].inferredWavelengthNm,
+                   let nm1 = roles[1].inferredWavelengthNm,
+                   nm0 > nm1 {
+                    return [warmTint, coolTint]
+                }
+                return [coolTint, warmTint]
+            }
+        }
+
+        // Purely hintless multi-channel stack: preserve deterministic palette order
+        let hasAnyHint = roles.contains { $0 != .unknown }
+        if !hasAnyHint {
+            return (0..<channels.count).map { idx in
+                baseOrder[idx % baseOrder.count]
+            }
+        }
+
+        var assigned = [ChannelTint?](repeating: nil, count: channels.count)
         var used = Set<ChannelTint>()
 
-        func claimFirst(_ candidates: [ChannelTint]) -> ChannelTint {
+        func claimFirst(_ candidates: [ChannelTint], avoidCyanWithBlueGreen: Bool = false) -> ChannelTint {
+            let blockCyan = avoidCyanWithBlueGreen && used.contains(.blue) && (used.contains(.green) || used.contains(.lime))
+            for c in candidates where !used.contains(c) && !(blockCyan && c == .cyan) {
+                used.insert(c)
+                return c
+            }
+            for c in baseOrder where !used.contains(c) && !(blockCyan && c == .cyan) {
+                used.insert(c)
+                return c
+            }
+            for c in ChannelTint.presets where !used.contains(c) && !(blockCyan && c == .cyan) {
+                used.insert(c)
+                return c
+            }
             for c in candidates where !used.contains(c) {
-                used.insert(c)
-                return c
-            }
-            for c in baseOrder where !used.contains(c) {
-                used.insert(c)
-                return c
-            }
-            for c in ChannelTint.presets where !used.contains(c) {
                 used.insert(c)
                 return c
             }
             return baseOrder[used.count % baseOrder.count]
         }
 
-        let hasAnyWavelength = wavelengths.prefix(count).contains { $0 != nil }
-        if !hasAnyWavelength {
-            return (0..<count).map { idx in
-                if idx < baseOrder.count {
-                    used.insert(baseOrder[idx])
-                    return baseOrder[idx]
-                }
-                return baseOrder[idx % baseOrder.count]
+        // Pass 1a: Transmitted light / Brightfield / DIC / Phase always receives Neutral Gray.
+        for i in channels.indices {
+            if case .brightfield = roles[i] {
+                assigned[i] = .gray
+                used.insert(.gray)
             }
         }
 
-        var result: [ChannelTint] = []
-        result.reserveCapacity(count)
-        for i in 0..<count {
-            let nm = i < wavelengths.count ? wavelengths[i] : nil
-            if let nm {
-                let preferred: [ChannelTint]
-                switch self {
-                case .classicConfocal:
-                    if nm < 450 { preferred = [.blue, .cyan, .violet] }
-                    else if nm < 530 { preferred = [.green, .lime, .teal] }
-                    else if nm < 610 { preferred = [.orange, .coral, .yellow] }
-                    else { preferred = [.magenta, .rose, .violet] }
-                case .okabeItoColorblind:
-                    if nm < 450 { preferred = [.cyan, .blue, .teal] }
-                    else if nm < 530 { preferred = [.yellow, .teal, .cyan] }
-                    else if nm < 610 { preferred = [.orange, .yellow, .rose] }
-                    else { preferred = [.magenta, .rose, .gray] }
-                case .publicationCYMG:
-                    if nm < 450 { preferred = [.cyan, .blue, .gray] }
-                    else if nm < 530 { preferred = [.yellow, .lime, .cyan] }
-                    else if nm < 610 { preferred = [.magenta, .orange, .coral] }
-                    else { preferred = [.gray, .magenta, .violet] }
-                case .highContrastMultiplex:
-                    if nm < 450 { preferred = [.blue, .cyan, .violet] }
-                    else if nm < 530 { preferred = [.lime, .cyan, .teal] }
-                    else if nm < 610 { preferred = [.coral, .yellow, .orange] }
-                    else { preferred = [.rose, .magenta, .violet] }
-                }
-                result.append(claimFirst(preferred))
-            } else {
-                result.append(claimFirst(baseOrder))
+        // Pass 1b: Nuclear / DAPI / Hoechst / <450 nm assigned BEFORE marker channels (order-independent!).
+        for i in channels.indices where assigned[i] == nil {
+            if case .nuclear = roles[i] {
+                let candidates: [ChannelTint] = useNeutralNuclear
+                    ? [.gray, .blue, .violet]
+                    : [.blue, .violet, .gray]
+                assigned[i] = claimFirst(candidates)
             }
         }
-        return result
+
+        // Pass 2: Fluorescence marker wavelengths (488 / 561 / 637-647 nm).
+        for i in channels.indices where assigned[i] == nil {
+            if case .wavelength(let nm) = roles[i] {
+                let avoidCyan = (self == .classicConfocal && channels.count <= 4)
+                assigned[i] = claimFirst(preferredTints(forWavelengthNm: nm), avoidCyanWithBlueGreen: avoidCyan)
+            }
+        }
+
+        // Pass 3: Remaining unlabeled channels get distinct non-colliding palette tints.
+        for i in channels.indices where assigned[i] == nil {
+            assigned[i] = claimFirst(baseOrder, avoidCyanWithBlueGreen: true)
+        }
+
+        return assigned.map { $0 ?? .gray }
+    }
+
+    /// Assigns `count` distinct, non-colliding `ChannelTint` values harmonized for this palette,
+    /// optionally aligning standard fluorescence emission/excitation wavelengths when available.
+    public func tints(count: Int, wavelengths: [Int?] = []) -> [ChannelTint] {
+        guard count > 0 else { return [] }
+        let hints = (0..<count).map { i in
+            ChannelOpticalHint(label: "", wavelengthNm: i < wavelengths.count ? wavelengths[i] : nil)
+        }
+        return assignTints(for: hints)
+    }
+
+    private static func canonicalTint(for tint: ChannelTint) -> ChannelTint {
+        if ChannelTint.presets.contains(tint) { return tint }
+        let r = Double(tint.r), g = Double(tint.g), b = Double(tint.b)
+        let maxC = max(r, max(g, b))
+        let minC = min(r, min(g, b))
+        let delta = maxC - minC
+        let sat = maxC > 1e-6 ? (delta / maxC) : 0.0
+        if sat < 0.15 { return .gray }
+        var hue: Double
+        if delta < 1e-6 {
+            hue = 0
+        } else if maxC == r {
+            hue = 60.0 * (((g - b) / delta).truncatingRemainder(dividingBy: 6.0))
+        } else if maxC == g {
+            hue = 60.0 * (((b - r) / delta) + 2.0)
+        } else {
+            hue = 60.0 * (((r - g) / delta) + 4.0)
+        }
+        if hue < 0 { hue += 360.0 }
+        switch hue {
+        case 0..<18, 345...360: return .coral
+        case 18..<45: return .orange
+        case 45..<72: return .yellow
+        case 72..<105: return .lime
+        case 105..<155: return .green
+        case 155..<175: return .teal
+        case 175..<205: return .cyan
+        case 205..<255: return .blue
+        case 255..<290: return .violet
+        case 290..<330: return .magenta
+        default: return .rose
+        }
+    }
+
+    /// Detects classic additive fluorescence merge pitfalls among currently visible channels and returns
+    /// a concise, actionable 1-line optical tip — or `nil` when visible channel separation is clean.
+    public static func detectMergeCollisionWarning(
+        tints: [ChannelTint],
+        visibleIndices: [Int]
+    ) -> String? {
+        let visibleCanonical: [ChannelTint] = visibleIndices.compactMap { idx in
+            guard tints.indices.contains(idx) else { return nil }
+            return canonicalTint(for: tints[idx])
+        }
+        guard visibleCanonical.count >= 2 else { return nil }
+
+        // 1. Duplicate non-gray tint on two or more visible channels
+        var counts: [ChannelTint: Int] = [:]
+        for t in visibleCanonical { counts[t, default: 0] += 1 }
+        if let dup = visibleCanonical.first(where: { $0 != .gray && (counts[$0] ?? 0) >= 2 }) {
+            return "Two visible channels share \(dup.name) — channels will merge indistinguishably"
+        }
+
+        let present = Set(visibleCanonical)
+
+        // 2. Classic additive primary+secondary washouts
+        if present.contains(.blue)
+            && (present.contains(.green) || present.contains(.lime))
+            && (present.contains(.cyan) || present.contains(.teal)) {
+            return "Blue + Green adds to Cyan — consider Nuclear Gray + C·Y·M"
+        }
+        if present.contains(.green)
+            && (present.contains(.orange) || present.contains(.coral))
+            && present.contains(.yellow) {
+            return "Green + Orange adds to Yellow — consider Nuclear Gray + C·Y·M"
+        }
+        if present.contains(.blue) && present.contains(.coral) && present.contains(.magenta) {
+            return "Blue + Coral adds to Magenta — consider Nuclear Gray + G·O·M"
+        }
+
+        // 3. Adjacent hue clashes with poor separation in fluorescence merges
+        if present.contains(.yellow) && present.contains(.orange) {
+            return "Yellow + Orange have low hue separation — try Nuclear Gray + C·Y·M"
+        }
+        if present.contains(.coral) && present.contains(.rose) {
+            return "Coral + Rose have low hue separation — try Nuclear Gray + G·O·M"
+        }
+        if present.contains(.magenta) && present.contains(.rose) {
+            return "Magenta + Rose have low hue separation — try Nuclear Gray + C·Y·M"
+        }
+        if present.contains(.green) && present.contains(.lime) {
+            return "Green + Lime have low hue separation — try Nuclear Gray + G·O·M"
+        }
+        if present.contains(.cyan) && present.contains(.teal) {
+            return "Cyan + Teal have low hue separation — try Nuclear Gray + C·Y·M"
+        }
+
+        // 4. All/multiple visible channels in Grayscale
+        if visibleCanonical.allSatisfy({ $0 == .gray }) {
+            return "All visible channels are Gray — best viewed in Split Grid"
+        }
+        if (counts[.gray] ?? 0) >= 2 {
+            return "Multiple visible channels share Gray — channels will overlap in merge"
+        }
+
+        return nil
     }
 }

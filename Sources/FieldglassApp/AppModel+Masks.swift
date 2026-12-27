@@ -144,7 +144,7 @@ extension AppModel {
                 let scopeLabel = mA.maxLabelID > UInt32(UInt16.max) ? "32-bit Spatial" : "Full Image"
                 let layer = SegmentationMaskLayer(
                     name: "Spatial Mask A",
-                    source: .dips,
+                    source: .spatial,
                     url: mA.url,
                     plane: plane16,
                     objectCount: mA.uniqueCellCount,
@@ -255,9 +255,89 @@ extension AppModel {
         return words.joined(separator: " ")
     }
 
+    /// True when `url` lives inside Fieldglass's own auto-generated `_fieldglass_masks/` directory.
+    nonisolated static func isFieldglassGeneratedMaskURL(_ url: URL) -> Bool {
+        url.deletingLastPathComponent().lastPathComponent.lowercased() == "_fieldglass_masks"
+    }
+
+    /// True when the mask layer comes from an important upstream/external source (DIPS `_masks/`,
+    /// Spatial bundle, standalone label mask, or user-imported file outside `_fieldglass_masks/`)
+    /// that should never be silently moved to Trash without explicit user confirmation.
+    func isProtectedMaskLayer(_ layer: SegmentationMaskLayer) -> Bool {
+        if bundle?.isLabelMask == true { return true }
+        if layer.source == .dips || layer.source == .spatial { return true }
+        if let url = layer.url, !Self.isFieldglassGeneratedMaskURL(url) { return true }
+        return false
+    }
+
+    /// Tiny JSON sidecar inside `<sourceDir>/_fieldglass_masks/` remembering dismissed mask file paths
+    /// across image reopens so removed upstream masks do not silently resurrect next time the TIFF opens.
+    nonisolated static func dismissedMasksSidecarURL(for b: ChannelBundle) -> URL {
+        let first = b.sourceURLs.first ?? b.channels.first?.plane.url ?? b.sourceDirectory.appendingPathComponent(b.title)
+        let stem = DIPSInspector.tiffStem(of: first)
+        let safeStem = stem.isEmpty ? "fieldglass" : stem
+        return b.sourceDirectory
+            .appendingPathComponent("_fieldglass_masks", isDirectory: true)
+            .appendingPathComponent("\(safeStem)_dismissed_masks.json")
+    }
+
+    nonisolated static func loadDismissedMaskPaths(from url: URL) -> Set<String> {
+        guard let data = try? Data(contentsOf: url),
+              let arr = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return Set(arr)
+    }
+
+    func persistDismissedMaskPaths() {
+        guard let b = bundle, !isUnsavedCropWorkspace, !b.isLabelMask else { return }
+        let sidecarURL = Self.dismissedMasksSidecarURL(for: b)
+        let paths = Array(removedMaskLayerPaths).sorted()
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            if paths.isEmpty {
+                if fm.fileExists(atPath: sidecarURL.path) {
+                    try? fm.removeItem(at: sidecarURL)
+                }
+                return
+            }
+            try? fm.createDirectory(at: sidecarURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(paths) {
+                try? data.write(to: sidecarURL, options: .atomic)
+            }
+        }
+    }
+
+    /// True when the user has removed one or more disk-backed mask layers that can be restored from disk.
+    var hasRemovedDiscoveredMaskLayers: Bool {
+        guard !removedMaskLayerPaths.isEmpty else { return false }
+        let loadedPaths = Set(maskLayers.compactMap { $0.url?.standardizedFileURL.path })
+        let fm = FileManager.default
+        return removedMaskLayerPaths.contains { !loadedPaths.contains($0) && fm.fileExists(atPath: $0) }
+    }
+
+    /// Restores user-removed disk-backed mask layers cleanly (undoable).
+    func restoreDiscoveredMaskLayers() {
+        guard !removedMaskLayerPaths.isEmpty else { return }
+        recordUndo("Restore Discovered Masks")
+        let restoredPaths = removedMaskLayerPaths
+        removedMaskLayerPaths.removeAll()
+        restoredProjectMaskExternalPaths.subtract(restoredPaths)
+        persistDismissedMaskPaths()
+        bumpMaskLayerVersion()
+        bumpDisplayRevision()
+        requestRedraw()
+        flashStatus("Restoring discovered mask layers…")
+        discoverAdditionalMaskLayers(extraCandidatePaths: restoredPaths, isExplicitRestore: true)
+    }
+
     /// Scans the active image's directory, `_masks/`, and sibling `_detect/` for additional same-dimension
     /// `*_mask.tif`, `*_masks.tif`, `*_cp_masks.tif`, and `chromasuite detect` `<stem>_labels_*.tif` masks off `@MainActor`.
     func discoverAdditionalMaskLayers() {
+        discoverAdditionalMaskLayers(extraCandidatePaths: [], isExplicitRestore: false)
+    }
+
+    private func discoverAdditionalMaskLayers(extraCandidatePaths: Set<String>, isExplicitRestore: Bool) {
         guard let b = bundle, !b.isLabelMask else { return }
         let token = loadToken
         let width = b.width
@@ -266,12 +346,28 @@ extension AppModel {
         let firstURL = b.sourceURLs.first ?? b.channels.first?.plane.url ?? dir
         let stem = DIPSInspector.tiffStem(of: firstURL).lowercased()
         let cleanStem = Self.cleanMaskStem(stem)
-        let alreadyLoaded = Set(maskLayers.compactMap { $0.url?.standardizedFileURL.path })
+        let dismissedSidecarURL = Self.dismissedMasksSidecarURL(for: b)
+        let initialAlreadyLoaded = Set(maskLayers.compactMap { $0.url?.standardizedFileURL.path })
             .union(restoredProjectMaskExternalPaths)
+            .union(removedMaskLayerPaths)
+        let spatialMaskDescriptorsByPath: [String: SpatialMaskDescriptor] = {
+            guard let sb = spatialBundle else { return [:] }
+            var map: [String: SpatialMaskDescriptor] = [:]
+            for desc in sb.maskDescriptors {
+                let resolved = sb.bundleURL.appendingPathComponent(desc.path).standardizedFileURL.path
+                map[resolved] = desc
+            }
+            return map
+        }()
+        let spatialBundleURL = spatialBundle?.bundleURL
 
         Task { [weak self] in
-            let discovered = await Task.detached(priority: .utility) { () -> [(layer: SegmentationMaskLayer, mask32: MaskPlane?)] in
+            let (discovered, persistedDismissed) = await Task.detached(priority: .utility) { () -> ([(layer: SegmentationMaskLayer, mask32: MaskPlane?)], Set<String>) in
                 let fm = FileManager.default
+                let persistedDismissed: Set<String> = isExplicitRestore
+                    ? []
+                    : AppModel.loadDismissedMaskPaths(from: dismissedSidecarURL)
+                let alreadyLoaded = initialAlreadyLoaded.union(persistedDismissed)
                 let parentDir = dir.deletingLastPathComponent()
                 let grandParentDir = parentDir.deletingLastPathComponent()
                 var searchDirs = [
@@ -287,40 +383,60 @@ extension AppModel {
                 var seenDirs = Set<String>()
                 searchDirs = searchDirs.filter { seenDirs.insert($0.standardizedFileURL.path).inserted }
 
-                guard !stem.isEmpty else { return [] }
                 let matchStems = cleanStem != stem && !cleanStem.isEmpty ? [stem, cleanStem] : [stem]
                 var candidateURLs: [(url: URL, isDetectLabels: Bool)] = []
                 var seenFiles = Set<String>()
-                for sd in searchDirs {
-                    let isDetectDir = sd.lastPathComponent.lowercased() == "_detect"
-                    guard let entries = try? fm.contentsOfDirectory(at: sd, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else { continue }
-                    for url in entries {
-                        let lower = url.lastPathComponent.lowercased()
-                        guard (lower.hasSuffix(".tif") || lower.hasSuffix(".tiff")), !lower.hasPrefix("._") else { continue }
-                        let isMaskName = lower.contains("_mask") || lower.contains("_cp_masks") || lower.contains("_seg_mask")
-                        let isDetectLabels = isDetectDir && (lower.contains("_labels_") || lower.hasSuffix("_labels.tif") || lower.hasSuffix("_labels.tiff"))
-                        guard isMaskName || isDetectLabels else { continue }
-                        let baseLower = url.deletingPathExtension().lastPathComponent.lowercased()
-                        let matchesStem = matchStems.contains { s in
-                            baseLower == s
-                                || baseLower.hasPrefix(s + "_")
-                                || baseLower.hasPrefix(s + "-")
-                                || baseLower.hasPrefix(s + ".")
+                if !stem.isEmpty {
+                    for sd in searchDirs {
+                        let isDetectDir = sd.lastPathComponent.lowercased() == "_detect"
+                        guard let entries = try? fm.contentsOfDirectory(at: sd, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else { continue }
+                        for url in entries {
+                            let lower = url.lastPathComponent.lowercased()
+                            guard (lower.hasSuffix(".tif") || lower.hasSuffix(".tiff")), !lower.hasPrefix("._") else { continue }
+                            let isMaskName = lower.contains("_mask") || lower.contains("_cp_masks") || lower.contains("_seg_mask")
+                            let isDetectLabels = isDetectDir && (lower.contains("_labels_") || lower.hasSuffix("_labels.tif") || lower.hasSuffix("_labels.tiff"))
+                            guard isMaskName || isDetectLabels else { continue }
+                            let baseLower = url.deletingPathExtension().lastPathComponent.lowercased()
+                            let matchesStem = matchStems.contains { s in
+                                baseLower == s
+                                    || baseLower.hasPrefix(s + "_")
+                                    || baseLower.hasPrefix(s + "-")
+                                    || baseLower.hasPrefix(s + ".")
+                            }
+                            guard matchesStem else { continue }
+                            let std = url.standardizedFileURL.path
+                            guard !alreadyLoaded.contains(std), seenFiles.insert(std).inserted else { continue }
+                            // Skip huge (>80 MB) remote masks in automatic scan to keep load instant
+                            let fsz = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                            if !isExplicitRestore && fsz > 80_000_000 { continue }
+                            candidateURLs.append((url, isDetectLabels))
                         }
-                        guard matchesStem else { continue }
-                        let std = url.standardizedFileURL.path
-                        guard !alreadyLoaded.contains(std), seenFiles.insert(std).inserted else { continue }
-                        // Skip huge (>80 MB) remote masks in automatic scan to keep load instant
-                        let fsz = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                        if fsz > 80_000_000 { continue }
-                        candidateURLs.append((url, isDetectLabels))
                     }
+                }
+                for rawPath in extraCandidatePaths.sorted() {
+                    let url = URL(fileURLWithPath: rawPath)
+                    let std = url.standardizedFileURL.path
+                    guard !alreadyLoaded.contains(std), seenFiles.insert(std).inserted else { continue }
+                    guard fm.fileExists(atPath: std) else { continue }
+                    let isDetectDir = url.deletingLastPathComponent().lastPathComponent.lowercased() == "_detect"
+                    let lower = url.lastPathComponent.lowercased()
+                    let isDetectLabels = isDetectDir && (lower.contains("_labels_") || lower.hasSuffix("_labels.tif") || lower.hasSuffix("_labels.tiff"))
+                    candidateURLs.append((url, isDetectLabels))
                 }
                 candidateURLs.sort { $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending }
                 var found: [(layer: SegmentationMaskLayer, mask32: MaskPlane?)] = []
                 for (i, item) in candidateURLs.prefix(16).enumerated() {
                     let url = item.url
+                    let stdURLPath = url.standardizedFileURL.path
+                    let spatialDesc = spatialMaskDescriptorsByPath[stdURLPath]
                     let decoded: (plane: TIFFPlane, count: Int, mask32: MaskPlane?)? = {
+                        if let desc = spatialDesc, let sbURL = spatialBundleURL,
+                           let mask32 = try? SpatialCompanionLoader.loadMask(desc, bundleURL: sbURL, fallbackWidth: width, fallbackHeight: height),
+                           mask32.width == width, mask32.height == height {
+                            let plane16 = mask32.toUInt16TIFFPlane()
+                            let preserved32: MaskPlane? = mask32.maxLabelID > UInt32(UInt16.max) ? mask32 : nil
+                            return (plane16, mask32.uniqueCellCount, preserved32)
+                        }
                         if let mask32 = try? TIFFReader.readMaskUInt32(url: url),
                            mask32.width == width, mask32.height == height {
                             let plane16 = mask32.toUInt16TIFFPlane()
@@ -331,16 +447,26 @@ extension AppModel {
                            p.width == width, p.height == height {
                             return (p, DIPSInspector.countUniqueLabels(in: p.pixels), nil)
                         }
+                        if isExplicitRestore,
+                           let mask32 = try? MaskReader.read(url: url, expectedWidth: width, expectedHeight: height),
+                           mask32.width == width, mask32.height == height {
+                            let plane16 = mask32.toUInt16TIFFPlane()
+                            let preserved32: MaskPlane? = mask32.maxLabelID > UInt32(UInt16.max) ? mask32 : nil
+                            return (plane16, mask32.uniqueCellCount, preserved32)
+                        }
                         return nil
                     }()
                     guard let (plane, count, preserved32) = decoded else { continue }
                     let base = url.deletingPathExtension().lastPathComponent
+                    let isSpatial = (spatialDesc != nil)
                     let label: String
                     if item.isDetectLabels {
                         label = Self.friendlyDetectMaskLabel(baseName: base, fallbackIndex: i)
+                    } else if isSpatial {
+                        label = "Spatial Mask A"
                     } else {
                         var raw = base
-                        for s in matchStems where raw.lowercased().hasPrefix(s + "_") {
+                        for s in matchStems where !s.isEmpty && raw.lowercased().hasPrefix(s + "_") {
                             raw = String(raw.dropFirst(s.count + 1))
                             break
                         }
@@ -353,9 +479,10 @@ extension AppModel {
                             .trimmingCharacters(in: CharacterSet(charactersIn: "_- "))
                         label = raw.isEmpty ? "Mask \(i + 1)" : raw
                     }
-                    let src: MaskLayerSource = base.localizedCaseInsensitiveContains("cpsam") ? .cellposeSAM
+                    let src: MaskLayerSource = isSpatial ? .spatial
+                        : (base.localizedCaseInsensitiveContains("cpsam") ? .cellposeSAM
                         : (base.localizedCaseInsensitiveContains("cyto") || base.localizedCaseInsensitiveContains("nuclei") ? .cellpose
-                        : (base.localizedCaseInsensitiveContains("thresh") ? .threshold : .imported))
+                        : (base.localizedCaseInsensitiveContains("thresh") ? .threshold : .imported)))
                     let layer = SegmentationMaskLayer(
                         name: label,
                         source: src,
@@ -368,12 +495,48 @@ extension AppModel {
                     )
                     found.append((layer, preserved32))
                 }
-                return found
+                return (found, persistedDismissed)
             }.value
 
             await MainActor.run {
-                guard let self, self.loadToken == token, !discovered.isEmpty else { return }
+                guard let self, self.loadToken == token else { return }
+                if !isExplicitRestore && !persistedDismissed.isEmpty {
+                    self.removedMaskLayerPaths.formUnion(persistedDismissed)
+                    // Also honor persisted dismissals for any primary mask layer auto-attached at load time.
+                    let dismissedLoadedIDs = self.maskLayers.compactMap { layer -> UUID? in
+                        guard let p = layer.url?.standardizedFileURL.path,
+                              persistedDismissed.contains(p) else { return nil }
+                        return layer.id
+                    }
+                    if !dismissedLoadedIDs.isEmpty {
+                        self.maskLayers.removeAll { dismissedLoadedIDs.contains($0.id) }
+                        for id in dismissedLoadedIDs {
+                            self.maskPlanes32ByID.removeValue(forKey: id)
+                            self.customColoredMaskLayerIDs.remove(id)
+                            self.dirtyMaskLayerIDs.remove(id)
+                        }
+                        if self.maskLayers.isEmpty {
+                            self.activeMaskLayerID = nil
+                            self.clearMaskPlane()
+                        } else if let act = self.activeMaskLayerID, dismissedLoadedIDs.contains(act),
+                                  let next = self.maskLayers.first(where: \.isVisible) ?? self.maskLayers.first {
+                            self.activeMaskLayerID = next.id
+                            let eff = self.effectiveMask32Plane(for: next)?.toUInt16TIFFPlane() ?? next.effectivePlane()
+                            self.attachMaskPlane(eff, url: next.url, cellCount: next.activeObjectCount, sourceLayerID: next.id, forceShowMasks: false)
+                        }
+                        self.bumpMaskLayerVersion()
+                        self.requestRedraw()
+                    }
+                }
+                guard !discovered.isEmpty else {
+                    if isExplicitRestore {
+                        self.flashStatus("No discoverable mask files remain on disk")
+                    }
+                    return
+                }
                 let existingPaths = Set(self.maskLayers.compactMap { $0.url?.standardizedFileURL.path })
+                    .union(self.removedMaskLayerPaths)
+                let hadNoLayersBefore = self.maskLayers.isEmpty
                 var added = 0
                 for item in discovered {
                     let layer = item.layer
@@ -386,25 +549,30 @@ extension AppModel {
                 }
                 // Never auto-activate discovered secondary mask layers over an existing primary mask,
                 // EXCEPT when `bundle.maskPlane == nil` and `_detect/` (`chromasuite`) discovers a
-                // Compartments (or first `_detect/`) mask layer so the user sees it immediately.
+                // Compartments (or first `_detect/`) mask layer, OR on explicit user Restore when empty.
                 if added > 0 {
                     var autoActivatedLabel: String? = nil
                     if self.bundle?.maskPlane == nil, self.spatialMaskA == nil {
                         let preferredIdx = self.maskLayers.firstIndex(where: {
                             $0.modelLabel == "chromasuite" && $0.name.localizedCaseInsensitiveContains("compartment")
                         }) ?? self.maskLayers.firstIndex(where: { $0.modelLabel == "chromasuite" })
+                            ?? ((isExplicitRestore && hadNoLayersBefore) ? self.maskLayers.indices.first : nil)
                         if let idx = preferredIdx {
                             self.maskLayers[idx].isVisible = true
                             let layer = self.maskLayers[idx]
                             self.activeMaskLayerID = layer.id
+                            let eff = self.effectiveMask32Plane(for: layer)?.toUInt16TIFFPlane() ?? layer.effectivePlane()
                             self.attachMaskPlane(
-                                layer.effectivePlane(),
+                                eff,
                                 url: layer.url,
                                 cellCount: layer.activeObjectCount,
                                 sourceLayerID: layer.id,
                                 forceShowMasks: true
                             )
                             self.rebindSpotCellIDsToActiveMask()
+                            if self.showMaskManager {
+                                self.extractActiveMaskStats()
+                            }
                             autoActivatedLabel = layer.name
                         }
                     }
@@ -414,11 +582,15 @@ extension AppModel {
                         self.refreshCompartmentAnalysis()
                     }
                     self.requestRedraw()
-                    if let activeLabel = autoActivatedLabel {
+                    if isExplicitRestore {
+                        self.flashStatus("Restored \(added) discovered mask layer\(added == 1 ? "" : "s")")
+                    } else if let activeLabel = autoActivatedLabel {
                         self.flashStatus("Discovered \(added) mask layer\(added == 1 ? "" : "s") · active: \(activeLabel)")
                     } else {
                         self.flashStatus("Discovered \(added) additional mask layer\(added == 1 ? "" : "s")")
                     }
+                } else if isExplicitRestore {
+                    self.flashStatus("All discoverable mask layers are already loaded")
                 }
             }
         }
@@ -715,7 +887,7 @@ extension AppModel {
     func selectMaskLayer(_ id: UUID) {
         guard let idx = maskLayers.firstIndex(where: { $0.id == id }) else { return }
         activeMaskLayerID = id
-        if !maskLayers.contains(where: \.isVisible) {
+        if (showMasks && !maskLayers[idx].isVisible) || !maskLayers.contains(where: \.isVisible) {
             maskLayers[idx].isVisible = true
         }
         setSelectedCell(id32: nil)
@@ -943,6 +1115,90 @@ extension AppModel {
         flashStatus("Erased Cell #\(cellID) (\(Fmt.grouped(erasedPx)) px) from “\(maskLayers[idx].name)” (⌘Z to undo)")
     }
 
+    func eraseHiddenMaskCells() {
+        syncMaskLayersFromBundle()
+        guard let activeID = activeMaskLayer?.id,
+              let idx = maskLayers.firstIndex(where: { $0.id == activeID }) else { return }
+        let toErase = maskLayers[idx].excludedCellIDs
+        let count = toErase.count
+        guard count > 0 else {
+            flashStatus("No hidden cells to erase in active mask")
+            return
+        }
+        let layerName = maskLayers[idx].name
+        recordUndo("Erase \(count) Hidden Cell\(count == 1 ? "" : "s")")
+
+        if let raw32 = rawMask32Plane(for: maskLayers[idx]) {
+            var labels = raw32.labels
+            labels.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress else { return }
+                for i in 0..<buf.count {
+                    let v = ptr[i]
+                    if v > 0 && toErase.contains(v) {
+                        ptr[i] = 0
+                    }
+                }
+            }
+            let updated32 = MaskPlane(
+                url: raw32.url,
+                width: raw32.width,
+                height: raw32.height,
+                labels: labels,
+                sourceFormat: raw32.sourceFormat
+            )
+            let updated16 = updated32.toUInt16TIFFPlane()
+            maskLayers[idx].plane = updated16
+            maskLayers[idx].excludedCellIDs.removeAll()
+            maskLayers[idx].flaggedCellIDs.subtract(toErase)
+            maskLayers[idx].objectCount = updated32.uniqueCellCount
+            if updated32.maxLabelID > UInt32(UInt16.max) {
+                maskPlanes32ByID[activeID] = updated32
+            } else {
+                maskPlanes32ByID.removeValue(forKey: activeID)
+            }
+        } else {
+            let excluded16 = Set(toErase.compactMap { $0 <= UInt32(UInt16.max) ? UInt16($0) : nil })
+            var pixels = maskLayers[idx].plane.pixels
+            if !excluded16.isEmpty {
+                pixels.withUnsafeMutableBufferPointer { buf in
+                    guard let ptr = buf.baseAddress else { return }
+                    for i in 0..<buf.count {
+                        let v = ptr[i]
+                        if v > 0 && excluded16.contains(v) {
+                            ptr[i] = 0
+                        }
+                    }
+                }
+            }
+            let updatedPlane = TIFFPlane(
+                url: maskLayers[idx].plane.url,
+                metadata: maskLayers[idx].plane.metadata,
+                pixels: pixels
+            )
+            maskLayers[idx].plane = updatedPlane
+            maskLayers[idx].excludedCellIDs.removeAll()
+            maskLayers[idx].flaggedCellIDs.subtract(toErase)
+            maskLayers[idx].objectCount = DIPSInspector.countUniqueLabels(in: pixels)
+            maskPlanes32ByID.removeValue(forKey: activeID)
+        }
+
+        if let sel32 = selectedCellID32 ?? selectedCellID.map(UInt32.init), toErase.contains(sel32) {
+            setSelectedCell(id32: nil)
+        }
+        commitMaskLayerMutation(
+            layerID: activeID,
+            invalidateEffectiveCache: true,
+            markDirty: true,
+            clearStats: true,
+            reattachActiveOverlay: true,
+            rebindSpots: true,
+            scheduleAutoSave: true,
+            forceShowMasks: showMasks,
+            refreshStats: lastMaskStats != nil || showMaskManager
+        )
+        flashStatus("Erased \(count) hidden cell\(count == 1 ? "" : "s") from \"\(layerName)\" (⌘Z to undo)")
+    }
+
     func bakeCleanMaskLayer() {
         syncMaskLayersFromBundle()
         guard let active = activeMaskLayer, !active.excludedCellIDs.isEmpty else {
@@ -986,20 +1242,24 @@ extension AppModel {
         let effectivelyVisible = showMasks && maskLayers[idx].isVisible
         recordUndo(effectivelyVisible ? "Hide Mask Layer" : "Show Mask Layer")
         var needsReattach = false
+        var activeChanged = false
         if !showMasks {
-            // Global masks are off, so this layer appears hidden in the UI; clicking its eye reveals it cleanly.
-            maskLayers[idx].isVisible = true
-            if bundle?.maskPlane == nil || activeMaskLayerID == nil {
-                activeMaskLayerID = maskLayers[idx].id
+            // Global masks are off, so every layer appears hidden; clicking one layer's eye solo-reveals ONLY that layer.
+            for i in maskLayers.indices {
+                maskLayers[i].isVisible = (i == idx)
+            }
+            showMasks = true
+            if activeMaskLayerID != id || bundle?.maskPlane == nil {
+                activeChanged = (activeMaskLayerID != id)
+                activeMaskLayerID = id
                 needsReattach = true
-            } else {
-                showMasks = true
             }
         } else {
             maskLayers[idx].isVisible.toggle()
             let anyVisible = maskLayers.contains(where: \.isVisible)
             if maskLayers[idx].isVisible {
                 if bundle?.maskPlane == nil || activeMaskLayerID == nil {
+                    activeChanged = (activeMaskLayerID != maskLayers[idx].id)
                     activeMaskLayerID = maskLayers[idx].id
                     needsReattach = true
                 }
@@ -1008,8 +1268,13 @@ extension AppModel {
             }
         }
         commitMaskLayerMutation(
-            layerID: id, invalidateEffectiveCache: false, clearStats: false,
-            reattachActiveOverlay: needsReattach, forceShowMasks: needsReattach ? true : nil
+            layerID: id,
+            invalidateEffectiveCache: false,
+            clearStats: activeChanged,
+            reattachActiveOverlay: needsReattach,
+            rebindSpots: activeChanged,
+            forceShowMasks: needsReattach ? true : nil,
+            refreshStats: activeChanged && showMaskManager
         )
     }
 
@@ -1071,14 +1336,72 @@ extension AppModel {
         commitMaskLayerMutation(layerID: id, invalidateEffectiveCache: false, clearStats: false, scheduleAutoSave: true)
     }
 
+    func resetMaskLayerColorToPerCell(_ id: UUID) {
+        guard maskLayers.contains(where: { $0.id == id }) else { return }
+        guard customColoredMaskLayerIDs.contains(id) else {
+            flashStatus("Already using per-cell rainbow colors")
+            return
+        }
+        recordUndo("Reset Mask Layer Color")
+        customColoredMaskLayerIDs.remove(id)
+        commitMaskLayerMutation(layerID: id, invalidateEffectiveCache: false, clearStats: false)
+        flashStatus("Restored per-cell rainbow colors")
+    }
+
+    func duplicateMaskLayer(_ id: UUID) {
+        guard bundle?.isLabelMask != true,
+              let layer = maskLayers.first(where: { $0.id == id }) else { return }
+        let eff32 = effectiveMask32Plane(for: layer)
+        let preserved32: MaskPlane? = (eff32?.maxLabelID ?? 0) > UInt32(UInt16.max) ? eff32 : nil
+        let eff16 = eff32?.toUInt16TIFFPlane() ?? layer.effectivePlane()
+        let count = eff32?.uniqueCellCount ?? layer.activeObjectCount
+        let newName = layer.excludedCellIDs.isEmpty ? "\(layer.name) Copy" : "\(layer.name) (Cleaned)"
+        addMaskLayer(
+            plane: eff16,
+            name: newName,
+            source: layer.source,
+            url: nil,
+            objectCount: count,
+            roiScopeLabel: layer.roiScopeLabel,
+            modelLabel: layer.modelLabel,
+            mode: .addNewLayer,
+            mask32: preserved32
+        )
+    }
+
     func removeMaskLayer(_ id: UUID) {
         if bundle?.isLabelMask == true {
             flashStatus("Cannot remove the primary mask from a standalone label mask file")
             return
         }
-        guard maskLayers.contains(where: { $0.id == id }) else { return }
+        guard let idx = maskLayers.firstIndex(where: { $0.id == id }) else { return }
+        let removedLayer = maskLayers[idx]
+        let matchesSpatialA: Bool = {
+            if removedLayer.source == .spatial || removedLayer.name == "Spatial Mask A" {
+                return true
+            }
+            if let layerPath = removedLayer.url?.standardizedFileURL.path,
+               let spatialPath = spatialMaskA?.url.standardizedFileURL.path,
+               layerPath == spatialPath {
+                return true
+            }
+            return false
+        }()
+
         recordUndo("Remove Mask Layer")
         let wasActive = (activeMaskLayer?.id == id)
+        if let stdPath = removedLayer.url?.standardizedFileURL.path {
+            removedMaskLayerPaths.insert(stdPath)
+        }
+        if matchesSpatialA {
+            if let spatialPath = spatialMaskA?.url.standardizedFileURL.path {
+                removedMaskLayerPaths.insert(spatialPath)
+            }
+            spatialMaskA = nil
+            spatialMaskAId = nil
+            showDualMaskOverlay = false
+            spatialMaskGeneration += 1
+        }
         maskLayers.removeAll { $0.id == id }
         maskPlanes32ByID.removeValue(forKey: id)
         customColoredMaskLayerIDs.remove(id)
@@ -1086,11 +1409,12 @@ extension AppModel {
         if maskLayers.isEmpty {
             activeMaskLayerID = nil
             clearMaskPlane()
+        persistDismissedMaskPaths()
             commitMaskLayerMutation(layerID: id, scheduleAutoSave: true)
-        } else if wasActive, let next = maskLayers.first {
+        } else if wasActive, let next = maskLayers.first(where: \.isVisible) ?? maskLayers.first {
             activeMaskLayerID = next.id
             if !maskLayers.contains(where: \.isVisible) {
-                maskLayers[0].isVisible = true
+                showMasks = false
             }
             setSelectedCell(id32: nil)
             commitMaskLayerMutation(
@@ -1098,9 +1422,77 @@ extension AppModel {
                 scheduleAutoSave: true, forceShowMasks: false, refreshStats: showMaskManager
             )
         } else {
+            if !maskLayers.contains(where: \.isVisible) {
+                showMasks = false
+            }
             commitMaskLayerMutation(layerID: id, clearStats: false, scheduleAutoSave: true)
         }
-        flashStatus("Removed mask layer")
+        persistDismissedMaskPaths()
+        flashStatus("Removed \"\(removedLayer.name)\" from view (⌘Z to undo)")
+    }
+
+    /// Removes a mask layer AND moves its underlying mask file on disk to the macOS Trash
+    /// (recoverable from Finder Trash). Protected upstream files should be confirmed in the UI first.
+    func trashMaskLayerFile(_ id: UUID) {
+        if bundle?.isLabelMask == true {
+            flashStatus("Cannot delete the primary mask from a standalone label mask file")
+            return
+        }
+        guard let idx = maskLayers.firstIndex(where: { $0.id == id }) else { return }
+        let layer = maskLayers[idx]
+        let fileURL = layer.url
+        removeMaskLayer(id)
+
+        guard let fileURL else { return }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fileURL.path) else { return }
+        do {
+            try fm.trashItem(at: fileURL, resultingItemURL: nil)
+            let stdPath = fileURL.standardizedFileURL.path
+            removedMaskLayerPaths.remove(stdPath)
+            persistDismissedMaskPaths()
+            flashStatus("Removed \"\(layer.name)\" & moved \(fileURL.lastPathComponent) to Trash")
+        } catch {
+            flashStatus("Removed from view, but could not trash file: \(error.localizedDescription)")
+        }
+    }
+
+    func clearAllMaskLayers() {
+        if bundle?.isLabelMask == true {
+            flashStatus("Cannot clear the primary mask from a standalone label mask file")
+            return
+        }
+        syncMaskLayersFromBundle()
+        let count = maskLayers.count
+        let hadSpatialA = (spatialMaskA != nil || spatialMaskAId != nil || showDualMaskOverlay)
+        guard count > 0 || hadSpatialA || bundle?.hasMaskOverlay == true else { return }
+
+        recordUndo("Clear All Masks")
+        for layer in maskLayers {
+            if let stdPath = layer.url?.standardizedFileURL.path {
+                removedMaskLayerPaths.insert(stdPath)
+            }
+        }
+        if let spatialPath = spatialMaskA?.url.standardizedFileURL.path {
+            removedMaskLayerPaths.insert(spatialPath)
+        }
+        maskLayers.removeAll()
+        maskPlanes32ByID.removeAll()
+        effectiveMask32Cache.removeAll()
+        customColoredMaskLayerIDs.removeAll()
+        dirtyMaskLayerIDs.removeAll()
+        activeMaskLayerID = nil
+        if hadSpatialA {
+            spatialMaskA = nil
+            spatialMaskAId = nil
+            showDualMaskOverlay = false
+            spatialMaskGeneration += 1
+        }
+        clearMaskPlane()
+        persistDismissedMaskPaths()
+        commitMaskLayerMutation(scheduleAutoSave: true)
+        let removedCount = max(count, 1)
+        flashStatus("Cleared \(removedCount) mask layer\(removedCount == 1 ? "" : "s") from view (⌘Z to undo)")
     }
 
     func mergeMaskLayerIntoActive(_ layerID: UUID) {
@@ -1190,27 +1582,53 @@ extension AppModel {
                 )
                 return
             }
-            try writeUint16LabelTIFF(plane: eff32.toUInt16TIFFPlane(), physicalSizeXUm: physicalSizeXUm, to: dest)
+            try writeUint16LabelTIFF(
+                plane: eff32.toUInt16TIFFPlane(),
+                physicalSizeXUm: physicalSizeXUm,
+                physicalSizeYUm: physicalSizeYUm,
+                to: dest
+            )
             return
         }
-        try writeUint16LabelTIFF(plane: layer.effectivePlane(), physicalSizeXUm: physicalSizeXUm, to: dest)
+        try writeUint16LabelTIFF(
+            plane: layer.effectivePlane(),
+            physicalSizeXUm: physicalSizeXUm,
+            physicalSizeYUm: physicalSizeYUm,
+            to: dest
+        )
     }
 
-    nonisolated static func writeLabelTIFF(maskPlane: MaskPlane, physicalSizeXUm: Double?, to dest: URL) throws {
+    nonisolated static func writeLabelTIFF(
+        maskPlane: MaskPlane,
+        physicalSizeXUm: Double?,
+        physicalSizeYUm: Double? = nil,
+        to dest: URL
+    ) throws {
         if maskPlane.maxLabelID > UInt32(UInt16.max) {
             try writeUint32LabelTIFF(
                 labels: maskPlane.labels,
                 width: maskPlane.width,
                 height: maskPlane.height,
                 physicalSizeXUm: physicalSizeXUm,
+                physicalSizeYUm: physicalSizeYUm,
                 to: dest
             )
             return
         }
-        try writeUint16LabelTIFF(plane: maskPlane.toUInt16TIFFPlane(), physicalSizeXUm: physicalSizeXUm, to: dest)
+        try writeUint16LabelTIFF(
+            plane: maskPlane.toUInt16TIFFPlane(),
+            physicalSizeXUm: physicalSizeXUm,
+            physicalSizeYUm: physicalSizeYUm,
+            to: dest
+        )
     }
 
-    nonisolated static func writeUint16LabelTIFF(plane: TIFFPlane, physicalSizeXUm: Double?, to dest: URL) throws {
+    nonisolated static func writeUint16LabelTIFF(
+        plane: TIFFPlane,
+        physicalSizeXUm: Double?,
+        physicalSizeYUm: Double? = nil,
+        to dest: URL
+    ) throws {
         let ch = LoadedChannel(
             index: 0, label: "Mask", wavelengthNm: nil, plane: plane,
             stats: HistogramMath.computeStats(pixels: plane.pixels),
@@ -1223,6 +1641,7 @@ extension AppModel {
             width: plane.width, height: plane.height,
             channels: [ch],
             physicalSizeXUm: physicalSizeXUm,
+            physicalSizeYUm: physicalSizeYUm ?? physicalSizeXUm,
             isLabelMask: true,
             maskCellCount: DIPSInspector.countUniqueLabels(in: plane.pixels)
         )
@@ -1235,6 +1654,7 @@ extension AppModel {
         width: Int,
         height: Int,
         physicalSizeXUm: Double?,
+        physicalSizeYUm: Double? = nil,
         to dest: URL
     ) throws {
         let pixelCount = width * height
@@ -1306,11 +1726,12 @@ extension AppModel {
         appendU32(0)                                                        // Next IFD = 0
 
         if let um = physicalSizeXUm, um > 0 {
-            let pxPerUm = 1.0 / um
+            let yUm = (physicalSizeYUm ?? 0) > 0 ? physicalSizeYUm! : um
             let denom: UInt32 = 1_000_000
-            let numer = UInt32(min(Double(UInt32.max), max(1.0, (pxPerUm * Double(denom)).rounded())))
-            appendU32(numer); appendU32(denom)
-            appendU32(numer); appendU32(denom)
+            let xNumer = UInt32(min(Double(UInt32.max), max(1.0, ((1.0 / um) * Double(denom)).rounded())))
+            let yNumer = UInt32(min(Double(UInt32.max), max(1.0, ((1.0 / yUm) * Double(denom)).rounded())))
+            appendU32(xNumer); appendU32(denom)
+            appendU32(yNumer); appendU32(denom)
         }
         if let descBytes { out.append(descBytes) }
         while out.count < Int(pixelDataOffset) { out.append(0) }
@@ -1522,6 +1943,169 @@ extension AppModel {
         }
     }
 
+    private struct SidecarMaskEntrySnapshot: Sendable {
+        let index: Int
+        let layer: SegmentationMaskLayer
+        let raw32: MaskPlane?
+        let isDirty: Bool
+    }
+
+    private struct SidecarSaveSnapshot: Sendable {
+        let bundleTitle: String
+        let rois: [ImageJROI]
+        let roiURL: URL
+        let stem: String
+        let fgMasksDir: URL
+        let physicalSizeXUm: Double?
+        let physicalSizeYUm: Double?
+        let maskEntries: [SidecarMaskEntrySnapshot]
+        let removedMaskPaths: Set<String>
+    }
+
+    private struct SidecarSaveOutcome: Sendable {
+        let savedParts: [String]
+        let updatedMaskURLs: [(id: UUID, url: URL)]
+        let trashedPaths: [String]
+    }
+
+    private func captureSidecarSaveSnapshot(for b: ChannelBundle) -> SidecarSaveSnapshot {
+        let first = b.sourceURLs.first ?? b.channels.first?.plane.url ?? b.sourceDirectory.appendingPathComponent(b.title)
+        let stem = DIPSInspector.tiffStem(of: first)
+        let fgMasksDir = b.sourceDirectory.appendingPathComponent("_fieldglass_masks", isDirectory: true)
+        let entries = maskLayers.enumerated().map { idx, layer in
+            SidecarMaskEntrySnapshot(
+                index: idx,
+                layer: layer,
+                raw32: rawMask32Plane(for: layer),
+                isDirty: dirtyMaskLayerIDs.contains(layer.id)
+            )
+        }
+        return SidecarSaveSnapshot(
+            bundleTitle: b.title,
+            rois: effectiveExportROIs(),
+            roiURL: sidecarROIArchiveURL(for: b),
+            stem: stem,
+            fgMasksDir: fgMasksDir,
+            physicalSizeXUm: b.hasValidCalibration ? b.physicalSizeXUm : nil,
+            physicalSizeYUm: b.hasValidCalibration ? b.effectivePhysicalSizeYUm : nil,
+            maskEntries: entries,
+            removedMaskPaths: removedMaskLayerPaths
+        )
+    }
+
+    private nonisolated static func performSidecarSave(_ snap: SidecarSaveSnapshot) -> SidecarSaveOutcome {
+        let fm = FileManager.default
+        var savedParts: [String] = []
+        if !snap.rois.isEmpty {
+            if (try? ImageJROICodec.save(snap.rois, to: snap.roiURL)) != nil {
+                savedParts.append("\(snap.rois.count) ROI\(snap.rois.count == 1 ? "" : "s")")
+            }
+        } else if fm.fileExists(atPath: snap.roiURL.path) {
+            try? fm.removeItem(at: snap.roiURL)
+        }
+
+        let fgMasksDirStd = snap.fgMasksDir.standardizedFileURL.path
+        var usedDestPaths = Set<String>()
+        var updatedMaskURLs: [(id: UUID, url: URL)] = []
+        var maskSaves = 0
+        for entry in snap.maskEntries {
+            let layer = entry.layer
+            let existingURL = layer.url
+            let existsOnDisk = existingURL.map { fm.fileExists(atPath: $0.path) } ?? false
+            let needsWrite = (existingURL == nil) || !existsOnDisk || entry.isDirty
+            if !needsWrite {
+                if let existingURL { usedDestPaths.insert(existingURL.standardizedFileURL.path) }
+                continue
+            }
+
+            try? fm.createDirectory(at: snap.fgMasksDir, withIntermediateDirectories: true)
+            let dest: URL
+            if let existingURL,
+               existingURL.deletingLastPathComponent().standardizedFileURL.path == fgMasksDirStd,
+               !usedDestPaths.contains(existingURL.standardizedFileURL.path) {
+                // Safe to update Fieldglass's own sidecar file in `_fieldglass_masks/`
+                dest = existingURL
+            } else {
+                let slug = FilenameSlugifier.slug(from: layer.name, fallback: "layer\(entry.index + 1)")
+                var candidate = snap.fgMasksDir.appendingPathComponent("\(snap.stem)_fg_\(slug)_mask.tif")
+                var n = 2
+                while fm.fileExists(atPath: candidate.path) || usedDestPaths.contains(candidate.standardizedFileURL.path) {
+                    candidate = snap.fgMasksDir.appendingPathComponent("\(snap.stem)_fg_\(slug)_\(n)_mask.tif")
+                    n += 1
+                }
+                dest = candidate
+            }
+            usedDestPaths.insert(dest.standardizedFileURL.path)
+
+            if (try? writeEffectiveLabelTIFF(
+                for: layer,
+                mask32: entry.raw32,
+                physicalSizeXUm: snap.physicalSizeXUm,
+                physicalSizeYUm: snap.physicalSizeYUm,
+                to: dest
+            )) != nil {
+                updatedMaskURLs.append((id: layer.id, url: dest))
+                maskSaves += 1
+            }
+        }
+
+        // Trash stale Fieldglass-owned auto-saved sidecars inside `<sourceDir>/_fieldglass_masks/`
+        // matching `<stem>_fg_*_mask.tif` that are no longer present in `maskLayers`.
+        // NEVER touches `_masks/`, `_detect/`, or user-imported TIFFs outside `_fieldglass_masks/`.
+        let activeLayerPaths = Set(snap.maskEntries.compactMap { $0.layer.url?.standardizedFileURL.path }).union(usedDestPaths)
+        var trashedPaths: [String] = []
+        var isFGMasksDir: ObjCBool = false
+        if !snap.stem.isEmpty,
+           fm.fileExists(atPath: snap.fgMasksDir.path, isDirectory: &isFGMasksDir),
+           isFGMasksDir.boolValue,
+           let entries = try? fm.contentsOfDirectory(
+               at: snap.fgMasksDir,
+               includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+               options: [.skipsHiddenFiles]
+           ) {
+            let expectedPrefix = "\(snap.stem)_fg_".lowercased()
+            let expectedSuffix = "_mask.tif"
+            for candidate in entries {
+                guard candidate.deletingLastPathComponent().standardizedFileURL.path == fgMasksDirStd else { continue }
+                let fname = candidate.lastPathComponent.lowercased()
+                let stdPath = candidate.standardizedFileURL.path
+                let isExplicitlyRemovedFGMask = snap.removedMaskPaths.contains(stdPath) && (fname.hasSuffix(".tif") || fname.hasSuffix(".tiff"))
+                let isOrphanFGMask = fname.hasPrefix(expectedPrefix) && fname.hasSuffix(expectedSuffix)
+                guard isOrphanFGMask || isExplicitlyRemovedFGMask else { continue }
+                let vals = try? candidate.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard vals?.isRegularFile == true, vals?.isSymbolicLink != true else { continue }
+                guard !activeLayerPaths.contains(stdPath) else { continue }
+                try? fm.trashItem(at: candidate, resultingItemURL: nil)
+                trashedPaths.append(stdPath)
+            }
+        }
+        if maskSaves > 0 { savedParts.append("\(maskSaves) mask\(maskSaves == 1 ? "" : "s")") }
+        return SidecarSaveOutcome(savedParts: savedParts, updatedMaskURLs: updatedMaskURLs, trashedPaths: trashedPaths)
+    }
+
+    private func applySidecarSaveOutcome(_ outcome: SidecarSaveOutcome, bundleTitle: String, silent: Bool) {
+        if !outcome.updatedMaskURLs.isEmpty {
+            let byID = Dictionary(uniqueKeysWithValues: outcome.updatedMaskURLs.map { ($0.id, $0.url) })
+            for i in maskLayers.indices {
+                let lid = maskLayers[i].id
+                if let url = byID[lid] {
+                    maskLayers[i].url = url
+                    dirtyMaskLayerIDs.remove(lid)
+                }
+            }
+        }
+        for path in outcome.trashedPaths {
+            removedMaskLayerPaths.remove(path)
+        }
+        if !silent {
+            if outcome.savedParts.isEmpty {
+                flashStatus("ROIs & Masks already up to date beside \(bundleTitle)")
+            } else {
+                flashStatus("Saved \(outcome.savedParts.joined(separator: " + ")) beside \(bundleTitle)")
+            }
+        }
+    }
+
     func scheduleAutoSaveSidecarIfEnabled() {
         guard autoSaveROIsAndMasks, bundle != nil else { return }
         autoSaveTask?.cancel()
@@ -1529,17 +2113,37 @@ extension AppModel {
             try? await Task.sleep(for: .milliseconds(450))
             guard !Task.isCancelled else { return }
             self?.autoSaveTask = nil
-            self?.saveSidecarROIsAndMasksNow(silent: true)
+            self?.saveSidecarROIsAndMasksAsync(silent: true)
         }
     }
 
-    /// Synchronously flushes any pending debounced sidecar auto-save before switching or clearing the image.
-    func flushPendingAutoSaveSidecarIfNeeded() {
+    /// Snapshots immutable `(rois, dirtyMasks, metadata)` synchronously in `< 1 ms`, clears dirty flags,
+    /// and runs ZIP/TIFF encoding + directory scan + `trashItem` off `@MainActor` (unless `synchronous: true` on app quit).
+    func flushPendingAutoSaveSidecarIfNeeded(synchronous: Bool = false) {
         guard autoSaveTask != nil else { return }
         autoSaveTask?.cancel()
         autoSaveTask = nil
-        if autoSaveROIsAndMasks, bundle != nil, !isUnsavedCropWorkspace {
+        guard autoSaveROIsAndMasks, bundle != nil, !isUnsavedCropWorkspace else { return }
+        if synchronous {
             saveSidecarROIsAndMasksNow(silent: true)
+        } else {
+            saveSidecarROIsAndMasksAsync(silent: true)
+        }
+    }
+
+    private func saveSidecarROIsAndMasksAsync(silent: Bool = true) {
+        guard let b = bundle, !isUnsavedCropWorkspace else { return }
+        let snap = captureSidecarSaveSnapshot(for: b)
+        let snapToken = loadToken
+        for entry in snap.maskEntries where entry.isDirty {
+            dirtyMaskLayerIDs.remove(entry.layer.id)
+        }
+        Task { [weak self] in
+            let outcome = await Task.detached(priority: .utility) {
+                AppModel.performSidecarSave(snap)
+            }.value
+            guard let self, self.loadToken == snapToken else { return }
+            self.applySidecarSaveOutcome(outcome, bundleTitle: snap.bundleTitle, silent: silent)
         }
     }
 
@@ -1551,75 +2155,9 @@ extension AppModel {
             }
             return
         }
-        let rois = effectiveExportROIs()
-        let roiURL = sidecarROIArchiveURL(for: b)
-        var savedParts: [String] = []
-        if !rois.isEmpty {
-            if (try? ImageJROICodec.save(rois, to: roiURL)) != nil {
-                savedParts.append("\(rois.count) ROI\(rois.count == 1 ? "" : "s")")
-            }
-        } else if FileManager.default.fileExists(atPath: roiURL.path) {
-            try? FileManager.default.removeItem(at: roiURL)
-        }
-        // Save unsaved or dirty mask layers into sibling `_fieldglass_masks/<stem>_fg_<slug>[_<n>]_mask.tif`
-        // (NEVER overwriting DIPS `_masks/` or original imported source masks).
-        let first = b.sourceURLs.first ?? b.channels.first?.plane.url ?? b.sourceDirectory.appendingPathComponent(b.title)
-        let stem = DIPSInspector.tiffStem(of: first)
-        let fgMasksDir = b.sourceDirectory.appendingPathComponent("_fieldglass_masks", isDirectory: true)
-        let fgMasksDirStd = fgMasksDir.standardizedFileURL.path
-        let fm = FileManager.default
-        var usedDestPaths = Set<String>()
-        var maskSaves = 0
-        for i in maskLayers.indices {
-            let layer = maskLayers[i]
-            let isDirty = dirtyMaskLayerIDs.contains(layer.id)
-            let existingURL = layer.url
-            let existsOnDisk = existingURL.map { fm.fileExists(atPath: $0.path) } ?? false
-            let needsWrite = (existingURL == nil) || !existsOnDisk || isDirty
-            if !needsWrite {
-                if let existingURL { usedDestPaths.insert(existingURL.standardizedFileURL.path) }
-                continue
-            }
-
-            try? fm.createDirectory(at: fgMasksDir, withIntermediateDirectories: true)
-            let dest: URL
-            if let existingURL,
-               existingURL.deletingLastPathComponent().standardizedFileURL.path == fgMasksDirStd,
-               !usedDestPaths.contains(existingURL.standardizedFileURL.path) {
-                // Safe to update Fieldglass's own sidecar file in `_fieldglass_masks/`
-                dest = existingURL
-            } else {
-                let slug = FilenameSlugifier.slug(from: layer.name, fallback: "layer\(i + 1)")
-                var candidate = fgMasksDir.appendingPathComponent("\(stem)_fg_\(slug)_mask.tif")
-                var n = 2
-                while fm.fileExists(atPath: candidate.path) || usedDestPaths.contains(candidate.standardizedFileURL.path) {
-                    candidate = fgMasksDir.appendingPathComponent("\(stem)_fg_\(slug)_\(n)_mask.tif")
-                    n += 1
-                }
-                dest = candidate
-            }
-            usedDestPaths.insert(dest.standardizedFileURL.path)
-
-            if (try? Self.writeEffectiveLabelTIFF(
-                for: layer,
-                mask32: rawMask32Plane(for: layer),
-                physicalSizeXUm: b.hasValidCalibration ? b.physicalSizeXUm : nil,
-                physicalSizeYUm: b.hasValidCalibration ? b.effectivePhysicalSizeYUm : nil,
-                to: dest
-            )) != nil {
-                maskLayers[i].url = dest
-                dirtyMaskLayerIDs.remove(layer.id)
-                maskSaves += 1
-            }
-        }
-        if maskSaves > 0 { savedParts.append("\(maskSaves) mask\(maskSaves == 1 ? "" : "s")") }
-        if !silent {
-            if savedParts.isEmpty {
-                flashStatus("ROIs & Masks already up to date beside \(b.title)")
-            } else {
-                flashStatus("Saved \(savedParts.joined(separator: " + ")) beside \(b.title)")
-            }
-        }
+        let snap = captureSidecarSaveSnapshot(for: b)
+        let outcome = Self.performSidecarSave(snap)
+        applySidecarSaveOutcome(outcome, bundleTitle: snap.bundleTitle, silent: silent)
     }
 
     /// Exports a complete folder or sidecar package containing `RoiSet.zip`, every mask layer `*_mask.tif`,
@@ -1679,18 +2217,27 @@ extension AppModel {
         }
     }
 
-    /// Restores `<stem>.fieldglass_rois.zip` sidecar ONLY if it exists right beside the newly loaded image!
+    /// Restores `<stem>.fieldglass_rois.zip` sidecar asynchronously off `@MainActor` ONLY if it exists right beside the newly loaded image!
     func restoreSavedSidecarROIsIfPresent() {
         guard let b = bundle, managedROIs.isEmpty else { return }
+        let token = loadToken
         let url = sidecarROIArchiveURL(for: b)
-        guard FileManager.default.fileExists(atPath: url.path),
-              let loaded = try? ImageJROICodec.load(from: url), !loaded.isEmpty else { return }
-        managedROIs = loaded
-        selectedROIID = loaded.first?.id
-        selectedROIIDs = loaded.first.map { [$0.id] } ?? []
-        showManagedROIs = true
-        bumpROIGeometryRevision()
-        measureManagedROIs()
-        flashStatus("Restored \(loaded.count) saved ROI\(loaded.count == 1 ? "" : "s") from sidecar")
+        Task { [weak self] in
+            let loaded = await Task.detached(priority: .utility) { () -> [ImageJROI]? in
+                guard FileManager.default.fileExists(atPath: url.path),
+                      let rois = try? ImageJROICodec.load(from: url), !rois.isEmpty else { return nil }
+                return rois
+            }.value
+            await MainActor.run {
+                guard let self, self.loadToken == token, self.managedROIs.isEmpty, let loaded else { return }
+                self.managedROIs = loaded
+                self.selectedROIID = loaded.first?.id
+                self.selectedROIIDs = loaded.first.map { [$0.id] } ?? []
+                self.showManagedROIs = true
+                self.bumpROIGeometryRevision()
+                self.measureManagedROIs()
+                self.flashStatus("Restored \(loaded.count) saved ROI\(loaded.count == 1 ? "" : "s") from sidecar")
+            }
+        }
     }
 }

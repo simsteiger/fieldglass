@@ -46,52 +46,60 @@ struct ContentView: View {
         ZStack(alignment: .top) {
             Darkroom.canvas.ignoresSafeArea()
 
-            if model.bundle != nil {
-                HStack(spacing: 0) {
-                    VStack(spacing: 0) {
-                        // The MTKView only takes leftover space; it can never push the bars off-screen.
-                        MetalCompositorView(model: model)
-                            .frame(minWidth: 320, maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
-                            .overlay { CanvasOverlays(model: model, showBanners: true) }
-                        if !model.cleanView {
-                            HyperstackBar(model: model)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .layoutPriority(1)
-                            InspectorBar(model: model)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .layoutPriority(1)
+            // Keep MetalCompositorView permanently mounted across image opens (`bundle = nil`) so MTKView,
+            // MetalCompositor, compiled PSOs, and reusable GPU textures are NEVER torn down & recreated.
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    // The MTKView only takes leftover space; it can never push the bars off-screen.
+                    MetalCompositorView(model: model)
+                        .frame(minWidth: 320, maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
+                        .overlay {
+                            if model.bundle != nil {
+                                CanvasOverlays(model: model, showBanners: true)
+                            }
                         }
-                    }
-                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                    if !model.cleanView {
-                        SidebarResizeDivider(model: model)
-                        ChannelSidebarView(model: model)
-                            .frame(width: model.sidebarWidth)
-                            .frame(maxHeight: .infinity)
-                            .clipped()
+                    if model.bundle != nil && !model.cleanView {
+                        HyperstackBar(model: model)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .layoutPriority(1)
+                        InspectorBar(model: model)
+                            .fixedSize(horizontal: false, vertical: true)
                             .layoutPriority(1)
                     }
                 }
-                .ignoresSafeArea(edges: .top)
-                .overlay(alignment: .topTrailing) {
-                    if model.cleanView {
-                        Button {
-                            model.setCleanView(false)
-                        } label: {
-                            Label("Show Controls  ⇥ Tab", systemImage: "sidebar.right")
-                                .padding(.horizontal, 4)
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                        .shadow(color: .black.opacity(0.5), radius: 8, y: 3)
-                        .padding(.top, 10)
-                        .padding(.trailing, 14)
-                        .help("Show sidebar and inspector (Tab)")
-                    }
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                if model.bundle != nil && !model.cleanView {
+                    SidebarResizeDivider(model: model)
+                    ChannelSidebarView(model: model)
+                        .frame(width: model.sidebarWidth)
+                        .frame(maxHeight: .infinity)
+                        .clipped()
+                        .layoutPriority(1)
                 }
-            } else if !model.isLoading {
+            }
+            .ignoresSafeArea(edges: .top)
+            .allowsHitTesting(model.bundle != nil)
+            .overlay(alignment: .topTrailing) {
+                if model.bundle != nil && model.cleanView {
+                    Button {
+                        model.setCleanView(false)
+                    } label: {
+                        Label("Show Controls  ⇥ Tab", systemImage: "sidebar.right")
+                            .padding(.horizontal, 4)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .shadow(color: .black.opacity(0.5), radius: 8, y: 3)
+                    .padding(.top, 10)
+                    .padding(.trailing, 14)
+                    .help("Show sidebar and inspector (Tab)")
+                }
+            }
+
+            if model.bundle == nil && !model.isLoading {
                 // While a fresh image decodes the canvas stays empty: the previous image is never shown.
                 WelcomeView(model: model, isDropTargeted: isDropTargeted)
+                    .background(Darkroom.canvas.ignoresSafeArea())
             }
 
             if model.bundle == nil {
@@ -170,10 +178,14 @@ struct FijiRoundTripBanner: View {
                     .help("Replace active canvas with Fiji-saved file")
             }
             Button { onAction(.dismiss) } label: {
-                Image(systemName: "xmark").font(.system(size: 10.5, weight: .bold))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(Darkroom.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(Darkroom.secondary)
+            .help("Dismiss notification")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
@@ -422,6 +434,8 @@ struct WelcomeView: View {
                 Image(systemName: "folder")
                     .font(.system(size: 11))
                     .foregroundStyle(Darkroom.tertiary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Reveal project in Finder")
@@ -430,6 +444,8 @@ struct WelcomeView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Darkroom.tertiary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Remove from Recent Projects")
@@ -503,6 +519,8 @@ struct WelcomeView: View {
                 Image(systemName: "folder")
                     .font(.system(size: 11))
                     .foregroundStyle(Darkroom.tertiary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Reveal in Finder")
@@ -511,6 +529,8 @@ struct WelcomeView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Darkroom.tertiary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Remove from Recent Files")
@@ -570,6 +590,8 @@ struct WelcomeView: View {
                 Image(systemName: "folder")
                     .font(.system(size: 11))
                     .foregroundStyle(Darkroom.tertiary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Reveal folder in Finder")
@@ -578,6 +600,8 @@ struct WelcomeView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Darkroom.tertiary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Remove from Recent Folders")
@@ -741,7 +765,10 @@ struct CursorReadoutView: View {
                             .background(Capsule().fill(Color(red: 0.14, green: 0.92, blue: 1.00).opacity(0.14)))
                             .fixedSize()
                     }
-                } else if let b = model.bundle, let m32 = model.activeMask32Plane(for: b),
+                } else if let b = model.bundle,
+                          (model.showMasks || b.isLabelMask || model.showDualMaskOverlay),
+                          (b.isLabelMask || model.showDualMaskOverlay || model.maskLayers.isEmpty || model.activeMaskLayer?.isVisible == true),
+                          let m32 = model.activeMask32Plane(for: b),
                           let lbl32 = m32.label(x: p.x, y: p.y), lbl32 > 0 {
                     Text(verbatim: "Cell #\(lbl32)")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -876,10 +903,13 @@ struct ErrorBanner: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
             }
             Button(action: onDismiss) {
-                Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Darkroom.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(Darkroom.secondary)
             .keyboardShortcut(.cancelAction)
             .help("Dismiss")
         }

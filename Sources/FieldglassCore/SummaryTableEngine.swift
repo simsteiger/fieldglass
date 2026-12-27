@@ -54,8 +54,54 @@ public enum SummaryGrouping: String, CaseIterable, Codable, Identifiable, Sendab
     case byLayerAndChannel = "By Layer × Channel"
     case bySignalProfile = "By Signal Profile"
     case byCellMembership = "In Cell vs Outside"
+    case perROIPivot = "Per ROI"
+    case perMaskLayerPivot = "Per Mask Layer"
+    case perMaskObjectPivot = "Per Mask Cell"
 
     public var id: String { rawValue }
+
+    /// Whether this grouping emits a wide 1-row-per-entity pivot table (distinct columns per measure/channel)
+    /// rather than a tall `(Group, Measure, N, Mean, SD, ...)` distribution table.
+    public var isWidePivot: Bool {
+        switch self {
+        case .perROIPivot, .perMaskLayerPivot, .perMaskObjectPivot:
+            return true
+        case .overall, .byChannel, .byROI, .byFlagStatus, .byMaskLayer, .byLayerAndChannel, .bySignalProfile, .byCellMembership:
+            return false
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .overall: return "Overall"
+        case .byChannel: return "By Channel"
+        case .byROI: return "By ROI"
+        case .byFlagStatus: return "Active / Flagged"
+        case .byMaskLayer: return "By Layer"
+        case .byLayerAndChannel: return "Layer × Channel"
+        case .bySignalProfile: return "Signal Profile"
+        case .byCellMembership: return "In / Out Cell"
+        case .perROIPivot: return "Per ROI"
+        case .perMaskLayerPivot: return "Per Mask Layer"
+        case .perMaskObjectPivot: return "Per Mask Cell"
+        }
+    }
+
+    public var description: String {
+        switch self {
+        case .overall: return "Aggregate summary across all measurements"
+        case .byChannel: return "Separate distribution rows per fluorescence channel"
+        case .byROI: return "Tall distribution rows grouped by ROI"
+        case .byFlagStatus: return "Compare active vs QC-flagged items"
+        case .byMaskLayer: return "Tall distribution rows per mask layer"
+        case .byLayerAndChannel: return "Stratified across every mask layer and channel"
+        case .bySignalProfile: return "Group segmented cells by DIPS signal profile"
+        case .byCellMembership: return "Compare spots inside vs outside segmented cells"
+        case .perROIPivot: return "One row per ROI with wide geometry, spot, and channel columns"
+        case .perMaskLayerPivot: return "One row per mask layer with object counts, area, spots, and channel means"
+        case .perMaskObjectPivot: return "One row per segmented cell with area, spots, and channel columns"
+        }
+    }
 }
 
 /// Distinguishes exact integer count scalars from single-value ratios, densities, or correlation coefficients
@@ -77,6 +123,12 @@ public struct SummaryConfig: Codable, Equatable, Hashable, Sendable {
     public var includeIntensity: Bool
     public var selectedChannelLabels: Set<String>?
     public var presetName: String?
+    /// Include per-channel SD / area spread columns in wide per-entity pivot summaries.
+    public var includeSpreadMetrics: Bool
+    /// Include per-channel Integrated Density (`IntDen`) columns in wide per-entity pivot summaries.
+    public var includeIntDen: Bool
+    /// Include calibrated spot density (`Spots/100µm²`) column in wide per-entity pivot summaries.
+    public var includeSpotDensity: Bool
 
     public static let defaultFallbackMetrics: [SummaryMetric] = [.count, .mean, .stdDev]
 
@@ -94,6 +146,43 @@ public struct SummaryConfig: Codable, Equatable, Hashable, Sendable {
         return selected.contains(label)
     }
 
+    /// Deterministic cache key capturing every configuration knob that affects `SummaryTableEngine` output.
+    public var cacheSignature: String {
+        let metricsSig = effectiveMetrics.map(\.rawValue).joined(separator: ",")
+        let chSig = selectedChannelLabels.map { $0.sorted().joined(separator: ",") } ?? "all"
+        return "\(grouping.rawValue)|\(metricsSig)|g=\(includeGeometry ? 1 : 0)|i=\(includeIntensity ? 1 : 0)|s=\(includeSpots ? 1 : 0)|sp=\(includeSpreadMetrics ? 1 : 0)|id=\(includeIntDen ? 1 : 0)|sd=\(includeSpotDensity ? 1 : 0)|ch=\(chSig)"
+    }
+
+    /// Human-readable preset label for UI surfaces (maps legacy `"Publication"` to `"Mean ± SD"`
+    /// while preserving `"Publication"` in `presetName` for Codable & saved-preset compatibility).
+    public static func displayPresetName(for presetName: String?, metrics: [SummaryMetric]) -> String {
+        if let raw = presetName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            switch raw.lowercased() {
+            case "publication":
+                return "Mean ± SD"
+            case "non-parametric":
+                return "Median (IQR)"
+            case "qc & spread", "qc spread":
+                return "Spread / QC"
+            case "totals":
+                return "Totals"
+            default:
+                return raw
+            }
+        }
+        if metrics == [.count, .mean, .stdDev] { return "Mean ± SD" }
+        if metrics == [.count, .median, .iqr, .min, .max] { return "Median (IQR)" }
+        if metrics == [.count, .mean, .stdDev, .cv, .p10, .p90] { return "Spread / QC" }
+        if metrics == [.count, .sum, .mean, .median] { return "Totals" }
+        let joined = metrics.prefix(3).map(\.shortLabel).joined(separator: " · ")
+        if joined.isEmpty { return "Custom" }
+        return metrics.count > 3 ? "\(joined) +\(metrics.count - 3)" : joined
+    }
+
+    public var displayPresetLabel: String {
+        Self.displayPresetName(for: presetName, metrics: effectiveMetrics)
+    }
+
     public init(
         grouping: SummaryGrouping = .byChannel,
         metrics: [SummaryMetric] = [.count, .mean, .stdDev],
@@ -101,7 +190,10 @@ public struct SummaryConfig: Codable, Equatable, Hashable, Sendable {
         includeSpots: Bool = true,
         includeIntensity: Bool = true,
         selectedChannelLabels: Set<String>? = nil,
-        presetName: String? = nil
+        presetName: String? = nil,
+        includeSpreadMetrics: Bool = true,
+        includeIntDen: Bool = false,
+        includeSpotDensity: Bool = false
     ) {
         self.grouping = grouping
         var seen = Set<SummaryMetric>()
@@ -112,6 +204,9 @@ public struct SummaryConfig: Codable, Equatable, Hashable, Sendable {
         self.includeIntensity = includeIntensity
         self.selectedChannelLabels = selectedChannelLabels
         self.presetName = presetName
+        self.includeSpreadMetrics = includeSpreadMetrics
+        self.includeIntDen = includeIntDen
+        self.includeSpotDensity = includeSpotDensity
     }
 
     public init(from decoder: Decoder) throws {
@@ -123,6 +218,9 @@ public struct SummaryConfig: Codable, Equatable, Hashable, Sendable {
         let includeIntensity = try c.decodeIfPresent(Bool.self, forKey: .includeIntensity) ?? true
         let selectedChannelLabels = try c.decodeIfPresent(Set<String>.self, forKey: .selectedChannelLabels)
         let presetName = try c.decodeIfPresent(String.self, forKey: .presetName)
+        let includeSpreadMetrics = try c.decodeIfPresent(Bool.self, forKey: .includeSpreadMetrics) ?? true
+        let includeIntDen = try c.decodeIfPresent(Bool.self, forKey: .includeIntDen) ?? false
+        let includeSpotDensity = try c.decodeIfPresent(Bool.self, forKey: .includeSpotDensity) ?? false
         self.init(
             grouping: grouping,
             metrics: decodedMetrics,
@@ -130,7 +228,10 @@ public struct SummaryConfig: Codable, Equatable, Hashable, Sendable {
             includeSpots: includeSpots,
             includeIntensity: includeIntensity,
             selectedChannelLabels: selectedChannelLabels,
-            presetName: presetName
+            presetName: presetName,
+            includeSpreadMetrics: includeSpreadMetrics,
+            includeIntDen: includeIntDen,
+            includeSpotDensity: includeSpotDensity
         )
     }
 
@@ -187,6 +288,25 @@ public struct SummaryPreset: Identifiable, Codable, Equatable, Sendable {
         self.isBuiltIn = isBuiltIn
         self.config = config
     }
+
+    public var displayName: String {
+        SummaryConfig.displayPresetName(for: name, metrics: config.effectiveMetrics)
+    }
+
+    public var displayDescription: String {
+        switch id {
+        case "builtin.publication":
+            return "N, Mean, SD — standard parametric summary"
+        case "builtin.nonParametric":
+            return "N, Median, IQR, Min, Max — robust to skewed data"
+        case "builtin.qcSpread":
+            return "N, Mean, SD, CV%, P10, P90 — dispersion & QC"
+        case "builtin.totals":
+            return "N, Sum, Mean, Median — counts & totals"
+        default:
+            return config.effectiveMetrics.map(\.shortLabel).joined(separator: ", ")
+        }
+    }
 }
 
 public enum SummaryPresetStore {
@@ -218,6 +338,7 @@ public enum SummaryPresetStore {
         let baseName = trimmed.isEmpty ? "Custom Preset" : trimmed
         let collidesWithBuiltIn = builtInPresets.contains {
             $0.name.caseInsensitiveCompare(baseName) == .orderedSame
+                || $0.displayName.caseInsensitiveCompare(baseName) == .orderedSame
         }
         let finalName = collidesWithBuiltIn ? "\(baseName) (Custom)" : baseName
         var updatedConfig = config
@@ -321,14 +442,57 @@ public struct SummaryTableResult: Sendable, Equatable {
         self.notes = notes
     }
 
-    /// UI display helper rendering `nil` / empty numeric cells as `"—"` while preserving empty strings in CSV/TSV.
+    /// Inserts thousands separators into raw numeric strings with `>= 5` integer digits (`|v| >= 10,000`)
+    /// for clean UI and Markdown readability while keeping raw `row.cells` / CSV / TSV machine-readable.
+    public static func formatGroupedNumericString(_ raw: String) -> String {
+        guard !raw.isEmpty else { return raw }
+        let isNegative = raw.hasPrefix("-")
+        let body = isNegative ? raw.dropFirst() : raw[...]
+        let dotIdx = body.firstIndex(of: ".")
+        let intPart = dotIdx.map { body[..<$0] } ?? body
+        guard intPart.count >= 5, intPart.allSatisfy(\.isASCII), intPart.allSatisfy(\.isNumber) else {
+            return raw
+        }
+        let fracPart: Substring
+        if let dotIdx {
+            let afterDot = body[body.index(after: dotIdx)...]
+            guard afterDot.allSatisfy(\.isASCII), afterDot.allSatisfy(\.isNumber) else { return raw }
+            fracPart = body[dotIdx...]
+        } else {
+            fracPart = ""
+        }
+        var grouped = String()
+        grouped.reserveCapacity(raw.count + (intPart.count - 1) / 3)
+        if isNegative { grouped.append("-") }
+        let totalDigits = intPart.count
+        for (offset, ch) in intPart.enumerated() {
+            let remaining = totalDigits - offset
+            if offset > 0 && remaining % 3 == 0 {
+                grouped.append(",")
+            }
+            grouped.append(ch)
+        }
+        grouped.append(contentsOf: fracPart)
+        return grouped
+    }
+
+    /// UI display helper rendering `nil` / empty numeric cells as `"—"` and grouping large numbers (`>= 10,000`)
+    /// while preserving raw empty strings and ungrouped numbers in CSV/TSV.
     public func displayCell(for row: SummaryRow, at columnIndex: Int, placeholder: String = "—") -> String {
-        row.displayValue(at: columnIndex, placeholder: placeholder)
+        let val = row.displayValue(at: columnIndex, placeholder: placeholder)
+        guard val != placeholder,
+              columnIndex >= 0,
+              columnIndex < columns.count,
+              columns[columnIndex].isNumeric,
+              columns[columnIndex].id != "cell_id" else {
+            return val
+        }
+        return Self.formatGroupedNumericString(val)
     }
 
     public func formattedDisplayValue(rowIndex: Int, columnIndex: Int, placeholder: String = "—") -> String {
         guard rowIndex >= 0, rowIndex < rows.count else { return placeholder }
-        return rows[rowIndex].displayValue(at: columnIndex, placeholder: placeholder)
+        return displayCell(for: rows[rowIndex], at: columnIndex, placeholder: placeholder)
     }
 
     public func format(delimiter: String) -> String {
@@ -394,6 +558,8 @@ public struct SummaryTableResult: Sendable, Equatable {
                     let raw = idx < row.cells.count ? row.cells[idx] : ""
                     if raw.isEmpty && columns[idx].isNumeric {
                         formattedCells.append("—")
+                    } else if columns[idx].isNumeric && columns[idx].id != "cell_id" {
+                        formattedCells.append(escMD(Self.formatGroupedNumericString(raw)))
                     } else {
                         formattedCells.append(escMD(raw))
                     }
@@ -631,6 +797,9 @@ public enum SummaryTableEngine {
             case .min, .max, .sum:
                 return String(format: "%.0f", v)
             default:
+                if abs(v - v.rounded()) < 1e-9 {
+                    return String(format: "%.0f", v)
+                }
                 return String(format: "%.\(decimals)f", v)
             }
         }
@@ -761,8 +930,11 @@ public enum SummaryTableEngine {
 
         let effectiveGrouping: SummaryGrouping
         switch config.grouping {
-        case .overall, .byChannel, .byROI, .byFlagStatus:
+        case .overall, .byChannel, .byROI, .byFlagStatus, .perROIPivot:
             effectiveGrouping = config.grouping
+        case .perMaskLayerPivot, .perMaskObjectPivot:
+            effectiveGrouping = .perROIPivot
+            notes.append("Grouping '\(config.grouping.rawValue)' is for masks; displaying Per ROI.")
         case .byMaskLayer, .byLayerAndChannel, .bySignalProfile, .byCellMembership:
             effectiveGrouping = .byChannel
             notes.append("Grouping '\(config.grouping.rawValue)' is not applicable to ROIs; displaying By Channel.")
@@ -772,7 +944,7 @@ public enum SummaryTableEngine {
             switch effectiveGrouping {
             case .overall: return "Group"
             case .byChannel: return "Channel"
-            case .byROI: return "ROI"
+            case .byROI, .perROIPivot: return "ROI"
             case .byFlagStatus: return "Flag Status"
             default: return "Channel"
             }
@@ -781,10 +953,13 @@ public enum SummaryTableEngine {
 
         guard !uniqueROIs.isEmpty else {
             notes.append("No ROI measurements available.")
+            let emptyCols: [SummaryColumn] = (effectiveGrouping == .perROIPivot)
+                ? [SummaryColumn(id: "roi", title: "ROI", isNumeric: false), SummaryColumn(id: "type", title: "Type", isNumeric: false)]
+                : columns
             return SummaryTableResult(
                 title: "ROI Measurements Summary",
                 subtitle: "0 ROIs",
-                columns: columns,
+                columns: emptyCols,
                 rows: [],
                 notes: notes,
                 effectiveGrouping: effectiveGrouping
@@ -823,6 +998,211 @@ public enum SummaryTableEngine {
         let hasCalibratedPerim = uniqueROIs.contains { $0.perimeterUm != nil }
         let hasCells = uniqueROIs.contains { $0.cellCount != nil }
         let hasROISpots = uniqueROIs.contains { $0.spotCount != nil }
+        let hasAnyFlaggedROI = uniqueROIs.contains { $0.isFlagged || flaggedROIIDs.contains($0.roiID) }
+
+        if effectiveGrouping == .perROIPivot {
+            let showMedianCol = metrics.contains(.median)
+            let showMinCol = metrics.contains(.min)
+            let showMaxCol = metrics.contains(.max)
+            let channelsWithSpots: [String] = {
+                guard config.includeSpots, hasROISpots, isMultiChannel else { return [] }
+                return orderedChannelLabels.filter { chLabel in
+                    normalizedROIs.contains { r in
+                        r.channels.contains { $0.label == chLabel && ($0.stat.spotCount ?? 0) > 0 }
+                    }
+                }
+            }()
+
+            var pivotCols: [SummaryColumn] = [
+                SummaryColumn(id: "roi", title: "ROI", isNumeric: false),
+                SummaryColumn(id: "type", title: "Type", isNumeric: false),
+            ]
+            if config.includeGeometry {
+                if hasCalibratedArea {
+                    pivotCols.append(SummaryColumn(id: "area_um2", title: "Area (µm²)", isNumeric: true))
+                } else {
+                    pivotCols.append(SummaryColumn(id: "pixels", title: "Pixels", isNumeric: true))
+                }
+                if hasCalibratedPerim {
+                    pivotCols.append(SummaryColumn(id: "perim_um", title: "Perim (µm)", isNumeric: true))
+                } else {
+                    pivotCols.append(SummaryColumn(id: "perim_px", title: "Perim (px)", isNumeric: true))
+                }
+                if hasCells {
+                    pivotCols.append(SummaryColumn(id: "cells", title: "Cells", isNumeric: true))
+                }
+            }
+            if config.includeSpots && hasROISpots {
+                pivotCols.append(SummaryColumn(id: "spots", title: "Spots", isNumeric: true))
+                if config.includeSpotDensity && hasCalibratedArea {
+                    pivotCols.append(SummaryColumn(id: "spot_density", title: "Spots/100µm²", isNumeric: true))
+                }
+                for (cIdx, chLabel) in channelsWithSpots.enumerated() {
+                    pivotCols.append(SummaryColumn(id: "ch_spots_\(cIdx)", title: "\(chLabel) Spots", isNumeric: true))
+                }
+            }
+            if config.includeIntensity {
+                for (cIdx, chLabel) in orderedChannelLabels.enumerated() {
+                    pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_mean", title: "\(chLabel) Mean", isNumeric: true))
+                    if config.includeSpreadMetrics {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_sd", title: "\(chLabel) SD", isNumeric: true))
+                    }
+                    if showMedianCol {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_med", title: "\(chLabel) Med", isNumeric: true))
+                    }
+                    if showMinCol {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_min", title: "\(chLabel) Min", isNumeric: true))
+                    }
+                    if showMaxCol {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_max", title: "\(chLabel) Max", isNumeric: true))
+                    }
+                    if config.includeIntDen {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_intden", title: "\(chLabel) IntDen", isNumeric: true))
+                    }
+                }
+            }
+            if hasAnyFlaggedROI {
+                pivotCols.append(SummaryColumn(id: "flagged", title: "Flagged", isNumeric: false))
+            }
+
+            var pivotRows: [SummaryRow] = []
+            pivotRows.reserveCapacity(normalizedROIs.count)
+            for (rIdx, item) in normalizedROIs.enumerated() {
+                let r = item.result
+                var cells: [String] = [item.name, r.roiType.displayName]
+                var sortValues: [Double?] = [nil, nil]
+                cells.reserveCapacity(pivotCols.count)
+                sortValues.reserveCapacity(pivotCols.count)
+
+                if config.includeGeometry {
+                    if hasCalibratedArea {
+                        if let a = r.areaUm2, a.isFinite {
+                            cells.append(String(format: "%.2f", a))
+                            sortValues.append(a)
+                        } else {
+                            cells.append("")
+                            sortValues.append(nil)
+                        }
+                    } else {
+                        cells.append(String(r.pixelCount))
+                        sortValues.append(Double(r.pixelCount))
+                    }
+                    if hasCalibratedPerim {
+                        if let p = r.perimeterUm, p.isFinite {
+                            cells.append(String(format: "%.2f", p))
+                            sortValues.append(p)
+                        } else {
+                            cells.append("")
+                            sortValues.append(nil)
+                        }
+                    } else {
+                        cells.append(String(format: "%.1f", r.perimeterPx))
+                        sortValues.append(r.perimeterPx)
+                    }
+                    if hasCells {
+                        if let c = r.cellCount {
+                            cells.append(String(c))
+                            sortValues.append(Double(c))
+                        } else {
+                            cells.append("")
+                            sortValues.append(nil)
+                        }
+                    }
+                }
+
+                if config.includeSpots && hasROISpots {
+                    if let s = r.spotCount {
+                        cells.append(String(s))
+                        sortValues.append(Double(s))
+                    } else {
+                        cells.append("")
+                        sortValues.append(nil)
+                    }
+                    if config.includeSpotDensity && hasCalibratedArea {
+                        if let s = r.spotCount, let a = r.areaUm2, a.isFinite, a > 0 {
+                            let dens = (Double(s) / a) * 100.0
+                            cells.append(String(format: "%.2f", dens))
+                            sortValues.append(dens)
+                        } else {
+                            cells.append("")
+                            sortValues.append(nil)
+                        }
+                    }
+                    for chLabel in channelsWithSpots {
+                        if let chStat = item.channels.first(where: { $0.label == chLabel })?.stat,
+                           let sc = chStat.spotCount {
+                            cells.append(String(sc))
+                            sortValues.append(Double(sc))
+                        } else {
+                            cells.append("")
+                            sortValues.append(nil)
+                        }
+                    }
+                }
+
+                if config.includeIntensity {
+                    for chLabel in orderedChannelLabels {
+                        let chStat = item.channels.first(where: { $0.label == chLabel })?.stat
+                        if let ch = chStat {
+                            cells.append(ch.mean.isFinite ? String(format: "%.2f", ch.mean) : "")
+                            sortValues.append(ch.mean.isFinite ? ch.mean : nil)
+                            if config.includeSpreadMetrics {
+                                cells.append(ch.stdDev.isFinite ? String(format: "%.2f", ch.stdDev) : "")
+                                sortValues.append(ch.stdDev.isFinite ? ch.stdDev : nil)
+                            }
+                            if showMedianCol {
+                                cells.append(ch.median.isFinite ? String(format: "%.1f", ch.median) : "")
+                                sortValues.append(ch.median.isFinite ? ch.median : nil)
+                            }
+                            if showMinCol {
+                                cells.append(String(ch.minValue))
+                                sortValues.append(Double(ch.minValue))
+                            }
+                            if showMaxCol {
+                                cells.append(String(ch.maxValue))
+                                sortValues.append(Double(ch.maxValue))
+                            }
+                            if config.includeIntDen {
+                                cells.append(ch.intDen.isFinite ? String(format: "%.1f", ch.intDen) : "")
+                                sortValues.append(ch.intDen.isFinite ? ch.intDen : nil)
+                            }
+                        } else {
+                            cells.append(""); sortValues.append(nil)
+                            if config.includeSpreadMetrics { cells.append(""); sortValues.append(nil) }
+                            if showMedianCol { cells.append(""); sortValues.append(nil) }
+                            if showMinCol { cells.append(""); sortValues.append(nil) }
+                            if showMaxCol { cells.append(""); sortValues.append(nil) }
+                            if config.includeIntDen { cells.append(""); sortValues.append(nil) }
+                        }
+                    }
+                }
+
+                if hasAnyFlaggedROI {
+                    let flagged = r.isFlagged || flaggedROIIDs.contains(r.roiID)
+                    cells.append(flagged ? "Yes" : "")
+                    sortValues.append(flagged ? 1.0 : 0.0)
+                }
+
+                pivotRows.append(SummaryRow(
+                    id: "roi.pivot.\(rIdx).\(r.roiID.uuidString)",
+                    groupLabel: item.name,
+                    metricLabel: "",
+                    cells: cells,
+                    sortValues: sortValues
+                ))
+            }
+
+            let subtitle = "\(uniqueROIs.count) ROI\(uniqueROIs.count == 1 ? "" : "s") · \(orderedChannelLabels.count) ch · Per ROI"
+            return SummaryTableResult(
+                title: "ROI Measurements Summary",
+                subtitle: subtitle,
+                columns: pivotCols,
+                rows: pivotRows,
+                notes: notes,
+                effectiveGrouping: .perROIPivot
+            )
+        }
+
         var rows: [SummaryRow] = []
 
         func appendGeometryAndTotalSpots(
@@ -844,16 +1224,17 @@ public enum SummaryTableEngine {
                             decimals: 2
                         ))
                     }
+                } else {
+                    rows.append(makeDistributionRow(
+                        id: "\(idPrefix).pixels",
+                        groupLabel: groupLabel,
+                        metricLabel: "Pixels",
+                        values: subset.map { Double($0.result.pixelCount) },
+                        metrics: metrics,
+                        decimals: 1,
+                        isIntegerQuantity: true
+                    ))
                 }
-                rows.append(makeDistributionRow(
-                    id: "\(idPrefix).pixels",
-                    groupLabel: groupLabel,
-                    metricLabel: "Pixels",
-                    values: subset.map { Double($0.result.pixelCount) },
-                    metrics: metrics,
-                    decimals: 1,
-                    isIntegerQuantity: true
-                ))
                 if hasCalibratedPerim {
                     let perims = subset.compactMap(\.result.perimeterUm)
                     if !perims.isEmpty {
@@ -965,7 +1346,7 @@ public enum SummaryTableEngine {
 
         switch effectiveGrouping {
         case .byChannel:
-            appendGeometryAndTotalSpots(idPrefix: "roi.dedup", groupLabel: "All ROIs (Deduplicated)", subset: normalizedROIs)
+            appendGeometryAndTotalSpots(idPrefix: "roi.dedup", groupLabel: "All ROIs", subset: normalizedROIs)
             for chLabel in orderedChannelLabels {
                 let matching = normalizedROIs.flatMap { r in r.channels.filter { $0.label == chLabel }.map(\.stat) }
                 appendChannelIntensityAndSpots(idPrefix: "roi.ch.\(chLabel)", groupLabel: chLabel, matching: matching)
@@ -1095,8 +1476,11 @@ public enum SummaryTableEngine {
             }
         case .byLayerAndChannel:
             effectiveGrouping = .byLayerAndChannel
-        case .byROI, .byFlagStatus, .byMaskLayer, .bySignalProfile:
+        case .byROI, .byFlagStatus, .byMaskLayer, .bySignalProfile, .perMaskLayerPivot, .perMaskObjectPivot:
             effectiveGrouping = config.grouping
+        case .perROIPivot:
+            effectiveGrouping = .perMaskLayerPivot
+            notes.append("Grouping 'Per ROI' is for ROIs; displaying Per Mask Layer.")
         case .byCellMembership:
             effectiveGrouping = isMultiLayer ? .byLayerAndChannel : .byChannel
             notes.append("Grouping '\(config.grouping.rawValue)' is only applicable to spot detections; displaying \(effectiveGrouping.rawValue).")
@@ -1108,20 +1492,32 @@ public enum SummaryTableEngine {
             case .byChannel: return "Channel"
             case .byROI: return "ROI"
             case .byFlagStatus: return "Flag Status"
-            case .byMaskLayer: return "Mask Layer"
+            case .byMaskLayer, .perMaskLayerPivot: return "Mask Layer"
             case .byLayerAndChannel: return "Layer · Channel"
             case .bySignalProfile: return "Signal Profile"
             case .byCellMembership: return "Channel"
+            case .perMaskObjectPivot: return "Cell ID"
+            case .perROIPivot: return "ROI"
             }
         }()
         let columns = makeColumns(groupTitle: groupTitle, metrics: metrics)
 
         guard !allObjects.isEmpty else {
             notes.append("No mask objects available to summarize.")
+            let emptyCols: [SummaryColumn] = {
+                switch effectiveGrouping {
+                case .perMaskLayerPivot:
+                    return [SummaryColumn(id: "layer", title: "Mask Layer", isNumeric: false), SummaryColumn(id: "objects", title: "Objects", isNumeric: true)]
+                case .perMaskObjectPivot:
+                    return [SummaryColumn(id: "cell_id", title: "Cell ID", isNumeric: true)]
+                default:
+                    return columns
+                }
+            }()
             return SummaryTableResult(
                 title: "Mask Object Summary",
                 subtitle: "0 objects",
-                columns: columns,
+                columns: emptyCols,
                 rows: [],
                 notes: notes,
                 effectiveGrouping: effectiveGrouping
@@ -1129,6 +1525,424 @@ public enum SummaryTableEngine {
         }
 
         let hasCalibratedArea = allObjects.contains { $0.areaUm2 != nil }
+        let hasAnyMaskSpots = allObjects.contains { $0.spotCount != nil }
+        let hasAnyFlaggedMask = allObjects.contains(where: \.isFlagged)
+
+        if effectiveGrouping == .perMaskLayerPivot {
+            let showMedianCol = metrics.contains(.median)
+            var pivotCols: [SummaryColumn] = [
+                SummaryColumn(id: "layer", title: "Mask Layer", isNumeric: false),
+                SummaryColumn(id: "objects", title: "Objects", isNumeric: true),
+            ]
+            if config.includeGeometry {
+                if hasCalibratedArea {
+                    pivotCols.append(SummaryColumn(id: "total_area_um2", title: "Total Area (µm²)", isNumeric: true))
+                    pivotCols.append(SummaryColumn(id: "mean_area_um2", title: "Mean Area (µm²)", isNumeric: true))
+                    if config.includeSpreadMetrics {
+                        pivotCols.append(SummaryColumn(id: "sd_area_um2", title: "SD Area", isNumeric: true))
+                    }
+                    if showMedianCol {
+                        pivotCols.append(SummaryColumn(id: "med_area_um2", title: "Med Area", isNumeric: true))
+                    }
+                } else {
+                    pivotCols.append(SummaryColumn(id: "total_area_px", title: "Total Area (px)", isNumeric: true))
+                    pivotCols.append(SummaryColumn(id: "mean_area_px", title: "Mean Area (px)", isNumeric: true))
+                    if config.includeSpreadMetrics {
+                        pivotCols.append(SummaryColumn(id: "sd_area_px", title: "SD Area (px)", isNumeric: true))
+                    }
+                }
+                pivotCols.append(SummaryColumn(id: "mean_circ", title: "Mean Circ", isNumeric: true))
+            }
+            if config.includeSpots && hasAnyMaskSpots {
+                pivotCols.append(SummaryColumn(id: "total_spots", title: "Total Spots", isNumeric: true))
+                pivotCols.append(SummaryColumn(id: "mean_spots", title: "Spots/Cell", isNumeric: true))
+                pivotCols.append(SummaryColumn(id: "pct_pos_cells", title: "% Cells w/ Spots", isNumeric: true))
+                if config.includeSpotDensity && hasCalibratedArea {
+                    pivotCols.append(SummaryColumn(id: "spot_density", title: "Spots/100µm²", isNumeric: true))
+                }
+            }
+            if config.includeIntensity {
+                for (cIdx, chLabel) in orderedChannelLabels.enumerated() {
+                    pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_mean", title: "\(chLabel) Mean", isNumeric: true))
+                    if config.includeSpreadMetrics {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_sd", title: "\(chLabel) SD", isNumeric: true))
+                    }
+                    if showMedianCol {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_med", title: "\(chLabel) Med", isNumeric: true))
+                    }
+                    if config.includeIntDen {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_intden", title: "\(chLabel) IntDen", isNumeric: true))
+                    }
+                }
+            }
+            if hasAnyFlaggedMask {
+                pivotCols.append(SummaryColumn(id: "flagged", title: "Flagged", isNumeric: true))
+            }
+
+            var byLayer: [String: [MaskObjectStat]] = [:]
+            for obj in allObjects {
+                byLayer[normalizeLayerName(obj.layerName), default: []].append(obj)
+            }
+
+            var pivotRows: [SummaryRow] = []
+            pivotRows.reserveCapacity(distinctLayers.count)
+            for (lIdx, lName) in distinctLayers.enumerated() {
+                let sub = byLayer[lName] ?? []
+                guard !sub.isEmpty else { continue }
+                var cells: [String] = [lName, String(sub.count)]
+                var sortValues: [Double?] = [nil, Double(sub.count)]
+                cells.reserveCapacity(pivotCols.count)
+                sortValues.reserveCapacity(pivotCols.count)
+
+                let areaUmValues = sub.compactMap(\.areaUm2)
+                if config.includeGeometry {
+                    if hasCalibratedArea {
+                        let aStats = computeStats(areaUmValues)
+                        if let tot = aStats.sum {
+                            cells.append(String(format: "%.2f", tot)); sortValues.append(tot)
+                        } else {
+                            cells.append(""); sortValues.append(nil)
+                        }
+                        if let mean = aStats.mean {
+                            cells.append(String(format: "%.2f", mean)); sortValues.append(mean)
+                        } else {
+                            cells.append(""); sortValues.append(nil)
+                        }
+                        if config.includeSpreadMetrics {
+                            if let sd = aStats.stdDev {
+                                cells.append(String(format: "%.2f", sd)); sortValues.append(sd)
+                            } else {
+                                cells.append(""); sortValues.append(nil)
+                            }
+                        }
+                        if showMedianCol {
+                            if let med = aStats.median {
+                                cells.append(String(format: "%.2f", med)); sortValues.append(med)
+                            } else {
+                                cells.append(""); sortValues.append(nil)
+                            }
+                        }
+                    } else {
+                        let pxStats = computeStats(sub.map { Double($0.areaPx) })
+                        if let tot = pxStats.sum {
+                            cells.append(String(format: "%.0f", tot)); sortValues.append(tot)
+                        } else {
+                            cells.append(""); sortValues.append(nil)
+                        }
+                        if let mean = pxStats.mean {
+                            cells.append(String(format: "%.1f", mean)); sortValues.append(mean)
+                        } else {
+                            cells.append(""); sortValues.append(nil)
+                        }
+                        if config.includeSpreadMetrics {
+                            if let sd = pxStats.stdDev {
+                                cells.append(String(format: "%.1f", sd)); sortValues.append(sd)
+                            } else {
+                                cells.append(""); sortValues.append(nil)
+                            }
+                        }
+                    }
+                    let circStats = computeStats(sub.map(\.circularity))
+                    if let mc = circStats.mean {
+                        cells.append(String(format: "%.3f", mc)); sortValues.append(mc)
+                    } else {
+                        cells.append(""); sortValues.append(nil)
+                    }
+                }
+
+                if config.includeSpots && hasAnyMaskSpots {
+                    let spotCounts = sub.compactMap(\.spotCount)
+                    if !spotCounts.isEmpty {
+                        let totalSpots = spotCounts.reduce(0, +)
+                        let meanSpots = Double(totalSpots) / Double(spotCounts.count)
+                        let posCells = spotCounts.filter { $0 > 0 }.count
+                        let pctPos = (Double(posCells) / Double(spotCounts.count)) * 100.0
+                        cells.append(String(totalSpots)); sortValues.append(Double(totalSpots))
+                        cells.append(String(format: "%.2f", meanSpots)); sortValues.append(meanSpots)
+                        cells.append(String(format: "%.1f", pctPos)); sortValues.append(pctPos)
+                        if config.includeSpotDensity && hasCalibratedArea {
+                            let totalArea = areaUmValues.reduce(0.0, +)
+                            if totalArea > 0 {
+                                let dens = (Double(totalSpots) / totalArea) * 100.0
+                                cells.append(String(format: "%.2f", dens)); sortValues.append(dens)
+                            } else {
+                                cells.append(""); sortValues.append(nil)
+                            }
+                        }
+                    } else {
+                        cells.append(""); sortValues.append(nil)
+                        cells.append(""); sortValues.append(nil)
+                        cells.append(""); sortValues.append(nil)
+                        if config.includeSpotDensity && hasCalibratedArea {
+                            cells.append(""); sortValues.append(nil)
+                        }
+                    }
+                }
+
+                if config.includeIntensity {
+                    for chLabel in orderedChannelLabels {
+                        let chStats = sub.flatMap { obj in
+                            obj.channels.filter { normalizeChannelLabel($0.channelLabel, index: $0.channelIndex) == chLabel }
+                        }
+                        if !chStats.isEmpty {
+                            let meanStats = computeStats(chStats.map(\.mean))
+                            if let m = meanStats.mean {
+                                cells.append(String(format: "%.2f", m)); sortValues.append(m)
+                            } else {
+                                cells.append(""); sortValues.append(nil)
+                            }
+                            if config.includeSpreadMetrics {
+                                if let sd = meanStats.stdDev {
+                                    cells.append(String(format: "%.2f", sd)); sortValues.append(sd)
+                                } else {
+                                    cells.append(""); sortValues.append(nil)
+                                }
+                            }
+                            if showMedianCol {
+                                if let med = meanStats.median {
+                                    cells.append(String(format: "%.1f", med)); sortValues.append(med)
+                                } else {
+                                    cells.append(""); sortValues.append(nil)
+                                }
+                            }
+                            if config.includeIntDen {
+                                let intDenStats = computeStats(chStats.map(\.intDen))
+                                if let mID = intDenStats.mean {
+                                    cells.append(String(format: "%.1f", mID)); sortValues.append(mID)
+                                } else {
+                                    cells.append(""); sortValues.append(nil)
+                                }
+                            }
+                        } else {
+                            cells.append(""); sortValues.append(nil)
+                            if config.includeSpreadMetrics { cells.append(""); sortValues.append(nil) }
+                            if showMedianCol { cells.append(""); sortValues.append(nil) }
+                            if config.includeIntDen { cells.append(""); sortValues.append(nil) }
+                        }
+                    }
+                }
+
+                if hasAnyFlaggedMask {
+                    let flaggedCount = sub.filter(\.isFlagged).count
+                    cells.append(String(flaggedCount))
+                    sortValues.append(Double(flaggedCount))
+                }
+
+                pivotRows.append(SummaryRow(
+                    id: "mask.layer.pivot.\(lIdx).\(lName)",
+                    groupLabel: lName,
+                    metricLabel: "",
+                    cells: cells,
+                    sortValues: sortValues
+                ))
+            }
+
+            let subtitle = "\(distinctLayers.count) layer\(distinctLayers.count == 1 ? "" : "s") · \(allObjects.count) object\(allObjects.count == 1 ? "" : "s") · Per Mask Layer"
+            return SummaryTableResult(
+                title: "Mask Object Summary",
+                subtitle: subtitle,
+                columns: pivotCols,
+                rows: pivotRows,
+                notes: notes,
+                effectiveGrouping: .perMaskLayerPivot
+            )
+        }
+
+        if effectiveGrouping == .perMaskObjectPivot {
+            let showMedianCol = metrics.contains(.median)
+            let showMinCol = metrics.contains(.min)
+            let showMaxCol = metrics.contains(.max)
+            let hasAnyROIName = allObjects.contains { ($0.roiName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) }
+            let hasCellTable = (cellTable != nil)
+            let channelsWithSpots: [String] = {
+                guard config.includeSpots, hasAnyMaskSpots, isMultiChannel else { return [] }
+                return orderedChannelLabels.filter { chLabel in
+                    allObjects.contains { obj in
+                        obj.channels.contains {
+                            normalizeChannelLabel($0.channelLabel, index: $0.channelIndex) == chLabel
+                                && ($0.spotCount ?? 0) > 0
+                        }
+                    }
+                }
+            }()
+
+            var pivotCols: [SummaryColumn] = []
+            if isMultiLayer {
+                pivotCols.append(SummaryColumn(id: "layer", title: "Mask Layer", isNumeric: false))
+            }
+            pivotCols.append(SummaryColumn(id: "cell_id", title: "Cell ID", isNumeric: true))
+            if hasAnyROIName {
+                pivotCols.append(SummaryColumn(id: "roi", title: "ROI", isNumeric: false))
+            }
+            if hasCellTable {
+                pivotCols.append(SummaryColumn(id: "profile", title: "Profile", isNumeric: false))
+            }
+            if config.includeGeometry {
+                if hasCalibratedArea {
+                    pivotCols.append(SummaryColumn(id: "area_um2", title: "Area (µm²)", isNumeric: true))
+                } else {
+                    pivotCols.append(SummaryColumn(id: "area_px", title: "Area (px)", isNumeric: true))
+                }
+                pivotCols.append(SummaryColumn(id: "circ", title: "Circ", isNumeric: true))
+            }
+            if config.includeSpots && hasAnyMaskSpots {
+                pivotCols.append(SummaryColumn(id: "spots", title: "Spots", isNumeric: true))
+                if config.includeSpotDensity && hasCalibratedArea {
+                    pivotCols.append(SummaryColumn(id: "spot_density", title: "Spots/100µm²", isNumeric: true))
+                }
+                for (cIdx, chLabel) in channelsWithSpots.enumerated() {
+                    pivotCols.append(SummaryColumn(id: "ch_spots_\(cIdx)", title: "\(chLabel) Spots", isNumeric: true))
+                }
+            }
+            if config.includeIntensity {
+                for (cIdx, chLabel) in orderedChannelLabels.enumerated() {
+                    pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_mean", title: "\(chLabel) Mean", isNumeric: true))
+                    if config.includeSpreadMetrics {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_sd", title: "\(chLabel) SD", isNumeric: true))
+                    }
+                    if showMedianCol {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_med", title: "\(chLabel) Med", isNumeric: true))
+                    }
+                    if showMinCol {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_min", title: "\(chLabel) Min", isNumeric: true))
+                    }
+                    if showMaxCol {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_max", title: "\(chLabel) Max", isNumeric: true))
+                    }
+                    if config.includeIntDen {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_intden", title: "\(chLabel) IntDen", isNumeric: true))
+                    }
+                }
+            }
+            if hasAnyFlaggedMask {
+                pivotCols.append(SummaryColumn(id: "flagged", title: "Flagged", isNumeric: false))
+            }
+
+            var pivotRows: [SummaryRow] = []
+            pivotRows.reserveCapacity(allObjects.count)
+            for (objIdx, obj) in allObjects.enumerated() {
+                let lName = normalizeLayerName(obj.layerName)
+                var cells: [String] = []
+                var sortValues: [Double?] = []
+                cells.reserveCapacity(pivotCols.count)
+                sortValues.reserveCapacity(pivotCols.count)
+
+                if isMultiLayer {
+                    cells.append(lName); sortValues.append(nil)
+                }
+                cells.append(String(obj.id)); sortValues.append(Double(obj.id))
+                if hasAnyROIName {
+                    let roiTrimmed = obj.roiName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    cells.append(roiTrimmed.isEmpty ? "Full Image" : roiTrimmed)
+                    sortValues.append(nil)
+                }
+                if hasCellTable {
+                    let prof = cellTable?[obj.id]?.signalProfile?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    cells.append(prof.isEmpty ? "Unclassified" : prof)
+                    sortValues.append(nil)
+                }
+                if config.includeGeometry {
+                    if hasCalibratedArea {
+                        if let a = obj.areaUm2, a.isFinite {
+                            cells.append(String(format: "%.2f", a)); sortValues.append(a)
+                        } else {
+                            cells.append(""); sortValues.append(nil)
+                        }
+                    } else {
+                        cells.append(String(obj.areaPx)); sortValues.append(Double(obj.areaPx))
+                    }
+                    cells.append(obj.circularity.isFinite ? String(format: "%.3f", obj.circularity) : "")
+                    sortValues.append(obj.circularity.isFinite ? obj.circularity : nil)
+                }
+                if config.includeSpots && hasAnyMaskSpots {
+                    if let s = obj.spotCount {
+                        cells.append(String(s)); sortValues.append(Double(s))
+                    } else {
+                        cells.append(""); sortValues.append(nil)
+                    }
+                    if config.includeSpotDensity && hasCalibratedArea {
+                        if let s = obj.spotCount, let a = obj.areaUm2, a.isFinite, a > 0 {
+                            let dens = (Double(s) / a) * 100.0
+                            cells.append(String(format: "%.2f", dens)); sortValues.append(dens)
+                        } else {
+                            cells.append(""); sortValues.append(nil)
+                        }
+                    }
+                    for chLabel in channelsWithSpots {
+                        let sc = obj.channels.first(where: {
+                            normalizeChannelLabel($0.channelLabel, index: $0.channelIndex) == chLabel
+                        })?.spotCount
+                        if let sc {
+                            cells.append(String(sc)); sortValues.append(Double(sc))
+                        } else {
+                            cells.append(""); sortValues.append(nil)
+                        }
+                    }
+                }
+                if config.includeIntensity {
+                    for chLabel in orderedChannelLabels {
+                        let chStat = obj.channels.first(where: {
+                            normalizeChannelLabel($0.channelLabel, index: $0.channelIndex) == chLabel
+                        })
+                        if let ch = chStat {
+                            cells.append(ch.mean.isFinite ? String(format: "%.2f", ch.mean) : "")
+                            sortValues.append(ch.mean.isFinite ? ch.mean : nil)
+                            if config.includeSpreadMetrics {
+                                cells.append(ch.stdDev.isFinite ? String(format: "%.2f", ch.stdDev) : "")
+                                sortValues.append(ch.stdDev.isFinite ? ch.stdDev : nil)
+                            }
+                            if showMedianCol {
+                                cells.append(ch.median.isFinite ? String(format: "%.1f", ch.median) : "")
+                                sortValues.append(ch.median.isFinite ? ch.median : nil)
+                            }
+                            if showMinCol {
+                                cells.append(String(ch.minValue))
+                                sortValues.append(Double(ch.minValue))
+                            }
+                            if showMaxCol {
+                                cells.append(String(ch.maxValue))
+                                sortValues.append(Double(ch.maxValue))
+                            }
+                            if config.includeIntDen {
+                                cells.append(ch.intDen.isFinite ? String(format: "%.1f", ch.intDen) : "")
+                                sortValues.append(ch.intDen.isFinite ? ch.intDen : nil)
+                            }
+                        } else {
+                            cells.append(""); sortValues.append(nil)
+                            if config.includeSpreadMetrics { cells.append(""); sortValues.append(nil) }
+                            if showMedianCol { cells.append(""); sortValues.append(nil) }
+                            if showMinCol { cells.append(""); sortValues.append(nil) }
+                            if showMaxCol { cells.append(""); sortValues.append(nil) }
+                            if config.includeIntDen { cells.append(""); sortValues.append(nil) }
+                        }
+                    }
+                }
+                if hasAnyFlaggedMask {
+                    cells.append(obj.isFlagged ? "Yes" : "")
+                    sortValues.append(obj.isFlagged ? 1.0 : 0.0)
+                }
+
+                let groupLbl = isMultiLayer ? "\(lName) #\(obj.id)" : "Cell #\(obj.id)"
+                pivotRows.append(SummaryRow(
+                    id: "mask.obj.pivot.\(objIdx).\(lName).\(obj.id)",
+                    groupLabel: groupLbl,
+                    metricLabel: "",
+                    cells: cells,
+                    sortValues: sortValues
+                ))
+            }
+
+            let subtitle = "\(allObjects.count) cell\(allObjects.count == 1 ? "" : "s") · \(distinctLayers.count) layer\(distinctLayers.count == 1 ? "" : "s") · Per Mask Cell"
+            return SummaryTableResult(
+                title: "Mask Object Summary",
+                subtitle: subtitle,
+                columns: pivotCols,
+                rows: pivotRows,
+                notes: notes,
+                effectiveGrouping: .perMaskObjectPivot
+            )
+        }
+
         var rows: [SummaryRow] = []
 
         func appendGeometryAndTotalSpots(
@@ -1294,7 +2108,7 @@ public enum SummaryTableEngine {
 
         case .byChannel:
             // Single-layer by channel: deduplicated geometry + one section per channel.
-            appendGeometryAndTotalSpots(idPrefix: "mask.bych.geom", groupLabel: "All Objects (Geometry)", objects: allObjects)
+            appendGeometryAndTotalSpots(idPrefix: "mask.bych.geom", groupLabel: "All Objects", objects: allObjects)
             for chLabel in orderedChannelLabels {
                 appendChannelStats(idPrefix: "mask.bych.\(chLabel)", groupLabel: chLabel, objects: allObjects, chLabel: chLabel)
             }
@@ -1374,7 +2188,7 @@ public enum SummaryTableEngine {
                 appendStratifiedGroup(idPrefix: "mask.profile.\(idx)", baseLabel: profile, objects: buckets[profile] ?? [])
             }
 
-        case .byCellMembership:
+        case .byCellMembership, .perROIPivot, .perMaskLayerPivot, .perMaskObjectPivot:
             break
         }
 
@@ -1445,7 +2259,7 @@ public enum SummaryTableEngine {
         case .byFlagStatus:
             effectiveGrouping = .byCellMembership
             notes.append("Spot detections do not have curation flags; displaying In Cell vs Outside.")
-        case .byROI, .byMaskLayer, .byLayerAndChannel, .bySignalProfile:
+        case .byROI, .byMaskLayer, .byLayerAndChannel, .bySignalProfile, .perROIPivot, .perMaskLayerPivot, .perMaskObjectPivot:
             effectiveGrouping = .byChannel
             notes.append("Grouping '\(config.grouping.rawValue)' is not applicable to spot detections; displaying By Channel.")
         }
@@ -1804,16 +2618,17 @@ public enum SummaryTableEngine {
                     metrics: metrics,
                     decimals: 3
                 ))
+            } else {
+                rows.append(makeDistributionRow(
+                    id: "particles.area_px",
+                    groupLabel: group,
+                    metricLabel: "Area (px)",
+                    values: particles.map { Double($0.pixelCount) },
+                    metrics: metrics,
+                    decimals: 1,
+                    isIntegerQuantity: true
+                ))
             }
-            rows.append(makeDistributionRow(
-                id: "particles.area_px",
-                groupLabel: group,
-                metricLabel: "Area (px)",
-                values: particles.map { Double($0.pixelCount) },
-                metrics: metrics,
-                decimals: 1,
-                isIntegerQuantity: true
-            ))
         }
 
         if config.includeIntensity {

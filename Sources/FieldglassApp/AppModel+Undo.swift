@@ -23,6 +23,10 @@ struct FieldglassUndoSnapshot: Sendable {
     let showMasks: Bool
     let maskOpacity: Float
     let maskRenderStyle: Int
+    let spatialMaskA: MaskPlane?
+    let spatialMaskAId: String?
+    let showDualMaskOverlay: Bool
+    let removedMaskLayerPaths: Set<String>
     let showSpotiflowOverlay: Bool
     let activeSpotiflowRunID: String?
     let hiddenSpotLayerIDs: Set<String>
@@ -73,6 +77,10 @@ extension AppModel {
             showMasks: showMasks,
             maskOpacity: maskOpacity,
             maskRenderStyle: maskRenderStyle,
+            spatialMaskA: spatialMaskA,
+            spatialMaskAId: spatialMaskAId,
+            showDualMaskOverlay: showDualMaskOverlay,
+            removedMaskLayerPaths: removedMaskLayerPaths,
             showSpotiflowOverlay: showSpotiflowOverlay,
             activeSpotiflowRunID: activeSpotiflowRunID,
             hiddenSpotLayerIDs: hiddenSpotLayerIDs,
@@ -226,12 +234,29 @@ extension AppModel {
             }
             return false
         }()
+        let spatialMaskAChanged: Bool = {
+            switch (spatialMaskA, snap.spatialMaskA) {
+            case (nil, nil): return false
+            case (nil, _?), (_?, nil): return true
+            case let (a?, b?):
+                return a.url != b.url
+                    || a.width != b.width
+                    || a.height != b.height
+                    || a.uniqueCellCount != b.uniqueCellCount
+                    || a.maxLabelID != b.maxLabelID
+            }
+        }()
+        let spatialOverlayChanged = spatialMaskAChanged
+            || spatialMaskAId != snap.spatialMaskAId
+            || showDualMaskOverlay != snap.showDualMaskOverlay
         let maskLayersChanged = prevMaskLayers != snap.maskLayers
             || prevActiveMaskID != snap.activeMaskLayerID
             || maskPlanes32Changed
         let maskVisualChanged = maskLayersChanged
+            || spatialOverlayChanged
             || dirtyMaskLayerIDs != snap.dirtyMaskLayerIDs
             || customColoredMaskLayerIDs != snap.customColoredMaskLayerIDs
+            || removedMaskLayerPaths != snap.removedMaskLayerPaths
             || showMasks != snap.showMasks
             || maskOpacity != snap.maskOpacity
             || maskRenderStyle != snap.maskRenderStyle
@@ -242,6 +267,13 @@ extension AppModel {
         activeMaskLayerID = snap.activeMaskLayerID
         dirtyMaskLayerIDs = snap.dirtyMaskLayerIDs
         customColoredMaskLayerIDs = snap.customColoredMaskLayerIDs
+        removedMaskLayerPaths = snap.removedMaskLayerPaths
+        spatialMaskA = snap.spatialMaskA
+        spatialMaskAId = snap.spatialMaskAId
+        showDualMaskOverlay = snap.showDualMaskOverlay
+        if spatialOverlayChanged {
+            spatialMaskGeneration += 1
+        }
         showMasks = snap.showMasks
         maskOpacity = snap.maskOpacity
         maskRenderStyle = snap.maskRenderStyle
@@ -346,7 +378,7 @@ extension AppModel {
                 extractActiveMaskStats()
             }
         }
-        let shouldRefreshCompartments = (maskLayersChanged || spotsChanged || roisChanged)
+        let shouldRefreshCompartments = (maskLayersChanged || spatialOverlayChanged || spotsChanged || roisChanged)
             && (cachedCompartmentAnalysis != nil || openWorkbenchWindows.contains(.exportStudio))
         if maskLayersChanged || maskVisualChanged {
             bumpMaskLayerVersion()

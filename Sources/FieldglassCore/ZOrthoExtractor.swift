@@ -474,10 +474,16 @@ public enum ZOrthoExtractor {
         rectInBundle: CGRect,
         title: String,
         highlightCellID: UInt16? = nil,
-        spots: [SpotiflowSpot] = []
+        spots: [SpotiflowSpot] = [],
+        isCancelled: (@Sendable () -> Bool)? = nil,
+        onProgress: (@Sendable (String) -> Void)? = nil
     ) throws -> CellZOrthoVolume {
+        try checkCancelled(isCancelled)
         guard source.sizeZ > 1 else {
             throw FieldglassError.fileUnreadable(source.fileURL, "3D orthogonal extraction requires a multi-Z stack (found \(source.sizeZ) Z plane).")
+        }
+        guard source.width > 0, source.height > 0 else {
+            throw FieldglassError.fileUnreadable(source.fileURL, "3D orthogonal extraction requires non-empty XY dimensions.")
         }
         let scaleX = source.coordinateScaleX
         let scaleY = source.coordinateScaleY
@@ -509,8 +515,24 @@ public enum ZOrthoExtractor {
         let h = max(1, y1 - y0)
         let tIndex = max(0, bundle.stackDimensions?.currentT ?? 0)
 
-        let rawVolumes = try readAllChannelsSubvolume(source: source, x: x0, y: y0, width: w, height: h, tIndex: tIndex)
-        let channels = buildChannelVolumes(rawVolumes: rawVolumes, source: source, bundle: bundle)
+        let rawVolumes = try readAllChannelsSubvolume(
+            source: source,
+            x: x0, y: y0, width: w, height: h,
+            tIndex: tIndex,
+            isCancelled: isCancelled,
+            onProgress: onProgress
+        )
+        try checkCancelled(isCancelled)
+        let channels = try buildChannelVolumes(
+            rawVolumes: rawVolumes,
+            source: source,
+            bundle: bundle,
+            isCancelled: isCancelled
+        )
+        guard !channels.isEmpty else {
+            throw FieldglassError.exportFailed("No image channels were available in the resolved 3D Z source.")
+        }
+        try checkCancelled(isCancelled)
 
         // Optional local Cellpose mask crop (inverse-mapped cleanly when bundle is overview-downsampled)
         var maskCrop: [UInt16]? = nil
@@ -568,91 +590,273 @@ public enum ZOrthoExtractor {
         source: ZVolumeSource,
         startInBundle: CGPoint,
         endInBundle: CGPoint,
-        lineWidthPx: Int = 1
+        lineWidthPx: Int = 1,
+        isCancelled: (@Sendable () -> Bool)? = nil,
+        onProgress: (@Sendable (String) -> Void)? = nil
     ) throws -> LineZCrossSection {
+        try checkCancelled(isCancelled)
         guard source.sizeZ > 1 else {
             throw FieldglassError.fileUnreadable(source.fileURL, "Line-Z extraction requires a multi-Z stack (found \(source.sizeZ) Z plane).")
         }
+        guard source.width > 0, source.height > 0 else {
+            throw FieldglassError.fileUnreadable(source.fileURL, "Line-Z extraction requires non-empty XY dimensions.")
+        }
         let scaleX = source.coordinateScaleX
         let scaleY = source.coordinateScaleY
-        let sx = Double(startInBundle.x) * scaleX - source.originOffsetX
-        let sy = Double(startInBundle.y) * scaleY - source.originOffsetY
-        let ex = Double(endInBundle.x) * scaleX - source.originOffsetX
-        let ey = Double(endInBundle.y) * scaleY - source.originOffsetY
+        let rawSX = Double(startInBundle.x) * scaleX - source.originOffsetX
+        let rawSY = Double(startInBundle.y) * scaleY - source.originOffsetY
+        let rawEX = Double(endInBundle.x) * scaleX - source.originOffsetX
+        let rawEY = Double(endInBundle.y) * scaleY - source.originOffsetY
+
+        // Clip ruler line cleanly against the resolved source tile bounds using Liang-Barsky.
+        guard let clipped = clipLineLiangBarsky(
+            x0: rawSX, y0: rawSY,
+            x1: rawEX, y1: rawEY,
+            minX: 0.0, minY: 0.0,
+            maxX: Double(max(0, source.width - 1)),
+            maxY: Double(max(0, source.height - 1))
+        ) else {
+            throw FieldglassError.exportFailed("Ruler line lies outside the resolved 3D Z tile bounds.")
+        }
+
+        let sx = clipped.sx
+        let sy = clipped.sy
+        let ex = clipped.ex
+        let ey = clipped.ey
 
         let dx = ex - sx
         let dy = ey - sy
-        let dist = max(1.0, (dx * dx + dy * dy).squareRoot())
+        let rawDist = (dx * dx + dy * dy).squareRoot()
+        let dist = max(1.0, rawDist)
         let steps = max(2, min(1024, Int(dist.rounded()) + 1))
         let avgScale = 0.5 * (scaleX + scaleY)
         let scaledLW = Int((Double(max(1, lineWidthPx)) * avgScale).rounded())
         let lw = max(1, min(51, scaledLW))
         let halfW = Double(lw - 1) * 0.5
-        // Unit perpendicular normal
-        let nx = -dy / dist
-        let ny = dx / dist
+        // Unit perpendicular normal (zero-safe even for 0/1-px clipped lines)
+        let nx = rawDist > 1e-9 ? (-dy / rawDist) : 0.0
+        let ny = rawDist > 1e-9 ? (dx / rawDist) : 0.0
 
-        // Tight bounding box covering the line + perpendicular half-width so HDF5 reads only the needed patch!
-        let pad = Int(ceil(halfW)) + 2
-        let minX = max(0, min(source.width - 1, Int(floor(min(sx, ex))) - pad))
-        let maxX = max(minX + 1, min(source.width, Int(ceil(max(sx, ex))) + pad + 1))
-        let minY = max(0, min(source.height - 1, Int(floor(min(sy, ey))) - pad))
-        let maxY = max(minY + 1, min(source.height, Int(ceil(max(sy, ey))) + pad + 1))
-        let cropW = maxX - minX
-        let cropH = maxY - minY
-
-        let tIndex = max(0, bundle.stackDimensions?.currentT ?? 0)
-        let rawVolumes = try readAllChannelsSubvolume(source: source, x: minX, y: minY, width: cropW, height: cropH, tIndex: tIndex)
-        let chVols = buildChannelVolumes(rawVolumes: rawVolumes, source: source, bundle: bundle)
-
-        // Precompute sample offsets in local crop coordinates
-        var sampleCoords: [[(x: Int, y: Int)]] = []
-        sampleCoords.reserveCapacity(steps)
+        // Precompute exact source-space sample coordinates along the clipped line.
+        var globalSampleCoords: [[(x: Int, y: Int)]] = []
+        globalSampleCoords.reserveCapacity(steps)
+        var bboxMinX = source.width - 1
+        var bboxMaxX = 0
+        var bboxMinY = source.height - 1
+        var bboxMaxY = 0
         for i in 0..<steps {
-            let t = steps > 1 ? Double(i) / Double(steps - 1) : 0
+            let t = steps > 1 ? Double(i) / Double(steps - 1) : 0.0
             let cx = sx + dx * t
             let cy = sy + dy * t
-            var pts: [(Int, Int)] = []
+            var pts: [(x: Int, y: Int)] = []
             pts.reserveCapacity(lw)
             for k in 0..<lw {
                 let off = Double(k) - halfW
-                let px = Int((cx + nx * off).rounded(.down)) - minX
-                let py = Int((cy + ny * off).rounded(.down)) - minY
-                if px >= 0 && px < cropW && py >= 0 && py < cropH {
+                let px = Int((cx + nx * off).rounded(.down))
+                let py = Int((cy + ny * off).rounded(.down))
+                if px >= 0 && px < source.width && py >= 0 && py < source.height {
                     pts.append((px, py))
                 }
             }
             if pts.isEmpty {
-                let px = min(max(0, Int(cx.rounded(.down)) - minX), cropW - 1)
-                let py = min(max(0, Int(cy.rounded(.down)) - minY), cropH - 1)
+                let px = min(max(0, Int(cx.rounded(.down))), source.width - 1)
+                let py = min(max(0, Int(cy.rounded(.down))), source.height - 1)
                 pts.append((px, py))
             }
-            sampleCoords.append(pts)
+            for (px, py) in pts {
+                if px < bboxMinX { bboxMinX = px }
+                if px > bboxMaxX { bboxMaxX = px }
+                if py < bboxMinY { bboxMinY = py }
+                if py > bboxMaxY { bboxMaxY = py }
+            }
+            globalSampleCoords.append(pts)
         }
 
-        let depth = source.sizeZ
-        let planeSize = cropW * cropH
-        let slices: [LineZCrossSection.ChannelSlice] = chVols.map { ch in
-            var out = [UInt16](repeating: 0, count: depth * steps)
-            for z in 0..<depth {
-                let zBase = z * planeSize
-                let rowBase = z * steps
-                for i in 0..<steps {
-                    let pts = sampleCoords[i]
-                    var sum = 0
-                    for (px, py) in pts {
-                        sum += Int(ch.voxels[zBase + py * cropW + px])
-                    }
-                    out[rowBase + i] = UInt16(clamping: sum / max(1, pts.count))
-                }
+        let minX = max(0, min(bboxMinX, source.width - 1))
+        let maxX = max(minX + 1, min(source.width, bboxMaxX + 1))
+        let minY = max(0, min(bboxMinY, source.height - 1))
+        let maxY = max(minY + 1, min(source.height, bboxMaxY + 1))
+        let cropW = maxX - minX
+        let cropH = maxY - minY
+        let depth = max(1, source.sizeZ)
+        let tIndex = max(0, bundle.stackDimensions?.currentT ?? 0)
+
+        let slices: [LineZCrossSection.ChannelSlice]
+        let segmentedThresholdPx = 131_072
+        if case .ims(let imsIdx) = source.backend, cropW * cropH > segmentedThresholdPx {
+            // Fast segmented HDF5 reading for large diagonal bounding boxes:
+            // split `steps` into ~96-step chunks and read ONLY each chunk's tight local bounding box,
+            // cutting HDF5 I/O & peak RAM by 5×–20× on long diagonal rulers!
+            let totalChannels = imsIdx.sizeC
+            guard totalChannels > 0 else {
+                throw FieldglassError.exportFailed("No image channels were available in the resolved 3D Z source.")
             }
-            return LineZCrossSection.ChannelSlice(
-                id: ch.id, label: ch.label, wavelengthNm: ch.wavelengthNm,
-                tint: ch.tint, lut: ch.lut, customLUTName: ch.customLUTName, customLUTPath: ch.customLUTPath,
-                blackPoint: ch.blackPoint, whitePoint: ch.whitePoint,
-                gamma: ch.gamma, isVisible: ch.isVisible,
-                pixels: out
+            let clampedT = min(max(0, tIndex), max(0, imsIdx.sizeT - 1))
+            let chunkStepCount = 96
+
+            struct LineSegmentBox {
+                let startStep: Int
+                let endStep: Int
+                let minX: Int
+                let minY: Int
+                let width: Int
+                let height: Int
+            }
+            var segments: [LineSegmentBox] = []
+            segments.reserveCapacity((steps + chunkStepCount - 1) / chunkStepCount)
+            var startStep = 0
+            while startStep < steps {
+                let endStep = min(steps, startStep + chunkStepCount)
+                var sMinX = source.width - 1
+                var sMaxX = 0
+                var sMinY = source.height - 1
+                var sMaxY = 0
+                for i in startStep..<endStep {
+                    for (px, py) in globalSampleCoords[i] {
+                        if px < sMinX { sMinX = px }
+                        if px > sMaxX { sMaxX = px }
+                        if py < sMinY { sMinY = py }
+                        if py > sMaxY { sMaxY = py }
+                    }
+                }
+                let segMinX = max(0, min(sMinX, source.width - 1))
+                let segMaxX = max(segMinX + 1, min(source.width, sMaxX + 1))
+                let segMinY = max(0, min(sMinY, source.height - 1))
+                let segMaxY = max(segMinY + 1, min(source.height, sMaxY + 1))
+                segments.append(LineSegmentBox(
+                    startStep: startStep,
+                    endStep: endStep,
+                    minX: segMinX,
+                    minY: segMinY,
+                    width: segMaxX - segMinX,
+                    height: segMaxY - segMinY
+                ))
+                startStep = endStep
+            }
+
+            var sampledChannels: [[UInt16]] = []
+            sampledChannels.reserveCapacity(totalChannels)
+            for c in 0..<totalChannels {
+                try checkCancelled(isCancelled)
+                onProgress?("Reading channel \(c + 1)/\(totalChannels)…")
+                var out = [UInt16](repeating: 0, count: depth * steps)
+                for (segIdx, seg) in segments.enumerated() {
+                    try checkCancelled(isCancelled)
+                    if segments.count > 1 {
+                        onProgress?("Reading channel \(c + 1)/\(totalChannels) · segment \(segIdx + 1)/\(segments.count)…")
+                    }
+                    let subvol = try IMSReader.readSubvolume(
+                        index: imsIdx,
+                        channel: c,
+                        x: seg.minX,
+                        y: seg.minY,
+                        width: seg.width,
+                        height: seg.height,
+                        tIndex: clampedT
+                    )
+                    let segPlaneSize = seg.width * seg.height
+                    guard subvol.count >= depth * segPlaneSize else {
+                        throw FieldglassError.fileUnreadable(source.fileURL, "IMS subvolume data truncated while reading Line-Z segment.")
+                    }
+                    for z in 0..<depth {
+                        let zBase = z * segPlaneSize
+                        let rowBase = z * steps
+                        for i in seg.startStep..<seg.endStep {
+                            let pts = globalSampleCoords[i]
+                            var sum = 0
+                            for (px, py) in pts {
+                                let lx = min(max(0, px - seg.minX), seg.width - 1)
+                                let ly = min(max(0, py - seg.minY), seg.height - 1)
+                                sum += Int(subvol[zBase + ly * seg.width + lx])
+                            }
+                            out[rowBase + i] = UInt16(clamping: sum / max(1, pts.count))
+                        }
+                    }
+                }
+                sampledChannels.append(out)
+            }
+
+            try checkCancelled(isCancelled)
+            onProgress?("Sampling oblique cross-section…")
+            let chVols = try buildChannelVolumes(
+                rawVolumes: sampledChannels,
+                source: source,
+                bundle: bundle,
+                isCancelled: isCancelled
             )
+            guard !chVols.isEmpty else {
+                throw FieldglassError.exportFailed("No image channels were available in the resolved 3D Z source.")
+            }
+            slices = chVols.map { ch in
+                let pixels: [UInt16]
+                if ch.voxels.count == depth * steps {
+                    pixels = ch.voxels
+                } else {
+                    var padded = [UInt16](repeating: 0, count: depth * steps)
+                    let copyCount = min(padded.count, ch.voxels.count)
+                    for idx in 0..<copyCount { padded[idx] = ch.voxels[idx] }
+                    pixels = padded
+                }
+                return LineZCrossSection.ChannelSlice(
+                    id: ch.id, label: ch.label, wavelengthNm: ch.wavelengthNm,
+                    tint: ch.tint, lut: ch.lut, customLUTName: ch.customLUTName, customLUTPath: ch.customLUTPath,
+                    blackPoint: ch.blackPoint, whitePoint: ch.whitePoint,
+                    gamma: ch.gamma, isVisible: ch.isVisible,
+                    pixels: pixels
+                )
+            }
+        } else {
+            let rawVolumes = try readAllChannelsSubvolume(
+                source: source,
+                x: minX, y: minY, width: cropW, height: cropH,
+                tIndex: tIndex,
+                isCancelled: isCancelled,
+                onProgress: onProgress
+            )
+            try checkCancelled(isCancelled)
+            let chVols = try buildChannelVolumes(
+                rawVolumes: rawVolumes,
+                source: source,
+                bundle: bundle,
+                isCancelled: isCancelled
+            )
+            guard !chVols.isEmpty else {
+                throw FieldglassError.exportFailed("No image channels were available in the resolved 3D Z source.")
+            }
+
+            try checkCancelled(isCancelled)
+            onProgress?("Sampling oblique cross-section…")
+            let planeSize = cropW * cropH
+            var builtSlices: [LineZCrossSection.ChannelSlice] = []
+            builtSlices.reserveCapacity(chVols.count)
+            for ch in chVols {
+                try checkCancelled(isCancelled)
+                var out = [UInt16](repeating: 0, count: depth * steps)
+                if ch.voxels.count >= depth * planeSize {
+                    for z in 0..<depth {
+                        let zBase = z * planeSize
+                        let rowBase = z * steps
+                        for i in 0..<steps {
+                            let pts = globalSampleCoords[i]
+                            var sum = 0
+                            for (px, py) in pts {
+                                let lx = min(max(0, px - minX), cropW - 1)
+                                let ly = min(max(0, py - minY), cropH - 1)
+                                sum += Int(ch.voxels[zBase + ly * cropW + lx])
+                            }
+                            out[rowBase + i] = UInt16(clamping: sum / max(1, pts.count))
+                        }
+                    }
+                }
+                builtSlices.append(LineZCrossSection.ChannelSlice(
+                    id: ch.id, label: ch.label, wavelengthNm: ch.wavelengthNm,
+                    tint: ch.tint, lut: ch.lut, customLUTName: ch.customLUTName, customLUTPath: ch.customLUTPath,
+                    blackPoint: ch.blackPoint, whitePoint: ch.whitePoint,
+                    gamma: ch.gamma, isVisible: ch.isVisible,
+                    pixels: out
+                ))
+            }
+            slices = builtSlices
         }
 
         let lengthUm: Double?
@@ -668,9 +872,12 @@ public enum ZOrthoExtractor {
         }()
 
         let lenLabel = lengthUm.map { String(format: "%.1f µm", $0) } ?? "\(steps) px"
+        let resolvedSourceDescription = clipped.clipped
+            ? "\(source.sourceDescription) (clipped to tile)"
+            : source.sourceDescription
         return LineZCrossSection(
             title: "Oblique Line-Z Cross-Section · \(lenLabel) × \(depth) Z (width \(lw) px)",
-            sourceDescription: source.sourceDescription,
+            sourceDescription: resolvedSourceDescription,
             lengthPx: steps,
             lineWidthPx: lw,
             sizeZ: depth,
@@ -747,6 +954,7 @@ public enum ZOrthoExtractor {
             let customLUT = resolveCustomLUT(name: customName, path: customPath)
             if customLUT == nil && lut == .invertedGray { invCount += 1 }
             let evalLUT: ChannelLUT = (customLUT == nil && lut == .invertedGray) ? .grayscale : lut
+            guard ch.voxels.count >= volume.sizeZ * planeSize else { continue }
             for idx in 0..<planeSize {
                 let raw: UInt16
                 if mip {
@@ -805,6 +1013,7 @@ public enum ZOrthoExtractor {
             let customLUT = resolveCustomLUT(name: customName, path: customPath)
             if customLUT == nil && lut == .invertedGray { invCount += 1 }
             let evalLUT: ChannelLUT = (customLUT == nil && lut == .invertedGray) ? .grayscale : lut
+            guard ch.voxels.count >= d * planeSize else { continue }
             for z in 0..<d {
                 let zBase = z * planeSize
                 for x in 0..<w {
@@ -866,6 +1075,7 @@ public enum ZOrthoExtractor {
             let customLUT = resolveCustomLUT(name: customName, path: customPath)
             if customLUT == nil && lut == .invertedGray { invCount += 1 }
             let evalLUT: ChannelLUT = (customLUT == nil && lut == .invertedGray) ? .grayscale : lut
+            guard ch.voxels.count >= d * planeSize else { continue }
             for y in 0..<h {
                 for z in 0..<d {
                     let zBase = z * planeSize
@@ -925,6 +1135,7 @@ public enum ZOrthoExtractor {
             let customLUT = resolveCustomLUT(name: customName, path: customPath)
             if customLUT == nil && lut == .invertedGray { invCount += 1 }
             let evalLUT: ChannelLUT = (customLUT == nil && lut == .invertedGray) ? .grayscale : lut
+            guard ch.pixels.count >= w * h else { continue }
             for idx in 0..<(w * h) {
                 let t = pow(min(max((Float(ch.pixels[idx]) - lo) * invSpan, 0), 1), g)
                 let rgb = evaluateColor(t: t, lut: evalLUT, tint: tint, customLUT: customLUT)
@@ -996,47 +1207,156 @@ public enum ZOrthoExtractor {
 
     // MARK: - Private helpers
 
+    @inline(__always)
+    private static func checkCancelled(_ isCancelled: (@Sendable () -> Bool)?) throws {
+        if isCancelled?() == true {
+            throw CancellationError()
+        }
+    }
+
+    /// Clips segment `(x0, y0) → (x1, y1)` against axis-aligned rectangle `[minX, maxX] × [minY, maxY]`
+    /// using the Liang-Barsky parametric clipping algorithm. Returns `nil` when completely outside.
+    private static func clipLineLiangBarsky(
+        x0: Double, y0: Double,
+        x1: Double, y1: Double,
+        minX: Double, minY: Double,
+        maxX: Double, maxY: Double
+    ) -> (sx: Double, sy: Double, ex: Double, ey: Double, clipped: Bool)? {
+        guard x0.isFinite, y0.isFinite, x1.isFinite, y1.isFinite,
+              minX <= maxX, minY <= maxY else { return nil }
+        let dx = x1 - x0
+        let dy = y1 - y0
+        var t0 = 0.0
+        var t1 = 1.0
+
+        let edges: [(p: Double, q: Double)] = [
+            (-dx, x0 - minX),
+            ( dx, maxX - x0),
+            (-dy, y0 - minY),
+            ( dy, maxY - y0)
+        ]
+
+        for (p, q) in edges {
+            if p == 0 {
+                if q < 0 { return nil }
+            } else {
+                let r = q / p
+                if p < 0 {
+                    if r > t1 { return nil }
+                    if r > t0 { t0 = r }
+                } else {
+                    if r < t0 { return nil }
+                    if r < t1 { t1 = r }
+                }
+            }
+        }
+        guard t0 <= t1 else { return nil }
+        let sx = min(max(x0 + t0 * dx, minX), maxX)
+        let sy = min(max(y0 + t0 * dy, minY), maxY)
+        let ex = min(max(x0 + t1 * dx, minX), maxX)
+        let ey = min(max(y0 + t1 * dy, minY), maxY)
+        let clipped = t0 > 1e-6 || t1 < (1.0 - 1e-6)
+        return (sx, sy, ex, ey, clipped)
+    }
+
+    /// Returns `true` when `bundle`'s 16-bit display window already matches the dynamic range of the raw
+    /// source pixels so `buildChannelVolumes` can avoid redundant per-channel HDF5 pyramid locks.
+    private static func displayWindowMatchesRawRange(
+        _ display: ChannelDisplaySettings,
+        metadata: TIFFMetadata,
+        samplePixels: [UInt16]
+    ) -> Bool {
+        guard !metadata.isFloat32Source,
+              metadata.bitsPerSample == 16,
+              display.whitePoint > display.blackPoint else {
+            return false
+        }
+        guard !samplePixels.isEmpty else { return true }
+        let strideStep = max(1, samplePixels.count / 16_384)
+        var vMin = UInt16.max
+        var vMax: UInt16 = 0
+        var i = 0
+        while i < samplePixels.count {
+            let v = samplePixels[i]
+            if v < vMin { vMin = v }
+            if v > vMax { vMax = v }
+            i += strideStep
+        }
+        let lo = Int(display.blackPoint)
+        let hi = Int(display.whitePoint)
+        if Int(vMin) >= hi { return false }
+        if lo > 64 && Int(vMax) < (lo / 2) { return false }
+        if hi >= 32_768 && Int(vMax) < max(512, hi / 16) { return false }
+        return true
+    }
+
     private static func readAllChannelsSubvolume(
         source: ZVolumeSource,
         x: Int,
         y: Int,
         width: Int,
         height: Int,
-        tIndex: Int = 0
+        tIndex: Int = 0,
+        isCancelled: (@Sendable () -> Bool)? = nil,
+        onProgress: (@Sendable (String) -> Void)? = nil
     ) throws -> [[UInt16]] {
+        try checkCancelled(isCancelled)
         switch source.backend {
         case .ims(let idx):
+            let total = idx.sizeC
+            guard total > 0 else { return [] }
             let clampedT = min(max(0, tIndex), max(0, idx.sizeT - 1))
-            return try (0..<idx.sizeC).map { c in
-                try IMSReader.readSubvolume(index: idx, channel: c, x: x, y: y, width: width, height: height, tIndex: clampedT)
+            var result: [[UInt16]] = []
+            result.reserveCapacity(total)
+            for c in 0..<total {
+                try checkCancelled(isCancelled)
+                onProgress?("Reading channel \(c + 1)/\(total)…")
+                let subvol = try IMSReader.readSubvolume(index: idx, channel: c, x: x, y: y, width: width, height: height, tIndex: clampedT)
+                result.append(subvol)
             }
+            return result
         case .tiffStack(let urls, let sizeC, let sizeZ, _, _):
+            guard sizeC > 0, sizeZ > 0, !urls.isEmpty else { return [] }
             let planeSize = width * height
             var result = Array(repeating: [UInt16](repeating: 0, count: sizeZ * planeSize), count: sizeC)
             if urls.count == 1 {
+                try checkCancelled(isCancelled)
                 let idx = try TIFFReader.inspectStack(url: urls[0])
                 let clampedT = min(max(0, tIndex), max(0, idx.sizeT - 1))
-                for z in 0..<sizeZ {
+                let maxZ = min(sizeZ, idx.sizeZ)
+                let maxC = min(sizeC, idx.sizeC)
+                for z in 0..<maxZ {
+                    try checkCancelled(isCancelled)
+                    onProgress?("Reading Z slice \(z + 1)/\(maxZ)…")
                     let dims = StackDimensions(sizeC: idx.sizeC, sizeZ: idx.sizeZ, sizeT: idx.sizeT,
                                                currentZ: z, currentT: clampedT, spacingZUm: idx.spacingZUm, isMIP: false)
                     try TIFFReader.withReader(index: idx, dims: dims) { read in
-                        for c in 0..<min(sizeC, idx.sizeC) {
+                        for c in 0..<maxC {
+                            try checkCancelled(isCancelled)
                             let plane = try read(c)
                             copyCrop(from: plane, x: x, y: y, width: width, height: height, into: &result[c], zOffset: z * planeSize)
                         }
                     }
                 }
             } else {
-                for (c, u) in urls.prefix(sizeC).enumerated() {
-                    let idx = try TIFFReader.inspectStack(url: u)
-                    let clampedT = min(max(0, tIndex), max(0, idx.sizeT - 1))
-                    for z in 0..<min(sizeZ, idx.sizeZ) {
-                        let dims = StackDimensions(sizeC: 1, sizeZ: idx.sizeZ, sizeT: idx.sizeT,
-                                                   currentZ: z, currentT: clampedT, spacingZUm: idx.spacingZUm, isMIP: false)
-                        try TIFFReader.withReader(index: idx, dims: dims) { read in
-                            let plane = try read(0)
-                            copyCrop(from: plane, x: x, y: y, width: width, height: height, into: &result[c], zOffset: z * planeSize)
-                        }
+                // Inspect each channel file ONCE up front, then iterate Z slices with cancellation & progress.
+                let channelURLs = Array(urls.prefix(sizeC))
+                var indices: [TIFFStackIndex] = []
+                indices.reserveCapacity(channelURLs.count)
+                for u in channelURLs {
+                    try checkCancelled(isCancelled)
+                    indices.append(try TIFFReader.inspectStack(url: u))
+                }
+                for z in 0..<sizeZ {
+                    try checkCancelled(isCancelled)
+                    onProgress?("Reading Z slice \(z + 1)/\(sizeZ)…")
+                    for (c, idx) in indices.enumerated() where z < idx.sizeZ {
+                        try checkCancelled(isCancelled)
+                        let clampedT = min(max(0, tIndex), max(0, idx.sizeT - 1))
+                        let page = idx.pageIndex(c: 0, z: z, t: clampedT)
+                        guard page >= 0 else { continue }
+                        let plane = try TIFFReader.readPlane(index: idx, pageIndex: page)
+                        copyCrop(from: plane, x: x, y: y, width: width, height: height, into: &result[c], zOffset: z * planeSize)
                     }
                 }
             }
@@ -1046,13 +1366,18 @@ public enum ZOrthoExtractor {
 
     private static func copyCrop(from plane: TIFFPlane, x: Int, y: Int, width: Int, height: Int, into dest: inout [UInt16], zOffset: Int) {
         let pw = plane.width
+        let srcCount = plane.pixels.count
+        let dstCount = dest.count
         for dy in 0..<height {
             let sy = y + dy
             guard sy >= 0, sy < plane.height else { continue }
             let srcRow = sy * pw + x
             let dstRow = zOffset + dy * width
             for dx in 0..<width {
-                if x + dx < pw { dest[dstRow + dx] = plane.pixels[srcRow + dx] }
+                let sx = x + dx
+                if sx >= 0 && sx < pw && srcRow + dx >= 0 && srcRow + dx < srcCount && dstRow + dx >= 0 && dstRow + dx < dstCount {
+                    dest[dstRow + dx] = plane.pixels[srcRow + dx]
+                }
             }
         }
     }
@@ -1060,13 +1385,17 @@ public enum ZOrthoExtractor {
     private static func buildChannelVolumes(
         rawVolumes: [[UInt16]],
         source: ZVolumeSource,
-        bundle: ChannelBundle
-    ) -> [CellZOrthoVolume.ChannelVolume] {
+        bundle: ChannelBundle,
+        isCancelled: (@Sendable () -> Bool)? = nil
+    ) throws -> [CellZOrthoVolume.ChannelVolume] {
         // Check if 3-channel 405+488+637 so far-red renders Magenta cleanly
         let presentNm = Set(source.channelWavelengths.compactMap { $0 })
         let farRedMagenta = presentNm.contains(405) && presentNm.contains(488) && !presentNm.contains(561) && !presentNm.contains(594)
 
-        return rawVolumes.enumerated().map { idx, voxels in
+        var channels: [CellZOrthoVolume.ChannelVolume] = []
+        channels.reserveCapacity(rawVolumes.count)
+        for (idx, voxels) in rawVolumes.enumerated() {
+            try checkCancelled(isCancelled)
             let nm = idx < source.channelWavelengths.count ? source.channelWavelengths[idx] : nil
             let label = idx < source.channelLabels.count ? source.channelLabels[idx] : "Channel \(idx + 1)"
             let matched: LoadedChannel? = {
@@ -1082,20 +1411,28 @@ public enum ZOrthoExtractor {
                 return nil
             }()
 
-            // Use the main window's exact overall-image B/W when viewing the same 3D stack.
-            // When mapping from a 2D processed/stitched TIFF back into raw `.ims`, sample the full-FOV
-            // pyramid overview plane (< 0.5 ms) so an empty cutout starts at the honest overall-image brightness
-            // (and clicking "Smart (Cutout)" stretches strictly to the cutout's voxels!).
+            // Use the main window's exact overall-image B/W when viewing the same 3D stack, or when the
+            // matched 16-bit bundle channel already shares the raw .ims dynamic range (avoiding redundant
+            // HDF5 locks). Only sample the .ims pyramid overview when raw .ims dynamic range differs.
             let isSameOpen = bundle.stackDimensions?.sizeZ == source.sizeZ
             let bw: (UInt16, UInt16)
-            if isSameOpen, let m = matched {
+            if isSameOpen, let m = matched, m.display.whitePoint > m.display.blackPoint {
                 bw = (m.display.blackPoint, max(m.display.whitePoint, m.display.blackPoint &+ 1))
-            } else if case .ims(let imsIdx) = source.backend,
-                      let overviewPlane = try? IMSReader.readPyramidPreviewPlane(index: imsIdx, channel: idx, targetMaxEdge: 256),
-                      !overviewPlane.pixels.isEmpty {
-                let stats = HistogramMath.computeStats(pixels: overviewPlane.pixels)
-                let w = HistogramMath.defaultWindow(for: stats)
-                bw = (w.black, max(w.white, w.black &+ 1))
+            } else if let m = matched,
+                      displayWindowMatchesRawRange(m.display, metadata: m.plane.metadata, samplePixels: voxels) {
+                bw = (m.display.blackPoint, max(m.display.whitePoint, m.display.blackPoint &+ 1))
+            } else if case .ims(let imsIdx) = source.backend {
+                try checkCancelled(isCancelled)
+                if let overviewPlane = try? IMSReader.readPyramidPreviewPlane(index: imsIdx, channel: idx, targetMaxEdge: 256),
+                   !overviewPlane.pixels.isEmpty {
+                    let stats = HistogramMath.computeStats(pixels: overviewPlane.pixels)
+                    let w = HistogramMath.defaultWindow(for: stats)
+                    bw = (w.black, max(w.white, w.black &+ 1))
+                } else {
+                    let stats = HistogramMath.computeStats(pixels: voxels)
+                    let w = HistogramMath.defaultWindow(for: stats)
+                    bw = (w.black, max(w.white, w.black &+ 1))
+                }
             } else {
                 let stats = HistogramMath.computeStats(pixels: voxels)
                 let w = HistogramMath.defaultWindow(for: stats)
@@ -1109,7 +1446,7 @@ public enum ZOrthoExtractor {
             } else {
                 tint = ChannelLoader.defaultTint(forWavelengthNm: nm, fallbackIndex: idx)
             }
-            return CellZOrthoVolume.ChannelVolume(
+            channels.append(CellZOrthoVolume.ChannelVolume(
                 id: idx,
                 label: matched?.label ?? label,
                 wavelengthNm: nm,
@@ -1122,8 +1459,9 @@ public enum ZOrthoExtractor {
                 gamma: matched?.display.gamma ?? 1.0,
                 isVisible: matched?.display.isVisible ?? true,
                 voxels: voxels
-            )
+            ))
         }
+        return channels
     }
 
     private static func bestContainingTile(

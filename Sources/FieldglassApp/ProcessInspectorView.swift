@@ -209,22 +209,11 @@ struct ProcessInspectorView: View {
             .disabled(!hasExportData)
             .help("Save analyzed tile CA & FFC metrics as CSV")
 
-            Button {
-                model.toggleSubwindowFloating(.processInspector)
-            } label: {
-                let isPinned = model.isSubwindowFloating(.processInspector)
-                Image(systemName: isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 10.5))
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSubwindowFloating(.processInspector)))
-            .help(model.isSubwindowFloating(.processInspector) ? "Unpin Process QC Investigator" : "Pin Process QC Investigator above canvas")
-
-            Button("Done") { model.closeSubwindow(.processInspector) }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                .keyboardShortcut(.cancelAction)
-                .help("Close Process QC Investigator (Esc)")
+            WorkbenchWindowTrailingControls(model: model, kind: .processInspector, showPin: true, onClose: nil)
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(Darkroom.sidebar)
     }
 
     // MARK: - Left Inspector (Tile Map + Per-Channel Metrics + Provenance)
@@ -261,12 +250,17 @@ struct ProcessInspectorView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
                 Spacer()
-                Button(vectorMode == .stitching ? "Showing" : "Show") {
+                DarkroomEyeToggle(
+                    isVisible: vectorMode == .stitching,
+                    label: "Vectors",
+                    bordered: true,
+                    helpText: vectorMode == .stitching
+                        ? "Stitching displacement vectors visible — click to hide"
+                        : "Display per-tile solved − nominal stitching displacement vectors separately from CA"
+                ) {
                     userPickedVectorMode = true
                     vectorMode = (vectorMode == .stitching) ? .off : .stitching
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: vectorMode == .stitching))
-                .help("Display per-tile solved − nominal stitching displacement vectors separately from CA")
             }
 
             HStack(spacing: 6) {
@@ -340,6 +334,7 @@ struct ProcessInspectorView: View {
                     .foregroundStyle(on ? Color.black.opacity(0.9) : Darkroom.text)
                     .background(RoundedRectangle(cornerRadius: 6).fill(on ? WorkbenchPalette.emerald : Color.white.opacity(0.07)))
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(on ? WorkbenchPalette.emerald : Darkroom.hairline))
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("Compare all unprocessed raw tiles placed onto the stitched canvas vs the final stitched mosaic")
@@ -409,6 +404,7 @@ struct ProcessInspectorView: View {
             .frame(height: 44)
             .background(RoundedRectangle(cornerRadius: 6).fill(on ? Color.white.opacity(0.90) : Color.white.opacity(0.05)))
             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(on ? Color.white : (cached != nil ? WorkbenchPalette.emerald.opacity(0.35) : Darkroom.hairline)))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("Inspect FFC & chromatic shift on tile \(tile.label)")
@@ -488,6 +484,7 @@ struct ProcessInspectorView: View {
                         .padding(8)
                         .background(RoundedRectangle(cornerRadius: 6).fill(on ? m.tint.color.opacity(0.14) : Color.black.opacity(0.24)))
                         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(on ? m.tint.color.opacity(0.75) : Darkroom.hairline))
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -610,24 +607,30 @@ struct ProcessInspectorView: View {
                         }
                     }
                 } else {
-                    Button {
+                    DarkroomEyeToggle(
+                        isVisible: vectorMode != .off,
+                        label: "CA Vectors",
+                        bordered: true,
+                        helpText: vectorMode != .off
+                            ? "Local chromatic aberration shift vectors visible — click to hide"
+                            : "Overlay 22× magnified local chromatic aberration shift arrows"
+                    ) {
                         userPickedVectorMode = true
                         vectorMode = (vectorMode == .off) ? .chromatic : .off
-                    } label: {
-                        Label("CA Vectors", systemImage: "arrow.up.right")
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: vectorMode != .off))
-                    .help("Overlay 22× magnified local chromatic aberration shift arrows")
                 }
 
-                Button {
+                DarkroomTogglePill(
+                    "Blink",
+                    systemImage: isBlinking ? "pause.fill" : "play.fill",
+                    isOn: isBlinking,
+                    helpText: isBlinking
+                        ? "Stop alternating between Raw and Corrected"
+                        : "Alternate smoothly between 0% Raw and 100% Corrected"
+                ) {
                     if viewMode == .ffcGain { viewMode = .blend }
                     toggleBlink()
-                } label: {
-                    Label(isBlinking ? "Stop Blink" : "Blink", systemImage: isBlinking ? "pause.fill" : "play.fill")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: isBlinking))
-                .help("Alternate smoothly between 0% Raw and 100% Corrected")
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
             .background(Color.black.opacity(0.22))

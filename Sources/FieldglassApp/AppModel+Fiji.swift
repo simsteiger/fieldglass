@@ -89,6 +89,7 @@ extension AppModel {
                 return
             }
             recordUndo("Import ImageJ ROIs")
+            spotROIRect = nil
             managedROIs.append(contentsOf: imported)
             selectedROIID = imported.first?.id
             selectedROIIDs = imported.first.map { [$0.id] } ?? []
@@ -138,10 +139,39 @@ extension AppModel {
         }
     }
 
+    func presentExportSelectedRoiSetPanel() {
+        let selIDs = effectiveSelectedROIIDs
+        let selected = managedROIs.filter { selIDs.contains($0.id) }
+        guard !selected.isEmpty else {
+            presentExportRoiSetPanel()
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Export Selected ROIs (RoiSet.zip)"
+        panel.nameFieldStringValue = "\(bundle?.title ?? "Fieldglass")_Selected_\(selected.count)_RoiSet.zip"
+        panel.allowedContentTypes = [.zip]
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        do {
+            try ImageJROICodec.save(selected, to: dest)
+            flashStatus("Exported \(selected.count) selected ROI\(selected.count == 1 ? "" : "s") to \(dest.lastPathComponent)")
+        } catch {
+            errorMessage = "RoiSet.zip export failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Deterministic sentinel UUID for the temporary `Crop_ROI` row synthesized from `spotROIRect` when `managedROIs` is empty.
+    static let syntheticCropROIID = UUID(uuidString: "00000000-0000-0000-0000-000000C20901")!
+
     func effectiveExportROIs() -> [ImageJROI] {
         var list = managedROIs
         if list.isEmpty, let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx {
-            list.append(ImageJROI.rectangle(name: "Crop_ROI", rect: r))
+            list.append(ImageJROI(
+                id: Self.syntheticCropROIID,
+                name: "Crop_ROI",
+                type: .rect,
+                bounds: r.standardized,
+                strokeColorARGB: 0xFF34D399
+            ))
         }
         return list
     }

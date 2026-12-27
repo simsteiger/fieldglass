@@ -91,6 +91,11 @@ final class QuickViewController: NSObject, NSWindowDelegate {
     }
 
     private func present(_ panel: NSPanel) {
+        let pointerScreen = WindowPlacement.screen(containing: NSEvent.mouseLocation)
+        let targetFrame = WindowPlacement.ensureOnScreen(panel.frame, preferredScreen: pointerScreen)
+        if targetFrame != panel.frame {
+            panel.setFrame(targetFrame, display: true)
+        }
         // macOS 14+ often ignores a lone activate() when triggered from Finder/Services; use every lever.
         // (.activateIgnoringOtherApps is a deprecated no-op since macOS 14, so it is omitted.)
         NSApp.activate()
@@ -175,7 +180,10 @@ final class QuickViewController: NSObject, NSWindowDelegate {
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
-        if NSApp.keyWindow?.firstResponder is NSTextView { return false }
+        if let fr = NSApp.keyWindow?.firstResponder {
+            if let text = fr as? NSText, text.isEditable { return false }
+            if let field = fr as? NSTextField, field.isEditable { return false }
+        }
         let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
@@ -190,7 +198,10 @@ final class QuickViewController: NSObject, NSWindowDelegate {
         if mods == [.command] {
             switch chars {
             case "l": model.loadSiblingStack(); return true
-            case "w": close(); return true
+            case "w":
+                if let panel, AppDelegate.shared?.dismissTopmostPopover(in: panel) == true { return true }
+                close()
+                return true
             case "1": model.actualSize(); return true
             case "=", "+": model.zoomStep(in: true); return true
             case "-": model.zoomStep(in: false); return true
@@ -204,6 +215,7 @@ final class QuickViewController: NSObject, NSWindowDelegate {
             case "A", "a": model.smartBrightnessAll(); return true
             case "F", "f": model.toggleFullWindowAll(); return true
             case "+", "=": model.zoomStep(in: true); return true
+            case "-", "_": model.zoomStep(in: false); return true
             default: return false
             }
         }
@@ -217,7 +229,8 @@ final class QuickViewController: NSObject, NSWindowDelegate {
         guard mods.isEmpty else { return false }
 
         switch Int(event.keyCode) {
-        case 53:                                                 // Escape: cancel load, dismiss error, then ruler, then close
+        case 53:                                                 // Escape: dismiss popover, cancel load, dismiss error, then ruler, then close
+            if let panel, AppDelegate.shared?.dismissTopmostPopover(in: panel) == true { return true }
             if model.isLoading { model.cancelLoad(); return true }
             if model.errorMessage != nil { model.dismissError(); return true }
             if !model.escapeAction() { close() }
@@ -437,14 +450,27 @@ private struct QuickTopBar: View {
                 PillGroup {
                     Button("1–99%") { model.autoWindowAll() }
                         .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isAutoWindowAll))
-                    Button("Smart") { model.smartBrightnessAll() }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.smartAutoLevelAll > 0))
-                        .help("Toggle Smart Brightness on/off (⇧A)")
-                    Button("Log") { model.toggleLogGamma() }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isLogGammaAll))
-                    Button("Full") { model.toggleFullWindowAll() }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isFullWindowAll))
-                        .help("Toggle Full range on/off (⇧F)")
+                    DarkroomTogglePill(
+                        "Smart",
+                        isOn: model.smartAutoLevelAll > 0,
+                        helpText: "Toggle Smart Brightness on/off (⇧A)"
+                    ) {
+                        model.smartBrightnessAll()
+                    }
+                    DarkroomTogglePill(
+                        "Log",
+                        isOn: model.isLogGammaAll,
+                        helpText: "Toggle log gamma 0.45 ↔ 1.00 (L)"
+                    ) {
+                        model.toggleLogGamma()
+                    }
+                    DarkroomTogglePill(
+                        "Full",
+                        isOn: model.isFullWindowAll,
+                        helpText: "Toggle Full range on/off (⇧F)"
+                    ) {
+                        model.toggleFullWindowAll()
+                    }
                 }
                 .fixedSize()
                 LUTMenu(selection: model.uniformLUT) { model.setLUTAll($0) }
@@ -452,26 +478,30 @@ private struct QuickTopBar: View {
                     .help("LUT for all channels (F cycles)")
             }
             if model.bundle?.isLabelMask != true {
-                Button { model.toggleClipOverlay() } label: {
-                    if compact {
-                        Image(systemName: "exclamationmark.square")
-                    } else {
-                        Label("Clip", systemImage: "exclamationmark.square")
-                    }
+                DarkroomTogglePill(
+                    compact ? nil : "Clip",
+                    systemImage: "exclamationmark.square",
+                    isOn: model.showClipOverlay,
+                    activeTint: Darkroom.amber,
+                    helpText: "HiLo clipping & 65535 saturation overlay (C)"
+                ) {
+                    model.toggleClipOverlay()
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showClipOverlay))
                 .fixedSize()
-                .help("HiLo clipping & 65535 saturation overlay (C)")
             }
             if let b = model.bundle {
                 MasksToggleButton(model: model, bundle: b)
                     .fixedSize()
             }
             if model.bundle?.dipsStages.count ?? 0 <= 1, model.bundle?.isLabelMask != true, model.bundle?.hasAnyRawSibling == true {
-                Button(model.showRaw ? "RAW" : (compact ? "Raw" : "Raw Blink")) { model.toggleRawBlink() }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showRaw))
-                    .fixedSize()
-                    .help("Blink raw sibling (Space)")
+                DarkroomTogglePill(
+                    "Raw",
+                    isOn: model.showRaw,
+                    helpText: "Toggle raw sibling view (Space blinks)"
+                ) {
+                    model.toggleRawBlink()
+                }
+                .fixedSize()
             }
             OverlayToggleButtons(model: model, allowWorkbenchTools: false)
                 .fixedSize()
@@ -544,6 +574,7 @@ struct EmeraldPillStyle: ButtonStyle {
             .foregroundStyle(emerald)
             .background(Capsule().fill(emerald.opacity(configuration.isPressed ? 0.28 : 0.16)))
             .overlay(Capsule().strokeBorder(emerald.opacity(0.55)))
+            .contentShape(Rectangle())
             .shadow(color: emerald.opacity(0.45), radius: 6)
     }
 }

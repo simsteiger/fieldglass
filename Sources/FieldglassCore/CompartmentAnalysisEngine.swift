@@ -416,7 +416,7 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
         switch summaryConfig.grouping {
         case .overall, .byChannel, .byROI:
             effectiveGrouping = summaryConfig.grouping
-        case .byFlagStatus, .byMaskLayer, .byLayerAndChannel, .bySignalProfile, .byCellMembership:
+        case .byFlagStatus, .byMaskLayer, .byLayerAndChannel, .bySignalProfile, .byCellMembership, .perROIPivot, .perMaskLayerPivot, .perMaskObjectPivot:
             effectiveGrouping = .byChannel
             summaryNotes.append("Grouping '\(summaryConfig.grouping.rawValue)' is not applicable to compartment records; displaying By Channel.")
         }

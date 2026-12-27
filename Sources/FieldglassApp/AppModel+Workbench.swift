@@ -62,7 +62,7 @@ enum CompareSource: Equatable {
 extension AppModel {
     // MARK: Reset
 
-    func resetWorkbenchState() {
+    func resetWorkbenchState(preserveReactiveManagers: Bool = false) {
         flushPendingAutoSaveSidecarIfNeeded()
         compareToken += 1
         compareMode = .off
@@ -75,7 +75,7 @@ extension AppModel {
         showPopulationPopover = false
         showProvenancePopover = false
         showStitchSeams = false
-        closeDataBoundSubwindows(keepRunningRunner: true)
+        closeDataBoundSubwindows(keepRunningRunner: true, preserveReactiveManagers: preserveReactiveManagers)
         inspectedSeamID = nil
         cachedProcessContext = nil
         processTileCache = [:]
@@ -128,6 +128,12 @@ extension AppModel {
         spotMaskRebindTask?.cancel()
         spotMaskRebindTask = nil
         spotMaskRebindToken &+= 1
+        spotProjectRebindTask?.cancel()
+        spotProjectRebindTask = nil
+        spotProjectRebindToken &+= 1
+        roiMeasureTask?.cancel()
+        roiMeasureTask = nil
+        roiMeasureToken &+= 1
         spotCellCountsCache = nil
         // Multi-ROI, Threshold, Colocalization, Pixel Matrix & Fiji Round-Trip state MUST reset on image switch
         // so ROIs and analyses from one image can NEVER leak or reappear on another image.
@@ -148,6 +154,7 @@ extension AppModel {
         activeMaskLayerID = nil
         bundleMaskSourceLayerID = nil
         dirtyMaskLayerIDs = []
+        removedMaskLayerPaths = []
         maskPlanes32ByID = [:]
         effectiveMask32Cache = [:]
         lastMaskStats = nil
@@ -417,8 +424,13 @@ extension AppModel {
     // MARK: Cell inspector
 
     var canSelectCells: Bool {
-        guard let b = bundle else { return false }
-        return (b.hasMaskOverlay || b.isLabelMask || spatialMaskA != nil || spatialMaskB != nil) && !rulerMode && !splitGrid
+        guard let b = bundle, !rulerMode, !splitGrid else { return false }
+        let maskVisible = showMasks || b.isLabelMask || showDualMaskOverlay
+        guard maskVisible else { return false }
+        if !b.isLabelMask && !showDualMaskOverlay && !maskLayers.isEmpty {
+            guard activeMaskLayer?.isVisible == true else { return false }
+        }
+        return b.hasMaskOverlay || b.isLabelMask || spatialMaskA != nil || spatialMaskB != nil
     }
 
     /// Label under an image pixel, independent of the mask-overlay visibility toggle.
@@ -490,6 +502,18 @@ extension AppModel {
     /// Selects a cell from the population list and centers the canvas on its centroid at 200 %.
     func selectAndCenter(cell id: UInt16) {
         if splitGrid { toggleSplitGrid() }
+        if let b = bundle, !b.isLabelMask && !showDualMaskOverlay {
+            if !showMasks && (b.hasMaskOverlay || !maskLayers.isEmpty) {
+                showMasks = true
+            }
+            if !maskLayers.isEmpty,
+               let activeID = activeMaskLayer?.id,
+               let idx = maskLayers.firstIndex(where: { $0.id == activeID }),
+               !maskLayers[idx].isVisible {
+                maskLayers[idx].isVisible = true
+                bumpMaskLayerVersion()
+            }
+        }
         selectCell(id: id)
         if let s = bundle?.cellTable?.cellsByID[id], let cx = s.centroidX, let cy = s.centroidY {
             focus(onImage: CGPoint(x: cx, y: cy), atScale: 2.0)
@@ -922,7 +946,8 @@ extension AppModel {
     func openSpotiflowInvestigator(scope explicitScope: SpotInvestigationScope? = nil) {
         if let explicitScope {
             spotInvestigationScope = explicitScope
-        } else if let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx {
+        } else if let ctx = activeRegionContext, ctx.rect.width >= 4, ctx.rect.height >= 4 {
+            let r = ctx.rect
             spotInvestigationScope = .region(minX: r.minX, minY: r.minY, maxX: r.maxX, maxY: r.maxY)
         } else if let cid = selectedCellID, let ds = effectiveSpotiflow, (ds.totalSpotsPerCell[cid] ?? 0) > 0 {
             spotInvestigationScope = .cell(cid)
@@ -1089,12 +1114,7 @@ extension AppModel {
     func toggleSpotROIMode(autoOpenInvestigator: Bool = false) {
         guard bundle != nil else { return }
         if splitGrid {
-            if autoOpenInvestigator {
-                toggleSplitGrid() // Auto-exit Split Grid when user clicks "Pick Region on Image…" from Investigator!
-            } else {
-                flashStatus("Exit Split Grid (G) to draw a crop / ROI box")
-                return
-            }
+            toggleSplitGrid()
         }
         // Always allow toggling OFF cleanly if already in ROI mode!
         if spotROIMode {
@@ -1111,9 +1131,6 @@ extension AppModel {
         exitAllInteractiveModes(keeping: "crop")
         spotROIMode = true
         spotROIOpensInvestigatorOnRelease = autoOpenInvestigator
-        if ruler != nil {
-            clearRuler()
-        }
         if compareMode != .off { setCompare(.off) }
         if autoOpenInvestigator { showSpotiflowOverlay = true }
         flashStatus("Drag a Crop / ROI box on the image — use it for 3D Z-View, Export & Crop, or Spots (Esc cancels)")
@@ -1189,6 +1206,9 @@ extension AppModel {
         spotROIMode = false
         spotROIOpensInvestigatorOnRelease = false
         spotROIDragStart = nil
+        if analysisScope == .quickCrop {
+            setAnalysisScope(.fullImage)
+        }
     }
 
     func clearSpotROIRect() {
@@ -1478,7 +1498,7 @@ extension AppModel {
 
     var canOpenZOrtho: Bool {
         guard let b = bundle, !b.isLabelMask, !b.isStandardRGB else { return false }
-        return ZOrthoExtractor.likelyHasZSource(for: b)
+        return hasZOrthoSource
     }
 
     /// Explicit dynamic label so the microscopist ALWAYS sees which ROI/cell/line 3D Z-View will inspect!

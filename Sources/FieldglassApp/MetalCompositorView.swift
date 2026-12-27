@@ -17,10 +17,16 @@ struct MetalCompositorView: NSViewRepresentable {
 
     func updateNSView(_ nsView: CompositorMTKView, context: Context) {
         if model.canvas !== nsView { model.canvas = nsView }
+        let hasBundle = model.bundle != nil
+        if nsView.isHidden == hasBundle {
+            nsView.isHidden = !hasBundle
+        }
         // Reading textureGeneration registers observation: a new bundle (Finder double-click,
         // QuickView promotion) re-reports the viewport so fit() uses this view's real bounds.
         nsView.noteTextureGeneration(model.textureGeneration)
-        nsView.needsDisplay = true
+        if hasBundle {
+            nsView.needsDisplay = true
+        }
     }
 }
 
@@ -680,8 +686,8 @@ enum CompositorShader {
             color = fg_composite(tex, ch, n, only, img, px, lod, fullMask, clipOverlay, clipKind, lutAtlas, 0u);
         }
 
-        // Optional spatially resolved Registration Error Heatmap (r32Float µm).
-        if (sp.showErrorHeatmap != 0u) {
+        // Optional spatially resolved Registration Error Heatmap (r32Float µm) on Composite / Merged tiles.
+        if (sp.showErrorHeatmap != 0u && only < 0 && tileSource != 1u) {
             float2 normUV = float2((img.x + 0.5) / max(1.0, W), (img.y + 0.5) / max(1.0, H));
             float errUm = fg_sampleErrorMap(errorTex, normUV);
             if (errUm < 0.0) {
@@ -697,11 +703,12 @@ enum CompositorShader {
             }
         }
 
-        // Dual-Mask Bleed-Through & Disagreement overlay (Mask A Cyan outline, Mask B Gold outline, disagreement fill).
-        if (sp.dualMaskMode == 1u && hasMask) {
+        // Dual-Mask Bleed-Through & Disagreement overlay (Mask A Cyan outline, Mask B Gold outline, disagreement fill)
+        // rendered on Composite / Merged tiles (and full-frame single view).
+        if (sp.dualMaskMode == 1u && hasMask && only < 0 && tileSource != 1u) {
             uint idA = maskTex.read(px).r;
             uint idB = maskBTex.read(px).r;
-            float k = clamp(maskOpacity / 0.85, 0.0, 1.0);
+            float k = clamp(maskOpacity, 0.0, 1.0);
             const float3 cyanA = float3(0.14, 0.92, 1.00);
             const float3 goldB = float3(1.00, 0.82, 0.22);
             const float3 disagreeFill = float3(1.00, 0.28, 0.52);
@@ -723,13 +730,13 @@ enum CompositorShader {
             }
         } else if (maskMode == 3u) {
             // Live multi-layer / custom-tinted mask composite (premultiplied RGBA8 baked at k=1.0,
-            // scaled on GPU by maskOpacity / 0.85 for zero-rebuild 120 FPS opacity scrubbing).
+            // scaled linearly on GPU by maskOpacity for zero-rebuild 120 FPS opacity scrubbing).
             uint mw = multiMaskTex.get_width();
             uint mh = multiMaskTex.get_height();
             if (mw > 0u && mh > 0u) {
                 uint2 mpx = uint2(min(floor(img * float2(float(mw), float(mh)) / float2(max(1.0, W), max(1.0, H))),
                                       float2(float(mw - 1u), float(mh - 1u))));
-                float k = clamp(maskOpacity / 0.85, 0.0, 1.0);
+                float k = clamp(maskOpacity, 0.0, 1.0);
                 float4 ov = multiMaskTex.read(mpx) * k;
                 color = clamp(ov.rgb + color * (1.0 - ov.a), 0.0, 1.0);
             }
@@ -741,13 +748,13 @@ enum CompositorShader {
                 uint id = maskTex.read(px).r;
                 if (id > 0u) {
                     float3 col = labelColor(id);
-                    float baseOp = maskOpacity;
-                    float k = baseOp / 0.85;
+                    float baseOp = clamp(maskOpacity, 0.0, 1.0);
+                    float k = baseOp;
                     if (filterOn) {
                         bool match = (id < 65536u) && (((matchBits[id >> 5u] >> (id & 31u)) & 1u) != 0u);
                         if (match) {
                             k = (maskMode == 0u) ? 1.0 : k;
-                            baseOp = (maskMode == 0u) ? 0.85 : baseOp;
+                            baseOp = (maskMode == 0u) ? 1.0 : baseOp;
                         } else {
                             k = (maskMode == 0u) ? 0.0 : k * 0.2;
                             baseOp = (maskMode == 0u) ? 0.0 : baseOp * 0.2;
@@ -778,8 +785,8 @@ enum CompositorShader {
         if (selectedID > 0u && hasMask) { color = fg_cellHalo(color, maskTex, img, px, selectedID, scale, iW, iH); }
 
         // Live GPU Interactive Thresholding preview (Red fill / Over-Under / Cyan boundary outline).
-        // Honors active ROI/Crop scope (Rect, exact Oval ellipse, or Polygon/Freehand mask texture)!
-        if (th.enabled != 0u && int(th.channelIndex) < n && (only < 0 || only == int(th.channelIndex))) {
+        // Honors active ROI/Crop scope (Rect, exact Oval ellipse, or Polygon/Freehand mask texture) and never leaks onto Partner tiles!
+        if (th.enabled != 0u && tileSource != 1u && int(th.channelIndex) < n && (only < 0 || only == int(th.channelIndex))) {
             bool hasROI = (th.roiBounds.z > th.roiBounds.x && th.roiBounds.w > th.roiBounds.y);
             bool inROI = true;
             if (hasROI) {
@@ -998,21 +1005,109 @@ private struct MaskIdentity: Equatable {
     let spatialGen: Int
 }
 
-/// Compiled MSL objects shared by the main window, the QuickView HUD and the offscreen self-test.
-struct CompositorPipelines {
+/// Compiled MSL compute + render PSOs shared by the main window, secondary windows, QuickView HUD, and offscreen self-test.
+struct CompositorPipelines: @unchecked Sendable {
     let library: MTLLibrary
     let mipMean: MTLComputePipelineState
     let mipMax: MTLComputePipelineState
+    let pipeline: MTLRenderPipelineState
+    let pointPipeline: MTLRenderPipelineState
 
-    static func make(device: MTLDevice) throws -> CompositorPipelines {
+    private struct CacheKey: Hashable, Sendable {
+        let deviceRegistryID: UInt64
+        let pixelFormatRaw: UInt
+    }
+
+    private final class CacheStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [CacheKey: CompositorPipelines] = [:]
+        private var prewarmedKeys: Set<CacheKey> = []
+
+        func get(_ key: CacheKey) -> CompositorPipelines? {
+            lock.withLock { entries[key] }
+        }
+
+        func store(_ value: CompositorPipelines, for key: CacheKey) {
+            lock.withLock {
+                entries[key] = value
+                prewarmedKeys.insert(key)
+            }
+        }
+
+        func markPrewarmStarted(_ key: CacheKey) -> Bool {
+            lock.withLock {
+                if entries[key] != nil || prewarmedKeys.contains(key) { return false }
+                prewarmedKeys.insert(key)
+                return true
+            }
+        }
+    }
+
+    private static let cacheStore = CacheStore()
+
+    static func cachedIfReady(device: MTLDevice, pixelFormat: MTLPixelFormat) -> CompositorPipelines? {
+        let key = CacheKey(deviceRegistryID: device.registryID, pixelFormatRaw: pixelFormat.rawValue)
+        return cacheStore.get(key)
+    }
+
+    static func make(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) throws -> CompositorPipelines {
         let library = try device.makeLibrary(source: CompositorShader.source, options: nil)
         guard let mean = library.makeFunction(name: "fg_mip_mean"),
               let max = library.makeFunction(name: "fg_mip_max") else {
             throw FieldglassError.exportFailed("Metal: mip kernels missing from the compositor library")
         }
-        return CompositorPipelines(library: library,
-                                   mipMean: try device.makeComputePipelineState(function: mean),
-                                   mipMax: try device.makeComputePipelineState(function: max))
+        let mipMean = try device.makeComputePipelineState(function: mean)
+        let mipMax = try device.makeComputePipelineState(function: max)
+
+        let desc = MTLRenderPipelineDescriptor()
+        desc.label = "Fieldglass r16Uint+r32Uint compositor"
+        desc.vertexFunction = library.makeFunction(name: "fg_vertex")
+        desc.fragmentFunction = library.makeFunction(name: "fg_fragment")
+        desc.colorAttachments[0].pixelFormat = pixelFormat
+        let pipeline = try device.makeRenderPipelineState(descriptor: desc)
+
+        let pDesc = MTLRenderPipelineDescriptor()
+        pDesc.label = "Fieldglass instanced transcript point cloud"
+        pDesc.vertexFunction = library.makeFunction(name: "fg_point_vertex")
+        pDesc.fragmentFunction = library.makeFunction(name: "fg_point_fragment")
+        pDesc.colorAttachments[0].pixelFormat = pixelFormat
+        pDesc.colorAttachments[0].isBlendingEnabled = true
+        pDesc.colorAttachments[0].rgbBlendOperation = .add
+        pDesc.colorAttachments[0].alphaBlendOperation = .add
+        pDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        pDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        pDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        pDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        let pointPipeline = try device.makeRenderPipelineState(descriptor: pDesc)
+
+        return CompositorPipelines(
+            library: library,
+            mipMean: mipMean,
+            mipMax: mipMax,
+            pipeline: pipeline,
+            pointPipeline: pointPipeline
+        )
+    }
+
+    static func cachedOrMake(device: MTLDevice, pixelFormat: MTLPixelFormat) throws -> CompositorPipelines {
+        let key = CacheKey(deviceRegistryID: device.registryID, pixelFormatRaw: pixelFormat.rawValue)
+        if let hit = cacheStore.get(key) { return hit }
+        let built = try make(device: device, pixelFormat: pixelFormat)
+        cacheStore.store(built, for: key)
+        return built
+    }
+
+    /// Pre-compiles the ~780-line MSL library and all compute + render PSOs off `@MainActor` on launch.
+    static func prewarmAsync(pixelFormat: MTLPixelFormat = .bgra8Unorm) {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let key = CacheKey(deviceRegistryID: device.registryID, pixelFormatRaw: pixelFormat.rawValue)
+        guard cacheStore.markPrewarmStarted(key) else { return }
+        Task.detached(priority: .utility) {
+            guard let dev = MTLCreateSystemDefaultDevice() else { return }
+            if let built = try? CompositorPipelines.make(device: dev, pixelFormat: pixelFormat) {
+                cacheStore.store(built, for: key)
+            }
+        }
     }
 }
 
@@ -1020,9 +1115,8 @@ struct CompositorPipelines {
 final class MetalCompositor {
     let device: MTLDevice
     private let queue: MTLCommandQueue
-    private let pipeline: MTLRenderPipelineState
-    private let pointPipeline: MTLRenderPipelineState
-    private let pipelines: CompositorPipelines
+    private let pixelFormat: MTLPixelFormat
+    private var pipelines: CompositorPipelines?
     private let placeholder: MTLTexture
     private let placeholderU32: MTLTexture
     private let placeholderF32: MTLTexture
@@ -1102,44 +1196,22 @@ final class MetalCompositor {
         let layers: [MultiMaskLayerKey]
     }
 
-    /// Main window and QuickView HUD share one runtime-compiled library per device.
-    private static var cached: (device: MTLDevice, pipelines: CompositorPipelines)?
-
-    private static func pipelines(for device: MTLDevice) throws -> CompositorPipelines {
-        if let cached, cached.device === device { return cached.pipelines }
-        let p = try CompositorPipelines.make(device: device)
-        cached = (device, p)
-        return p
-    }
-
-    init(device: MTLDevice, pixelFormat: MTLPixelFormat) throws {
+    init(device: MTLDevice, pixelFormat: MTLPixelFormat, deferCompileIfUnwarmed: Bool = false) throws {
         self.device = device
+        self.pixelFormat = pixelFormat
         guard let queue = device.makeCommandQueue() else {
             throw FieldglassError.exportFailed("Metal: could not create command queue")
         }
         self.queue = queue
 
-        pipelines = try Self.pipelines(for: device)
-        let desc = MTLRenderPipelineDescriptor()
-        desc.label = "Fieldglass r16Uint+r32Uint compositor"
-        desc.vertexFunction = pipelines.library.makeFunction(name: "fg_vertex")
-        desc.fragmentFunction = pipelines.library.makeFunction(name: "fg_fragment")
-        desc.colorAttachments[0].pixelFormat = pixelFormat
-        pipeline = try device.makeRenderPipelineState(descriptor: desc)
-
-        let pDesc = MTLRenderPipelineDescriptor()
-        pDesc.label = "Fieldglass instanced transcript point cloud"
-        pDesc.vertexFunction = pipelines.library.makeFunction(name: "fg_point_vertex")
-        pDesc.fragmentFunction = pipelines.library.makeFunction(name: "fg_point_fragment")
-        pDesc.colorAttachments[0].pixelFormat = pixelFormat
-        pDesc.colorAttachments[0].isBlendingEnabled = true
-        pDesc.colorAttachments[0].rgbBlendOperation = .add
-        pDesc.colorAttachments[0].alphaBlendOperation = .add
-        pDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        pDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        pDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
-        pDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        pointPipeline = try device.makeRenderPipelineState(descriptor: pDesc)
+        if let ready = CompositorPipelines.cachedIfReady(device: device, pixelFormat: pixelFormat) {
+            self.pipelines = ready
+        } else if deferCompileIfUnwarmed {
+            self.pipelines = nil
+            CompositorPipelines.prewarmAsync(pixelFormat: pixelFormat)
+        } else {
+            self.pipelines = try CompositorPipelines.cachedOrMake(device: device, pixelFormat: pixelFormat)
+        }
 
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Uint, width: 1, height: 1, mipmapped: false)
         td.usage = .shaderRead
@@ -1398,10 +1470,23 @@ final class MetalCompositor {
         enc.endEncoding()
     }
 
+    private func ensurePipelines() -> CompositorPipelines? {
+        if let pipelines { return pipelines }
+        if let ready = CompositorPipelines.cachedIfReady(device: device, pixelFormat: pixelFormat) {
+            pipelines = ready
+            return ready
+        }
+        if let built = try? CompositorPipelines.cachedOrMake(device: device, pixelFormat: pixelFormat) {
+            pipelines = built
+            return built
+        }
+        return nil
+    }
+
     /// Uploads corrected planes once per bundle (reusing same-size textures), raw planes lazily while
     /// raw blink is on, and the mask only when its identity changes. Mips are generated on the GPU in a
     /// command buffer committed before the frame's render pass.
-    private func syncTextures(_ model: AppModel, _ bundle: ChannelBundle) {
+    private func syncTextures(_ model: AppModel, _ bundle: ChannelBundle, pipelines: CompositorPipelines) {
         // When Clip is on, build the peak-preserving max mip pyramid so saturated / >= W pixels
         // never get averaged away at zoomed-out Fit scale.
         let peak = model.peakPreservingMip || model.showClipOverlay
@@ -2038,7 +2123,11 @@ final class MetalCompositor {
     func draw(in view: MTKView, model: AppModel) {
         guard let rpd = view.currentRenderPassDescriptor,
               let drawable = view.currentDrawable else { return }
-        if let bundle = model.bundle { syncTextures(model, bundle) }
+        let activeBundle = model.bundle
+        let activePipelines: CompositorPipelines? = activeBundle != nil ? ensurePipelines() : nil
+        if let bundle = activeBundle, let activePipelines {
+            syncTextures(model, bundle, pipelines: activePipelines)
+        }
         guard let cmd = queue.makeCommandBuffer(),
               let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return }
         defer {
@@ -2046,12 +2135,13 @@ final class MetalCompositor {
             cmd.present(drawable)
             cmd.commit()
         }
-        guard let bundle = model.bundle else { return }
+        // When `model.bundle == nil`, the render pass still clears cleanly to Darkroom canvas color (`clearColor`).
+        guard let bundle = activeBundle, let activePipelines else { return }
 
         let targetW = drawable.texture.width
         let targetH = drawable.texture.height
-        enc.setRenderPipelineState(pipeline)
-        encodeScene(into: enc, model: model, bundle: bundle, targetW: targetW, targetH: targetH)
+        enc.setRenderPipelineState(activePipelines.pipeline)
+        encodeScene(into: enc, model: model, bundle: bundle, pipelines: activePipelines, targetW: targetW, targetH: targetH)
     }
 
     /// Renders the exact same live Metal compositor pipeline into a CPU-readable BGRA8 image
@@ -2059,7 +2149,11 @@ final class MetalCompositor {
     func renderOffscreenCGImage(size: CGSize, model: AppModel) -> CGImage? {
         let targetW = max(1, Int(size.width.rounded()))
         let targetH = max(1, Int(size.height.rounded()))
-        if let bundle = model.bundle { syncTextures(model, bundle) }
+        let activeBundle = model.bundle
+        let activePipelines: CompositorPipelines? = activeBundle != nil ? ensurePipelines() : nil
+        if let bundle = activeBundle, let activePipelines {
+            syncTextures(model, bundle, pipelines: activePipelines)
+        }
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: targetW, height: targetH, mipmapped: false)
         td.usage = [.renderTarget, .shaderRead]
         td.storageMode = device.hasUnifiedMemory ? .shared : .managed
@@ -2071,9 +2165,9 @@ final class MetalCompositor {
         rpd.colorAttachments[0].storeAction = .store
         rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0.0431, green: 0.0549, blue: 0.0745, alpha: 1)
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return nil }
-        if let bundle = model.bundle {
-            enc.setRenderPipelineState(pipeline)
-            encodeScene(into: enc, model: model, bundle: bundle, targetW: targetW, targetH: targetH)
+        if let bundle = activeBundle, let activePipelines {
+            enc.setRenderPipelineState(activePipelines.pipeline)
+            encodeScene(into: enc, model: model, bundle: bundle, pipelines: activePipelines, targetW: targetW, targetH: targetH)
         }
         enc.endEncoding()
         if !device.hasUnifiedMemory, let blit = cmd.makeBlitCommandEncoder() {
@@ -2108,7 +2202,7 @@ final class MetalCompositor {
         return "\(lut.id)#\(String(h, radix: 16))"
     }
 
-    private func encodeScene(into enc: MTLRenderCommandEncoder, model: AppModel, bundle: ChannelBundle, targetW: Int, targetH: Int) {
+    private func encodeScene(into enc: MTLRenderCommandEncoder, model: AppModel, bundle: ChannelBundle, pipelines: CompositorPipelines, targetW: Int, targetH: Int) {
         let channels = Array(bundle.channels.prefix(AppModel.maxChannels))
         var params = [ChannelUniform](repeating: ChannelUniform(), count: AppModel.maxChannels)
         var textures: [MTLTexture?] = Array(repeating: placeholder, count: AppModel.maxChannels)
@@ -2208,11 +2302,12 @@ final class MetalCompositor {
         )
         withUnsafeBytes(of: &threshU) { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 5) }
 
-        let selected32: UInt32 = maskTexture == nil ? 0 : model.activeSelectedCellID32
-        let selected: Float = maskTexture == nil ? 0 : Float(model.selectedCellID ?? 0)
+        let dualMaskOn: UInt32 = (model.showMasks && model.showDualMaskOverlay && maskTexture != nil && maskBTexture != nil) ? 1 : 0
+        let allowCellHalo = maskTexture != nil && (model.showMasks || bundle.isLabelMask || (dualMaskOn != 0))
+        let selected32: UInt32 = allowCellHalo ? model.activeSelectedCellID32 : 0
+        let selected: Float = allowCellHalo ? Float(model.selectedCellID ?? 0) : 0
         let filterOn: Float = (model.activeSignalProfileFilter != nil && maskTexture != nil && filterKey != nil) ? 1 : 0
-        let dualMaskOn: UInt32 = (model.showDualMaskOverlay && maskTexture != nil && maskBTexture != nil && !model.splitGrid) ? 1 : 0
-        let errHeatmapOn: UInt32 = (model.showRegistrationErrorHeatmap && errorMapTexture != nil && !model.splitGrid) ? 1 : 0
+        let errHeatmapOn: UInt32 = (model.showRegistrationErrorHeatmap && errorMapTexture != nil) ? 1 : 0
         let nudgeRows = model.partnerNudgeMatrix3x3()
 
         var spatialU = SpatialOverlayUniform(
@@ -2234,7 +2329,7 @@ final class MetalCompositor {
         let content = model.contentPixelSize
         let rawMaskMode = model.maskOverlayMode
         let maskMode: Float = (rawMaskMode == 3 && multiMaskTexture != nil) ? 3 : (maskTexture == nil ? 0 : Float(rawMaskMode == 3 ? 1 : rawMaskMode))
-        let drawPoints = model.showSpatialPoints && pointCount > 0 && pointBuffer != nil && !model.splitGrid
+        let drawPoints = model.showSpatialPoints && pointCount > 0 && pointBuffer != nil
 
         for tile in model.renderTiles {
             let x0 = min(max(Int(tile.rect.minX.rounded()), 0), targetW)
@@ -2242,7 +2337,7 @@ final class MetalCompositor {
             let x1 = min(max(Int(tile.rect.maxX.rounded()), 0), targetW)
             let y1 = min(max(Int(tile.rect.maxY.rounded()), 0), targetH)
             guard x1 > x0, y1 > y0 else { continue }
-            enc.setRenderPipelineState(pipeline)
+            enc.setRenderPipelineState(pipelines.pipeline)
             enc.setViewport(MTLViewport(originX: Double(x0), originY: Double(y0),
                                         width: Double(x1 - x0), height: Double(y1 - y0), znear: 0, zfar: 1))
             enc.setScissorRect(MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0))
@@ -2258,8 +2353,8 @@ final class MetalCompositor {
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
             // True Metal GPU-instanced transcript point cloud pass (reads mapped 32-byte SpatialPointGPU buffer).
-            if drawPoints, tile.channelIndex == -1, let ptBuf = pointBuffer, let palBuf = genePaletteBuffer {
-                enc.setRenderPipelineState(pointPipeline)
+            if drawPoints, tile.channelIndex == -1, tile.source != .partner, let ptBuf = pointBuffer, let palBuf = genePaletteBuffer {
+                enc.setRenderPipelineState(pipelines.pointPipeline)
                 // Zoom-adaptive radius & opacity so overview zoom never turns 280k points into confetti soup.
                 let zoomScaleFactor = Float(max(0.32, min(2.0, sqrt(max(0.01, model.scale)))))
                 let adaptiveRadius = max(1.0, min(12.0, model.spatialPointRadiusPx * zoomScaleFactor))
@@ -2305,6 +2400,8 @@ final class CompositorMTKView: MTKView {
     private var isMeasuring = false
     private var isDraggingRulerEndpoint = false
     private var isDrawingSpotROI = false
+    private var isMovingSpotROI = false
+    private var isResizingSpotROI = false
     private var isDrawingManagedROI = false
     private var isMovingManagedROI = false
     private var isResizingManagedROI = false
@@ -2327,7 +2424,11 @@ final class CompositorMTKView: MTKView {
 
         if let device {
             do {
-                renderer = try MetalCompositor(device: device, pixelFormat: colorPixelFormat)
+                renderer = try MetalCompositor(
+                    device: device,
+                    pixelFormat: colorPixelFormat,
+                    deferCompileIfUnwarmed: model.bundle == nil
+                )
             } catch {
                 model.errorMessage = "Metal compositor failed to initialise: \(error.localizedDescription)"
             }
@@ -2347,11 +2448,10 @@ final class CompositorMTKView: MTKView {
         renderer.draw(in: self, model: model)
     }
 
-    /// Drops every GPU texture and immediately presents a blank clear-colour frame.
+    /// Drops every GPU texture and schedules a clean clear-colour redraw without blocking `@MainActor`.
     func purgeGPUBuffers() {
         renderer?.purge()
         lastSeenGeneration = -1
-        if window != nil, bounds.width > 0, bounds.height > 0 { draw() }
         needsDisplay = true
     }
 
@@ -2460,11 +2560,23 @@ final class CompositorMTKView: MTKView {
         trackingAreaRef = area
     }
 
+    /// Resets all transient ROI/Crop drag & resize flags on the MTKView when `Esc` rolls back a live gesture.
+    func clearActiveROIDragFlags() {
+        isDrawingSpotROI = false
+        isMovingSpotROI = false
+        isResizingSpotROI = false
+        isDrawingManagedROI = false
+        isMovingManagedROI = false
+        isResizingManagedROI = false
+        refreshCanvasCursor()
+    }
+
     private func resizeCursor(for handle: ROICornerHandle?) -> NSCursor {
         switch handle {
         case .left, .right: return .resizeLeftRight
         case .top, .bottom: return .resizeUpDown
-        default: return .crosshair
+        case .topLeft, .topRight, .bottomLeft, .bottomRight, .lineStart, .lineEnd, .none:
+            return .crosshair
         }
     }
 
@@ -2473,12 +2585,16 @@ final class CompositorMTKView: MTKView {
     }
 
     private func updateCanvasCursor(device: CGPoint?, modifiers: NSEvent.ModifierFlags) {
-        if isPanning || isMovingManagedROI || isDraggingRulerEndpoint {
+        if isPanning || isMovingManagedROI || isMovingSpotROI || isDraggingRulerEndpoint {
             NSCursor.closedHand.set()
             return
         }
         if isResizingManagedROI {
             resizeCursor(for: model?.resizingROICorner).set()
+            return
+        }
+        if isResizingSpotROI {
+            resizeCursor(for: model?.activeSpotROIResizeCorner).set()
             return
         }
         if modifiers.contains(.option) || model?.isSpacePanning == true {
@@ -2497,6 +2613,14 @@ final class CompositorMTKView: MTKView {
             }
             if model.hasActiveDrawTool {
                 NSCursor.crosshair.set()
+                return
+            }
+            if !model.isPlacingLandmark, let spotCorner = model.hitTestSpotROICornerHandle(atDevice: dp) {
+                resizeCursor(for: spotCorner).set()
+                return
+            }
+            if !model.isPlacingLandmark, model.hitTestSpotROI(atDevice: dp) {
+                NSCursor.openHand.set()
                 return
             }
             if model.showManagedROIs, let (_, corner) = model.hitTestROICornerHandle(atDevice: dp) {
@@ -2519,6 +2643,7 @@ final class CompositorMTKView: MTKView {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        guard model?.bundle != nil else { return }
         let dp = devicePoint(event)
         lastMouseDevicePoint = dp
         model?.updateCursor(device: dp)
@@ -2527,6 +2652,7 @@ final class CompositorMTKView: MTKView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard model?.bundle != nil else { return }
         let dp = devicePoint(event)
         lastMouseDevicePoint = dp
         model?.updateCursor(device: dp)
@@ -2541,10 +2667,12 @@ final class CompositorMTKView: MTKView {
 
     override func flagsChanged(with event: NSEvent) {
         super.flagsChanged(with: event)
+        guard model?.bundle != nil else { return }
         updateCanvasCursor(device: lastMouseDevicePoint, modifiers: event.modifierFlags)
     }
 
     override func cursorUpdate(with event: NSEvent) {
+        guard model?.bundle != nil else { return }
         updateCanvasCursor(device: lastMouseDevicePoint, modifiers: event.modifierFlags)
     }
 
@@ -2588,7 +2716,22 @@ final class CompositorMTKView: MTKView {
             model.rulerPressDown(device: dp, snapAngle: event.modifierFlags.contains(.shift))
             return
         }
-        // Corner resize handles for the currently selected Rect/Oval ROI take priority over whole-ROI drag!
+        // Active Crop Box (`spotROIRect`) corner/edge resize handles & interior drag-move take priority while visible.
+        if let model, !panMod, !model.isPlacingLandmark,
+           let spotCorner = model.hitTestSpotROICornerHandle(atDevice: dp) {
+            model.beginResizingSpotROI(corner: spotCorner)
+            isResizingSpotROI = true
+            resizeCursor(for: spotCorner).set()
+            return
+        }
+        if let model, !panMod, !model.isPlacingLandmark,
+           model.hitTestSpotROI(atDevice: dp) {
+            model.beginDraggingSpotROI(atDevice: dp)
+            isMovingSpotROI = true
+            NSCursor.openHand.set()
+            return
+        }
+        // Corner/edge/endpoint resize handles for the currently selected Rect/Oval/Line ROI take priority over whole-ROI drag!
         if let model, !panMod, !model.isPlacingLandmark, model.showManagedROIs,
            let (hitID, corner) = model.hitTestROICornerHandle(atDevice: dp) {
             model.beginResizingManagedROI(hitID, corner: corner)
@@ -2596,9 +2739,15 @@ final class CompositorMTKView: MTKView {
             resizeCursor(for: corner).set()
             return
         }
-        // Direct on-canvas click-to-select & drag-to-move for managed ROIs (when not panning or in another draw mode).
+        // Direct on-canvas click-to-select (with ⌘-toggle / ⇧-extend multi-select) & drag-to-move for managed ROIs.
+        let cmdDown = event.modifierFlags.contains(.command)
+        let shiftDown = event.modifierFlags.contains(.shift)
         if let model, !panMod, !model.isPlacingLandmark, model.showManagedROIs, !model.managedROIs.isEmpty,
-           let hitID = model.hitTestManagedROI(atDevice: dp) {
+           let hitID = model.hitTestManagedROI(atDevice: dp, includeLargeUnselectedInterior: cmdDown) {
+            if cmdDown || shiftDown {
+                model.selectManagedROI(hitID, toggle: cmdDown, extend: shiftDown && !cmdDown)
+                return
+            }
             if event.clickCount == 2 {
                 model.zoomToManagedROI(hitID)
                 return
@@ -2608,12 +2757,16 @@ final class CompositorMTKView: MTKView {
             NSCursor.openHand.set()
             return
         }
-        // Double-click to Fit ONLY on empty canvas — never during landmark placement or rapid clicks on spots/seams/cells!
+        // Double-click in Split Grid expands the clicked tile (individual channel soloed, or Composite/Merged);
+        // outside image bounds or in single view, double-click fits to window (never during landmark/spot/seam/cell hits).
         if event.clickCount == 2, !panMod,
            model?.isPlacingLandmark != true,
            model?.hitTestSpot(atDevice: dp) == nil,
            model?.hitTestSeamPill(atDevice: dp) == nil,
            model?.hasCellAt(device: dp) != true {
+            if let model, model.splitGrid, model.handleSplitGridDoubleClick(atDevice: dp) {
+                return
+            }
             model?.fit()
             return
         }
@@ -2629,6 +2782,19 @@ final class CompositorMTKView: MTKView {
             model?.dragRulerEndpoint(toDevice: dp, snapAngle: event.modifierFlags.contains(.shift))
             model?.updateCursor(device: dp, skipHitTest: true)
             NSCursor.closedHand.set()
+            return
+        }
+        if isResizingSpotROI {
+            model?.resizeSpotROI(toDevice: dp, constrainSquare: event.modifierFlags.contains(.shift))
+            model?.updateCursor(device: dp, skipHitTest: true)
+            return
+        }
+        if isMovingSpotROI {
+            model?.dragSpotROI(toDevice: dp)
+            model?.updateCursor(device: dp, skipHitTest: true)
+            if model?.isDraggingSpotROIMutated == true {
+                NSCursor.closedHand.set()
+            }
             return
         }
         if isResizingManagedROI {
@@ -2652,7 +2818,7 @@ final class CompositorMTKView: MTKView {
         }
         if isDrawingSpotROI {
             guard model?.spotROIMode == true else { isDrawingSpotROI = false; return }
-            model?.spotROIDrag(device: dp)
+            model?.spotROIDragConstrained(device: dp, constrainSquare: event.modifierFlags.contains(.shift))
             model?.updateCursor(device: dp, skipHitTest: true)
             return
         }
@@ -2686,6 +2852,20 @@ final class CompositorMTKView: MTKView {
             updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
             return
         }
+        if isResizingSpotROI {
+            isResizingSpotROI = false
+            model?.endResizingSpotROI()
+            model?.updateCursor(device: dp)
+            updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
+            return
+        }
+        if isMovingSpotROI {
+            isMovingSpotROI = false
+            model?.endDraggingSpotROI()
+            model?.updateCursor(device: dp)
+            updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
+            return
+        }
         if isResizingManagedROI {
             isResizingManagedROI = false
             model?.endResizingManagedROI()
@@ -2712,7 +2892,7 @@ final class CompositorMTKView: MTKView {
         if isDrawingSpotROI {
             isDrawingSpotROI = false
             if model?.spotROIMode == true {
-                model?.spotROIEnd(device: dp)
+                model?.spotROIEndConstrained(device: dp, constrainSquare: event.modifierFlags.contains(.shift))
             }
             model?.updateCursor(device: dp)
             updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
@@ -2842,7 +3022,7 @@ final class CompositorMTKView: MTKView {
         handleScrollWheel(event)
     }
 
-    // MARK: Keyboard fallbacks (menu key equivalents handle the rest)
+    // MARK: Keyboard fallbacks (FieldglassApp.mainKeyMonitor handles Esc/Return/Delete/Arrow/folder shortcuts uniformly)
 
     override func keyDown(with event: NSEvent) {
         let nonShiftMods = event.modifierFlags.intersection([.command, .option, .control])
@@ -2853,44 +3033,6 @@ final class CompositorMTKView: MTKView {
         if event.keyCode == 53 {
             if model?.isLoading == true { model?.cancelLoad(); return }
             if model?.escapeAction() == true { return }
-        }
-        if event.keyCode == 36 || event.keyCode == 76 {
-            if model?.activePolygonPoints.count ?? 0 >= 3 {
-                model?.commitActivePolygonROI()
-                return
-            }
-            if !(model?.activeMultiPoints.isEmpty ?? true) {
-                model?.commitActiveMultiPointROI()
-                return
-            }
-        }
-        if event.keyCode == 51 || event.keyCode == 117 {
-            if model?.popLastActiveROIVertex() == true { return }
-            if let model, model.showManagedROIs, !model.visibleSelectedROIIDs.isEmpty {
-                model.deleteSelectedManagedROI()
-                return
-            }
-        }
-        // Arrow-key ROI precision nudge (1 px; Shift+Arrow = 10 px) ONLY when ROIs are visible & selected!
-        if let model, model.showManagedROIs, !model.visibleSelectedROIIDs.isEmpty {
-            let step: Double = event.modifierFlags.contains(.shift) ? 10.0 : 1.0
-            switch event.keyCode {
-            case 123: model.nudgeSelectedROIs(dx: -step, dy: 0); return // Left
-            case 124: model.nudgeSelectedROIs(dx: step, dy: 0); return  // Right
-            case 125: model.nudgeSelectedROIs(dx: 0, dy: step); return  // Down
-            case 126: model.nudgeSelectedROIs(dx: 0, dy: -step); return // Up
-            default: break
-            }
-        }
-        // Plain ← / → folder browsing in Simple Mode when no ROI is selected and not mid-drawing!
-        if let model, model.isSimpleMode, model.effectiveSelectedROIIDs.isEmpty,
-           model.roiDrawTool == .none, !model.isPlacingLandmark,
-           model.folderTIFFs.count > 1, !event.modifierFlags.contains(.shift) {
-            switch event.keyCode {
-            case 123: model.stepFolder(by: -1); return
-            case 124: model.stepFolder(by: 1); return
-            default: break
-            }
         }
         switch event.charactersIgnoringModifiers {
         case "=", "+": model?.zoomStep(in: true)

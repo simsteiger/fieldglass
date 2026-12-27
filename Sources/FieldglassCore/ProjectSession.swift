@@ -158,6 +158,7 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
     public let activeMaskLayerID: UUID?
     public let activeSpotLayerID: String?
     public let removedSpotLayerIDs: [String]?
+    public var removedMaskLayerPaths: [String]? = nil
 
     public init(
         schemaVersion: Int = FieldglassProjectSession.currentSchemaVersion,
@@ -201,7 +202,8 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         showManagedROIs: Bool? = nil,
         activeMaskLayerID: UUID? = nil,
         activeSpotLayerID: String? = nil,
-        removedSpotLayerIDs: [String]? = nil
+        removedSpotLayerIDs: [String]? = nil,
+        removedMaskLayerPaths: [String]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.savedAt = savedAt
@@ -245,6 +247,7 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         self.activeMaskLayerID = activeMaskLayerID
         self.activeSpotLayerID = activeSpotLayerID
         self.removedSpotLayerIDs = removedSpotLayerIDs
+        self.removedMaskLayerPaths = removedMaskLayerPaths
     }
 
     public init(from decoder: Decoder) throws {
@@ -291,6 +294,7 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         activeMaskLayerID = try c.decodeIfPresent(UUID.self, forKey: .activeMaskLayerID)
         activeSpotLayerID = try c.decodeIfPresent(String.self, forKey: .activeSpotLayerID)
         removedSpotLayerIDs = try c.decodeIfPresent([String].self, forKey: .removedSpotLayerIDs)
+        removedMaskLayerPaths = try c.decodeIfPresent([String].self, forKey: .removedMaskLayerPaths)
     }
 
     /// Saves a single-file `.fgproject` JSON session.
@@ -584,7 +588,7 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                 compareModeRaw: baseSession.compareModeRaw,
                 wipePosition: baseSession.wipePosition,
                 managedROIs: baseSession.managedROIs,
-                maskLayerRecords: maskRecords.isEmpty ? nil : maskRecords,
+                maskLayerRecords: maskRecords,
                 activeMaskLayerName: baseSession.activeMaskLayerName,
                 spotLayerRecords: spotRecords.isEmpty ? baseSession.spotLayerRecords : spotRecords,
                 activeSpotLayerName: baseSession.activeSpotLayerName,
@@ -612,7 +616,8 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                 showManagedROIs: baseSession.showManagedROIs,
                 activeMaskLayerID: baseSession.activeMaskLayerID,
                 activeSpotLayerID: baseSession.activeSpotLayerID,
-                removedSpotLayerIDs: baseSession.removedSpotLayerIDs
+                removedSpotLayerIDs: baseSession.removedSpotLayerIDs,
+                removedMaskLayerPaths: baseSession.removedMaskLayerPaths
             )
 
             let manifestURL = tempDir.appendingPathComponent("project.json")

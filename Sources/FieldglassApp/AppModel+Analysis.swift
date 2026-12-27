@@ -14,6 +14,7 @@ enum AnalysisScope: Hashable, Equatable, Sendable {
 enum ROICornerHandle: CaseIterable, Sendable {
     case topLeft, topRight, bottomLeft, bottomRight
     case top, bottom, left, right
+    case lineStart, lineEnd
 
     var isCorner: Bool {
         switch self {
@@ -21,7 +22,27 @@ enum ROICornerHandle: CaseIterable, Sendable {
         default: return false
         }
     }
+
+    var isLineEndpoint: Bool {
+        self == .lineStart || self == .lineEnd
+    }
 }
+
+/// Transient multi-ROI drag / resize / crop-box rollback state attached per `AppModel` instance.
+@MainActor
+final class ROIInteractionState {
+    var draggingROISnapshots: [(id: UUID, roi: ImageJROI)] = []
+    var resizingROIInitialSnapshot: ImageJROI?
+    var isDraggingSpotROI = false
+    var resizingSpotROICorner: ROICornerHandle?
+    var draggingSpotROIStartDevicePt: CGPoint?
+    var draggingSpotROIStartImagePt: CGPoint?
+    var draggingSpotROIInitialRect: CGRect?
+    var draggingSpotROIDidMutate = false
+    var activeUndoActionName: String?
+}
+
+private nonisolated(unsafe) var roiInteractionAssocKey: UInt8 = 0
 
 /// Lightweight `@MainActor` target that bridges closure-backed `NSMenuItem` actions cleanly for canvas right-click menus.
 @MainActor
@@ -88,48 +109,112 @@ extension AppModel {
         }
         let remaining = files.filter { !lutFiles.contains($0) && !roiFiles.contains($0) }
         if !remaining.isEmpty {
-            if !lutFiles.isEmpty {
-                // Install LUTs now and apply them after the newly opened image finishes loading!
-                for lutURL in lutFiles {
-                    _ = try? FijiLUTLibrary.installUserLUT(from: lutURL)
-                }
-                LUTGradientCache.invalidate()
-                installedFijiLUTs = FijiLUTLibrary.installedLUTs()
-                pendingDroppedLUTs = lutFiles
+            if lutFiles.isEmpty && roiFiles.isEmpty {
+                reload(urls: remaining)
+                return
             }
-            if !roiFiles.isEmpty {
-                var stagedROIs: [ImageJROI] = []
-                for roiURL in roiFiles {
-                    if let loaded = try? ImageJROICodec.load(from: roiURL) {
-                        stagedROIs.append(contentsOf: loaded)
+            // Show wait indicator immediately on frame 0, then install dropped `.lut` / decode `.roi`/`.zip` off `@MainActor`.
+            let firstTarget = remaining[0]
+            let startLoadToken = loadToken
+            beginImmediateLoadingFeedback(
+                title: remaining.count == 1 ? firstTarget.lastPathComponent : "\(remaining.count) files · \(firstTarget.deletingLastPathComponent().lastPathComponent)",
+                stage: "Preparing dropped files…",
+                detail: !roiFiles.isEmpty ? "Reading \(roiFiles.count) ROI file\(roiFiles.count == 1 ? "" : "s")…" : "Installing LUTs…",
+                isRemoteVolume: RecentItemsStore.looksRemote(firstTarget.path),
+                keepMountedIfOpen: false
+            )
+            Task { [weak self] in
+                let prepared = await Task.detached(priority: .userInitiated) { () -> (luts: [FijiLUT]?, stagedROIs: [ImageJROI]) in
+                    var updatedLUTs: [FijiLUT]? = nil
+                    if !lutFiles.isEmpty {
+                        for lutURL in lutFiles {
+                            _ = try? FijiLUTLibrary.installUserLUT(from: lutURL)
+                        }
+                        updatedLUTs = FijiLUTLibrary.installedLUTs()
                     }
+                    var stagedROIs: [ImageJROI] = []
+                    for roiURL in roiFiles {
+                        if let loaded = try? ImageJROICodec.load(from: roiURL) {
+                            stagedROIs.append(contentsOf: loaded)
+                        }
+                    }
+                    return (updatedLUTs, stagedROIs)
+                }.value
+                await MainActor.run {
+                    guard let self, self.loadToken == startLoadToken else { return }
+                    if let updatedLUTs = prepared.luts {
+                        LUTGradientCache.invalidate()
+                        self.installedFijiLUTs = updatedLUTs
+                        self.pendingDroppedLUTs = lutFiles
+                    }
+                    if !roiFiles.isEmpty {
+                        self.pendingRestoredROIs = prepared.stagedROIs.isEmpty ? nil : prepared.stagedROIs
+                    }
+                    self.reload(urls: remaining)
                 }
-                pendingRestoredROIs = stagedROIs.isEmpty ? nil : stagedROIs
             }
-            reload(urls: remaining)
         } else {
             for (offset, lutURL) in lutFiles.enumerated() {
                 installAndApplyFijiLUT(from: lutURL, channelIndex: offset)
             }
             if !roiFiles.isEmpty {
-                if bundle == nil {
-                    var staged = pendingRestoredROIs ?? []
-                    var newlyLoaded = 0
-                    for roiURL in roiFiles {
-                        if let loaded = try? ImageJROICodec.load(from: roiURL) {
-                            staged.append(contentsOf: loaded)
-                            newlyLoaded += loaded.count
+                let startLoadToken = loadToken
+                let hasBundle = (bundle != nil)
+                if !hasBundle {
+                    beginImmediateLoadingFeedback(
+                        title: roiFiles.count == 1 ? roiFiles[0].lastPathComponent : "\(roiFiles.count) ROI files",
+                        stage: "Reading ImageJ ROIs…",
+                        detail: nil,
+                        isRemoteVolume: RecentItemsStore.looksRemote(roiFiles[0].path),
+                        keepMountedIfOpen: false
+                    )
+                }
+                Task { [weak self] in
+                    let decoded = await Task.detached(priority: .userInitiated) { () -> [(url: URL, rois: [ImageJROI], error: String?)] in
+                        roiFiles.map { roiURL in
+                            do {
+                                let loaded = try ImageJROICodec.load(from: roiURL)
+                                return (roiURL, loaded, nil)
+                            } catch {
+                                return (roiURL, [], error.localizedDescription)
+                            }
                         }
-                    }
-                    if !staged.isEmpty {
-                        pendingRestoredROIs = staged
-                        flashStatus("Staged \(newlyLoaded) ROI\(newlyLoaded == 1 ? "" : "s") — open an image to attach them")
-                    } else {
-                        flashStatus("No ImageJ ROIs found in dropped file")
-                    }
-                } else {
-                    for roiURL in roiFiles {
-                        importImageJROIs(from: roiURL)
+                    }.value
+                    await MainActor.run {
+                        guard let self, self.loadToken == startLoadToken else { return }
+                        if !hasBundle {
+                            self.clearImmediateLoadingFeedbackIfIdle()
+                        }
+                        let allLoaded = decoded.flatMap(\.rois)
+                        if self.bundle == nil {
+                            if !allLoaded.isEmpty {
+                                var staged = self.pendingRestoredROIs ?? []
+                                staged.append(contentsOf: allLoaded)
+                                self.pendingRestoredROIs = staged
+                                self.flashStatus("Staged \(allLoaded.count) ROI\(allLoaded.count == 1 ? "" : "s") — open an image to attach them")
+                            } else if let err = decoded.compactMap(\.error).first {
+                                self.errorMessage = "ROI import failed: \(err)"
+                            } else {
+                                self.flashStatus("No ImageJ ROIs found in dropped file")
+                            }
+                        } else if !allLoaded.isEmpty {
+                            self.recordUndo("Import ImageJ ROIs")
+                            self.spotROIRect = nil
+                            self.managedROIs.append(contentsOf: allLoaded)
+                            self.selectedROIID = allLoaded.first?.id
+                            self.selectedROIIDs = allLoaded.first.map { [$0.id] } ?? []
+                            self.showManagedROIs = true
+                            self.bumpROIGeometryRevision()
+                            self.measureManagedROIs()
+                            self.scheduleAutoSaveSidecarIfEnabled()
+                            let label = roiFiles.count == 1 ? roiFiles[0].lastPathComponent : "\(roiFiles.count) files"
+                            self.flashStatus("Imported \(allLoaded.count) ImageJ ROI\(allLoaded.count == 1 ? "" : "s") from \(label)")
+                            self.requestRedraw()
+                        } else if let err = decoded.compactMap(\.error).first {
+                            self.errorMessage = "ROI import failed: \(err)"
+                        } else {
+                            self.flashStatus("No ImageJ ROIs found in dropped file")
+                        }
                     }
                 }
             }
@@ -157,6 +242,15 @@ extension AppModel {
         flashStatus(nowFloating ? "Pinned \(kind.title) above canvas" : "Unpinned \(kind.title)")
     }
 
+    var roiInteraction: ROIInteractionState {
+        if let existing = objc_getAssociatedObject(self, &roiInteractionAssocKey) as? ROIInteractionState {
+            return existing
+        }
+        let created = ROIInteractionState()
+        objc_setAssociatedObject(self, &roiInteractionAssocKey, created, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        return created
+    }
+
     // MARK: Unified Active Region (Bridges Quick Crop Box `X` & Managed ROIs seamlessly!)
 
     /// Returns the single active region of interest on canvas (Quick Crop Box takes priority if actively drawn,
@@ -167,12 +261,20 @@ extension AppModel {
                 title: "Crop Region", rect: r, isManagedROI: false, roiID: nil, shapeLabel: "Crop"
             )
         }
-        if showManagedROIs, let selID = selectedROIID,
-           let roi = managedROIs.first(where: { $0.id == selID && $0.isVisible }),
-           roi.bounds.width >= 2 || roi.bounds.height >= 2 {
-            return ActiveRegionContext(
-                title: roi.name, rect: roi.bounds, isManagedROI: true, roiID: roi.id, shapeLabel: roi.type.displayName
-            )
+        if showManagedROIs {
+            let primaryROI: ImageJROI? = {
+                if let selID = selectedROIID,
+                   let match = managedROIs.first(where: { $0.id == selID && $0.isVisible && $0.type != .noRoi }) {
+                    return match
+                }
+                let visSel = visibleSelectedROIIDs
+                return managedROIs.first(where: { visSel.contains($0.id) && $0.type != .noRoi })
+            }()
+            if let roi = primaryROI {
+                return ActiveRegionContext(
+                    title: roi.name, rect: roi.bounds, isManagedROI: true, roiID: roi.id, shapeLabel: roi.type.displayName
+                )
+            }
         }
         return nil
     }
@@ -256,9 +358,12 @@ extension AppModel {
 
     func openCellposeForROI(_ id: UUID) {
         guard managedROIs.contains(where: { $0.id == id }) else { return }
+        if spotROIRect != nil {
+            recordUndo("Select ROI")
+            spotROIRect = nil
+        }
         selectedROIID = id
         selectedROIIDs = [id]
-        spotROIRect = nil
         runner.cellposeConfig.roiScope = .selectedROIs
         runner.cellposeConfig.outputMode = .addNewLayer
         openRunner(.cellpose)
@@ -266,15 +371,19 @@ extension AppModel {
 
     func extractMaskStatsForROI(_ id: UUID) {
         guard managedROIs.contains(where: { $0.id == id }) else { return }
+        if spotROIRect != nil {
+            recordUndo("Select ROI")
+            spotROIRect = nil
+        }
         selectedROIID = id
         selectedROIIDs = [id]
-        spotROIRect = nil
         openMaskManager()
         extractActiveMaskStats(scope: .selectedROIs)
     }
 
-    /// Copies the exact cropped publication PNG (with active display windowing, masks, scale bar & channel legend)
-    /// directly to the macOS clipboard (writes both PNG and TIFF representations for universal Keynote/PowerPoint/Slack paste).
+    /// Copies the exact cropped publication PNG (preserving ALL live overlays: multi-layer masks, spots,
+    /// ROIs, threshold, ruler, seams, partner compare, scale bar, channel legend, and 300 DPI metadata)
+    /// directly to the macOS clipboard.
     func copyCroppedImageToClipboard(_ rect: CGRect, title: String = "ROI") {
         guard let b = bundle else { return }
         let cropRect = ExportCropRect(
@@ -282,32 +391,23 @@ extension AppModel {
             y: max(0, Int(rect.minY.rounded(.down))),
             width: max(1, min(b.width, Int(rect.width.rounded()))),
             height: max(1, min(b.height, Int(rect.height.rounded())))
-        )
-        var cfg = ExportConfiguration()
-        cfg.layout = .composite
-        cfg.format = .png
+        ).clamped(toWidth: b.width, height: b.height)
+        var cfg = buildLiveCanvasExportConfiguration(bundle: b, layout: .composite)
         cfg.cropRect = cropRect
-        cfg.showRaw = showRaw
-        cfg.showClipOverlay = showClipOverlay
-        cfg.showMasks = showMasks && b.hasMaskOverlay
-        cfg.showScaleBar = showScaleBar && b.hasValidCalibration
+        cfg.minOutputEdgePx = 560
         cfg.showChannelLegend = b.channels.count > 1 && !b.isStandardRGB && !b.isLabelMask
-        cfg.showStitchSeams = showStitchSeams && canShowSeams
+        cfg.channelLegendPlacement = .bottomStrip
+        cfg.scaleBarInExternalStrip = true
         let finalCfg = cfg
         let partner = compareBundle
         Task { [weak self] in
             do {
                 let (pngData, w, h) = try await Task.detached(priority: .userInitiated) { () throws -> (Data, Int, Int) in
                     let img = try HeadlessExporter.renderConfiguredCGImage(bundle: b, partner: partner, config: finalCfg)
-                    let data = NSMutableData()
-                    guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
+                    guard let data = HeadlessExporter.encodePNGData(img, dpi: 300.0) else {
                         throw FieldglassError.exportFailed("PNG encoding failed.")
                     }
-                    CGImageDestinationAddImage(dest, img, nil)
-                    guard CGImageDestinationFinalize(dest) else {
-                        throw FieldglassError.exportFailed("PNG encoding failed.")
-                    }
-                    return (data as Data, img.width, img.height)
+                    return (data, img.width, img.height)
                 }.value
                 await MainActor.run {
                     guard let self else { return }
@@ -357,14 +457,16 @@ extension AppModel {
         do {
             try FileManager.default.createDirectory(at: handoffDir, withIntermediateDirectories: true)
             let visible = b.channels.filter(\.display.isVisible)
-            let channelsToSend = visible.isEmpty ? b.channels : visible
+            // Always preserve all raw 16-bit channels in the Fiji hyperstack and reflect
+            // Fieldglass channel visibility non-destructively via Stack.setActiveChannels(...).
+            let channelsToSend = b.channels
             let baseTitle = (b.title as NSString).deletingPathExtension
             let cleanTitle = baseTitle.isEmpty ? b.title : baseTitle
             let channelSuffix: String = {
-                if channelsToSend.count == 1 && b.channels.count > 1 {
-                    let safeCh = channelsToSend[0].label
+                if visible.count == 1 && b.channels.count > 1 {
+                    let safeCh = visible[0].label
                         .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
-                    return safeCh.isEmpty ? "_C\(channelsToSend[0].index + 1)" : "_\(safeCh)"
+                    return safeCh.isEmpty ? "_C\(visible[0].index + 1)" : "_\(safeCh)"
                 }
                 return ""
             }()
@@ -376,7 +478,7 @@ extension AppModel {
                 bundle: cropped,
                 to: dest,
                 showRaw: showRaw,
-                preserveAllChannels: visible.isEmpty
+                preserveAllChannels: true
             )
 
             let specs = channelsToSend.map { ch -> FijiOpenRequest.ChannelSpec in
@@ -386,7 +488,7 @@ extension AppModel {
                     white: ch.display.whitePoint,
                     lutName: info.name,
                     mergeSlot: info.mergeSlot,
-                    isVisible: true,
+                    isVisible: visible.isEmpty ? true : ch.display.isVisible,
                     invertLUT: ch.display.lut == .invertedGray
                 )
             }
@@ -397,7 +499,7 @@ extension AppModel {
                 physicalSizeXUm: b.physicalSizeXUm, isLabelMask: b.isLabelMask
             )) { [weak self] msg, isErr in
                 if isErr { self?.errorMessage = msg } else {
-                    self?.flashStatus("Sent 16-bit crop (\(label) · \(chDesc)) to Fiji · live watch active")
+                    self?.flashStatus("Sent lossless 16-bit crop (\(label) · \(chDesc), raw pixels + display B/W) to Fiji · live watch active")
                 }
             }
         } catch {
@@ -490,16 +592,6 @@ extension AppModel {
         return false
     }
 
-    /// True only for tiles where `ManagedROIsCanvasOverlay` actually renders ROIs (Composite tile or single canvas).
-    private func isROIRenderTile(atDevice device: CGPoint) -> Bool {
-        let loc = localize(device)
-        guard let tileIdx = loc.tile else { return false }
-        let tiles = renderTiles
-        guard tiles.indices.contains(tileIdx) else { return false }
-        let tile = tiles[tileIdx]
-        return tile.channelIndex == -1 || tiles.count == 1
-    }
-
     /// Converts a device pixel point into continuous image coordinates for ROI drawing.
     /// When `rejectOutside` is true (e.g. Polygon/Multi-Point clicks), darkroom surround clicks return `nil`.
     func roiImagePoint(fromDevice device: CGPoint, rejectOutside: Bool = false) -> CGPoint? {
@@ -531,29 +623,195 @@ extension AppModel {
         return inside
     }
 
-    /// Hit-tests visible managed ROIs on canvas (topmost / most recently added wins; strictly on ROI-rendering tiles!).
-    func hitTestManagedROI(atDevice device: CGPoint) -> UUID? {
+    /// Computes the clamped screen-space rect (in SwiftUI view points) for an ROI's floating name pill,
+    /// shared identically between `ManagedROIsCanvasOverlay` rendering and `hitTestManagedROI` hit-testing.
+    static func roiNamePillRect(
+        for roi: ImageJROI,
+        pillSize: CGSize,
+        ox: CGFloat,
+        oy: CGFloat,
+        pxScale: CGFloat,
+        tileRectPt: CGRect
+    ) -> CGRect {
+        let vrMinX = ox + roi.bounds.minX * pxScale
+        let vrMinY = oy + roi.bounds.minY * pxScale
+        let rawY = vrMinY - pillSize.height - 2.0
+        let maxX = max(tileRectPt.minX + 4.0, tileRectPt.maxX - pillSize.width - 4.0)
+        let maxY = max(tileRectPt.minY + 4.0, tileRectPt.maxY - pillSize.height - 4.0)
+        let clampedX: CGFloat
+        let clampedY: CGFloat
+        if rawY < tileRectPt.minY + 4.0 {
+            clampedX = min(max(vrMinX + 4.0, tileRectPt.minX + 4.0), maxX)
+            clampedY = min(max(vrMinY + 4.0, tileRectPt.minY + 4.0), maxY)
+        } else {
+            clampedX = min(max(vrMinX, tileRectPt.minX + 4.0), maxX)
+            clampedY = min(rawY, maxY)
+        }
+        return CGRect(x: clampedX, y: clampedY, width: pillSize.width, height: pillSize.height)
+    }
+
+    /// Converts a device pixel click into view-point coordinates for the ROI-rendering tile under `device`.
+    private func roiViewSpace(
+        atDevice device: CGPoint
+    ) -> (clickPt: CGPoint, tileRectPt: CGRect, ox: CGFloat, oy: CGFloat, pxScale: CGFloat)? {
+        let loc = localize(device)
+        guard let tileIdx = loc.tile else { return nil }
+        let tiles = renderTiles
+        guard tiles.indices.contains(tileIdx) else { return nil }
+        let tile = tiles[tileIdx]
+        let s = max(backingScale, 0.5)
+        let tileRectPt = CGRect(
+            x: tile.rect.minX / s, y: tile.rect.minY / s,
+            width: tile.rect.width / s, height: tile.rect.height / s
+        )
+        let ox = (tile.rect.minX + viewOrigin.x) / s
+        let oy = (tile.rect.minY + viewOrigin.y) / s
+        let pxScale = CGFloat(scale / s)
+        let clickPt = CGPoint(x: device.x / s, y: device.y / s)
+        return (clickPt, tileRectPt, ox, oy, pxScale)
+    }
+
+    /// Undoable global visibility toggle for Managed ROIs.
+    func setShowManagedROIs(_ visible: Bool) {
+        guard visible != showManagedROIs else { return }
+        recordUndo(visible ? "Show Managed ROIs" : "Hide Managed ROIs")
+        showManagedROIs = visible
+        if !visible {
+            hoveredROIID = nil
+        }
+        bumpDisplayRevision()
+        requestRedraw()
+    }
+
+    /// Single-ROI selection helper (`nil` deselects all Managed ROIs).
+    func selectManagedROI(_ id: UUID?) {
+        guard let id else {
+            if selectedROIID != nil || !selectedROIIDs.isEmpty {
+                selectedROIID = nil
+                selectedROIIDs.removeAll()
+                requestRedraw()
+            }
+            return
+        }
+        selectManagedROI(id, toggle: false, extend: false)
+    }
+
+    /// Canvas multi-selection helper supporting `⌘`-toggle and `⇧`-add alongside single selection.
+    func selectManagedROI(_ id: UUID, toggle: Bool, extend: Bool) {
+        guard managedROIs.contains(where: { $0.id == id }) else { return }
+        var nextIDs = effectiveSelectedROIIDs
+        if toggle {
+            if nextIDs.contains(id) {
+                nextIDs.remove(id)
+                selectedROIIDs = nextIDs
+                if selectedROIID == id {
+                    selectedROIID = managedROIs.first(where: { nextIDs.contains($0.id) })?.id
+                }
+            } else {
+                nextIDs.insert(id)
+                selectedROIIDs = nextIDs
+                selectedROIID = id
+            }
+        } else if extend {
+            nextIDs.insert(id)
+            selectedROIIDs = nextIDs
+            selectedROIID = id
+        } else {
+            selectedROIID = id
+            selectedROIIDs = [id]
+        }
+        if !selectedROIIDs.isEmpty && spotROIRect != nil {
+            recordUndo("Select ROI")
+            spotROIRect = nil
+        }
+        requestRedraw()
+    }
+
+    /// Screen-space hit-test for visible Managed ROIs (sorted smallest bounding area first):
+    /// Priority: name pill -> border/line/point (<= 8 pt) -> already-selected interior -> small unselected interior (<= 140×140 pt).
+    /// Large unselected closed-area ROIs (> 140 pt wide AND > 140 pt tall) do NOT block clicks deep in their interior unless `includeLargeUnselectedInterior` is true (e.g. `⌘`-click or right-click).
+    func hitTestManagedROI(atDevice device: CGPoint, includeLargeUnselectedInterior: Bool = false) -> UUID? {
         guard showManagedROIs, !managedROIs.isEmpty, bundle != nil else { return nil }
-        guard isROIRenderTile(atDevice: device) else { return nil }
-        let p = imagePoint(fromDevice: device)
-        let padImg = max(4.0, 8.0 / max(scale, 0.05))
-        for roi in managedROIs.reversed() where roi.isVisible {
+        guard let vs = roiViewSpace(atDevice: device) else { return nil }
+        let clickPt = vs.clickPt
+        let ox = vs.ox, oy = vs.oy, pxScale = vs.pxScale, tileRectPt = vs.tileRectPt
+
+        func vp(_ ip: CGPoint) -> CGPoint {
+            CGPoint(x: ox + ip.x * pxScale, y: oy + ip.y * pxScale)
+        }
+        func vr(_ r: CGRect) -> CGRect {
+            CGRect(x: ox + r.minX * pxScale, y: oy + r.minY * pxScale,
+                   width: r.width * pxScale, height: r.height * pxScale)
+        }
+
+        let selSet = effectiveSelectedROIIDs
+        let manyROIs = managedROIs.count > 25
+        let borderTolPt: CGFloat = 8.0
+
+        // Sort visible ROIs by smallest bounding area first; tie-break by reverse order (newest/topmost first).
+        let candidates: [(roi: ImageJROI, area: Double, origIndex: Int)] = managedROIs.enumerated().compactMap { idx, roi in
+            guard roi.isVisible, roi.type != .noRoi else { return nil }
+            let area = Double(max(0, roi.bounds.width)) * Double(max(0, roi.bounds.height))
+            return (roi, area, idx)
+        }.sorted { a, b in
+            if abs(a.area - b.area) > 1e-3 { return a.area < b.area }
+            return a.origIndex > b.origIndex
+        }
+
+        // Tier 1: ROI Name Pill
+        for entry in candidates {
+            let roi = entry.roi
+            let isSel = selSet.contains(roi.id)
+            let isHover = (roi.id == hoveredROIID)
+            guard !manyROIs || isSel || isHover else { continue }
+            let estW = max(28.0, CGFloat(roi.name.count) * 5.9 + 10.0)
+            let estH: CGFloat = 15.0
+            let pillRect = Self.roiNamePillRect(
+                for: roi,
+                pillSize: CGSize(width: estW, height: estH),
+                ox: ox, oy: oy, pxScale: pxScale, tileRectPt: tileRectPt
+            ).insetBy(dx: -2.0, dy: -2.0)
+            if pillRect.contains(clickPt) {
+                return roi.id
+            }
+        }
+
+        // Tier 2: Border / Perimeter / Line / Point (<= 8 pt in view points)
+        for entry in candidates {
+            let roi = entry.roi
+            let boxPt = vr(roi.bounds)
             switch roi.type {
             case .rect:
-                if roi.bounds.insetBy(dx: -padImg * 0.5, dy: -padImg * 0.5).contains(p) { return roi.id }
+                guard boxPt.insetBy(dx: -borderTolPt, dy: -borderTolPt).contains(clickPt) else { continue }
+                if boxPt.width <= borderTolPt * 2 || boxPt.height <= borderTolPt * 2 {
+                    return roi.id
+                }
+                if !boxPt.insetBy(dx: borderTolPt, dy: borderTolPt).contains(clickPt) {
+                    return roi.id
+                }
             case .oval:
-                let rx = max(1.0, roi.bounds.width * 0.5 + padImg * 0.5)
-                let ry = max(1.0, roi.bounds.height * 0.5 + padImg * 0.5)
-                let dx = (p.x - roi.bounds.midX) / rx
-                let dy = (p.y - roi.bounds.midY) / ry
-                if dx * dx + dy * dy <= 1.0 { return roi.id }
+                guard boxPt.insetBy(dx: -borderTolPt, dy: -borderTolPt).contains(clickPt) else { continue }
+                let rx = max(0.5, boxPt.width * 0.5)
+                let ry = max(0.5, boxPt.height * 0.5)
+                let dxOut = (clickPt.x - boxPt.midX) / (rx + borderTolPt)
+                let dyOut = (clickPt.y - boxPt.midY) / (ry + borderTolPt)
+                guard dxOut * dxOut + dyOut * dyOut <= 1.0 else { continue }
+                if rx <= borderTolPt || ry <= borderTolPt {
+                    return roi.id
+                }
+                let dxIn = (clickPt.x - boxPt.midX) / max(0.5, rx - borderTolPt)
+                let dyIn = (clickPt.y - boxPt.midY) / max(0.5, ry - borderTolPt)
+                if dxIn * dxIn + dyIn * dyIn >= 1.0 {
+                    return roi.id
+                }
             case .polygon, .freehand, .traced:
-                guard roi.bounds.insetBy(dx: -padImg * 0.5, dy: -padImg * 0.5).contains(p) else { continue }
-                if roi.points.count >= 3 {
-                    if pointInPolygon(p, roi.points) { return roi.id }
+                guard boxPt.insetBy(dx: -borderTolPt, dy: -borderTolPt).contains(clickPt) else { continue }
+                if roi.points.count >= 2 {
                     let n = roi.points.count
                     for i in 0..<n {
-                        if distancePointToSegment(p, roi.points[i], roi.points[(i + 1) % n]) <= padImg * 0.6 {
+                        let a = vp(roi.points[i])
+                        let b = vp(roi.points[(i + 1) % n])
+                        if distancePointToSegment(clickPt, a, b) <= Double(borderTolPt) {
                             return roi.id
                         }
                     }
@@ -561,20 +819,70 @@ extension AppModel {
                     return roi.id
                 }
             case .line:
-                let a = roi.lineStart ?? CGPoint(x: roi.bounds.minX, y: roi.bounds.minY)
-                let b = roi.lineEnd ?? CGPoint(x: roi.bounds.maxX, y: roi.bounds.maxY)
-                if distancePointToSegment(p, a, b) <= padImg { return roi.id }
+                let a = vp(roi.lineStart ?? CGPoint(x: roi.bounds.minX, y: roi.bounds.minY))
+                let b = vp(roi.lineEnd ?? CGPoint(x: roi.bounds.maxX, y: roi.bounds.maxY))
+                if distancePointToSegment(clickPt, a, b) <= Double(borderTolPt) {
+                    return roi.id
+                }
             case .polyline, .freeline, .angle:
+                guard boxPt.insetBy(dx: -borderTolPt, dy: -borderTolPt).contains(clickPt) else { continue }
                 for i in 0..<max(0, roi.points.count - 1) {
-                    if distancePointToSegment(p, roi.points[i], roi.points[i + 1]) <= padImg { return roi.id }
+                    if distancePointToSegment(clickPt, vp(roi.points[i]), vp(roi.points[i + 1])) <= Double(borderTolPt) {
+                        return roi.id
+                    }
                 }
             case .point:
                 let pts = roi.points.isEmpty ? [CGPoint(x: roi.bounds.midX, y: roi.bounds.midY)] : roi.points
-                if pts.contains(where: { hypot($0.x - p.x, $0.y - p.y) <= padImg }) { return roi.id }
+                if pts.contains(where: { hypot(vp($0).x - clickPt.x, vp($0).y - clickPt.y) <= borderTolPt }) {
+                    return roi.id
+                }
             case .noRoi:
                 break
             }
         }
+
+        func containsInterior(_ roi: ImageJROI, boxPt: CGRect) -> Bool {
+            switch roi.type {
+            case .rect:
+                return boxPt.contains(clickPt)
+            case .oval:
+                let rx = max(0.5, boxPt.width * 0.5)
+                let ry = max(0.5, boxPt.height * 0.5)
+                let dx = (clickPt.x - boxPt.midX) / rx
+                let dy = (clickPt.y - boxPt.midY) / ry
+                return dx * dx + dy * dy <= 1.0
+            case .polygon, .freehand, .traced:
+                guard boxPt.contains(clickPt) else { return false }
+                if roi.points.count >= 3 {
+                    return pointInPolygon(clickPt, roi.points.map(vp))
+                }
+                return true
+            default:
+                return false
+            }
+        }
+
+        // Tier 3: Interior of an already-selected closed-area ROI
+        for entry in candidates {
+            let roi = entry.roi
+            guard roi.type.isClosedArea, selSet.contains(roi.id) else { continue }
+            if containsInterior(roi, boxPt: vr(roi.bounds)) {
+                return roi.id
+            }
+        }
+
+        // Tier 4: Interior of small unselected ROIs (or any unselected ROI when `includeLargeUnselectedInterior` is true)
+        for entry in candidates {
+            let roi = entry.roi
+            guard roi.type.isClosedArea, !selSet.contains(roi.id) else { continue }
+            let boxPt = vr(roi.bounds)
+            let isLargeUnselected = (boxPt.width > 140.0 && boxPt.height > 140.0)
+            if isLargeUnselected && !includeLargeUnselectedInterior { continue }
+            if containsInterior(roi, boxPt: boxPt) {
+                return roi.id
+            }
+        }
+
         return nil
     }
 
@@ -590,10 +898,17 @@ extension AppModel {
     func beginDraggingManagedROI(_ id: UUID, atDevice device: CGPoint) {
         guard let roi = managedROIs.first(where: { $0.id == id }) else { return }
         selectedROIID = id
-        if !selectedROIIDs.contains(id) {
+        if !effectiveSelectedROIIDs.contains(id) {
             selectedROIIDs = [id]
+        } else {
+            selectedROIIDs = effectiveSelectedROIIDs
         }
-        spotROIRect = nil // clear quick crop so selected ROI action bar takes clean ownership
+        let groupIDs = visibleSelectedROIIDs.contains(id) ? visibleSelectedROIIDs : Set([id])
+        let state = roiInteraction
+        state.draggingROISnapshots = managedROIs.filter { groupIDs.contains($0.id) }.map { ($0.id, $0) }
+        state.draggingSpotROIInitialRect = spotROIRect
+        state.activeUndoActionName = nil
+
         draggingROIID = id
         draggingROIStartDevicePt = device
         draggingROIStartImagePt = imagePoint(fromDevice: device)
@@ -610,34 +925,60 @@ extension AppModel {
         guard let id = draggingROIID,
               let startDev = draggingROIStartDevicePt,
               let startImg = draggingROIStartImagePt,
-              let initBounds = draggingROIInitialBounds,
-              let idx = managedROIs.firstIndex(where: { $0.id == id }),
               let b = bundle else { return }
+        let state = roiInteraction
+        let snapshots = state.draggingROISnapshots
+        guard !snapshots.isEmpty else { return }
+
         // 4 pt drag deadzone prevents simple selection clicks from pushing bogus "Move ROI" undo snapshots!
         if !draggingROIDidMutate {
             let deadzoneDev = 4.0 * max(backingScale, 1.0)
             guard hypot(device.x - startDev.x, device.y - startDev.y) >= deadzoneDev else { return }
-            recordUndo("Move ROI")
+            let actionName = snapshots.count == 1 ? "Move ROI" : "Move \(snapshots.count) ROIs"
+            recordUndo(actionName)
+            state.activeUndoActionName = actionName
+            spotROIRect = nil
             draggingROIDidMutate = true
         }
+
         let curPt = imagePoint(fromDevice: device)
         let rawDX = curPt.x - startImg.x
         let rawDY = curPt.y - startImg.y
-        // Clamp against initial bounds so reversing off an image border never drifts!
-        let dx = max(-initBounds.minX, min(CGFloat(b.width) - initBounds.maxX, rawDX))
-        let dy = max(-initBounds.minY, min(CGFloat(b.height) - initBounds.maxY, rawDY))
 
-        var roi = managedROIs[idx]
-        roi.bounds = initBounds.offsetBy(dx: dx, dy: dy)
-        if let initPts = draggingROIInitialPoints, !initPts.isEmpty {
-            roi.points = initPts.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+        // Clamp rigidly against the group's union bounding box so multi-selected ROIs keep exact relative spacing!
+        var groupMinX = CGFloat.greatestFiniteMagnitude
+        var groupMinY = CGFloat.greatestFiniteMagnitude
+        var groupMaxX = -CGFloat.greatestFiniteMagnitude
+        var groupMaxY = -CGFloat.greatestFiniteMagnitude
+        for entry in snapshots {
+            groupMinX = min(groupMinX, entry.roi.bounds.minX)
+            groupMinY = min(groupMinY, entry.roi.bounds.minY)
+            groupMaxX = max(groupMaxX, entry.roi.bounds.maxX)
+            groupMaxY = max(groupMaxY, entry.roi.bounds.maxY)
         }
-        if let s = draggingROIInitialLineStart { roi.lineStart = CGPoint(x: s.x + dx, y: s.y + dy) }
-        if let e = draggingROIInitialLineEnd { roi.lineEnd = CGPoint(x: e.x + dx, y: e.y + dy) }
-        managedROIs[idx] = roi
+        let dx = max(-groupMinX, min(CGFloat(b.width) - groupMaxX, rawDX))
+        let dy = max(-groupMinY, min(CGFloat(b.height) - groupMaxY, rawDY))
+
+        let movedIDs = Set(snapshots.map(\.id))
+        var snapshotByID: [UUID: ImageJROI] = [:]
+        snapshotByID.reserveCapacity(snapshots.count)
+        for entry in snapshots { snapshotByID[entry.id] = entry.roi }
+
+        for idx in managedROIs.indices {
+            guard let orig = snapshotByID[managedROIs[idx].id] else { continue }
+            var roi = managedROIs[idx]
+            roi.bounds = orig.bounds.offsetBy(dx: dx, dy: dy)
+            if !orig.points.isEmpty {
+                roi.points = orig.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+            }
+            if let s = orig.lineStart { roi.lineStart = CGPoint(x: s.x + dx, y: s.y + dy) }
+            if let e = orig.lineEnd { roi.lineEnd = CGPoint(x: e.x + dx, y: e.y + dy) }
+            managedROIs[idx] = roi
+        }
+
         draggingROILastImagePt = curPt
         bumpROIGeometryRevision(liveDragOnly: true)
-        if case .roi(let scopedID) = analysisScope, scopedID == id {
+        if case .roi(let scopedID) = analysisScope, movedIDs.contains(scopedID) || scopedID == id {
             thresholdPrefixCache = nil
         }
         requestRedraw()
@@ -646,6 +987,9 @@ extension AppModel {
     func endDraggingManagedROI() {
         let movedID = draggingROIID
         let didMutate = draggingROIDidMutate
+        let state = roiInteraction
+        let movedIDs = Set(state.draggingROISnapshots.map(\.id))
+
         draggingROIID = nil
         draggingROILastImagePt = nil
         draggingROIStartImagePt = nil
@@ -655,49 +999,87 @@ extension AppModel {
         draggingROIInitialLineStart = nil
         draggingROIInitialLineEnd = nil
         draggingROIDidMutate = false
+        state.draggingROISnapshots.removeAll()
+        state.draggingSpotROIInitialRect = nil
+        state.activeUndoActionName = nil
+
+        if movedID != nil && !didMutate && spotROIRect != nil {
+            recordUndo("Select ROI")
+            spotROIRect = nil
+            requestRedraw()
+        }
+
         if movedID != nil && didMutate {
             bumpROIGeometryRevision()
             measureManagedROIs()
             scheduleAutoSaveSidecarIfEnabled()
-            if case .roi(let scopedID) = analysisScope, scopedID == movedID {
+            if case .roi(let scopedID) = analysisScope, movedIDs.contains(scopedID) || scopedID == movedID {
                 thresholdPrefixCache = nil
                 requestRedraw()
             }
         }
     }
 
-    /// Hit-tests the 4 corner + (when ≥26 pt wide/tall) 4 edge-midpoint resize handles of the selected Rect/Oval ROI.
+    /// Screen-space hit-test (`10 pt` radius in view points) for the selected ROI's resize handles:
+    /// 4 corners + (when >= 26 pt wide/tall) 4 edge midpoints for Rect/Oval, or 2 endpoint handles for Line ROIs.
     func hitTestROICornerHandle(atDevice device: CGPoint) -> (UUID, ROICornerHandle)? {
-        guard showManagedROIs, let selID = selectedROIID,
-              isROIRenderTile(atDevice: device),
+        guard showManagedROIs, let vs = roiViewSpace(atDevice: device) else { return nil }
+        let targetID: UUID? = {
+            if let selID = selectedROIID { return selID }
+            let vis = visibleSelectedROIIDs
+            return vis.count == 1 ? vis.first : nil
+        }()
+        guard let selID = targetID,
               let roi = managedROIs.first(where: { $0.id == selID && $0.isVisible }),
-              roi.type == .rect || roi.type == .oval else { return nil }
-        let p = imagePoint(fromDevice: device)
-        let s = max(backingScale, 0.5)
-        let hitRadiusImg = max(4.0, 12.0 / max(scale, 0.05))
-        let vrWidthPt = Double(roi.bounds.width) * scale / s
-        let vrHeightPt = Double(roi.bounds.height) * scale / s
-        var handles: [(ROICornerHandle, CGPoint)] = [
-            (.topLeft, CGPoint(x: roi.bounds.minX, y: roi.bounds.minY)),
-            (.topRight, CGPoint(x: roi.bounds.maxX, y: roi.bounds.minY)),
-            (.bottomLeft, CGPoint(x: roi.bounds.minX, y: roi.bounds.maxY)),
-            (.bottomRight, CGPoint(x: roi.bounds.maxX, y: roi.bounds.maxY)),
-        ]
-        // Gate invisible edge handles on the exact same ≥26 pt threshold as `ManagedROIsCanvasOverlay`!
-        if vrWidthPt >= 26 && vrHeightPt >= 26 {
-            handles.append(contentsOf: [
-                (.top, CGPoint(x: roi.bounds.midX, y: roi.bounds.minY)),
-                (.bottom, CGPoint(x: roi.bounds.midX, y: roi.bounds.maxY)),
-                (.left, CGPoint(x: roi.bounds.minX, y: roi.bounds.midY)),
-                (.right, CGPoint(x: roi.bounds.maxX, y: roi.bounds.midY)),
-            ])
+              roi.type == .rect || roi.type == .oval || roi.type == .line else { return nil }
+
+        let clickPt = vs.clickPt
+        let ox = vs.ox, oy = vs.oy, pxScale = vs.pxScale
+        let hitRadiusPt: CGFloat = 10.0
+
+        func vp(_ ip: CGPoint) -> CGPoint {
+            CGPoint(x: ox + ip.x * pxScale, y: oy + ip.y * pxScale)
         }
-        for (handle, pt) in handles {
-            if hypot(p.x - pt.x, p.y - pt.y) <= hitRadiusImg {
-                return (roi.id, handle)
+
+        var handles: [(ROICornerHandle, CGPoint)] = []
+        if roi.type == .line {
+            let a = roi.lineStart ?? CGPoint(x: roi.bounds.minX, y: roi.bounds.minY)
+            let b = roi.lineEnd ?? CGPoint(x: roi.bounds.maxX, y: roi.bounds.maxY)
+            handles = [
+                (.lineStart, vp(a)),
+                (.lineEnd, vp(b)),
+            ]
+        } else {
+            let vr = CGRect(
+                x: ox + roi.bounds.minX * pxScale,
+                y: oy + roi.bounds.minY * pxScale,
+                width: roi.bounds.width * pxScale,
+                height: roi.bounds.height * pxScale
+            )
+            handles = [
+                (.topLeft, CGPoint(x: vr.minX, y: vr.minY)),
+                (.topRight, CGPoint(x: vr.maxX, y: vr.minY)),
+                (.bottomLeft, CGPoint(x: vr.minX, y: vr.maxY)),
+                (.bottomRight, CGPoint(x: vr.maxX, y: vr.maxY)),
+            ]
+            if vr.width >= 26 && vr.height >= 26 {
+                handles.append(contentsOf: [
+                    (.top, CGPoint(x: vr.midX, y: vr.minY)),
+                    (.bottom, CGPoint(x: vr.midX, y: vr.maxY)),
+                    (.left, CGPoint(x: vr.minX, y: vr.midY)),
+                    (.right, CGPoint(x: vr.maxX, y: vr.midY)),
+                ])
             }
         }
-        return nil
+
+        var best: (ROICornerHandle, CGFloat)?
+        for (handle, pt) in handles {
+            let dist = hypot(clickPt.x - pt.x, clickPt.y - pt.y)
+            if dist <= hitRadiusPt && (best == nil || dist < best!.1) {
+                best = (handle, dist)
+            }
+        }
+        return best.map { (roi.id, $0.0) }
     }
 
     func beginResizingManagedROI(_ id: UUID, corner: ROICornerHandle) {
@@ -706,28 +1088,98 @@ extension AppModel {
         if !selectedROIIDs.contains(id) {
             selectedROIIDs = [id]
         }
+        let state = roiInteraction
+        state.resizingROIInitialSnapshot = roi
+        state.draggingSpotROIInitialRect = spotROIRect
+        state.activeUndoActionName = nil
+
         draggingROIID = id
         resizingROICorner = corner
         resizingROIAnchorBounds = roi.bounds
         draggingROIDidMutate = false
+
+        // Clear any stale Crop Box atomically inside the active undo transaction so it never shadows the ROI.
+        if spotROIRect != nil {
+            recordUndo("Resize ROI")
+            state.activeUndoActionName = "Resize ROI"
+            spotROIRect = nil
+            draggingROIDidMutate = true
+        }
         requestRedraw()
     }
 
     func resizeManagedROI(toDevice device: CGPoint, constrainSquare: Bool = false) {
         guard let id = draggingROIID, let corner = resizingROICorner,
-              let anchor = resizingROIAnchorBounds,
               let idx = managedROIs.firstIndex(where: { $0.id == id }),
               let b = bundle else { return }
+        let state = roiInteraction
         if !draggingROIDidMutate {
             recordUndo("Resize ROI")
+            state.activeUndoActionName = "Resize ROI"
             draggingROIDidMutate = true
         }
         let rawPt = imagePoint(fromDevice: device)
         let px = min(max(0.0, Double(rawPt.x)), Double(b.width))
         let py = min(max(0.0, Double(rawPt.y)), Double(b.height))
-        let minDim = 4.0
 
-        // Compute relative to fixed opposite anchor edge/corner so dragging past the opposite edge flips cleanly!
+        if corner.isLineEndpoint {
+            let orig = state.resizingROIInitialSnapshot ?? managedROIs[idx]
+            let origStart = orig.lineStart ?? CGPoint(x: orig.bounds.minX, y: orig.bounds.minY)
+            let origEnd = orig.lineEnd ?? CGPoint(x: orig.bounds.maxX, y: orig.bounds.maxY)
+            let fixedPt = (corner == .lineStart) ? origEnd : origStart
+            let movedPt = constrainedROIDragEnd(CGPoint(x: px, y: py), from: fixedPt, tool: .line, constrainSquare: constrainSquare)
+            let newStart = (corner == .lineStart) ? movedPt : origStart
+            let newEnd = (corner == .lineStart) ? origEnd : movedPt
+            var roi = managedROIs[idx]
+            roi.lineStart = newStart
+            roi.lineEnd = newEnd
+            roi.points = [newStart, newEnd]
+            roi.bounds = CGRect(
+                x: min(newStart.x, newEnd.x),
+                y: min(newStart.y, newEnd.y),
+                width: max(1.0, abs(newEnd.x - newStart.x)),
+                height: max(1.0, abs(newEnd.y - newStart.y))
+            )
+            managedROIs[idx] = roi
+            bumpROIGeometryRevision(liveDragOnly: true)
+            if case .roi(let scopedID) = analysisScope, scopedID == id {
+                thresholdPrefixCache = nil
+            }
+            requestRedraw()
+            return
+        }
+
+        guard let anchor = resizingROIAnchorBounds else { return }
+        let newBounds = Self.computeResizedRect(
+            anchor: anchor,
+            corner: corner,
+            targetPoint: CGPoint(x: px, y: py),
+            imageWidth: Double(b.width),
+            imageHeight: Double(b.height),
+            minDim: 4.0,
+            constrainSquare: constrainSquare
+        )
+        var roi = managedROIs[idx]
+        roi.bounds = newBounds
+        managedROIs[idx] = roi
+        bumpROIGeometryRevision(liveDragOnly: true)
+        if case .roi(let scopedID) = analysisScope, scopedID == id {
+            thresholdPrefixCache = nil
+        }
+        requestRedraw()
+    }
+
+    private static func computeResizedRect(
+        anchor: CGRect,
+        corner: ROICornerHandle,
+        targetPoint: CGPoint,
+        imageWidth: Double,
+        imageHeight: Double,
+        minDim: Double,
+        constrainSquare: Bool
+    ) -> CGRect {
+        let px = Double(targetPoint.x)
+        let py = Double(targetPoint.y)
         var x0 = Double(anchor.minX), y0 = Double(anchor.minY)
         var x1 = Double(anchor.maxX), y1 = Double(anchor.maxY)
 
@@ -738,8 +1190,8 @@ extension AppModel {
             let dy = py - anchorY
             let signX: Double = dx >= 0 ? 1.0 : -1.0
             let signY: Double = dy >= 0 ? 1.0 : -1.0
-            let availX = signX > 0 ? (Double(b.width) - anchorX) : anchorX
-            let availY = signY > 0 ? (Double(b.height) - anchorY) : anchorY
+            let availX = signX > 0 ? (imageWidth - anchorX) : anchorX
+            let availY = signY > 0 ? (imageHeight - anchorY) : anchorY
             let side = max(minDim, min(max(abs(dx), abs(dy)), min(availX, availY)))
             let endX = anchorX + signX * side
             let endY = anchorY + signY * side
@@ -755,35 +1207,32 @@ extension AppModel {
             case .bottom: y1 = py
             case .left: x0 = px
             case .right: x1 = px
+            case .lineStart, .lineEnd: break
             }
             var nx0 = min(x0, x1), nx1 = max(x0, x1)
             var ny0 = min(y0, y1), ny1 = max(y0, y1)
             if nx1 - nx0 < minDim {
-                if nx0 + minDim <= Double(b.width) { nx1 = nx0 + minDim } else { nx0 = max(0, nx1 - minDim) }
+                if nx0 + minDim <= imageWidth { nx1 = nx0 + minDim } else { nx0 = max(0, nx1 - minDim) }
             }
             if ny1 - ny0 < minDim {
-                if ny0 + minDim <= Double(b.height) { ny1 = ny0 + minDim } else { ny0 = max(0, ny1 - minDim) }
+                if ny0 + minDim <= imageHeight { ny1 = ny0 + minDim } else { ny0 = max(0, ny1 - minDim) }
             }
             x0 = nx0; x1 = nx1; y0 = ny0; y1 = ny1
         }
-
-        var roi = managedROIs[idx]
-        roi.bounds = CGRect(x: x0, y: y0, width: max(minDim, x1 - x0), height: max(minDim, y1 - y0))
-        managedROIs[idx] = roi
-        bumpROIGeometryRevision(liveDragOnly: true)
-        if case .roi(let scopedID) = analysisScope, scopedID == id {
-            thresholdPrefixCache = nil
-        }
-        requestRedraw()
+        return CGRect(x: x0, y: y0, width: max(minDim, x1 - x0), height: max(minDim, y1 - y0))
     }
 
     func endResizingManagedROI() {
         let resizedID = draggingROIID
         let didMutate = draggingROIDidMutate
+        let state = roiInteraction
         draggingROIID = nil
         resizingROICorner = nil
         resizingROIAnchorBounds = nil
         draggingROIDidMutate = false
+        state.resizingROIInitialSnapshot = nil
+        state.draggingSpotROIInitialRect = nil
+        state.activeUndoActionName = nil
         if resizedID != nil && didMutate {
             bumpROIGeometryRevision()
             measureManagedROIs()
@@ -793,6 +1242,345 @@ extension AppModel {
                 requestRedraw()
             }
         }
+    }
+
+    // MARK: Interactive Crop Box (`spotROIRect`) Resize Handles, Interior Drag & Shift-Square Constraint
+
+    var activeSpotROIResizeCorner: ROICornerHandle? {
+        roiInteraction.resizingSpotROICorner
+    }
+
+    var isDraggingSpotROIMutated: Bool {
+        roiInteraction.draggingSpotROIDidMutate
+    }
+
+    /// Screen-space hit-test (`10 pt` radius) for the 4 corners + 4 edge midpoints of the active Crop Box (`spotROIRect`).
+    func hitTestSpotROICornerHandle(atDevice device: CGPoint) -> ROICornerHandle? {
+        guard !spotROIMode,
+              let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx,
+              let vs = roiViewSpace(atDevice: device) else { return nil }
+        let clickPt = vs.clickPt
+        let vr = CGRect(
+            x: vs.ox + r.minX * vs.pxScale,
+            y: vs.oy + r.minY * vs.pxScale,
+            width: r.width * vs.pxScale,
+            height: r.height * vs.pxScale
+        )
+        var handles: [(ROICornerHandle, CGPoint)] = [
+            (.topLeft, CGPoint(x: vr.minX, y: vr.minY)),
+            (.topRight, CGPoint(x: vr.maxX, y: vr.minY)),
+            (.bottomLeft, CGPoint(x: vr.minX, y: vr.maxY)),
+            (.bottomRight, CGPoint(x: vr.maxX, y: vr.maxY)),
+        ]
+        if vr.width >= 26 && vr.height >= 26 {
+            handles.append(contentsOf: [
+                (.top, CGPoint(x: vr.midX, y: vr.minY)),
+                (.bottom, CGPoint(x: vr.midX, y: vr.maxY)),
+                (.left, CGPoint(x: vr.minX, y: vr.midY)),
+                (.right, CGPoint(x: vr.maxX, y: vr.midY)),
+            ])
+        }
+        let hitRadiusPt: CGFloat = 10.0
+        var best: (ROICornerHandle, CGFloat)?
+        for (handle, pt) in handles {
+            let dist = hypot(clickPt.x - pt.x, clickPt.y - pt.y)
+            if dist <= hitRadiusPt && (best == nil || dist < best!.1) {
+                best = (handle, dist)
+            }
+        }
+        return best?.0
+    }
+
+    /// True when `device` hits the interior or border (`<= 8 pt`) of the active Crop Box (`spotROIRect`).
+    func hitTestSpotROI(atDevice device: CGPoint) -> Bool {
+        guard !spotROIMode,
+              let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx,
+              let vs = roiViewSpace(atDevice: device) else { return false }
+        let vr = CGRect(
+            x: vs.ox + r.minX * vs.pxScale,
+            y: vs.oy + r.minY * vs.pxScale,
+            width: r.width * vs.pxScale,
+            height: r.height * vs.pxScale
+        )
+        return vr.insetBy(dx: -8.0, dy: -8.0).contains(vs.clickPt)
+    }
+
+    func spotROIDragConstrained(device p: CGPoint, constrainSquare: Bool) {
+        guard spotROIMode, let start = spotROIDragStart, let b = bundle else { return }
+        let ip = imagePoint(fromDevice: p)
+        let rawEnd = CGPoint(x: min(max(ip.x, 0), Double(b.width)), y: min(max(ip.y, 0), Double(b.height)))
+        let end = constrainSquare
+            ? constrainedROIDragEnd(rawEnd, from: start, tool: .rectangle, constrainSquare: true)
+            : rawEnd
+        spotROIRect = CGRect(
+            x: min(start.x, end.x), y: min(start.y, end.y),
+            width: abs(end.x - start.x), height: abs(end.y - start.y)
+        )
+        requestRedraw()
+    }
+
+    func spotROIEndConstrained(device p: CGPoint, constrainSquare: Bool) {
+        guard spotROIMode else { return }
+        guard constrainSquare, let start = spotROIDragStart, let b = bundle else {
+            spotROIEnd(device: p)
+            return
+        }
+        let ip = imagePoint(fromDevice: p)
+        let rawEnd = CGPoint(x: min(max(ip.x, 0), Double(b.width)), y: min(max(ip.y, 0), Double(b.height)))
+        let end = constrainedROIDragEnd(rawEnd, from: start, tool: .rectangle, constrainSquare: true)
+        let loc = localize(p)
+        let tiles = renderTiles
+        let tileOriginPt = (loc.tile.flatMap { tiles.indices.contains($0) ? tiles[$0].rect.origin : nil }) ?? .zero
+        let o = viewOrigin
+        let constrainedDevice = CGPoint(
+            x: tileOriginPt.x + o.x + end.x * scale,
+            y: tileOriginPt.y + o.y + end.y * scale
+        )
+        spotROIEnd(device: constrainedDevice)
+    }
+
+    func beginResizingSpotROI(corner: ROICornerHandle) {
+        guard let r = spotROIRect else { return }
+        let state = roiInteraction
+        state.resizingSpotROICorner = corner
+        state.draggingSpotROIInitialRect = r
+        state.draggingSpotROIDidMutate = false
+        state.activeUndoActionName = nil
+        requestRedraw()
+    }
+
+    func resizeSpotROI(toDevice device: CGPoint, constrainSquare: Bool = false) {
+        let state = roiInteraction
+        guard let corner = state.resizingSpotROICorner,
+              let anchor = state.draggingSpotROIInitialRect,
+              let b = bundle else { return }
+        if !state.draggingSpotROIDidMutate {
+            recordUndo("Resize Crop Box")
+            state.activeUndoActionName = "Resize Crop Box"
+            state.draggingSpotROIDidMutate = true
+        }
+        let rawPt = imagePoint(fromDevice: device)
+        let px = min(max(0.0, Double(rawPt.x)), Double(b.width))
+        let py = min(max(0.0, Double(rawPt.y)), Double(b.height))
+        spotROIRect = Self.computeResizedRect(
+            anchor: anchor,
+            corner: corner,
+            targetPoint: CGPoint(x: px, y: py),
+            imageWidth: Double(b.width),
+            imageHeight: Double(b.height),
+            minDim: Double(Self.minROISizePx),
+            constrainSquare: constrainSquare
+        )
+        if analysisScope == .quickCrop {
+            thresholdPrefixCache = nil
+        }
+        requestRedraw()
+    }
+
+    func endResizingSpotROI() {
+        let state = roiInteraction
+        let didMutate = state.draggingSpotROIDidMutate
+        state.resizingSpotROICorner = nil
+        state.draggingSpotROIInitialRect = nil
+        state.draggingSpotROIDidMutate = false
+        state.activeUndoActionName = nil
+        if didMutate {
+            if managedROIs.isEmpty { measureManagedROIs() }
+            if analysisScope == .quickCrop { thresholdPrefixCache = nil }
+            requestRedraw()
+        }
+    }
+
+    func beginDraggingSpotROI(atDevice device: CGPoint) {
+        guard let r = spotROIRect else { return }
+        let state = roiInteraction
+        state.isDraggingSpotROI = true
+        state.draggingSpotROIStartDevicePt = device
+        state.draggingSpotROIStartImagePt = imagePoint(fromDevice: device)
+        state.draggingSpotROIInitialRect = r
+        state.draggingSpotROIDidMutate = false
+        state.activeUndoActionName = nil
+        requestRedraw()
+    }
+
+    func dragSpotROI(toDevice device: CGPoint) {
+        let state = roiInteraction
+        guard state.isDraggingSpotROI,
+              let startDev = state.draggingSpotROIStartDevicePt,
+              let startImg = state.draggingSpotROIStartImagePt,
+              let initRect = state.draggingSpotROIInitialRect,
+              let b = bundle else { return }
+        if !state.draggingSpotROIDidMutate {
+            let deadzoneDev = 4.0 * max(backingScale, 1.0)
+            guard hypot(device.x - startDev.x, device.y - startDev.y) >= deadzoneDev else { return }
+            recordUndo("Move Crop Box")
+            state.activeUndoActionName = "Move Crop Box"
+            state.draggingSpotROIDidMutate = true
+        }
+        let curPt = imagePoint(fromDevice: device)
+        let rawDX = curPt.x - startImg.x
+        let rawDY = curPt.y - startImg.y
+        let dx = max(-initRect.minX, min(CGFloat(b.width) - initRect.maxX, rawDX))
+        let dy = max(-initRect.minY, min(CGFloat(b.height) - initRect.maxY, rawDY))
+        spotROIRect = initRect.offsetBy(dx: dx, dy: dy)
+        if analysisScope == .quickCrop {
+            thresholdPrefixCache = nil
+        }
+        requestRedraw()
+    }
+
+    func endDraggingSpotROI() {
+        let state = roiInteraction
+        let didMutate = state.draggingSpotROIDidMutate
+        state.isDraggingSpotROI = false
+        state.draggingSpotROIStartDevicePt = nil
+        state.draggingSpotROIStartImagePt = nil
+        state.draggingSpotROIInitialRect = nil
+        state.draggingSpotROIDidMutate = false
+        state.activeUndoActionName = nil
+        if didMutate {
+            if managedROIs.isEmpty { measureManagedROIs() }
+            if analysisScope == .quickCrop { thresholdPrefixCache = nil }
+            requestRedraw()
+        }
+    }
+
+    func zoomToSpotROI() {
+        guard let r = spotROIRect, r.width >= Self.minROISizePx, r.height >= Self.minROISizePx else { return }
+        let pad = max(24.0, max(r.width, r.height) * 0.35)
+        let targetW = max(32.0, r.width + pad * 2)
+        let targetH = max(32.0, r.height + pad * 2)
+        let vp = contentPixelSize
+        if vp.width > 0 && vp.height > 0 {
+            let newScale = min(16.0, max(0.125, min(Double(vp.width) / targetW, Double(vp.height) / targetH)))
+            focus(onImage: CGPoint(x: r.midX, y: r.midY), atScale: newScale)
+        } else {
+            focus(onImage: CGPoint(x: r.midX, y: r.midY), atScale: max(scale, 1.0))
+        }
+    }
+
+    /// Cancels any active in-progress ROI move/resize or Crop Box move/resize/draw (`Esc` mid-drag rollback).
+    /// Restores initial geometry, clears drag/resize flags on `AppModel` and `canvas`, and pops speculative undo entries.
+    @discardableResult
+    func cancelActiveROIMoveOrResize() -> Bool {
+        let state = roiInteraction
+
+        // 1. Active Managed ROI Resize (Rect, Oval, or Line endpoint)
+        if let id = draggingROIID, resizingROICorner != nil {
+            if let orig = state.resizingROIInitialSnapshot,
+               let idx = managedROIs.firstIndex(where: { $0.id == id }) {
+                managedROIs[idx] = orig
+            } else if let anchor = resizingROIAnchorBounds,
+                      let idx = managedROIs.firstIndex(where: { $0.id == id }) {
+                managedROIs[idx].bounds = anchor
+            }
+            if let origSpot = state.draggingSpotROIInitialRect {
+                spotROIRect = origSpot
+            }
+            if draggingROIDidMutate {
+                popLastUndoIfMatching(state.activeUndoActionName ?? "Resize ROI")
+            }
+            draggingROIID = nil
+            resizingROICorner = nil
+            resizingROIAnchorBounds = nil
+            draggingROIDidMutate = false
+            state.resizingROIInitialSnapshot = nil
+            state.draggingSpotROIInitialRect = nil
+            state.activeUndoActionName = nil
+            canvas?.clearActiveROIDragFlags()
+            thresholdPrefixCache = nil
+            bumpROIGeometryRevision()
+            requestRedraw()
+            return true
+        }
+
+        // 2. Active Managed ROI Move (single or multi-select group drag)
+        if let id = draggingROIID {
+            if !state.draggingROISnapshots.isEmpty {
+                var byID: [UUID: ImageJROI] = [:]
+                for entry in state.draggingROISnapshots { byID[entry.id] = entry.roi }
+                for idx in managedROIs.indices {
+                    if let orig = byID[managedROIs[idx].id] {
+                        managedROIs[idx] = orig
+                    }
+                }
+            } else if let idx = managedROIs.firstIndex(where: { $0.id == id }) {
+                if let b0 = draggingROIInitialBounds { managedROIs[idx].bounds = b0 }
+                if let p0 = draggingROIInitialPoints { managedROIs[idx].points = p0 }
+                if let s0 = draggingROIInitialLineStart { managedROIs[idx].lineStart = s0 }
+                if let e0 = draggingROIInitialLineEnd { managedROIs[idx].lineEnd = e0 }
+            }
+            if let origSpot = state.draggingSpotROIInitialRect {
+                spotROIRect = origSpot
+            }
+            if draggingROIDidMutate {
+                popLastUndoIfMatching(state.activeUndoActionName ?? "Move ROI")
+            }
+            draggingROIID = nil
+            draggingROILastImagePt = nil
+            draggingROIStartImagePt = nil
+            draggingROIStartDevicePt = nil
+            draggingROIInitialBounds = nil
+            draggingROIInitialPoints = nil
+            draggingROIInitialLineStart = nil
+            draggingROIInitialLineEnd = nil
+            draggingROIDidMutate = false
+            state.draggingROISnapshots.removeAll()
+            state.draggingSpotROIInitialRect = nil
+            state.activeUndoActionName = nil
+            canvas?.clearActiveROIDragFlags()
+            thresholdPrefixCache = nil
+            bumpROIGeometryRevision()
+            requestRedraw()
+            return true
+        }
+
+        // 3. Active Crop Box (`spotROIRect`) Move or Resize
+        if state.isDraggingSpotROI || state.resizingSpotROICorner != nil {
+            let undoLabel = state.activeUndoActionName ?? (state.resizingSpotROICorner != nil ? "Resize Crop Box" : "Move Crop Box")
+            spotROIRect = state.draggingSpotROIInitialRect
+            if state.draggingSpotROIDidMutate {
+                popLastUndoIfMatching(undoLabel)
+            }
+            state.isDraggingSpotROI = false
+            state.resizingSpotROICorner = nil
+            state.draggingSpotROIStartDevicePt = nil
+            state.draggingSpotROIStartImagePt = nil
+            state.draggingSpotROIInitialRect = nil
+            state.draggingSpotROIDidMutate = false
+            state.activeUndoActionName = nil
+            canvas?.clearActiveROIDragFlags()
+            thresholdPrefixCache = nil
+            requestRedraw()
+            return true
+        }
+
+        // 4. Mid-drag Crop Box creation (`spotROIDragStart != nil`)
+        if spotROIDragStart != nil {
+            if undoStack.last?.actionName == "Draw Crop Box" {
+                spotROIRect = undoStack.last?.spotROIRect
+                popLastUndoIfMatching("Draw Crop Box")
+            } else {
+                spotROIRect = nil
+            }
+            spotROIDragStart = nil
+            spotROIMode = false
+            spotROIOpensInvestigatorOnRelease = false
+            canvas?.clearActiveROIDragFlags()
+            requestRedraw()
+            return true
+        }
+
+        // 5. Mid-drag Rect/Oval/Line ROI creation (`activeROIDragStart != nil`)
+        if activeROIDragStart != nil {
+            activeROIDragStart = nil
+            activeROIDragCurrent = nil
+            canvas?.clearActiveROIDragFlags()
+            requestRedraw()
+            return true
+        }
+
+        return false
     }
 
     func deleteSelectedManagedROI() {
@@ -847,7 +1635,10 @@ extension AppModel {
             selectedROIID = id
             selectedROIIDs = [id]
         }
-        spotROIRect = nil
+        if spotROIRect != nil {
+            recordUndo("Select ROI")
+            spotROIRect = nil
+        }
         if roiFollowSelection, !toggleMulti {
             zoomToManagedROI(id, preserveScale: true)
         }
@@ -1004,6 +1795,86 @@ extension AppModel {
         addManagedROI(copy)
     }
 
+    /// Batch undoable duplicate of all `effectiveSelectedROIIDs`, offsetting them cleanly within image bounds and selecting the new copies.
+    func duplicateSelectedManagedROIs() {
+        let selIDs = effectiveSelectedROIIDs
+        let sources = managedROIs.filter { selIDs.contains($0.id) }
+        guard !sources.isEmpty, let b = bundle else { return }
+        if sources.count == 1 {
+            duplicateManagedROI(sources[0].id)
+            return
+        }
+
+        let step = max(12.0, min(48.0, 24.0 / max(scale, 0.25)))
+        var unionMinX = Double.greatestFiniteMagnitude
+        var unionMinY = Double.greatestFiniteMagnitude
+        var unionMaxX = -Double.greatestFiniteMagnitude
+        var unionMaxY = -Double.greatestFiniteMagnitude
+        for src in sources {
+            unionMinX = min(unionMinX, Double(src.bounds.minX))
+            unionMinY = min(unionMinY, Double(src.bounds.minY))
+            unionMaxX = max(unionMaxX, Double(src.bounds.maxX))
+            unionMaxY = max(unionMaxY, Double(src.bounds.maxY))
+        }
+        let roomRight = Double(b.width) - unionMaxX
+        let roomLeft = unionMinX
+        let groupDX: Double = roomRight >= step ? step : (roomLeft >= step ? -step : (roomRight >= roomLeft ? max(0, roomRight) : -max(0, roomLeft)))
+        let roomDown = Double(b.height) - unionMaxY
+        let roomUp = unionMinY
+        let groupDY: Double = roomDown >= step ? step : (roomUp >= step ? -step : (roomDown >= roomUp ? max(0, roomDown) : -max(0, roomUp)))
+
+        var existingNames = Set(managedROIs.map(\.name))
+        var created: [ImageJROI] = []
+        created.reserveCapacity(sources.count)
+        let basePaletteStart = managedROIs.count
+
+        for (offsetIdx, src) in sources.enumerated() {
+            var baseName = src.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            while baseName.hasSuffix(" copy") {
+                baseName = String(baseName.dropLast(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let hashRange = baseName.range(of: #" #\d+$"#, options: .regularExpression) {
+                baseName = String(baseName[..<hashRange.lowerBound])
+            }
+            if baseName.isEmpty { baseName = "ROI" }
+            var suffix = 2
+            while existingNames.contains("\(baseName) #\(suffix)") { suffix += 1 }
+            let newName = "\(baseName) #\(suffix)"
+            existingNames.insert(newName)
+
+            let dx = max(-Double(src.bounds.minX), min(Double(b.width) - Double(src.bounds.maxX), groupDX))
+            let dy = max(-Double(src.bounds.minY), min(Double(b.height) - Double(src.bounds.maxY), groupDY))
+
+            created.append(ImageJROI(
+                name: newName,
+                type: src.type,
+                bounds: src.bounds.offsetBy(dx: dx, dy: dy),
+                points: src.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) },
+                lineStart: src.lineStart.map { CGPoint(x: $0.x + dx, y: $0.y + dy) },
+                lineEnd: src.lineEnd.map { CGPoint(x: $0.x + dx, y: $0.y + dy) },
+                strokeWidth: src.strokeWidth,
+                strokeColorARGB: Self.roiPaletteARGB[(basePaletteStart + offsetIdx) % Self.roiPaletteARGB.count],
+                cPosition: src.cPosition,
+                zPosition: src.zPosition,
+                tPosition: src.tPosition,
+                isVisible: true,
+                isFlagged: false
+            ))
+        }
+
+        recordUndo("Duplicate \(created.count) ROIs")
+        spotROIRect = nil
+        managedROIs.append(contentsOf: created)
+        selectedROIIDs = Set(created.map(\.id))
+        selectedROIID = created.last?.id
+        showManagedROIs = true
+        bumpROIGeometryRevision()
+        measureManagedROIs()
+        scheduleAutoSaveSidecarIfEnabled()
+        flashStatus("Duplicated \(created.count) ROIs")
+        requestRedraw()
+    }
+
     // MARK: Smart ROI Curation (Flag, Hide, Bulk Clean)
 
     func toggleFlagManagedROI(_ id: UUID) {
@@ -1104,7 +1975,9 @@ extension AppModel {
 
         syncMaskLayersFromBundle()
         var croppedBundle = HeadlessExporter.cropBundle(b, to: cropRect, recomputeStats: true)
-        let workspaceTitle = "\(b.title) · \(title)"
+        let cleanCropTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCropTitle = cleanCropTitle.isEmpty ? "Crop" : cleanCropTitle
+        let workspaceTitle = "\(b.title) · \(resolvedCropTitle)"
         let ox = cropRect.x, oy = cropRect.y, cw = cropRect.width, ch = cropRect.height
 
         var resolvedDir = b.sourceDirectory
@@ -1350,6 +2223,7 @@ extension AppModel {
             workspaceMode: workspaceMode,
             activeInspectorTab: activeInspectorTab,
             showMasks: showMasks,
+            showManagedROIs: showManagedROIs,
             maskOpacity: maskOpacity,
             maskRenderStyle: maskRenderStyle,
             activeMaskLayerIndex: snap.activeMaskIndex,
@@ -1367,7 +2241,9 @@ extension AppModel {
             spotSyncWithImageChannels: spotSyncWithImageChannels,
             hiddenSpotChannels: hiddenSpotChannels
         )
-        let winTitle = "\(b.title) — \(title) (\(snap.cropRect.width)×\(snap.cropRect.height))"
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = cleanTitle.isEmpty ? "Crop" : cleanTitle
+        let winTitle = "\(b.title) — \(resolvedTitle) (\(snap.cropRect.width)×\(snap.cropRect.height))"
         if let openWin = onOpenBundleInNewWindow {
             openWin(snap.bundle, snap.masks, snap.rois, snap.spotRuns, winTitle, displayState)
         } else {
@@ -1940,8 +2816,10 @@ extension AppModel {
         let isVertexTool = (roiDrawTool == .polygon || roiDrawTool == .multiPoint)
         guard let imgPt = roiImagePoint(fromDevice: device, rejectOutside: isVertexTool) else { return }
         let s = max(backingScale, 0.5)
-        let closeRadiusImg = max(3.0, 8.0 * s / max(scale, 0.05))
-        let dupRadiusImg = max(2.0, 4.0 * s / max(scale, 0.05))
+        let pxScale = max(0.05, CGFloat(scale / s))
+        let closeRadiusImg = 10.0 / pxScale
+        let dupRadiusImg = 4.0 / pxScale
+        let multiPointFinishImg = 2.5 / pxScale
 
         switch roiDrawTool {
         case .rectangle, .oval, .line:
@@ -1954,17 +2832,18 @@ extension AppModel {
                 commitActivePolygonROI()
             } else if clickCount >= 2, activePolygonPoints.count >= 3 {
                 commitActivePolygonROI()
-            } else if clickCount >= 2, let last = activePolygonPoints.last,
+            } else if let last = activePolygonPoints.last,
                       hypot(imgPt.x - last.x, imgPt.y - last.y) <= dupRadiusImg {
-                // Ignore duplicate double-click vertex on <3-vertex polygon
+                // Skip duplicate vertex on clickCount == 1 (or <3-vertex double-click) right on top of the last vertex.
                 break
             } else {
                 activePolygonPoints.append(imgPt)
             }
         case .multiPoint:
             if clickCount >= 2, let last = activeMultiPoints.last,
-               hypot(imgPt.x - last.x, imgPt.y - last.y) <= dupRadiusImg {
-                // Only commit via double-click if the user explicitly double-clicked the SAME point!
+               hypot(imgPt.x - last.x, imgPt.y - last.y) <= multiPointFinishImg {
+                // Only treat double-click as finish when clicking within <= 2.5 pt of the last placed point;
+                // rapid clicks on distinct nearby puncta remain distinct points (Return / right-click Finish commits).
                 commitActiveMultiPointROI()
             } else {
                 activeMultiPoints.append(imgPt)
@@ -2070,6 +2949,7 @@ extension AppModel {
 
     func addManagedROI(_ roi: ImageJROI) {
         recordUndo("Add \(roi.name)")
+        spotROIRect = nil
         managedROIs.append(roi)
         selectedROIID = roi.id
         selectedROIIDs = [roi.id]
@@ -2149,11 +3029,31 @@ extension AppModel {
     func renameManagedROI(_ id: UUID, to newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let i = managedROIs.firstIndex(where: { $0.id == id }) else { return }
+        guard managedROIs[i].name != trimmed else { return }
         recordUndo("Rename ROI")
         managedROIs[i].name = trimmed
+        if let mi = roiMeasurements.firstIndex(where: { $0.roiID == id }) {
+            let old = roiMeasurements[mi]
+            roiMeasurements[mi] = ROIMeasurementResult(
+                id: old.id,
+                roiID: old.roiID,
+                roiName: trimmed,
+                roiType: old.roiType,
+                pixelCount: old.pixelCount,
+                areaUm2: old.areaUm2,
+                perimeterPx: old.perimeterPx,
+                perimeterUm: old.perimeterUm,
+                centroidX: old.centroidX,
+                centroidY: old.centroidY,
+                cellCount: old.cellCount,
+                spotCount: old.spotCount,
+                channels: old.channels,
+                isFlagged: old.isFlagged
+            )
+        }
         bumpROIGeometryRevision()
-        measureManagedROIs()
         scheduleAutoSaveSidecarIfEnabled()
+        requestRedraw()
     }
 
     func toggleManagedROIVisibility(_ id: UUID) {
@@ -2167,6 +3067,10 @@ extension AppModel {
 
     func zoomToManagedROI(_ id: UUID, preserveScale: Bool = false) {
         guard let roi = managedROIs.first(where: { $0.id == id }) else { return }
+        if spotROIRect != nil {
+            recordUndo("Select \(roi.name)")
+            spotROIRect = nil
+        }
         selectedROIID = id
         if !selectedROIIDs.contains(id) {
             selectedROIIDs = [id]
@@ -2188,6 +3092,11 @@ extension AppModel {
     }
 
     func measureManagedROIs() {
+        roiMeasureTask?.cancel()
+        roiMeasureTask = nil
+        roiMeasureToken &+= 1
+        let myToken = roiMeasureToken
+
         guard let b = bundle else { roiMeasurements = []; return }
         if isDepthColorProjectionActive {
             warnDepthColorQuantificationBlocked()
@@ -2196,12 +3105,86 @@ extension AppModel {
         }
         let rois = effectiveExportROIs()
         guard !rois.isEmpty else { roiMeasurements = []; return }
+
+        let totalROIPixelArea: Double = rois.reduce(0.0) { acc, roi in
+            acc + max(1.0, Double(roi.bounds.width)) * max(1.0, Double(roi.bounds.height))
+        }
+        let totalSpots = effectiveSpotiflow?.totalCount ?? 0
+
+        // Run synchronously for small ROIs + modest spot counts (instant & deterministic for unit/GUI self-tests);
+        // offload multi-megapixel ROIs or large (>5k) spot clouds to Task.detached guarded by roiMeasureToken + loadToken.
+        if totalROIPixelArea <= 200_000 && totalSpots <= 5_000 {
+            let spots: [SpotiflowSpot]? = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : nil
+            let activePlane16 = activeMaskLayer?.effectivePlane()
+                ?? (b.isLabelMask ? b.channels.first?.plane : b.maskPlane)
+            let activeMask32 = activeMask32Plane(for: b)
+            roiMeasurements = ROIMeasurementEngine.measure(
+                rois: rois,
+                in: b,
+                partner: compareBundle,
+                showRaw: showRaw,
+                maskPlane: activePlane16,
+                mask32: activeMask32,
+                spots: spots
+            )
+            return
+        }
+
+        let snapLoadToken = loadToken
+        let snapPartner = compareBundle
+        let snapShowRaw = showRaw
+        let snapActiveLayer = activeMaskLayer
+        let snapRawMask32: MaskPlane? = activeMaskLayer.flatMap { rawMask32Plane(for: $0) }
+        let snapFallbackMask16: TIFFPlane? = b.isLabelMask ? b.channels.first?.plane : b.maskPlane
+        let snapSpatialMaskA: MaskPlane? = (activeMaskLayer == nil && showDualMaskOverlay) ? spatialMaskA : nil
+        let snapSpots: [SpotiflowSpot]? = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : nil
+
+        roiMeasureTask = Task { [weak self] in
+            let measured = await Task.detached(priority: .userInitiated) { () -> [ROIMeasurementResult] in
+                if Task.isCancelled { return [] }
+                let resolvedMask32: MaskPlane? = {
+                    if let raw32 = snapRawMask32, let layer = snapActiveLayer {
+                        return AppModel.effectiveMask32Plane(from: raw32, excludedCellIDs: layer.excludedCellIDs)
+                    }
+                    return snapSpatialMaskA
+                }()
+                let resolvedPlane16: TIFFPlane? = snapActiveLayer?.effectivePlane() ?? snapFallbackMask16
+                if Task.isCancelled { return [] }
+                return ROIMeasurementEngine.measure(
+                    rois: rois,
+                    in: b,
+                    partner: snapPartner,
+                    showRaw: snapShowRaw,
+                    maskPlane: resolvedPlane16,
+                    mask32: resolvedMask32,
+                    spots: snapSpots
+                )
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.roiMeasureToken == myToken, self.loadToken == snapLoadToken else { return }
+                self.roiMeasurements = measured
+                self.roiMeasureTask = nil
+            }
+        }
+    }
+
+    private func visibleROIMeasurementsForExport() -> [ROIMeasurementResult] {
+        guard let b = bundle else { return [] }
+        let visibleROIs = effectiveExportROIs().filter(\.isVisible)
+        guard !visibleROIs.isEmpty else { return [] }
+        let visibleIDs = Set(visibleROIs.map(\.id))
+        let existingVisible = roiMeasurements.filter { visibleIDs.contains($0.roiID) }
+        if existingVisible.count == visibleROIs.count {
+            return existingVisible
+        }
+        guard !isDepthColorProjectionActive else { return [] }
         let spots: [SpotiflowSpot]? = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : nil
         let activePlane16 = activeMaskLayer?.effectivePlane()
             ?? (b.isLabelMask ? b.channels.first?.plane : b.maskPlane)
         let activeMask32 = activeMask32Plane(for: b)
-        roiMeasurements = ROIMeasurementEngine.measure(
-            rois: rois,
+        return ROIMeasurementEngine.measure(
+            rois: visibleROIs,
             in: b,
             partner: compareBundle,
             showRaw: showRaw,
@@ -2282,6 +3265,7 @@ extension AppModel {
         let newIDs = sortedIDs.filter { !existingNames.contains("Cell-\($0)") }
         if !newIDs.isEmpty {
             recordUndo("Promote Mask Cells to ROIs")
+            spotROIRect = nil
         }
         // Precompute FULL bounding boxes across the entire mask so cells touching the rect border are traced cleanly.
         let targetSet = Set(newIDs)
@@ -2399,7 +3383,7 @@ extension AppModel {
         let ph = bh + 2
         var grid = [UInt8](repeating: 0, count: pw * ph)
 
-        var startX = -1, startY = -1
+        var anyForeground = false
         if let m32 {
             m32.labels.withUnsafeBufferPointer { buf in
                 let base = buf.baseAddress!
@@ -2408,7 +3392,7 @@ extension AppModel {
                     let dRow = (ly + 1) * pw + 1
                     for lx in 0..<bw where base[sRow + lx] == cellID {
                         grid[dRow + lx] = 1
-                        if startX < 0 { startX = lx + 1; startY = ly + 1 }
+                        anyForeground = true
                     }
                 }
             }
@@ -2421,14 +3405,67 @@ extension AppModel {
                     let dRow = (ly + 1) * pw + 1
                     for lx in 0..<bw where base[sRow + lx] == target {
                         grid[dRow + lx] = 1
-                        if startX < 0 { startX = lx + 1; startY = ly + 1 }
+                        anyForeground = true
                     }
                 }
             }
         }
 
-        guard startX >= 1, startY >= 1 else { return nil }
-        let traced = Self.traceMooreBoundary(grid: grid, width: pw, height: ph, startX: startX, startY: startY)
+        guard anyForeground else { return nil }
+
+        // Isolate the largest 8-connected component so a detached 1-2 px noise speck sharing
+        // `cellID` above the main cell never hijacks Moore-neighbor tracing (preventing bogus 2×2 px polygons).
+        var visited = [Int32](repeating: 0, count: pw * ph)
+        var nextCompID: Int32 = 0
+        var bestCompID: Int32 = 0
+        var bestCompPixels = 0
+        var bestStartX = -1
+        var bestStartY = -1
+        var queue: [Int] = []
+        queue.reserveCapacity(min(4096, pw * ph / 4))
+        let neighOffsets = [-pw - 1, -pw, -pw + 1, -1, 1, pw - 1, pw, pw + 1]
+
+        for gy in 1...bh {
+            let rowOff = gy * pw
+            for gx in 1...bw {
+                let idx = rowOff + gx
+                guard grid[idx] == 1 && visited[idx] == 0 else { continue }
+                nextCompID += 1
+                let cid = nextCompID
+                visited[idx] = cid
+                queue.removeAll(keepingCapacity: true)
+                queue.append(idx)
+                var head = 0
+                // Since we scan top-to-bottom, left-to-right, the seed pixel (gx, gy) is guaranteed
+                // to be the topmost-leftmost pixel of its component (empty to the West).
+                while head < queue.count {
+                    let cur = queue[head]
+                    head += 1
+                    for off in neighOffsets {
+                        let nb = cur + off
+                        if grid[nb] == 1 && visited[nb] == 0 {
+                            visited[nb] = cid
+                            queue.append(nb)
+                        }
+                    }
+                }
+                if queue.count > bestCompPixels {
+                    bestCompPixels = queue.count
+                    bestCompID = cid
+                    bestStartX = gx
+                    bestStartY = gy
+                }
+            }
+        }
+
+        guard bestCompID > 0, bestStartX >= 1, bestStartY >= 1 else { return nil }
+        if nextCompID > 1 {
+            for i in 0..<grid.count where grid[i] == 1 && visited[i] != bestCompID {
+                grid[i] = 0
+            }
+        }
+
+        let traced = Self.traceMooreBoundary(grid: grid, width: pw, height: ph, startX: bestStartX, startY: bestStartY)
             .map { CGPoint(x: Double(minX + $0.x - 1) + 0.5, y: Double(minY + $0.y - 1) + 0.5) }
         let simplified = Self.simplifyClosedPolygon(traced, tolerance: 0.75, maxVertices: 256)
         if simplified.count >= 3 {
@@ -2438,7 +3475,7 @@ extension AppModel {
                 let p1 = simplified[(i + 1) % simplified.count]
                 area2 += Double(p0.x) * Double(p1.y) - Double(p1.x) * Double(p0.y)
             }
-            if abs(area2) > 1e-3 {
+            if abs(area2) * 0.5 >= max(0.5, Double(bestCompPixels) * 0.15) {
                 return ImageJROI.polygon(name: "Cell-\(cellID)", points: simplified, closed: true, colorARGB: colorARGB)
             }
         }
@@ -2878,99 +3915,61 @@ extension AppModel {
             return menu
         }
 
-        // 1. Right-clicked a Managed ROI -> select it & offer full ROI + Mask + Spot actions
-        if let roiID = hitTestManagedROI(atDevice: device),
-           let roi = managedROIs.first(where: { $0.id == roiID }) {
-            selectedROIID = roiID
-            if !selectedROIIDs.contains(roiID) {
-                selectedROIIDs = [roiID]
-            }
-            spotROIRect = nil
-            requestRedraw()
-
-            let umSuffix: String = {
-                guard let um = b.physicalSizeXUm, um > 0 else { return "" }
-                return String(format: " · %.1f×%.1f µm", roi.bounds.width * um, roi.bounds.height * um)
-            }()
-            var headerText = "ROI: \(roi.name) · \(Int(roi.bounds.width.rounded()))×\(Int(roi.bounds.height.rounded())) px\(umSuffix)"
-            if let m = roiMeasurements.first(where: { $0.roiID == roiID }) {
-                var extra: [String] = []
-                if let c = m.cellCount { extra.append("\(c) cells") }
-                if let sp = m.spotCount { extra.append("\(sp) spots") }
-                if !extra.isEmpty { headerText += " (\(extra.joined(separator: " · ")))" }
-            }
-            let header = NSMenuItem(title: headerText, action: nil, keyEquivalent: "")
+        // 0. Mid-drawing Polygon / Multi-Point right-click actions
+        if roiDrawTool == .polygon && !activePolygonPoints.isEmpty {
+            let count = activePolygonPoints.count
+            let header = NSMenuItem(title: "Drawing Polygon · \(count) \(count == 1 ? "vertex" : "vertices")", action: nil, keyEquivalent: "")
             header.isEnabled = false
             menu.addItem(header)
             menu.addItem(.separator())
-
-            menu.addItem(target.makeItem(title: "Zoom to ROI", symbol: "scope") { [weak self] in self?.zoomToManagedROI(roiID) })
-            menu.addItem(target.makeItem(title: "Measure in ROI Manager", symbol: "tablecells") { [weak self] in
-                self?.measureManagedROIs()
-                self?.openROIManager()
+            menu.addItem(target.makeItem(
+                title: "Finish Polygon (↩)",
+                symbol: "checkmark.circle",
+                enabled: count >= 3
+            ) { [weak self] in self?.commitActivePolygonROI() })
+            menu.addItem(target.makeItem(
+                title: "Undo Last Vertex (⌫)",
+                symbol: "arrow.uturn.backward",
+                enabled: count > 0
+            ) { [weak self] in _ = self?.popLastActiveROIVertex() })
+            menu.addItem(target.makeItem(
+                title: "Cancel Drawing (Esc)",
+                symbol: "xmark.circle"
+            ) { [weak self] in
+                self?.cancelActiveROIDraw()
+                self?.roiDrawTool = .none
+                self?.requestRedraw()
             })
-            menu.addItem(target.makeItem(title: "Rename ROI…", symbol: "pencil") { [weak self] in self?.promptRenameManagedROI(roiID) })
-            menu.addItem(target.makeItem(title: "Duplicate ROI", symbol: "plus.square.on.square") { [weak self] in self?.duplicateManagedROI(roiID) })
-            menu.addItem(target.makeItem(title: roi.isFlagged ? "Unflag ROI" : "Flag ROI", symbol: roi.isFlagged ? "flag.slash" : "flag") { [weak self] in self?.toggleFlagManagedROI(roiID) })
-            menu.addItem(target.makeItem(title: "Hide ROI", symbol: "eye.slash") { [weak self] in self?.toggleManagedROIVisibility(roiID) })
-            menu.addItem(target.makeItem(title: "Open ROI in New Window (⇧⌘N)", symbol: "macwindow.badge.plus") { [weak self] in self?.openCropInNewWindow(roi.bounds, title: roi.name) })
-            menu.addItem(target.makeItem(title: "Save Crop as Dataset…", symbol: "externaldrive.badge.plus") { [weak self] in self?.presentSaveDatasetPanel(cropRect: roi.bounds, suggestedTitle: roi.name) })
-
-            let colorSub = NSMenu(title: "Color")
-            for swatch in Self.roiPaletteNamed {
-                colorSub.addItem(target.makeItem(
-                    title: swatch.name,
-                    state: roi.strokeColorARGB == swatch.argb ? .on : .off
-                ) { [weak self] in self?.setManagedROIColor(roiID, argb: swatch.argb) })
-            }
-            let colorItem = NSMenuItem(title: "ROI Color", action: nil, keyEquivalent: "")
-            colorItem.submenu = colorSub
-            menu.addItem(colorItem)
-
+            return menu
+        }
+        if roiDrawTool == .multiPoint && !activeMultiPoints.isEmpty {
+            let count = activeMultiPoints.count
+            let header = NSMenuItem(title: "Drawing Multi-Point · \(count) \(count == 1 ? "point" : "points")", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
             menu.addItem(.separator())
-            menu.addItem(target.makeItem(title: "Copy Cropped PNG to Clipboard", symbol: "doc.on.doc") { [weak self] in self?.copyCroppedImageToClipboard(roi.bounds, title: roi.name) })
-            menu.addItem(target.makeItem(title: "Crop & Export ROI…", symbol: "square.and.arrow.up") { [weak self] in self?.openExportForRect(roi.bounds) })
-            if canOpenZOrtho {
-                menu.addItem(target.makeItem(title: "3D Orthogonal Z-View of ROI", symbol: "cube") { [weak self] in
-                    self?.openZOrthoForRect(roi.bounds, title: roi.name)
-                })
-            }
-            menu.addItem(target.makeItem(title: "Send 16-bit Crop to Fiji", symbol: "arrow.up.forward.app") { [weak self] in
-                self?.sendRectToFiji(roi.bounds, label: roi.name)
+            menu.addItem(target.makeItem(
+                title: "Finish Multi-Point (↩)",
+                symbol: "checkmark.circle",
+                enabled: count > 0
+            ) { [weak self] in self?.commitActiveMultiPointROI() })
+            menu.addItem(target.makeItem(
+                title: "Undo Last Point (⌫)",
+                symbol: "arrow.uturn.backward",
+                enabled: count > 0
+            ) { [weak self] in _ = self?.popLastActiveROIVertex() })
+            menu.addItem(target.makeItem(
+                title: "Cancel Drawing (Esc)",
+                symbol: "xmark.circle"
+            ) { [weak self] in
+                self?.cancelActiveROIDraw()
+                self?.roiDrawTool = .none
+                self?.requestRedraw()
             })
-
-            menu.addItem(.separator())
-            if !b.isLabelMask {
-                menu.addItem(target.makeItem(title: "GPU Threshold inside ROI", symbol: "slider.horizontal.3") { [weak self] in
-                    self?.openThresholdForActiveRegion()
-                })
-                if b.channels.count >= 2 || compareBundle != nil {
-                    menu.addItem(target.makeItem(title: "2D Colocalization inside ROI", symbol: "circle.grid.cross") { [weak self] in
-                        self?.openColocalizationForActiveRegion()
-                    })
-                }
-                menu.addItem(target.makeItem(title: "Run Cellpose on This ROI…", symbol: "brain.head.profile") { [weak self] in
-                    self?.openCellposeForActiveRegion(restrictToROI: true)
-                })
-            }
-            if effectiveSpotiflow != nil {
-                menu.addItem(target.makeItem(title: "Investigate Spotiflow Spots in ROI", symbol: "sparkles") { [weak self] in
-                    self?.openSpotsForActiveRegion()
-                })
-            }
-            if hasActiveSegmentationMask {
-                menu.addItem(target.makeItem(title: "Promote Mask Cells in ROI → ROIs", symbol: "hexagon.fill") { [weak self] in
-                    self?.promoteMaskCellsInRect(roi.bounds)
-                })
-            }
-
-            menu.addItem(.separator())
-            menu.addItem(target.makeItem(title: "Export RoiSet.zip…", symbol: "archivebox") { [weak self] in self?.presentExportRoiSetPanel() })
-            menu.addItem(target.makeItem(title: "Delete ROI", symbol: "trash") { [weak self] in self?.removeManagedROI(roiID) })
             return menu
         }
 
-        // 2. Right-clicked inside the Quick Crop Box (`spotROIRect`)
+        // 1. Right-clicked inside the active Quick Crop Box (`spotROIRect`) -> prioritize BEFORE underlying Managed ROIs!
         if let crop = spotROIRect, crop.width >= Self.minROISizePx, crop.height >= Self.minROISizePx, crop.contains(imgPt) {
             let header = NSMenuItem(title: "Crop Box · \(Int(crop.width.rounded()))×\(Int(crop.height.rounded())) px", action: nil, keyEquivalent: "")
             header.isEnabled = false
@@ -3005,6 +4004,104 @@ extension AppModel {
             }
             menu.addItem(.separator())
             menu.addItem(target.makeItem(title: "Clear Crop Box", symbol: "xmark") { [weak self] in self?.clearSpotROI(recordUndoHistory: true) })
+            return menu
+        }
+
+        // 2. Right-clicked a Managed ROI -> select it (without silently deleting `spotROIRect`!) & offer shape-appropriate actions
+        if let roiID = hitTestManagedROI(atDevice: device, includeLargeUnselectedInterior: true),
+           let roi = managedROIs.first(where: { $0.id == roiID }) {
+            selectedROIID = roiID
+            if !selectedROIIDs.contains(roiID) {
+                selectedROIIDs = [roiID]
+            }
+            requestRedraw()
+
+            let isClosedArea = roi.type.isClosedArea
+            let umSuffix: String = {
+                guard let um = b.physicalSizeXUm, um > 0 else { return "" }
+                return String(format: " · %.1f×%.1f µm", roi.bounds.width * um, roi.bounds.height * um)
+            }()
+            var headerText = "ROI: \(roi.name) · \(Int(roi.bounds.width.rounded()))×\(Int(roi.bounds.height.rounded())) px\(umSuffix)"
+            if let m = roiMeasurements.first(where: { $0.roiID == roiID }) {
+                var extra: [String] = []
+                if let c = m.cellCount { extra.append("\(c) cells") }
+                if let sp = m.spotCount { extra.append("\(sp) spots") }
+                if !extra.isEmpty { headerText += " (\(extra.joined(separator: " · ")))" }
+            }
+            let header = NSMenuItem(title: headerText, action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            menu.addItem(.separator())
+
+            menu.addItem(target.makeItem(title: "Zoom to ROI", symbol: "scope") { [weak self] in self?.zoomToManagedROI(roiID) })
+            menu.addItem(target.makeItem(title: "Measure in ROI Manager", symbol: "tablecells") { [weak self] in
+                self?.measureManagedROIs()
+                self?.openROIManager()
+            })
+            menu.addItem(target.makeItem(title: "Rename ROI…", symbol: "pencil") { [weak self] in self?.promptRenameManagedROI(roiID) })
+            menu.addItem(target.makeItem(title: "Duplicate ROI", symbol: "plus.square.on.square") { [weak self] in self?.duplicateManagedROI(roiID) })
+            menu.addItem(target.makeItem(title: roi.isFlagged ? "Unflag ROI" : "Flag ROI", symbol: roi.isFlagged ? "flag.slash" : "flag") { [weak self] in self?.toggleFlagManagedROI(roiID) })
+            menu.addItem(target.makeItem(title: "Hide ROI", symbol: "eye.slash") { [weak self] in self?.toggleManagedROIVisibility(roiID) })
+
+            if isClosedArea {
+                menu.addItem(target.makeItem(title: "Open ROI in New Window (⇧⌘N)", symbol: "macwindow.badge.plus") { [weak self] in self?.openCropInNewWindow(roi.bounds, title: roi.name) })
+                menu.addItem(target.makeItem(title: "Save Crop as Dataset…", symbol: "externaldrive.badge.plus") { [weak self] in self?.presentSaveDatasetPanel(cropRect: roi.bounds, suggestedTitle: roi.name) })
+            }
+
+            let colorSub = NSMenu(title: "Color")
+            for swatch in Self.roiPaletteNamed {
+                colorSub.addItem(target.makeItem(
+                    title: swatch.name,
+                    state: roi.strokeColorARGB == swatch.argb ? .on : .off
+                ) { [weak self] in self?.setManagedROIColor(roiID, argb: swatch.argb) })
+            }
+            let colorItem = NSMenuItem(title: "ROI Color", action: nil, keyEquivalent: "")
+            colorItem.submenu = colorSub
+            menu.addItem(colorItem)
+
+            if isClosedArea {
+                menu.addItem(.separator())
+                menu.addItem(target.makeItem(title: "Copy Cropped PNG to Clipboard", symbol: "doc.on.doc") { [weak self] in self?.copyCroppedImageToClipboard(roi.bounds, title: roi.name) })
+                menu.addItem(target.makeItem(title: "Crop & Export ROI…", symbol: "square.and.arrow.up") { [weak self] in self?.openExportForRect(roi.bounds) })
+                if canOpenZOrtho {
+                    menu.addItem(target.makeItem(title: "3D Orthogonal Z-View of ROI", symbol: "cube") { [weak self] in
+                        self?.openZOrthoForRect(roi.bounds, title: roi.name)
+                    })
+                }
+                menu.addItem(target.makeItem(title: "Send 16-bit Crop to Fiji", symbol: "arrow.up.forward.app") { [weak self] in
+                    self?.sendRectToFiji(roi.bounds, label: roi.name)
+                })
+
+                menu.addItem(.separator())
+                if !b.isLabelMask {
+                    menu.addItem(target.makeItem(title: "GPU Threshold inside ROI", symbol: "slider.horizontal.3") { [weak self] in
+                        self?.openThresholdForROI(roiID)
+                    })
+                    if b.channels.count >= 2 || compareBundle != nil {
+                        menu.addItem(target.makeItem(title: "2D Colocalization inside ROI", symbol: "circle.grid.cross") { [weak self] in
+                            self?.openColocalizationForROI(roiID)
+                        })
+                    }
+                    menu.addItem(target.makeItem(title: "Run Cellpose on This ROI…", symbol: "brain.head.profile") { [weak self] in
+                        self?.openCellposeForROI(roiID)
+                    })
+                }
+                if effectiveSpotiflow != nil {
+                    menu.addItem(target.makeItem(title: "Investigate Spotiflow Spots in ROI", symbol: "sparkles") { [weak self] in
+                        let r = roi.bounds
+                        self?.openSpotiflowInvestigator(scope: .region(minX: Double(r.minX), minY: Double(r.minY), maxX: Double(r.maxX), maxY: Double(r.maxY)))
+                    })
+                }
+                if hasActiveSegmentationMask {
+                    menu.addItem(target.makeItem(title: "Promote Mask Cells in ROI → ROIs", symbol: "hexagon.fill") { [weak self] in
+                        self?.promoteMaskCellsInRect(roi.bounds)
+                    })
+                }
+            }
+
+            menu.addItem(.separator())
+            menu.addItem(target.makeItem(title: "Export RoiSet.zip…", symbol: "archivebox") { [weak self] in self?.presentExportRoiSetPanel() })
+            menu.addItem(target.makeItem(title: "Delete ROI", symbol: "trash") { [weak self] in self?.removeManagedROI(roiID) })
             return menu
         }
 
@@ -3197,8 +4294,8 @@ extension AppModel {
             })
         }
 
+        menu.addItem(.separator())
         if !b.isLabelMask {
-            menu.addItem(.separator())
             menu.addItem(target.makeItem(title: "Run Cellpose Segmentation…", symbol: "brain.head.profile") { [weak self] in
                 self?.openCellposeForActiveRegion(restrictToROI: false)
             })
@@ -3208,13 +4305,13 @@ extension AppModel {
             menu.addItem(target.makeItem(title: "Open Analysis Studio…", symbol: "waveform.path.ecg") { [weak self] in
                 self?.openAnalysisStudio()
             })
-            menu.addItem(target.makeItem(title: "Open ROI Manager…", symbol: "selection.pin.in.out") { [weak self] in
-                self?.openROIManager()
-            })
-            menu.addItem(target.makeItem(title: "Open Masks Manager…", symbol: "theatermasks") { [weak self] in
-                self?.openMaskManager()
-            })
         }
+        menu.addItem(target.makeItem(title: "Open ROI Manager…", symbol: "selection.pin.in.out") { [weak self] in
+            self?.openROIManager()
+        })
+        menu.addItem(target.makeItem(title: "Open Masks Manager…", symbol: "circle.hexagongrid") { [weak self] in
+            self?.openMaskManager()
+        })
 
         menu.addItem(.separator())
         menu.addItem(target.makeItem(title: "Actual Size (1:1)", symbol: "1.magnifyingglass") { [weak self] in self?.actualSize() })
@@ -3232,8 +4329,7 @@ extension AppModel {
         }
         if !managedROIs.isEmpty {
             overlaysSub.addItem(target.makeItem(title: "Managed ROIs", state: showManagedROIs ? .on : .off) { [weak self] in
-                self?.showManagedROIs.toggle()
-                self?.requestRedraw()
+                self?.setShowManagedROIs(!(self?.showManagedROIs ?? true))
             })
         }
         if canShowScaleBar {
@@ -3253,30 +4349,31 @@ extension AppModel {
     }
 
     func copyROIMeasurementsTSV() {
-        if roiMeasurements.isEmpty { measureManagedROIs() }
-        guard !roiMeasurements.isEmpty else {
-            flashStatus("No ROI measurements to copy")
+        let rows = visibleROIMeasurementsForExport()
+        guard !rows.isEmpty else {
+            flashStatus("No visible ROI measurements to copy")
             return
         }
-        let tsv = ROIMeasurementEngine.formatTable(roiMeasurements, delimiter: "\t")
+        let tsv = ROIMeasurementEngine.formatTable(rows, delimiter: "\t")
         ClipboardAndSaveHelper.copyText(
             tsv,
-            status: "Copied \(roiMeasurements.count) ROI measurement\(roiMeasurements.count == 1 ? "" : "s") (TSV — paste into Excel/Prism/R)",
+            status: "Copied \(rows.count) ROI measurement\(rows.count == 1 ? "" : "s") (TSV — paste into Excel/Prism/R)",
             model: self
         )
     }
 
     func exportROIMeasurementsCSV() {
-        if roiMeasurements.isEmpty { measureManagedROIs() }
-        guard !roiMeasurements.isEmpty else {
-            flashStatus("No ROI measurements to export")
+        let rows = visibleROIMeasurementsForExport()
+        guard !rows.isEmpty else {
+            flashStatus("No visible ROI measurements to export")
             return
         }
+        let safeStem = FilenameSlugifier.slug(from: bundle?.title ?? "Fieldglass", fallback: "Fieldglass")
         ClipboardAndSaveHelper.presentTextSavePanel(
             title: "Export Multi-Channel ROI Measurements (CSV)",
-            defaultFilename: "\(bundle?.title ?? "Fieldglass")_measurements.csv",
+            defaultFilename: "\(safeStem)_measurements.csv",
             allowedContentTypes: [.commaSeparatedText],
-            content: ROIMeasurementEngine.formatTable(roiMeasurements, delimiter: ","),
+            content: ROIMeasurementEngine.formatTable(rows, delimiter: ","),
             successStatus: { dest in "Exported measurements to \(dest.lastPathComponent)" },
             model: self
         )
@@ -3996,7 +5093,8 @@ extension AppModel {
             showManagedROIs: showManagedROIs,
             activeMaskLayerID: activeMaskLayer?.id,
             activeSpotLayerID: activeSpotiflowRun?.id,
-            removedSpotLayerIDs: removedSpotLayerIDs.isEmpty ? nil : Array(removedSpotLayerIDs).sorted()
+            removedSpotLayerIDs: removedSpotLayerIDs.isEmpty ? nil : Array(removedSpotLayerIDs).sorted(),
+            removedMaskLayerPaths: removedMaskLayerPaths.isEmpty ? nil : Array(removedMaskLayerPaths).sorted()
         )
     }
 
@@ -4153,7 +5251,9 @@ extension AppModel {
             let session: FieldglassProjectSession
             let restoredMasks: [SegmentationMaskLayer]
             let restoredMaskPlanes32ByID: [UUID: MaskPlane]
+            let precomputedActiveMaskEffectivePlane: (layerID: UUID, plane: TIFFPlane)?
             let restoredSpots: [(run: SpotiflowRun, record: SavedSpotLayerRecord, csvURL: URL)]
+            let prebuiltSpotSpatialIndices: [String: SpotiflowSpatialIndex]
             let warnings: [String]
             let spatialURL: URL?
             let primaryURLs: [URL]
@@ -4271,8 +5371,23 @@ extension AppModel {
                         }
                     }
 
+                    let precomputedActiveMaskEffectivePlane: (layerID: UUID, plane: TIFFPlane)? = {
+                        guard !restoredMasks.isEmpty else { return nil }
+                        let active = session.activeMaskLayerID.flatMap { id in
+                            restoredMasks.first(where: { $0.id == id })
+                        } ?? session.activeMaskLayerName.flatMap { name in
+                            restoredMasks.first(where: { $0.name == name })
+                        } ?? restoredMasks.first(where: \.isVisible) ?? restoredMasks[0]
+                        if let raw32 = restoredPlanes32ByID[active.id] {
+                            let eff32 = AppModel.effectiveMask32Plane(from: raw32, excludedCellIDs: active.excludedCellIDs)
+                            return (active.id, eff32.toUInt16TIFFPlane())
+                        }
+                        return (active.id, active.effectivePlane())
+                    }()
+
                     var restoredSpots: [(run: SpotiflowRun, record: SavedSpotLayerRecord, csvURL: URL)] = []
-                    let initialMaskPlane = restoredMasks.first?.effectivePlane()
+                    var prebuiltSpotSpatialIndices: [String: SpotiflowSpatialIndex] = [:]
+                    let initialMaskPlane = precomputedActiveMaskEffectivePlane?.plane ?? restoredMasks.first?.effectivePlane()
                     if let spotRecs = session.spotLayerRecords {
                         for rec in spotRecs {
                             if Task.isCancelled { throw CancellationError() }
@@ -4294,6 +5409,9 @@ extension AppModel {
                                 dataset: ds
                             )
                             restoredSpots.append((run: run, record: rec, csvURL: csvURL))
+                            if !ds.spots.isEmpty {
+                                prebuiltSpotSpatialIndices[run.id] = SpotiflowSpatialIndex(spots: ds.spots, cellSize: 32.0)
+                            }
                         }
                     }
 
@@ -4310,7 +5428,9 @@ extension AppModel {
                         session: session,
                         restoredMasks: restoredMasks,
                         restoredMaskPlanes32ByID: restoredPlanes32ByID,
+                        precomputedActiveMaskEffectivePlane: precomputedActiveMaskEffectivePlane,
                         restoredSpots: restoredSpots,
+                        prebuiltSpotSpatialIndices: prebuiltSpotSpatialIndices,
                         warnings: warnings,
                         spatialURL: spatialURL,
                         primaryURLs: primaryURLs
@@ -4338,6 +5458,8 @@ extension AppModel {
                         restoredMasks: payload.restoredMasks,
                         restoredSpots: payload.restoredSpots,
                         restoredMaskPlanes32ByID: payload.restoredMaskPlanes32ByID,
+                        precomputedActiveMaskEffectivePlane: payload.precomputedActiveMaskEffectivePlane,
+                        prebuiltSpotSpatialIndices: payload.prebuiltSpotSpatialIndices,
                         warnings: payload.warnings
                     )
                     if let spURL = payload.spatialURL {

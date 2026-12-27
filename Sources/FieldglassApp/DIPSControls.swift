@@ -56,11 +56,16 @@ struct MasksToggleButton: View {
 
     var body: some View {
         if bundle.hasMaskOverlay {
-            Button { model.toggleMasks() } label: {
-                Label("Masks (\(bundle.maskCellCount))", systemImage: "circle.hexagongrid")
+            DarkroomEyeToggle(
+                isVisible: model.showMasks,
+                label: "Masks (\(bundle.maskCellCount))",
+                bordered: true,
+                helpText: model.showMasks
+                    ? "Cellpose segmentation outlines visible — click to hide (M)"
+                    : "Cellpose segmentation outlines hidden — click to show (M)"
+            ) {
+                model.toggleMasks()
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMasks))
-            .help("Toggle Cellpose segmentation outlines (M)")
         } else if !bundle.isLabelMask, bundle.maskURL != nil {
             Button { model.toggleMasks() } label: {
                 HStack(spacing: 4) {
@@ -166,6 +171,8 @@ struct DIPSInfoButton: View {
                 Image(systemName: "info.circle")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Darkroom.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Image Info (I)")
@@ -179,6 +186,7 @@ struct DIPSInfoButton: View {
                         .padding(.horizontal, 5).padding(.vertical, 2)
                         .foregroundStyle(level == "fail" ? Darkroom.clipRed : Darkroom.amber)
                         .background(Capsule().fill((level == "fail" ? Darkroom.clipRed : Darkroom.amber).opacity(0.16)))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(info?.denoiseQCDetail ?? "Denoise QC: \(info?.denoiseQCSeverity ?? "") — click for details")
@@ -229,7 +237,17 @@ struct DIPSInfoPopoverView: View {
             add("Stitch", [info.stitchGrid, info.stitchStrategy, info.stitchQuality].compactMap { $0 }.joined(separator: " · "))
             add("Denoise QC", [info.denoiseQCSeverity, info.denoiseQCDetail].compactMap { $0 }.joined(separator: " — "))
         }
-        if bundle.hasMaskOverlay || bundle.isLabelMask {
+        if !model.maskLayers.isEmpty {
+            let totalObjects = model.maskLayers.reduce(0) { $0 + $1.activeObjectCount }
+            if model.maskLayers.count > 1 {
+                add("Masks", "\(model.maskLayers.count) layers · \(Fmt.grouped(totalObjects)) objects")
+            } else if let only = model.maskLayers.first {
+                let fileSuffix = only.url.map { " · \($0.lastPathComponent)" } ?? ""
+                add("Masks", "\(Fmt.grouped(totalObjects)) objects\(fileSuffix)")
+            }
+        } else if let mA = model.spatialMaskA {
+            add("Masks", "\(Fmt.grouped(mA.uniqueCellCount)) objects · \(mA.url.lastPathComponent)")
+        } else if bundle.hasMaskOverlay || bundle.isLabelMask {
             add("Masks", "\(Fmt.grouped(bundle.maskCellCount)) objects\(bundle.maskURL.map { " · \($0.lastPathComponent)" } ?? "")")
         }
         return out
@@ -354,17 +372,17 @@ struct HyperstackBar: View {
                 .foregroundStyle(Darkroom.text)
                 .fixedSize()
             HStack(spacing: 2) {
-                Button { model.toggleMIP() } label: {
-                    HStack(spacing: 4) {
-                        if model.isMIPComputing { ProgressView().controlSize(.mini) }
-                        Text(verbatim: model.isMIP ? model.zProjectionMode.shortLabel : "MIP")
-                    }
+                DarkroomTogglePill(
+                    model.isMIP ? model.zProjectionMode.shortLabel : "MIP",
+                    isOn: model.isMIP,
+                    isLoading: model.isMIPComputing,
+                    helpText: model.supportsZProjectionModes
+                        ? "\(model.zProjectionMode.rawValue) Z-Projection across all \(d.sizeZ) Z slices (P)"
+                        : "Z-Projections are unavailable for this format or single-plane stack"
+                ) {
+                    model.toggleMIP()
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isMIP))
                 .disabled(model.isMIPComputing || !model.supportsZProjectionModes)
-                .help(model.supportsZProjectionModes
-                      ? "\(model.zProjectionMode.rawValue) Z-Projection across all \(d.sizeZ) Z slices (P)"
-                      : "Z-Projections are unavailable for this format or single-plane stack")
 
                 Button {
                     showZProjPopover.toggle()
@@ -468,6 +486,9 @@ struct CineControls: View {
                 Text(verbatim: "\(model.cineFPS) fps")
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundStyle(Darkroom.secondary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .fixedSize()

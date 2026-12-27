@@ -200,6 +200,15 @@ enum FijiAutoRunInstaller {
         return FileManager.default.fileExists(atPath: p.path)
     }
 
+    /// Thread-safe off-main-thread check scanning standard Fiji install paths without touching AppKit.
+    nonisolated static func isInstalledOffMain() -> Bool {
+        let fm = FileManager.default
+        guard let app = BioFormatsImportCache.fijiAppCandidateURLs().first(where: { fm.fileExists(atPath: $0.path) }) else {
+            return false
+        }
+        return fm.fileExists(atPath: app.appendingPathComponent("plugins/Fieldglass/\(sendPluginFileName)").path)
+    }
+
     /// Silent no-op marker kept empty so Fiji never pops open the Log window on startup.
     static let autoRunScript = """
     // Fieldglass Companion Bridge (silent; menu action lives in Plugins > Fieldglass > Send to Fieldglass)

@@ -457,6 +457,46 @@ public enum ChannelLoader {
         )
     }
 
+    private static func ensuringOffMainMaskCellCount(_ bundle: ChannelBundle) -> ChannelBundle {
+        guard bundle.maskCellCount == 0 else { return bundle }
+        let maskPixels: [UInt16]?
+        if bundle.isLabelMask {
+            maskPixels = bundle.channels.first?.plane.pixels
+        } else {
+            maskPixels = bundle.maskPlane?.pixels
+        }
+        guard let pixels = maskPixels, !pixels.isEmpty else { return bundle }
+        let count = DIPSInspector.countUniqueLabels(in: pixels)
+        guard count > 0 else { return bundle }
+        return ChannelBundle(
+            title: bundle.title,
+            sourceDirectory: bundle.sourceDirectory,
+            width: bundle.width,
+            height: bundle.height,
+            channels: bundle.channels,
+            isStandardRGB: bundle.isStandardRGB,
+            physicalSizeXUm: bundle.physicalSizeXUm,
+            physicalSizeYUm: bundle.physicalSizeYUm,
+            fileFormat: bundle.fileFormat,
+            isLabelMask: bundle.isLabelMask,
+            maskURL: bundle.maskURL,
+            maskPlane: bundle.maskPlane,
+            maskCellCount: count,
+            stackDimensions: bundle.stackDimensions,
+            sourceURLs: bundle.sourceURLs,
+            dipsStages: bundle.dipsStages,
+            dipsInfo: bundle.dipsInfo,
+            dipsOverview: bundle.dipsOverview,
+            stitchOverlay: bundle.stitchOverlay,
+            cellTable: bundle.cellTable,
+            spotiflow: bundle.spotiflow,
+            spotiflowRuns: bundle.spotiflowRuns,
+            overviewDownsampleFactor: bundle.overviewDownsampleFactor,
+            originalWidth: bundle.originalWidth,
+            originalHeight: bundle.originalHeight
+        )
+    }
+
     private static func loadUniversalFormatIfApplicable(
         _ single: URL,
         zIndex: Int?,
@@ -468,16 +508,16 @@ public enum ChannelLoader {
         switch UniversalFormatKind.detect(single) {
         case .standardImage:
             progress?(LoadProgressUpdate(stage: "Decoding \(single.pathExtension.uppercased()) via ImageIO…", detail: single.lastPathComponent, fraction: 0.45))
-            return try StandardImageReader.load(url: single)
+            return ensuringOffMainMaskCellCount(try StandardImageReader.load(url: single))
         case .numpy:
             progress?(LoadProgressUpdate(stage: "Decoding NumPy .npy array…", detail: single.lastPathComponent, fraction: 0.45))
-            return try NumPyReader.load(url: single, zIndex: zIndex, mip: mip)
+            return ensuringOffMainMaskCellCount(try NumPyReader.load(url: single, zIndex: zIndex, mip: mip))
         case .nrrd:
             progress?(LoadProgressUpdate(stage: "Decoding NRRD scientific volume…", detail: single.lastPathComponent, fraction: 0.45))
-            return try NRRDReader.load(url: single)
+            return ensuringOffMainMaskCellCount(try NRRDReader.load(url: single))
         case .omeZarr:
             progress?(LoadProgressUpdate(stage: mip ? "Computing OME-Zarr Z-projection…" : "Reading OME-Zarr / NGFF multiscale store…", detail: single.lastPathComponent, fraction: 0.45))
-            return try loadOMEZarr(url: single, zIndex: zIndex, tIndex: tIndex, mip: mip)
+            return ensuringOffMainMaskCellCount(try loadOMEZarr(url: single, zIndex: zIndex, tIndex: tIndex, mip: mip))
         case .bioFormats:
             progress?(LoadProgressUpdate(stage: "Converting \(single.pathExtension.uppercased()) via Bio-Formats cache…", detail: single.lastPathComponent, fraction: 0.20))
             let converted = try BioFormatsImportCache.resolveConvertedOMETIFF(for: single)
@@ -645,6 +685,8 @@ public enum ChannelLoader {
                 maskPlane = loaded.toUInt16TIFFPlane()
                 cells = loaded.uniqueCellCount
             }
+        } else if let existingMask = maskPlane, cells == 0 {
+            cells = DIPSInspector.countUniqueLabels(in: existingMask.pixels)
         }
 
         let processContext = ProcessCorrectionAnalyzer.discoverContext(for: bundle)
@@ -974,8 +1016,9 @@ public enum ChannelLoader {
         let stack = files.count == 1 && finalPlanes.count > 1
         progress?(LoadProgressUpdate(stage: "Computing exact 16-bit histograms…",
                                      detail: "\(finalPlanes.count) ch · \(reference.width)×\(reference.height)", fraction: 0.72))
+        let useInnerParallel = finalPlanes.count == 1
         let allStats = try parallel(count: finalPlanes.count) { batch in
-            batch.map { HistogramMath.computeStats(pixels: finalPlanes[$0].pixels) }
+            batch.map { HistogramMath.computeStats(pixels: finalPlanes[$0].pixels, parallel: useInnerParallel) }
         }
         let tAfterHist = CFAbsoluteTimeGetCurrent()
         if includeDIPSContext {
@@ -999,16 +1042,22 @@ public enum ChannelLoader {
             && !presentNm.contains(561) && !presentNm.contains(594)
         let labelMask = urls.count == 1 && DIPSInspector.isLabelMaskFilename(first.path)
         let mask: TIFFPlane?
+        let precountedMaskCells: Int?
         if let previous {
             mask = previous.maskPlane
+            precountedMaskCells = previous.maskCellCount > 0 ? previous.maskCellCount : nil
         } else if includeDIPSContext, !labelMask, !standardRGB,
-                  let match = DIPSInspector.findMaskURL(for: first, width: reference.width, height: reference.height) {
-            mask = (try? MaskReader.read(url: match, expectedWidth: reference.width, expectedHeight: reference.height))?.toUInt16TIFFPlane()
+                  let match = DIPSInspector.findMaskURL(for: first, width: reference.width, height: reference.height),
+                  let loadedMask = try? MaskReader.read(url: match, expectedWidth: reference.width, expectedHeight: reference.height) {
+            mask = loadedMask.toUInt16TIFFPlane()
+            precountedMaskCells = loadedMask.uniqueCellCount
         } else {
             mask = nil
+            precountedMaskCells = nil
         }
-        let cells = labelMask ? DIPSInspector.countUniqueLabels(in: reference.pixels)
-            : previous?.maskCellCount ?? mask.map { DIPSInspector.countUniqueLabels(in: $0.pixels) } ?? 0
+        let cells = labelMask
+            ? DIPSInspector.countUniqueLabels(in: reference.pixels)
+            : (precountedMaskCells ?? mask.map { DIPSInspector.countUniqueLabels(in: $0.pixels) } ?? 0)
         let maskURL = labelMask ? first : mask?.url
         let dipsOverview = previous?.dipsOverview ?? (includeDIPSContext ? DIPSPipeline.inspectOverview(
             for: urls, currentMaskURL: maskURL, currentMaskCellCount: cells) : nil)

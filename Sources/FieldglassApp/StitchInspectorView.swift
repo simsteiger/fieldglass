@@ -145,23 +145,10 @@ struct StitchInspectorView: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Close inspector and zoom to F\(seam.tileA) ↔ F\(seam.tileB) at 200%")
             }
-            Button {
-                model.toggleSubwindowFloating(.stitchInspector)
-            } label: {
-                let isPinned = model.isSubwindowFloating(.stitchInspector)
-                Image(systemName: isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 10.5))
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSubwindowFloating(.stitchInspector)))
-            .help(model.isSubwindowFloating(.stitchInspector) ? "Unpin Stitch Inspector" : "Pin Stitch Inspector above canvas")
-
-            Button("Done") { model.closeSubwindow(.stitchInspector) }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                .keyboardShortcut(.cancelAction)
-                .help("Close Stitch Inspector (Esc)")
+            WorkbenchWindowTrailingControls(model: model, kind: .stitchInspector, showPin: true, onClose: nil)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 9)
         .background(Darkroom.sidebar)
     }
 
@@ -353,15 +340,17 @@ struct StitchInspectorView: View {
                     }
 
                     // Overlap border highlight toggle
-                    Button {
+                    DarkroomEyeToggle(
+                        isVisible: highlightOverlap,
+                        label: "Guides",
+                        bordered: true,
+                        helpText: highlightOverlap
+                            ? "Overlap corridor & feather guides visible — click to hide"
+                            : "Show exact overlap corridor border (green) & feather blend zone (amber dashed)"
+                    ) {
                         highlightOverlap.toggle()
                         rerenderPreview()
-                    } label: {
-                        Label("Guides", systemImage: "rectangle.dashed")
-                            .font(.system(size: 10, weight: .semibold))
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: highlightOverlap))
-                    .help("Show exact overlap corridor border (green) & feather blend zone (amber dashed)")
                 }
 
                 // Channel selector pills (when pre-stitch multi-channel tiles exist)
@@ -862,6 +851,7 @@ private struct StitchGraphCanvas: View {
                                 .padding(.horizontal, 4).padding(.vertical, 1.5)
                                 .background(Capsule().fill(isSel ? WorkbenchPalette.emerald : Color.black.opacity(0.82)))
                                 .overlay(Capsule().strokeBorder(WorkbenchPalette.seam(seam.qualityBucket), lineWidth: 1))
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .position(x: mid.x, y: mid.y)

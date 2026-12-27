@@ -80,6 +80,53 @@ public enum ExportScaleBarCorner: String, CaseIterable, Sendable, Identifiable {
     }
 }
 
+/// Placement for the exported Channel Legend: either an external darkroom matte strip above/below
+/// the image (zero pixel occlusion) or an in-image frosted pill in one of the four corners.
+public enum ExportLegendPlacement: String, CaseIterable, Sendable, Identifiable {
+    case topStrip = "Top Strip"
+    case bottomStrip = "Bottom Strip"
+    case topLeft = "Top-Left"
+    case topRight = "Top-Right"
+    case bottomLeft = "Bottom-Left"
+    case bottomRight = "Bottom-Right"
+
+    public var id: String { rawValue }
+
+    public var isExternalStrip: Bool {
+        self == .topStrip || self == .bottomStrip
+    }
+
+    public var corner: ExportScaleBarCorner? {
+        switch self {
+        case .topLeft: return .topLeft
+        case .topRight: return .topRight
+        case .bottomLeft: return .bottomLeft
+        case .bottomRight: return .bottomRight
+        case .topStrip, .bottomStrip: return nil
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .topStrip: return "Top Strip"
+        case .bottomStrip: return "Bottom Strip"
+        case .topLeft: return "TL"
+        case .topRight: return "TR"
+        case .bottomLeft: return "BL"
+        case .bottomRight: return "BR"
+        }
+    }
+
+    public init(corner: ExportScaleBarCorner) {
+        switch corner {
+        case .topLeft: self = .topLeft
+        case .topRight: self = .topRight
+        case .bottomLeft: self = .bottomLeft
+        case .bottomRight: self = .bottomRight
+        }
+    }
+}
+
 public struct ExportCropRect: Sendable, Equatable {
     public var x: Int
     public var y: Int
@@ -161,6 +208,31 @@ public struct ExportConfiguration: Sendable, Equatable {
     public var rulerLabel: String?
     public var partnerSpec: ExportPartnerSpec?
 
+    // MARK: Publication Polish & Multi-Layer Spot Parity Extensions (all defaulted for 100% backward compatibility)
+    public var externalTileHeaders: Bool
+    public var showColorbarLegend: Bool
+    public var spotLayers: [ExportSpotLayerSpec]
+    public var manualHiddenSpotChannels: Set<String>
+    public var insetZoomConnectors: Bool
+
+    // MARK: External Strip & Small-Crop Crisp Upscaling Extensions (all defaulted for 100% backward compatibility)
+    /// Explicit channel legend placement (`.topStrip`, `.bottomStrip`, or one of the 4 image corners).
+    /// When `nil`, falls back to `ExportLegendPlacement(corner: channelLegendCorner)` for 100% backward compatibility.
+    public var channelLegendPlacement: ExportLegendPlacement?
+    /// Minimum short-edge output resolution in pixels (`0` = disabled). When `> 0` and `outputScale <= 1`,
+    /// computes an exact integer upscale factor `k = min(6, max(1, ceil(minOutputEdgePx / min(baseW, baseH))))`
+    /// using crisp nearest-neighbor scaling so diffraction-limited spots stay razor-sharp while vector overlays
+    /// and typography render cleanly at `k×` resolution.
+    public var minOutputEdgePx: Int
+    /// When `true`, renders the calibrated scale bar inside an external `#0B0E13` bottom margin strip
+    /// (shared with the legend when using `.bottomStrip`, or as a dedicated footer bar) with zero image occlusion.
+    public var scaleBarInExternalStrip: Bool
+
+    /// Resolved channel legend placement honoring `channelLegendPlacement` when set, else `channelLegendCorner`.
+    public var effectiveChannelLegendPlacement: ExportLegendPlacement {
+        channelLegendPlacement ?? ExportLegendPlacement(corner: channelLegendCorner)
+    }
+
     public init(
         layout: ExportLayout = .composite,
         format: ExportFormat = .png,
@@ -202,7 +274,15 @@ public struct ExportConfiguration: Sendable, Equatable {
         rulerEnd: CGPoint? = nil,
         rulerWidthPx: Int = 1,
         rulerLabel: String? = nil,
-        partnerSpec: ExportPartnerSpec? = nil
+        partnerSpec: ExportPartnerSpec? = nil,
+        externalTileHeaders: Bool = true,
+        showColorbarLegend: Bool = false,
+        spotLayers: [ExportSpotLayerSpec] = [],
+        manualHiddenSpotChannels: Set<String> = [],
+        insetZoomConnectors: Bool = true,
+        channelLegendPlacement: ExportLegendPlacement? = nil,
+        minOutputEdgePx: Int = 0,
+        scaleBarInExternalStrip: Bool = false
     ) {
         self.layout = layout
         self.format = format
@@ -245,6 +325,14 @@ public struct ExportConfiguration: Sendable, Equatable {
         self.rulerWidthPx = max(1, rulerWidthPx)
         self.rulerLabel = rulerLabel
         self.partnerSpec = partnerSpec
+        self.externalTileHeaders = externalTileHeaders
+        self.showColorbarLegend = showColorbarLegend
+        self.spotLayers = spotLayers
+        self.manualHiddenSpotChannels = manualHiddenSpotChannels
+        self.insetZoomConnectors = insetZoomConnectors
+        self.channelLegendPlacement = channelLegendPlacement
+        self.minOutputEdgePx = max(0, minOutputEdgePx)
+        self.scaleBarInExternalStrip = scaleBarInExternalStrip
     }
 }
 
@@ -476,6 +564,15 @@ extension HeadlessExporter {
         }
     }
 
+    private static func shiftROI(_ roi: ImageJROI, dx: CGFloat, dy: CGFloat) -> ImageJROI {
+        var copy = roi
+        copy.bounds = roi.bounds.offsetBy(dx: dx, dy: dy)
+        copy.points = roi.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+        copy.lineStart = roi.lineStart.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+        copy.lineEnd = roi.lineEnd.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+        return copy
+    }
+
     private static func adjustThresholdSpec(_ spec: ExportThresholdSpec?, to crop: ExportCropRect?) -> ExportThresholdSpec? {
         guard var s = spec else { return nil }
         guard let crop else { return s }
@@ -486,6 +583,12 @@ extension HeadlessExporter {
             let iy1 = min(roi.y + roi.height, crop.y + crop.height)
             guard ix1 > ix0 && iy1 > iy0 else { return nil }
             s.roiBounds = ExportCropRect(x: ix0 - crop.x, y: iy0 - crop.y, width: ix1 - ix0, height: iy1 - iy0)
+        }
+        if let shape = s.roiShape {
+            let shifted = shiftROI(shape, dx: CGFloat(-crop.x), dy: CGFloat(-crop.y))
+            let cropBounds = CGRect(x: 0, y: 0, width: crop.width, height: crop.height)
+            guard shifted.bounds.intersects(cropBounds) else { return nil }
+            s.roiShape = shifted
         }
         return s
     }
@@ -522,126 +625,190 @@ extension HeadlessExporter {
         )
     }
 
-    /// Renders a display-ready `CGImage` for any `ExportConfiguration` (Composite, Split Grid,
-    /// Overview + Zoom Inset, Stage Residual), honoring crop, multi-layer masks, live threshold,
-    /// partner compare modes + nudge, Spotiflow burn-in, managed ROIs, ruler, scale bar, and adaptive label sizes.
-    public static func renderConfiguredCGImage(
-        bundle rawBundle: ChannelBundle,
-        partner: ChannelBundle? = nil,
+    // MARK: - Shared Exact Output Layout Geometry (Renderer & UI Preview Single Source of Truth)
+
+    private struct SplitGridGeometry {
+        let cols: Int
+        let rows: Int
+        let tileW: Int
+        let tileH: Int
+        let headerH: Int
+        let gap: Int
+        let totalW: Int
+        let totalH: Int
+        let effScale: Double
+    }
+
+    private struct FigureInsetGeometry {
+        let panelH: Int
+        let headerH: Int
+        let ovW: Int
+        let insetPanelW: Int
+        let insetDrawW: Int
+        let insetDrawH: Int
+        let ovScale: Double
+        let insetScale: Double
+        let gap: Int
+        let totalW: Int
+        let totalH: Int
+    }
+
+    private static func effectiveIntegerScale(
+        width: Int,
+        height: Int,
+        outputScale: Int,
+        minOutputEdgePx: Int
+    ) -> Int {
+        let s = min(max(outputScale, 1), 4)
+        if s <= 1, minOutputEdgePx > 0 {
+            let minBase = max(1, min(width, height))
+            return min(6, max(1, Int(ceil(Double(minOutputEdgePx) / Double(minBase)))))
+        }
+        return s
+    }
+
+    private static func computeScaledDimensions(
+        width: Int,
+        height: Int,
+        outputScale: Int,
+        minOutputEdgePx: Int = 0,
+        maxEdge: Int?
+    ) -> (width: Int, height: Int, crisp: Bool) {
+        let s = effectiveIntegerScale(width: width, height: height, outputScale: outputScale, minOutputEdgePx: minOutputEdgePx)
+        var targetW = max(1, width) * s
+        var targetH = max(1, height) * s
+        var crisp = s > 1
+        if let maxEdge, maxEdge >= 64, max(targetW, targetH) > maxEdge {
+            let ratio = Double(maxEdge) / Double(max(targetW, targetH))
+            targetW = max(1, Int((Double(targetW) * ratio).rounded()))
+            targetH = max(1, Int((Double(targetH) * ratio).rounded()))
+            crisp = false
+        }
+        return (targetW, targetH, crisp)
+    }
+
+    private static func externalHeaderHeight(
+        panelWidth: Int,
+        panelHeight: Int,
         config: ExportConfiguration
-    ) throws -> CGImage {
-        let bundle = bundleWithSpotOverride(rawBundle, config: config)
-        let activeCrop = config.cropRect?.clamped(toWidth: bundle.width, height: bundle.height)
-        let isCropped = activeCrop.map { !$0.coversFullImage(width: bundle.width, height: bundle.height) } ?? false
-        let cropOrigin = isCropped ? CGPoint(x: activeCrop!.x, y: activeCrop!.y) : .zero
+    ) -> Int {
+        guard config.externalTileHeaders && config.showChannelLabels else { return 0 }
+        let m = ExportOverlayMetrics(width: panelWidth, height: panelHeight, labelSize: config.labelSize)
+        return max(18, Int((m.badgeFont * 1.85).rounded()))
+    }
 
-        if config.layout == .figureInset, let crop = activeCrop, isCropped {
-            return try renderFigureInsetCGImage(fullBundle: bundle, partner: partner, crop: crop, config: config)
+    private static func computeSplitGridGeometry(
+        tileCount: Int,
+        baseWidth: Int,
+        baseHeight: Int,
+        config: ExportConfiguration
+    ) -> SplitGridGeometry {
+        let safeW = max(1, baseWidth)
+        let safeH = max(1, baseHeight)
+        let cols = tileCount <= 3 ? max(1, tileCount) : (tileCount <= 4 ? 2 : (tileCount <= 6 ? 3 : 4))
+        let rows = max(1, (tileCount + cols - 1) / cols)
+        var scaleInit = Double(min(max(config.outputScale, 1), 4))
+
+        func build(scale: Double) -> SplitGridGeometry {
+            let tileW = max(16, Int((Double(safeW) * scale).rounded()))
+            let tileH = max(16, Int((Double(safeH) * scale).rounded()))
+            let headerH = externalHeaderHeight(panelWidth: tileW, panelHeight: tileH, config: config)
+            let gap = max(4, tileW / 160)
+            let totalW = cols * tileW + (cols - 1) * gap
+            let totalH = rows * (tileH + headerH) + (rows - 1) * gap
+            let effScale = Double(tileW) / Double(safeW)
+            return SplitGridGeometry(
+                cols: cols, rows: rows, tileW: tileW, tileH: tileH,
+                headerH: headerH, gap: gap, totalW: totalW, totalH: totalH, effScale: effScale
+            )
         }
 
-        let target = isCropped ? cropBundle(bundle, to: activeCrop!) : bundle
-        let croppedMasks = cropMaskLayers(config.maskLayers, to: isCropped ? activeCrop : nil)
-        let croppedThreshold = adjustThresholdSpec(config.thresholdOverlay, to: isCropped ? activeCrop : nil)
-        let effectivePartnerSpec = adjustPartnerSpec(
-            config.partnerSpec,
-            crop: isCropped ? activeCrop : nil,
-            fullWidth: bundle.width,
-            fullHeight: bundle.height
-        )
-        // If partner has a non-identity manual nudge, pass uncropped partner so rotated/shifted edges stay intact!
-        let useUncroppedPartner = (effectivePartnerSpec?.partnerNudge.isIdentity == false)
-        let targetPartner: ChannelBundle? = {
-            guard let p = partner else { return nil }
-            if isCropped && !useUncroppedPartner { return cropBundle(p, to: activeCrop!) }
-            return p
-        }()
-        let seamsAllowed = config.showStitchSeams && !isCropped
-        let canSplit = !target.isLabelMask && (target.channels.count >= 2 || (targetPartner != nil && config.splitGridIncludePartner))
-
-        let baseImage: CGImage
-        switch config.layout {
-        case .stageDifference:
-            if let p = targetPartner {
-                var diffSpec = effectivePartnerSpec ?? ExportPartnerSpec(mode: .difference(gain: config.diffGain))
-                diffSpec.mode = .difference(gain: config.diffGain)
-                baseImage = try renderCGImage(
-                    bundle: target, showRaw: config.showRaw, showClipOverlay: false,
-                    showMasks: config.showMasks, showScaleBar: false, showStitchSeams: false,
-                    maskLayers: croppedMasks, thresholdOverlay: croppedThreshold,
-                    partner: p, partnerSpec: diffSpec, labelSize: config.labelSize
-                )
-            } else if target.hasAnyRawSibling {
-                let rawSpec = ExportPartnerSpec(mode: .difference(gain: config.diffGain), useRawSiblingAsPartner: true)
-                baseImage = try renderCGImage(
-                    bundle: target, showRaw: false, showClipOverlay: false,
-                    showMasks: config.showMasks, showScaleBar: false, showStitchSeams: false,
-                    maskLayers: croppedMasks, thresholdOverlay: croppedThreshold,
-                    partner: nil, partnerSpec: rawSpec, labelSize: config.labelSize
-                )
-            } else {
-                baseImage = try renderCGImage(
-                    bundle: target, showRaw: config.showRaw, showClipOverlay: config.showClipOverlay,
-                    showMasks: config.showMasks, showScaleBar: false, showStitchSeams: seamsAllowed,
-                    maskLayers: croppedMasks, thresholdOverlay: croppedThreshold,
-                    partner: targetPartner, partnerSpec: effectivePartnerSpec, labelSize: config.labelSize
-                )
+        var geom = build(scale: scaleInit)
+        if config.outputScale <= 1, config.minOutputEdgePx > 0 {
+            let minGridEdge = max(1, min(geom.totalW, geom.totalH))
+            let k = min(6, max(1, Int(ceil(Double(config.minOutputEdgePx) / Double(minGridEdge)))))
+            if k > 1 {
+                scaleInit = Double(k)
+                geom = build(scale: scaleInit)
             }
-        case .splitGrid where canSplit:
-            return try renderConfiguredSplitGrid(
-                bundle: target,
-                partner: targetPartner,
-                cropOrigin: cropOrigin,
-                croppedMasks: croppedMasks,
-                croppedThreshold: croppedThreshold,
-                partnerSpec: effectivePartnerSpec,
-                config: config
-            )
-        case .composite, .splitGrid, .figureInset, .individualChannels:
-            baseImage = try renderCGImage(
-                bundle: target, showRaw: config.showRaw, showClipOverlay: config.showClipOverlay,
-                showMasks: config.showMasks, showScaleBar: false, showStitchSeams: seamsAllowed,
-                maskLayers: croppedMasks, thresholdOverlay: croppedThreshold,
-                partner: targetPartner, partnerSpec: effectivePartnerSpec, labelSize: config.labelSize
+        }
+        if let maxEdge = config.maxOutputEdge, maxEdge >= 64, max(geom.totalW, geom.totalH) > maxEdge {
+            let ratio = Double(maxEdge) / Double(max(geom.totalW, geom.totalH))
+            let scaled = scaleInit * ratio
+            geom = build(scale: scaled)
+            if max(geom.totalW, geom.totalH) > maxEdge {
+                let refine = Double(maxEdge) / Double(max(geom.totalW, geom.totalH))
+                geom = build(scale: scaled * refine)
+            }
+        }
+        return geom
+    }
+
+    private static func computeFigureInsetGeometry(
+        fullWidth: Int,
+        fullHeight: Int,
+        cropWidth: Int,
+        cropHeight: Int,
+        config: ExportConfiguration
+    ) -> FigureInsetGeometry {
+        let safeFullW = max(1, fullWidth)
+        let safeFullH = max(1, fullHeight)
+        let safeCropW = max(1, cropWidth)
+        let safeCropH = max(1, cropHeight)
+        let s = min(max(config.outputScale, 1), 4)
+        let minPanelFloor = (s <= 1 && config.minOutputEdgePx > 0) ? max(420, config.minOutputEdgePx) : 420
+        var panelH = max(safeFullH, minPanelFloor) * s
+
+        func build(forH h: Int) -> FigureInsetGeometry {
+            let ovScale = Double(h) / Double(safeFullH)
+            let ovW = max(16, Int((Double(safeFullW) * ovScale).rounded()))
+            let rawInsetScale = Double(h) / Double(safeCropH)
+            let rawInsetW = Double(safeCropW) * rawInsetScale
+            let maxInsetW = max(Double(ovW) * 1.6, 512.0)
+            let insetScale: Double
+            let insetDrawW: Int
+            let insetDrawH: Int
+            if rawInsetW > maxInsetW {
+                insetScale = maxInsetW / Double(safeCropW)
+                insetDrawW = max(16, Int(maxInsetW.rounded()))
+                insetDrawH = max(16, Int((Double(safeCropH) * insetScale).rounded()))
+            } else {
+                insetScale = rawInsetScale
+                insetDrawW = max(16, Int(rawInsetW.rounded()))
+                insetDrawH = h
+            }
+            let gap = max(6, h / 90)
+            let headerH = externalHeaderHeight(panelWidth: ovW, panelHeight: h, config: config)
+            let totalW = ovW + gap + insetDrawW
+            let totalH = h + headerH
+            return FigureInsetGeometry(
+                panelH: h, headerH: headerH, ovW: ovW,
+                insetPanelW: insetDrawW, insetDrawW: insetDrawW, insetDrawH: insetDrawH,
+                ovScale: ovScale, insetScale: insetScale, gap: gap,
+                totalW: totalW, totalH: totalH
             )
         }
 
-        // Scale pixels FIRST so vector overlays (scale bar, ROIs, ruler, Spotiflow rings, legend) render razor-sharp at final resolution!
-        let scaled = applyOutputScaling(baseImage, outputScale: config.outputScale, maxEdge: config.maxOutputEdge)
-        let effectiveScale = Double(scaled.width) / Double(max(1, target.width))
-        return try decorateImage(
-            scaled,
-            bundle: target,
-            spotChannelFilter: nil,
-            config: config,
-            drawBar: config.showScaleBar,
-            pxScale: effectiveScale,
-            cropOrigin: cropOrigin,
-            allowLegend: config.showChannelLegend,
-            reservedCorners: [:]
-        )
+        var geom = build(forH: panelH)
+        if let maxEdge = config.maxOutputEdge, maxEdge >= 64, max(geom.totalW, geom.totalH) > maxEdge {
+            let ratio = Double(maxEdge) / Double(max(geom.totalW, geom.totalH))
+            panelH = max(64, Int((Double(panelH) * ratio).rounded()))
+            geom = build(forH: panelH)
+            if max(geom.totalW, geom.totalH) > maxEdge {
+                let refine = Double(maxEdge) / Double(max(geom.totalW, geom.totalH))
+                panelH = max(64, Int((Double(panelH) * refine).rounded()))
+                geom = build(forH: panelH)
+            }
+        }
+        return geom
     }
 
-    // MARK: - Split-Channel Grid (Visible-Only Default, Partner Support & Zero Top-Left Collision)
-
-    private struct SplitTileDescriptor {
-        let title: String
-        let tint: ChannelTint
-        let display: ChannelDisplaySettings?
-        let isComposite: Bool
-        let isPartnerTile: Bool
-        let channelIndex: Int
-        let spotFilter: LoadedChannel?
-    }
-
-    private static func renderConfiguredSplitGrid(
+    private static func splitGridTileDescriptors(
         bundle: ChannelBundle,
         partner: ChannelBundle?,
-        cropOrigin: CGPoint,
-        croppedMasks: [ExportMaskLayerSpec],
-        croppedThreshold: ExportThresholdSpec?,
         partnerSpec: ExportPartnerSpec?,
         config: ExportConfiguration
-    ) throws -> CGImage {
+    ) -> [SplitTileDescriptor] {
         let visiblePrimaryIndices: [Int] = {
             if config.splitGridVisibleOnly {
                 let vis = bundle.channels.indices.filter { bundle.channels[$0].display.isVisible }
@@ -666,7 +833,8 @@ extension HeadlessExporter {
         var tiles: [SplitTileDescriptor] = []
         for idx in visiblePrimaryIndices {
             let ch = bundle.channels[idx]
-            let custom = config.customChannelNames[idx]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawCustom = config.customChannelNames[ch.index] ?? config.customChannelNames[idx]
+            let custom = rawCustom?.trimmingCharacters(in: .whitespacesAndNewlines)
             let name = (custom?.isEmpty == false ? custom! : nil) ?? ch.label
             tiles.append(SplitTileDescriptor(
                 title: name,
@@ -703,25 +871,295 @@ extension HeadlessExporter {
             channelIndex: -1,
             spotFilter: nil
         ))
+        return tiles
+    }
 
-        let tileCount = tiles.count
-        let cols = tileCount <= 3 ? tileCount : (tileCount <= 4 ? 2 : (tileCount <= 6 ? 3 : 4))
-        let rows = (tileCount + cols - 1) / cols
-        let rawTileW = bundle.width * config.outputScale
-        let rawTileH = bundle.height * config.outputScale
-        var tileScale = Double(config.outputScale)
-        if let maxEdge = config.maxOutputEdge, maxEdge >= 64 {
-            let unscaledTotal = max(cols * rawTileW, rows * rawTileH)
-            if unscaledTotal > maxEdge {
-                tileScale *= Double(maxEdge) / Double(unscaledTotal)
-            }
+    /// Predicts the exact final pixel dimensions and optional Split Grid `(cols, rows)` produced by
+    /// `renderConfiguredCGImage` / `exportConfigured` for any `ExportConfiguration`.
+    public static func predictedOutputLayout(
+        bundle: ChannelBundle,
+        partner: ChannelBundle? = nil,
+        config: ExportConfiguration
+    ) -> PredictedOutputLayout {
+        let activeCrop = config.cropRect?.clamped(toWidth: bundle.width, height: bundle.height)
+        let isCropped = activeCrop.map { !$0.coversFullImage(width: bundle.width, height: bundle.height) } ?? false
+        let targetW = isCropped ? activeCrop!.width : bundle.width
+        let targetH = isCropped ? activeCrop!.height : bundle.height
+
+        if config.format == .rawTIFF16 {
+            return PredictedOutputLayout(width: max(1, targetW), height: max(1, targetH), gridCols: nil, gridRows: nil)
         }
-        let tileW = max(16, Int((Double(bundle.width) * tileScale).rounded()))
-        let tileH = max(16, Int((Double(bundle.height) * tileScale).rounded()))
-        let effScale = Double(tileW) / Double(max(1, bundle.width))
-        let gap = max(4, tileW / 160)
-        let totalW = cols * tileW + (cols - 1) * gap
-        let totalH = rows * tileH + (rows - 1) * gap
+
+        if config.layout == .figureInset, let crop = activeCrop, isCropped {
+            let geom = computeFigureInsetGeometry(
+                fullWidth: bundle.width,
+                fullHeight: bundle.height,
+                cropWidth: crop.width,
+                cropHeight: crop.height,
+                config: config
+            )
+            let stripPlan = computeExternalStripPlan(
+                canvasWidth: geom.totalW,
+                canvasHeight: geom.totalH,
+                legendChannels: visibleLegendChannels(in: bundle, singleChannel: nil, config: config),
+                scaleBarTargets: externalScaleBarTargets(
+                    bundle: bundle,
+                    config: config,
+                    panels: [
+                        (viewportWidthPx: Double(geom.ovW), pxScale: geom.ovScale, panelMinX: 0, panelWidth: CGFloat(geom.ovW)),
+                        (viewportWidthPx: Double(geom.insetDrawW), pxScale: geom.insetScale, panelMinX: CGFloat(geom.ovW + geom.gap), panelWidth: CGFloat(geom.insetDrawW))
+                    ]
+                ),
+                config: config
+            )
+            return PredictedOutputLayout(
+                width: geom.totalW,
+                height: geom.totalH + stripPlan.topHeight + stripPlan.bottomHeight,
+                gridCols: nil,
+                gridRows: nil
+            )
+        }
+
+        let canSplit = !bundle.isLabelMask && (bundle.channels.count >= 2 || (partner != nil && config.splitGridIncludePartner))
+        if config.layout == .splitGrid && canSplit {
+            let tiles = splitGridTileDescriptors(
+                bundle: bundle,
+                partner: partner,
+                partnerSpec: config.partnerSpec,
+                config: config
+            )
+            let geom = computeSplitGridGeometry(
+                tileCount: tiles.count,
+                baseWidth: targetW,
+                baseHeight: targetH,
+                config: config
+            )
+            let stripPlan = computeExternalStripPlan(
+                canvasWidth: geom.totalW,
+                canvasHeight: geom.totalH,
+                legendChannels: visibleLegendChannels(in: bundle, singleChannel: nil, config: config),
+                scaleBarTargets: externalScaleBarTargets(
+                    bundle: bundle,
+                    config: config,
+                    panels: [(viewportWidthPx: Double(geom.tileW), pxScale: geom.effScale, panelMinX: nil, panelWidth: nil)]
+                ),
+                config: config
+            )
+            return PredictedOutputLayout(
+                width: geom.totalW,
+                height: geom.totalH + stripPlan.topHeight + stripPlan.bottomHeight,
+                gridCols: geom.cols,
+                gridRows: geom.rows
+            )
+        }
+
+        let dims = computeScaledDimensions(
+            width: targetW,
+            height: targetH,
+            outputScale: config.outputScale,
+            minOutputEdgePx: config.minOutputEdgePx,
+            maxEdge: config.maxOutputEdge
+        )
+        let effScale = Double(dims.width) / Double(max(1, targetW))
+        let stripPlan = computeExternalStripPlan(
+            canvasWidth: dims.width,
+            canvasHeight: dims.height,
+            legendChannels: visibleLegendChannels(in: bundle, singleChannel: nil, config: config),
+            scaleBarTargets: externalScaleBarTargets(
+                bundle: bundle,
+                config: config,
+                panels: [(viewportWidthPx: Double(dims.width), pxScale: effScale, panelMinX: nil, panelWidth: nil)]
+            ),
+            config: config
+        )
+        return PredictedOutputLayout(
+            width: dims.width,
+            height: dims.height + stripPlan.topHeight + stripPlan.bottomHeight,
+            gridCols: nil,
+            gridRows: nil
+        )
+    }
+
+    /// Renders a display-ready `CGImage` for any `ExportConfiguration` (Composite, Split Grid,
+    /// Overview + Zoom Inset, Stage Residual), honoring crop, multi-layer masks, live threshold,
+    /// partner compare modes + nudge, Spotiflow burn-in, managed ROIs, ruler, scale bar, and adaptive label sizes.
+    public static func renderConfiguredCGImage(
+        bundle rawBundle: ChannelBundle,
+        partner: ChannelBundle? = nil,
+        config: ExportConfiguration
+    ) throws -> CGImage {
+        let bundle = bundleWithSpotOverride(rawBundle, config: config)
+        let activeCrop = config.cropRect?.clamped(toWidth: bundle.width, height: bundle.height)
+        let isCropped = activeCrop.map { !$0.coversFullImage(width: bundle.width, height: bundle.height) } ?? false
+        let cropOrigin = isCropped ? CGPoint(x: activeCrop!.x, y: activeCrop!.y) : .zero
+        let fullImageSize = CGSize(width: bundle.width, height: bundle.height)
+        let stitchOverlayForPostScale: DIPSStitchOverlay? = (config.showStitchSeams && config.layout != .stageDifference)
+            ? bundle.stitchOverlay
+            : nil
+
+        if config.layout == .figureInset, let crop = activeCrop, isCropped {
+            return try renderFigureInsetCGImage(fullBundle: bundle, partner: partner, crop: crop, config: config)
+        }
+
+        let target = isCropped ? cropBundle(bundle, to: activeCrop!) : bundle
+        let croppedMasks = cropMaskLayers(config.maskLayers, to: isCropped ? activeCrop : nil)
+        let croppedThreshold = adjustThresholdSpec(config.thresholdOverlay, to: isCropped ? activeCrop : nil)
+        let effectivePartnerSpec = adjustPartnerSpec(
+            config.partnerSpec,
+            crop: isCropped ? activeCrop : nil,
+            fullWidth: bundle.width,
+            fullHeight: bundle.height
+        )
+        // If partner has a non-identity manual nudge, pass uncropped partner so rotated/shifted edges stay intact!
+        let useUncroppedPartner = (effectivePartnerSpec?.partnerNudge.isIdentity == false)
+        let targetPartner: ChannelBundle? = {
+            guard let p = partner else { return nil }
+            if isCropped && !useUncroppedPartner { return cropBundle(p, to: activeCrop!) }
+            return p
+        }()
+        let canSplit = !target.isLabelMask && (target.channels.count >= 2 || (targetPartner != nil && config.splitGridIncludePartner))
+
+        let baseImage: CGImage
+        switch config.layout {
+        case .stageDifference:
+            if let p = targetPartner {
+                var diffSpec = effectivePartnerSpec ?? ExportPartnerSpec(mode: .difference(gain: config.diffGain))
+                diffSpec.mode = .difference(gain: config.diffGain)
+                baseImage = try renderCGImage(
+                    bundle: target, showRaw: config.showRaw, showClipOverlay: false,
+                    showMasks: config.showMasks, showScaleBar: false, showStitchSeams: false,
+                    maskLayers: croppedMasks, thresholdOverlay: croppedThreshold,
+                    partner: p, partnerSpec: diffSpec, labelSize: config.labelSize
+                )
+            } else if target.hasAnyRawSibling {
+                let rawSpec = ExportPartnerSpec(mode: .difference(gain: config.diffGain), useRawSiblingAsPartner: true)
+                baseImage = try renderCGImage(
+                    bundle: target, showRaw: false, showClipOverlay: false,
+                    showMasks: config.showMasks, showScaleBar: false, showStitchSeams: false,
+                    maskLayers: croppedMasks, thresholdOverlay: croppedThreshold,
+                    partner: nil, partnerSpec: rawSpec, labelSize: config.labelSize
+                )
+            } else {
+                baseImage = try renderCGImage(
+                    bundle: target, showRaw: config.showRaw, showClipOverlay: config.showClipOverlay,
+                    showMasks: config.showMasks, showScaleBar: false, showStitchSeams: false,
+                    maskLayers: croppedMasks, thresholdOverlay: croppedThreshold,
+                    partner: targetPartner, partnerSpec: effectivePartnerSpec, labelSize: config.labelSize
+                )
+            }
+        case .splitGrid where canSplit:
+            return try renderConfiguredSplitGrid(
+                bundle: target,
+                partner: targetPartner,
+                cropOrigin: cropOrigin,
+                fullImageSize: fullImageSize,
+                stitchOverlay: stitchOverlayForPostScale,
+                croppedMasks: croppedMasks,
+                croppedThreshold: croppedThreshold,
+                partnerSpec: effectivePartnerSpec,
+                config: config
+            )
+        case .composite, .splitGrid, .figureInset, .individualChannels:
+            baseImage = try renderCGImage(
+                bundle: target, showRaw: config.showRaw, showClipOverlay: config.showClipOverlay,
+                showMasks: config.showMasks, showScaleBar: false, showStitchSeams: false,
+                maskLayers: croppedMasks, thresholdOverlay: croppedThreshold,
+                partner: targetPartner, partnerSpec: effectivePartnerSpec, labelSize: config.labelSize
+            )
+        }
+
+        // Scale pixels FIRST so vector overlays (stitch seams, scale bar, ROIs, ruler, Spotiflow, legend, colorbar) render razor-sharp at final resolution!
+        let scaled = applyOutputScaling(
+            baseImage,
+            outputScale: config.outputScale,
+            minOutputEdgePx: config.minOutputEdgePx,
+            maxEdge: config.maxOutputEdge
+        )
+        let effectiveScale = Double(scaled.width) / Double(max(1, target.width))
+        let stripPlan = computeExternalStripPlan(
+            canvasWidth: scaled.width,
+            canvasHeight: scaled.height,
+            legendChannels: visibleLegendChannels(in: target, singleChannel: nil, config: config),
+            scaleBarTargets: externalScaleBarTargets(
+                bundle: target,
+                config: config,
+                panels: [(viewportWidthPx: Double(scaled.width), pxScale: effectiveScale, panelMinX: nil, panelWidth: nil)]
+            ),
+            config: config
+        )
+        let decorated = try decorateImage(
+            scaled,
+            bundle: target,
+            spotChannelFilter: nil,
+            config: config,
+            drawBar: config.showScaleBar && !stripPlan.scaleBarInBottomStrip,
+            pxScale: effectiveScale,
+            cropOrigin: cropOrigin,
+            allowLegend: config.showChannelLegend && !stripPlan.usesExternalLegend,
+            reservedCorners: [:],
+            stitchOverlay: stitchOverlayForPostScale,
+            fullImageSize: fullImageSize
+        )
+        return try attachExternalStrips(to: decorated, plan: stripPlan)
+    }
+
+    // MARK: - Split-Channel Grid (Visible-Only Default, Partner Support & External Publication Headers)
+
+    private struct SplitTileDescriptor {
+        let title: String
+        let tint: ChannelTint
+        let display: ChannelDisplaySettings?
+        let isComposite: Bool
+        let isPartnerTile: Bool
+        let channelIndex: Int
+        let spotFilter: LoadedChannel?
+    }
+
+    private static func renderConfiguredSplitGrid(
+        bundle: ChannelBundle,
+        partner: ChannelBundle?,
+        cropOrigin: CGPoint,
+        fullImageSize: CGSize,
+        stitchOverlay: DIPSStitchOverlay?,
+        croppedMasks: [ExportMaskLayerSpec],
+        croppedThreshold: ExportThresholdSpec?,
+        partnerSpec: ExportPartnerSpec?,
+        config: ExportConfiguration
+    ) throws -> CGImage {
+        let includePartner = (partner != nil && config.splitGridIncludePartner)
+        let tiles = splitGridTileDescriptors(
+            bundle: bundle,
+            partner: partner,
+            partnerSpec: partnerSpec,
+            config: config
+        )
+        let geom = computeSplitGridGeometry(
+            tileCount: tiles.count,
+            baseWidth: bundle.width,
+            baseHeight: bundle.height,
+            config: config
+        )
+        let cols = geom.cols
+        let rows = geom.rows
+        let tileW = geom.tileW
+        let tileH = geom.tileH
+        let headerH = geom.headerH
+        let gap = geom.gap
+        let totalW = geom.totalW
+        let totalH = geom.totalH
+        let effScale = geom.effScale
+
+        let stripPlan = computeExternalStripPlan(
+            canvasWidth: totalW,
+            canvasHeight: totalH,
+            legendChannels: visibleLegendChannels(in: bundle, singleChannel: nil, config: config),
+            scaleBarTargets: externalScaleBarTargets(
+                bundle: bundle,
+                config: config,
+                panels: [(viewportWidthPx: Double(tileW), pxScale: effScale, panelMinX: nil, panelWidth: nil)]
+            ),
+            config: config
+        )
 
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(data: nil, width: totalW, height: totalH, bitsPerComponent: 8,
@@ -748,7 +1186,7 @@ extension HeadlessExporter {
                     showClipOverlay: config.showClipOverlay,
                     showMasks: config.showMasks,
                     showScaleBar: false,
-                    showStitchSeams: config.showStitchSeams && config.cropRect == nil,
+                    showStitchSeams: false,
                     maskLayers: croppedMasks,
                     thresholdOverlay: croppedThreshold,
                     partner: includePartner ? partner : nil,
@@ -812,10 +1250,10 @@ extension HeadlessExporter {
 
             let scaledTile = resizeImage(rawTile, toWidth: tileW, toHeight: tileH, crisp: effScale > 1.05)
 
-            // Reserve top-left for the tile badge so Scale Bar & Channel Legend NEVER collide with it!
+            // When external headers are enabled, .topLeft inside the tile stays 100% free (fixing TL Channel Legend collision!).
             let tileLocalRect = CGRect(x: 0, y: 0, width: tileW, height: tileH)
             var reserved: [ExportScaleBarCorner: CGRect] = [:]
-            if config.showChannelLabels {
+            if config.showChannelLabels && !config.externalTileHeaders {
                 let m = ExportOverlayMetrics(width: tileW, height: tileH, labelSize: config.labelSize)
                 let estBadgeH = (m.badgeFont * 1.75).rounded()
                 let estBadgeW = min(tileLocalRect.width - m.margin * 2.0, max(CGFloat(desc.title.count) * m.badgeFont * 0.68 + m.badgeFont * 2.6, 48))
@@ -827,47 +1265,66 @@ extension HeadlessExporter {
                 )
             }
 
-            // On individual channel tiles with Panel Labels ON, NEVER duplicate a single-channel legend on top of the badge!
-            let allowLegendOnTile: Bool = desc.isComposite
-                ? config.showChannelLegend
-                : (config.showChannelLegend && !config.showChannelLabels && !desc.isPartnerTile)
+            // On individual channel tiles with Panel Labels ON, NEVER duplicate a single-channel legend on top of the label!
+            let allowLegendOnTile: Bool = stripPlan.usesExternalLegend
+                ? false
+                : (desc.isComposite
+                    ? config.showChannelLegend
+                    : (config.showChannelLegend && !config.showChannelLabels && !desc.isPartnerTile))
 
             let tileImg = try decorateImage(
                 scaledTile,
                 bundle: desc.isComposite ? bundle : tileBundle,
                 spotChannelFilter: desc.isPartnerTile ? nil : desc.spotFilter,
                 config: config,
-                drawBar: desc.isComposite && config.showScaleBar,
+                drawBar: desc.isComposite && config.showScaleBar && !stripPlan.scaleBarInBottomStrip,
                 pxScale: effScale,
                 cropOrigin: cropOrigin,
                 allowLegend: allowLegendOnTile,
                 reservedCorners: reserved,
                 allowSpots: !desc.isPartnerTile,
-                allowROIsAndRuler: desc.isComposite
+                allowROIsAndRuler: desc.isComposite,
+                stitchOverlay: desc.isComposite ? stitchOverlay : nil,
+                fullImageSize: fullImageSize
             )
 
             let col = tileIndex % cols
             let rowFromTop = tileIndex / cols
             let rowFromBottom = (rows - 1) - rowFromTop
-            let rect = CGRect(x: col * (tileW + gap), y: rowFromBottom * (tileH + gap), width: tileW, height: tileH)
+            let cellX = col * (tileW + gap)
+            let cellY = rowFromBottom * (tileH + headerH + gap)
+            let rect = CGRect(x: cellX, y: cellY, width: tileW, height: tileH)
             ctx.draw(tileImg, in: rect)
 
             if config.showChannelLabels {
-                drawTileBadge(
-                    ctx,
-                    in: rect,
-                    title: desc.title,
-                    tint: desc.tint,
-                    isComposite: desc.isComposite,
-                    display: desc.display,
-                    labelSize: config.labelSize
-                )
+                if config.externalTileHeaders && headerH > 0 {
+                    let headerRect = CGRect(x: cellX, y: cellY + tileH, width: tileW, height: headerH)
+                    drawExternalTileHeader(
+                        ctx,
+                        in: headerRect,
+                        title: desc.title,
+                        tint: desc.tint,
+                        isComposite: desc.isComposite,
+                        display: desc.display,
+                        labelSize: config.labelSize
+                    )
+                } else {
+                    drawTileBadge(
+                        ctx,
+                        in: rect,
+                        title: desc.title,
+                        tint: desc.tint,
+                        isComposite: desc.isComposite,
+                        display: desc.display,
+                        labelSize: config.labelSize
+                    )
+                }
             }
         }
         guard let out = ctx.makeImage() else {
             throw FieldglassError.exportFailed("Could not finalize split-grid image.")
         }
-        return out
+        return try attachExternalStrips(to: out, plan: stripPlan)
     }
 
     // MARK: - Overview + Zoom Inset Figure (Render Raw First, Burn Vector Overlays ONCE at Final Resolution)
@@ -890,7 +1347,7 @@ extension HeadlessExporter {
             showClipOverlay: config.showClipOverlay,
             showMasks: config.showMasks,
             showScaleBar: false,
-            showStitchSeams: config.showStitchSeams,
+            showStitchSeams: false,
             maskLayers: config.maskLayers,
             thresholdOverlay: config.thresholdOverlay,
             partner: partner,
@@ -926,50 +1383,42 @@ extension HeadlessExporter {
             labelSize: config.labelSize
         )
 
-        // Compute final panel sizes respecting maxOutputEdge / outputScale WITHOUT an artificial 1600 cap when Native!
-        let baseH = max(overviewRaw.height * max(1, config.outputScale), 420)
-        var panelH = baseH
-        func computeLayout(forH h: Int) -> (ovW: Int, insetPanelW: Int, insetDrawW: Int, insetDrawH: Int, ovScale: Double, insetScale: Double, gap: Int, totalW: Int) {
-            let ovScale = Double(h) / Double(max(1, overviewRaw.height))
-            let ovW = max(16, Int((Double(overviewRaw.width) * ovScale).rounded()))
-            let rawInsetScale = Double(h) / Double(max(1, insetRaw.height))
-            let rawInsetW = Double(insetRaw.width) * rawInsetScale
-            // Guard extreme aspect ratios so wide strip crops never explode figure width!
-            let maxInsetW = max(Double(ovW) * 1.6, 512.0)
-            let insetScale: Double
-            let insetDrawW: Int
-            let insetDrawH: Int
-            if rawInsetW > maxInsetW {
-                insetScale = maxInsetW / Double(max(1, insetRaw.width))
-                insetDrawW = max(16, Int(maxInsetW.rounded()))
-                insetDrawH = max(16, Int((Double(insetRaw.height) * insetScale).rounded()))
-            } else {
-                insetScale = rawInsetScale
-                insetDrawW = max(16, Int(rawInsetW.rounded()))
-                insetDrawH = h
-            }
-            let gap = max(6, h / 90)
-            let totalW = ovW + gap + insetDrawW
-            return (ovW, insetDrawW, insetDrawW, insetDrawH, ovScale, insetScale, gap, totalW)
-        }
-
-        var geom = computeLayout(forH: panelH)
-        if let maxEdge = config.maxOutputEdge, maxEdge >= 64, max(geom.totalW, panelH) > maxEdge {
-            let ratio = Double(maxEdge) / Double(max(geom.totalW, panelH))
-            panelH = max(64, Int((Double(panelH) * ratio).rounded()))
-            geom = computeLayout(forH: panelH)
-        }
-
+        let geom = computeFigureInsetGeometry(
+            fullWidth: overviewRaw.width,
+            fullHeight: overviewRaw.height,
+            cropWidth: insetRaw.width,
+            cropHeight: insetRaw.height,
+            config: config
+        )
+        let panelH = geom.panelH
+        let headerH = geom.headerH
         let totalW = geom.totalW
-        var data = Data(count: totalW * panelH * 4)
+        let totalH = geom.totalH
+        let isInvGray = isPureInvertedGray(bundle: fullBundle)
+        let stripPlan = computeExternalStripPlan(
+            canvasWidth: totalW,
+            canvasHeight: totalH,
+            legendChannels: visibleLegendChannels(in: fullBundle, singleChannel: nil, config: config),
+            scaleBarTargets: externalScaleBarTargets(
+                bundle: fullBundle,
+                config: config,
+                panels: [
+                    (viewportWidthPx: Double(geom.ovW), pxScale: geom.ovScale, panelMinX: 0, panelWidth: CGFloat(geom.ovW)),
+                    (viewportWidthPx: Double(geom.insetDrawW), pxScale: geom.insetScale, panelMinX: CGFloat(geom.ovW + geom.gap), panelWidth: CGFloat(geom.insetDrawW))
+                ]
+            ),
+            config: config
+        )
+
+        var data = Data(count: totalW * totalH * 4)
         let outImg: CGImage? = try data.withUnsafeMutableBytes { bytes in
             guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-                  let ctx = CGContext(data: bytes.baseAddress, width: totalW, height: panelH,
+                  let ctx = CGContext(data: bytes.baseAddress, width: totalW, height: totalH,
                                       bitsPerComponent: 8, bytesPerRow: totalW * 4, space: space,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
             else { throw FieldglassError.exportFailed("Could not allocate figure-inset canvas.") }
             ctx.setFillColor(red: 0.0431, green: 0.0549, blue: 0.0745, alpha: 1)
-            ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: panelH))
+            ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
 
             let ovRect = CGRect(x: 0, y: 0, width: geom.ovW, height: panelH)
             let inPanelRect = CGRect(x: geom.ovW + geom.gap, y: 0, width: geom.insetPanelW, height: panelH)
@@ -985,12 +1434,29 @@ extension HeadlessExporter {
 
             // 2. Burn ALL vector overlays ONCE at final output resolution!
             let strokeW = max(2.0, CGFloat(panelH) / 360.0)
+            let cropOrigin = CGPoint(x: crop.x, y: crop.y)
 
-            // Overview vector overlays: Spotiflow, ROIs, Ruler, Crop Box callout
-            if config.showSpotiflow, let sf = fullBundle.spotiflow, !sf.spots.isEmpty {
-                drawSpotiflowRings(
-                    ctx: ctx, sf: sf, bundle: fullBundle, channelFilter: nil,
-                    canvasRect: ovRect, pxScale: geom.ovScale, config: config
+            // Post-scale Stitch Seams on BOTH Overview and Inset
+            if config.showStitchSeams, let overlay = fullBundle.stitchOverlay, !overlay.seams.isEmpty {
+                drawStitchSeams(
+                    ctx: ctx, overlay: overlay,
+                    fullWidth: fullBundle.width, fullHeight: fullBundle.height,
+                    cropOrigin: .zero, pxScale: geom.ovScale, canvasRect: ovRect,
+                    labelSize: config.labelSize
+                )
+                drawStitchSeams(
+                    ctx: ctx, overlay: overlay,
+                    fullWidth: fullBundle.width, fullHeight: fullBundle.height,
+                    cropOrigin: cropOrigin, pxScale: geom.insetScale, canvasRect: inImgRect,
+                    labelSize: config.labelSize
+                )
+            }
+
+            // Overview vector overlays: Spotiflow, ROIs, Ruler
+            if config.showSpotiflow {
+                drawSpotiflowOverlays(
+                    ctx: ctx, bundle: fullBundle, channelFilter: nil,
+                    canvasRect: ovRect, pxScale: geom.ovScale, cropOrigin: .zero, config: config
                 )
             }
             if config.showManagedROIs && !config.managedROIs.isEmpty {
@@ -1011,28 +1477,13 @@ extension HeadlessExporter {
                 )
             }
 
-            // Crisp crop box callout on Overview (CGContext Y is flipped relative to image top-left!)
-            let boxRect = CGRect(
-                x: Double(crop.x) * geom.ovScale,
-                y: Double(fullBundle.height - crop.y - crop.height) * geom.ovScale,
-                width: Double(crop.width) * geom.ovScale,
-                height: Double(crop.height) * geom.ovScale
-            )
-            ctx.setStrokeColor(red: 0, green: 0, blue: 0, alpha: 0.78)
-            ctx.setLineWidth(strokeW + 2.0)
-            ctx.stroke(boxRect)
-            ctx.setStrokeColor(red: 0.22, green: 0.90, blue: 0.58, alpha: 1)
-            ctx.setLineWidth(strokeW)
-            ctx.stroke(boxRect)
-
-            // Inset vector overlays: Spotiflow (cropped), ROIs (shifted), Ruler (shifted), emerald border
-            if config.showSpotiflow, let sf = cropped.spotiflow, !sf.spots.isEmpty {
-                drawSpotiflowRings(
-                    ctx: ctx, sf: sf, bundle: cropped, channelFilter: nil,
-                    canvasRect: inImgRect, pxScale: geom.insetScale, config: config
+            // Inset vector overlays: Spotiflow (cropped), ROIs (shifted), Ruler (shifted)
+            if config.showSpotiflow {
+                drawSpotiflowOverlays(
+                    ctx: ctx, bundle: cropped, channelFilter: nil,
+                    canvasRect: inImgRect, pxScale: geom.insetScale, cropOrigin: cropOrigin, config: config
                 )
             }
-            let cropOrigin = CGPoint(x: crop.x, y: crop.y)
             if config.showManagedROIs && !config.managedROIs.isEmpty {
                 drawManagedROIs(
                     ctx: ctx, rois: config.managedROIs, cropOrigin: cropOrigin,
@@ -1050,18 +1501,80 @@ extension HeadlessExporter {
                     labelSize: config.labelSize
                 )
             }
+
+            // Crop box callout rect on Overview (CGContext Y is flipped relative to image top-left!)
+            let boxRect = CGRect(
+                x: Double(crop.x) * geom.ovScale,
+                y: Double(fullBundle.height - crop.y - crop.height) * geom.ovScale,
+                width: Double(crop.width) * geom.ovScale,
+                height: Double(crop.height) * geom.ovScale
+            )
+
+            // Crisp emerald zoom connector lines with dark halo connecting boxRect -> inImgRect
+            if config.insetZoomConnectors {
+                let topStart = CGPoint(x: boxRect.maxX, y: boxRect.maxY)
+                let topEnd = CGPoint(x: inImgRect.minX, y: inImgRect.maxY)
+                let botStart = CGPoint(x: boxRect.maxX, y: boxRect.minY)
+                let botEnd = CGPoint(x: inImgRect.minX, y: inImgRect.minY)
+                let connPath = CGMutablePath()
+                connPath.move(to: topStart); connPath.addLine(to: topEnd)
+                connPath.move(to: botStart); connPath.addLine(to: botEnd)
+
+                ctx.saveGState()
+                ctx.setLineCap(.round)
+                ctx.setStrokeColor(red: 0, green: 0, blue: 0, alpha: 0.72)
+                ctx.setLineWidth(strokeW + 2.0)
+                ctx.addPath(connPath)
+                ctx.strokePath()
+                ctx.setStrokeColor(red: 0.22, green: 0.90, blue: 0.58, alpha: 0.90)
+                ctx.setLineWidth(max(1.4, strokeW * 0.85))
+                ctx.addPath(connPath)
+                ctx.strokePath()
+                ctx.restoreGState()
+            }
+
+            // Crisp crop box callout on Overview + emerald border on Inset
+            ctx.setStrokeColor(red: 0, green: 0, blue: 0, alpha: 0.78)
+            ctx.setLineWidth(strokeW + 2.0)
+            ctx.stroke(boxRect)
+            ctx.setStrokeColor(red: 0.22, green: 0.90, blue: 0.58, alpha: 1)
+            ctx.setLineWidth(strokeW)
+            ctx.stroke(boxRect)
+
             ctx.setStrokeColor(red: 0.22, green: 0.90, blue: 0.58, alpha: 0.85)
             ctx.setLineWidth(strokeW)
             ctx.stroke(inImgRect.insetBy(dx: strokeW * 0.5, dy: strokeW * 0.5))
 
-            // 3. Collision-free corner annotations on Overview (Badge -> Scale Bar -> ONE Channel Legend!)
+            let umNote: String
+            if let um = fullBundle.physicalSizeXUm, um > 0 {
+                umNote = String(format: "Inset · %.1f × %.1f µm", Double(crop.width) * um, Double(crop.height) * um)
+            } else {
+                umNote = "Inset · \(crop.width) × \(crop.height) px"
+            }
+
+            // External publication headers (zero pixel occlusion, frees .topLeft on both panels!)
+            if config.showChannelLabels && config.externalTileHeaders && headerH > 0 {
+                let ovHeaderRect = CGRect(x: ovRect.minX, y: CGFloat(panelH), width: ovRect.width, height: CGFloat(headerH))
+                let inHeaderRect = CGRect(x: inImgRect.minX, y: CGFloat(panelH), width: inImgRect.width, height: CGFloat(headerH))
+                drawExternalTileHeader(
+                    ctx, in: ovHeaderRect, title: "Overview",
+                    tint: .gray, isComposite: true, labelSize: config.labelSize
+                )
+                drawExternalTileHeader(
+                    ctx, in: inHeaderRect, title: umNote,
+                    tint: .green, isComposite: true, labelSize: config.labelSize,
+                    accentDotRGB: (0.22, 0.90, 0.58)
+                )
+            }
+
+            // 3. Collision-free corner annotations on Overview (Badge [if internal] -> Scale Bar -> Channel Legend -> Colorbar)
             let ovMetrics = ExportOverlayMetrics(width: ovRect.width, height: ovRect.height, labelSize: config.labelSize)
             var ovAlloc = ExportCornerAllocator(bounds: ovRect, margin: ovMetrics.margin)
-            if config.showChannelLabels {
+            if config.showChannelLabels && !config.externalTileHeaders {
                 let badgeRect = drawTileBadge(ctx, in: ovRect, title: "Overview", tint: .gray, isComposite: true, labelSize: config.labelSize)
                 ovAlloc.reserve(.topLeft, rect: badgeRect)
             }
-            if config.showScaleBar, fullBundle.hasValidCalibration,
+            if config.showScaleBar && !stripPlan.scaleBarInBottomStrip, fullBundle.hasValidCalibration,
                let ovSpec = computeAdaptiveScaleBar(
                    viewportWidthPx: Double(ovRect.width),
                    scalePxPerImagePx: geom.ovScale,
@@ -1072,11 +1585,12 @@ extension HeadlessExporter {
                 let drawn = drawScaleBar(
                     ctx: ctx, spec: ovSpec, in: ovRect,
                     scalePxPerImagePx: geom.ovScale, physicalSizeXUm: fullBundle.physicalSizeXUm,
-                    corner: chosen, showLabel: config.showScaleBarLabel, labelSize: config.labelSize
+                    corner: chosen, showLabel: config.showScaleBarLabel, labelSize: config.labelSize,
+                    invertedLightBackground: isInvGray
                 )
                 ovAlloc.reserve(chosen, rect: drawn)
             }
-            if config.showChannelLegend, !fullBundle.isLabelMask, !fullBundle.isStandardRGB {
+            if config.showChannelLegend && !stripPlan.usesExternalLegend, !fullBundle.isLabelMask, !fullBundle.isStandardRGB {
                 let visibleChs = fullBundle.channels.enumerated().filter { $0.element.display.isVisible }
                 if !visibleChs.isEmpty {
                     drawChannelLegend(
@@ -1084,38 +1598,43 @@ extension HeadlessExporter {
                         in: ovRect,
                         channels: visibleChs,
                         customNames: config.customChannelNames,
-                        preferredCorner: config.channelLegendCorner,
+                        preferredCorner: config.effectiveChannelLegendPlacement.corner ?? config.channelLegendCorner,
                         labelSize: config.labelSize,
                         allocator: &ovAlloc
                     )
                 }
             }
+            if config.showColorbarLegend, let colorbarCh = dominantColorbarChannel(in: fullBundle, singleChannel: nil) {
+                drawIntensityColorbar(
+                    ctx: ctx,
+                    in: ovRect,
+                    display: colorbarCh.display,
+                    labelSize: config.labelSize,
+                    preferredAvoidCorner: config.scaleBarCorner,
+                    allocator: &ovAlloc
+                )
+            }
 
-            // 4. Collision-free corner annotations on Inset (Badge -> Calibrated Inset Scale Bar)
-            let inMetrics = ExportOverlayMetrics(width: inPanelRect.width, height: inPanelRect.height, labelSize: config.labelSize)
-            var inAlloc = ExportCornerAllocator(bounds: inPanelRect, margin: inMetrics.margin)
-            if config.showChannelLabels {
-                let umNote: String
-                if let um = fullBundle.physicalSizeXUm, um > 0 {
-                    umNote = String(format: "Inset · %.1f × %.1f µm", Double(crop.width) * um, Double(crop.height) * um)
-                } else {
-                    umNote = "Inset · \(crop.width) × \(crop.height) px"
-                }
-                let badgeRect = drawTileBadge(ctx, in: inPanelRect, title: umNote, tint: .green, isComposite: true, labelSize: config.labelSize)
+            // 4. Collision-free corner annotations on Inset strictly inside inImgRect (NEVER black letterbox padding!)
+            let inMetrics = ExportOverlayMetrics(width: inImgRect.width, height: inImgRect.height, labelSize: config.labelSize)
+            var inAlloc = ExportCornerAllocator(bounds: inImgRect, margin: inMetrics.margin)
+            if config.showChannelLabels && !config.externalTileHeaders {
+                let badgeRect = drawTileBadge(ctx, in: inImgRect, title: umNote, tint: .green, isComposite: true, labelSize: config.labelSize)
                 inAlloc.reserve(.topLeft, rect: badgeRect)
             }
-            if config.showScaleBar, fullBundle.hasValidCalibration,
+            if config.showScaleBar && !stripPlan.scaleBarInBottomStrip, fullBundle.hasValidCalibration,
                let inSpec = computeAdaptiveScaleBar(
                    viewportWidthPx: Double(inImgRect.width),
                    scalePxPerImagePx: geom.insetScale,
                    physicalSizeXUm: fullBundle.physicalSizeXUm
                ) {
-                let estRect = measureScaleBarRect(inSpec, in: inPanelRect, corner: config.scaleBarCorner, showLabel: config.showScaleBarLabel, labelSize: config.labelSize)
+                let estRect = measureScaleBarRect(inSpec, in: inImgRect, corner: config.scaleBarCorner, showLabel: config.showScaleBarLabel, labelSize: config.labelSize)
                 let chosen = inAlloc.chooseCorner(preferred: config.scaleBarCorner, size: estRect.size).corner
                 let drawn = drawScaleBar(
-                    ctx: ctx, spec: inSpec, in: inPanelRect,
+                    ctx: ctx, spec: inSpec, in: inImgRect,
                     scalePxPerImagePx: geom.insetScale, physicalSizeXUm: fullBundle.physicalSizeXUm,
-                    corner: chosen, showLabel: config.showScaleBarLabel, labelSize: config.labelSize
+                    corner: chosen, showLabel: config.showScaleBarLabel, labelSize: config.labelSize,
+                    invertedLightBackground: isInvGray
                 )
                 inAlloc.reserve(chosen, rect: drawn)
             }
@@ -1125,10 +1644,10 @@ extension HeadlessExporter {
         guard let outImg else {
             throw FieldglassError.exportFailed("Could not finalize figure inset.")
         }
-        return outImg
+        return try attachExternalStrips(to: outImg, plan: stripPlan)
     }
 
-    // MARK: - Unified Decoration Pass (Spots, ROIs, Ruler, Scale Bar, Collision-Free Channel Legend)
+    // MARK: - Unified Decoration Pass (Seams, Spots, ROIs, Ruler, Scale Bar, Collision-Free Channel Legend, Colorbar)
 
     private static func decorateImage(
         _ image: CGImage,
@@ -1141,19 +1660,32 @@ extension HeadlessExporter {
         allowLegend: Bool = true,
         reservedCorners: [ExportScaleBarCorner: CGRect] = [:],
         allowSpots: Bool = true,
-        allowROIsAndRuler: Bool = true
+        allowROIsAndRuler: Bool = true,
+        stitchOverlay: DIPSStitchOverlay? = nil,
+        fullImageSize: CGSize? = nil
     ) throws -> CGImage {
-        let needSpots = allowSpots && config.showSpotiflow && (bundle.spotiflow?.spots.isEmpty == false)
+        let needSeams = (stitchOverlay?.seams.isEmpty == false)
+        let hasConfiguredSpots: Bool = !config.spotLayers.isEmpty
+            ? config.spotLayers.contains(where: { !$0.spots.isEmpty || !($0.compareOnlyBSpots?.isEmpty ?? true) })
+            : (bundle.spotiflow?.spots.isEmpty == false)
+        let needSpots = allowSpots && config.showSpotiflow && hasConfiguredSpots
         let needROIs = allowROIsAndRuler && config.showManagedROIs && !config.managedROIs.isEmpty
         let needRuler = allowROIsAndRuler && config.showRuler && config.rulerStart != nil && config.rulerEnd != nil
         let needBar = drawBar && bundle.hasValidCalibration
         let needLegend = allowLegend && config.showChannelLegend && spotChannelFilter == nil && !bundle.isLabelMask && !bundle.isStandardRGB
             && bundle.channels.contains(where: \.display.isVisible)
         let needSingleLegend = allowLegend && config.showChannelLegend && spotChannelFilter != nil && !bundle.isLabelMask && !bundle.isStandardRGB
-        guard needSpots || needROIs || needRuler || needBar || needLegend || needSingleLegend else { return image }
+        let colorbarChannel: LoadedChannel? = config.showColorbarLegend
+            ? dominantColorbarChannel(in: bundle, singleChannel: spotChannelFilter)
+            : nil
+        let needColorbar = (colorbarChannel != nil)
+        guard needSeams || needSpots || needROIs || needRuler || needBar || needLegend || needSingleLegend || needColorbar else {
+            return image
+        }
 
         let width = image.width, height = image.height
         let fullRect = CGRect(x: 0, y: 0, width: width, height: height)
+        let isInvGray = isPureInvertedGray(bundle: bundle, singleChannel: spotChannelFilter)
         var data = Data(count: width * height * 4)
         try data.withUnsafeMutableBytes { bytes in
             guard let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -1163,10 +1695,20 @@ extension HeadlessExporter {
             else { throw FieldglassError.exportFailed("Could not create decoration context.") }
             ctx.draw(image, in: fullRect)
 
-            if needSpots, let sf = bundle.spotiflow {
-                drawSpotiflowRings(
-                    ctx: ctx, sf: sf, bundle: bundle, channelFilter: spotChannelFilter,
-                    canvasRect: fullRect, pxScale: pxScale, config: config
+            if needSeams, let overlay = stitchOverlay {
+                let fw = Int((fullImageSize?.width ?? CGFloat(bundle.width)).rounded())
+                let fh = Int((fullImageSize?.height ?? CGFloat(bundle.height)).rounded())
+                drawStitchSeams(
+                    ctx: ctx, overlay: overlay,
+                    fullWidth: max(1, fw), fullHeight: max(1, fh),
+                    cropOrigin: cropOrigin, pxScale: pxScale, canvasRect: fullRect,
+                    labelSize: config.labelSize
+                )
+            }
+            if needSpots {
+                drawSpotiflowOverlays(
+                    ctx: ctx, bundle: bundle, channelFilter: spotChannelFilter,
+                    canvasRect: fullRect, pxScale: pxScale, cropOrigin: cropOrigin, config: config
                 )
             }
             if needROIs {
@@ -1187,7 +1729,7 @@ extension HeadlessExporter {
                 )
             }
 
-            // Priority order: Reserved Panel Badges -> Scale Bar -> Channel Legend!
+            // Priority order: Reserved Panel Badges -> Scale Bar -> Channel Legend -> Calibrated Colorbar!
             let metrics = ExportOverlayMetrics(width: width, height: height, labelSize: config.labelSize)
             var allocator = ExportCornerAllocator(bounds: fullRect, margin: metrics.margin)
             for (c, r) in reservedCorners {
@@ -1205,7 +1747,8 @@ extension HeadlessExporter {
                 let drawn = drawScaleBar(
                     ctx: ctx, spec: spec, in: fullRect,
                     scalePxPerImagePx: pxScale, physicalSizeXUm: bundle.physicalSizeXUm,
-                    corner: chosen, showLabel: config.showScaleBarLabel, labelSize: config.labelSize
+                    corner: chosen, showLabel: config.showScaleBarLabel, labelSize: config.labelSize,
+                    invertedLightBackground: isInvGray
                 )
                 allocator.reserve(chosen, rect: drawn)
             }
@@ -1224,11 +1767,22 @@ extension HeadlessExporter {
                         in: fullRect,
                         channels: entries,
                         customNames: config.customChannelNames,
-                        preferredCorner: config.channelLegendCorner,
+                        preferredCorner: config.effectiveChannelLegendPlacement.corner ?? config.channelLegendCorner,
                         labelSize: config.labelSize,
                         allocator: &allocator
                     )
                 }
+            }
+
+            if let cbCh = colorbarChannel {
+                drawIntensityColorbar(
+                    ctx: ctx,
+                    in: fullRect,
+                    display: cbCh.display,
+                    labelSize: config.labelSize,
+                    preferredAvoidCorner: config.scaleBarCorner,
+                    allocator: &allocator
+                )
             }
         }
         guard let provider = CGDataProvider(data: data as CFData),
@@ -1243,7 +1797,654 @@ extension HeadlessExporter {
         return out
     }
 
-    // MARK: - Collision-Free Channel Legend (True LUT Colors + Mini Gradient Swatches + Adaptive Compact Stacking)
+    // MARK: - Calibrated Vertical Intensity Colorbar (Fire / Viridis / CyanHot / Custom Fiji LUT)
+
+    private static func usesScientificColorbarLUT(_ display: ChannelDisplaySettings) -> Bool {
+        if FijiLUTLibrary.lookup(name: display.customLUTName, path: display.customLUTPath) != nil {
+            return true
+        }
+        switch display.lut {
+        case .fire, .viridis, .cyanHot:
+            return true
+        case .tint, .grayscale, .invertedGray:
+            return false
+        }
+    }
+
+    private static func dominantColorbarChannel(in bundle: ChannelBundle, singleChannel: LoadedChannel?) -> LoadedChannel? {
+        guard !bundle.isLabelMask && !bundle.isStandardRGB else { return nil }
+        if let single = singleChannel {
+            return usesScientificColorbarLUT(single.display) ? single : nil
+        }
+        let visible = bundle.channels.filter(\.display.isVisible)
+        return visible.first(where: { usesScientificColorbarLUT($0.display) })
+    }
+
+    private static func drawIntensityColorbar(
+        ctx: CGContext,
+        in rect: CGRect,
+        display: ChannelDisplaySettings,
+        labelSize: ExportLabelSize,
+        preferredAvoidCorner: ExportScaleBarCorner,
+        allocator: inout ExportCornerAllocator
+    ) {
+        guard rect.width >= 64, rect.height >= 64 else { return }
+        let m = ExportOverlayMetrics(width: rect.width, height: rect.height, labelSize: labelSize)
+        let fontSize = max(8.0, (m.legendFont * 0.82).rounded())
+        let font = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
+        let gammaFont = CTFontCreateWithName("Menlo-Regular" as CFString, max(7.5, (fontSize * 0.88).rounded()), nil)
+
+        let hiText = "\(display.whitePoint)"
+        let loText = "\(display.blackPoint)"
+        let showGamma = abs(display.gamma - 1.0) > 0.02
+        let gammaText = showGamma ? String(format: "γ %.2f", display.gamma) : ""
+
+        func makeLine(_ str: String, font f: CTFont, color: CGColor) -> (CTLine, CGFloat, CGFloat, CGFloat) {
+            let attr = NSAttributedString(string: str, attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): f,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): color
+            ])
+            let line = CTLineCreateWithAttributedString(attr)
+            var asc: CGFloat = 0, desc: CGFloat = 0
+            let w = CGFloat(CTLineGetTypographicBounds(line, &asc, &desc, nil))
+            return (line, w, asc, desc)
+        }
+
+        let whiteCol = CGColor(gray: 0.96, alpha: 1.0)
+        let mutedCol = CGColor(red: 0.80, green: 0.84, blue: 0.90, alpha: 0.95)
+        let hiLine = makeLine(hiText, font: font, color: whiteCol)
+        let loLine = makeLine(loText, font: font, color: whiteCol)
+        let gLine = showGamma ? makeLine(gammaText, font: gammaFont, color: mutedCol) : nil
+
+        let maxLabelW = max(hiLine.1, max(loLine.1, gLine?.1 ?? 0))
+        let padX = max(5.0, (fontSize * 0.55).rounded())
+        let padY = max(5.0, (fontSize * 0.50).rounded())
+        let barW = max(8.0, (fontSize * 0.95).rounded())
+        let gapX = max(4.0, (fontSize * 0.45).rounded())
+        let barH = min(rect.height * 0.34, max(48.0, (fontSize * 6.4).rounded()))
+
+        let pillW = (padX * 2.0 + barW + gapX + maxLabelW).rounded()
+        let pillH = (padY * 2.0 + barH).rounded()
+        guard pillW < rect.width * 0.5 && pillH < rect.height * 0.65 else { return }
+
+        let preferred: ExportScaleBarCorner = (preferredAvoidCorner == .topRight) ? .bottomRight : .topRight
+        let pick = allocator.chooseCorner(preferred: preferred, size: CGSize(width: pillW, height: pillH))
+        let pill = allocator.rectFor(size: CGSize(width: pillW, height: pillH), in: pick.corner)
+        allocator.reserve(pick.corner, rect: pill)
+
+        ctx.saveGState()
+        let cornerR = min(8.0, max(5.0, fontSize * 0.45))
+        let pillPath = CGPath(roundedRect: pill, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
+        ctx.setFillColor(red: 0.03, green: 0.045, blue: 0.068, alpha: 0.84)
+        ctx.addPath(pillPath)
+        ctx.fillPath()
+        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.16)
+        ctx.setLineWidth(max(0.8, fontSize * 0.055))
+        ctx.addPath(pillPath)
+        ctx.strokePath()
+
+        // Vertical gradient bar (bottom = blackPoint, top = whitePoint, folding gamma!)
+        let barRect = CGRect(x: (pill.minX + padX).rounded(), y: (pill.minY + padY).rounded(), width: barW, height: barH)
+        let stopCount = 16
+        let custom = FijiLUTLibrary.lookup(name: display.customLUTName, path: display.customLUTPath)
+        let linear = abs(display.gamma - 1.0) < 0.0001
+        let gamma = max(0.05, display.gamma)
+        var cgColors: [CGColor] = []
+        var locations: [CGFloat] = []
+        cgColors.reserveCapacity(stopCount)
+        locations.reserveCapacity(stopCount)
+        for i in 0..<stopCount {
+            let t = Float(i) / Float(stopCount - 1)
+            let g = linear ? t : pow(t, gamma)
+            let rgb: SIMD3<Float>
+            if let custom {
+                rgb = custom.sample(g)
+            } else {
+                switch display.lut {
+                case .fire: rgb = ChannelLUT.evaluateFire(g)
+                case .viridis: rgb = ChannelLUT.evaluateViridis(g)
+                case .cyanHot: rgb = ChannelLUT.evaluateCyanHot(g)
+                case .grayscale: rgb = SIMD3(repeating: g)
+                case .invertedGray: rgb = SIMD3(repeating: 1.0 - g)
+                case .tint: rgb = SIMD3(display.tint.r * g, display.tint.g * g, display.tint.b * g)
+                }
+            }
+            cgColors.append(CGColor(red: CGFloat(rgb.x), green: CGFloat(rgb.y), blue: CGFloat(rgb.z), alpha: 1.0))
+            locations.append(CGFloat(t))
+        }
+        if let space = CGColorSpace(name: CGColorSpace.sRGB),
+           let gradient = CGGradient(colorsSpace: space, colors: cgColors as CFArray, locations: locations) {
+            ctx.saveGState()
+            let barPath = CGPath(roundedRect: barRect, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
+            ctx.addPath(barPath)
+            ctx.clip()
+            ctx.drawLinearGradient(
+                gradient,
+                start: CGPoint(x: barRect.midX, y: barRect.minY),
+                end: CGPoint(x: barRect.midX, y: barRect.maxY),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+            ctx.restoreGState()
+            ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.32)
+            ctx.setLineWidth(0.8)
+            ctx.addPath(barPath)
+            ctx.strokePath()
+        }
+
+        let labelX = (barRect.maxX + gapX).rounded()
+        ctx.textPosition = CGPoint(x: labelX, y: (barRect.maxY - hiLine.2).rounded())
+        CTLineDraw(hiLine.0, ctx)
+
+        ctx.textPosition = CGPoint(x: labelX, y: (barRect.minY + loLine.3).rounded())
+        CTLineDraw(loLine.0, ctx)
+
+        if let gl = gLine {
+            let midBaseY = (barRect.midY - (gl.2 - gl.3) * 0.5).rounded()
+            ctx.textPosition = CGPoint(x: labelX, y: midBaseY)
+            CTLineDraw(gl.0, ctx)
+        }
+        ctx.restoreGState()
+    }
+
+    // MARK: - External Darkroom Matte Margin Strips (Zero Pixel Occlusion for Legend & Calibrated Scale Bar)
+
+    private struct ExternalScaleBarTarget {
+        let viewportWidthPx: Double
+        let pxScale: Double
+        let physicalSizeXUm: Double?
+        let panelMinX: CGFloat?
+        let panelWidth: CGFloat?
+    }
+
+    private struct ExternalLegendChip {
+        let name: String
+        let line: CTLine
+        let textW: CGFloat
+        let asc: CGFloat
+        let desc: CGFloat
+        let color: CGColor
+        let display: ChannelDisplaySettings
+        let useGrad: Bool
+        let swatchW: CGFloat
+        let totalW: CGFloat
+    }
+
+    private struct ExternalScaleBarItem {
+        let spec: ScaleBarSpec
+        let alignLeft: Bool
+        let panelMinX: CGFloat?
+        let panelWidth: CGFloat?
+        let labelLine: CTLine?
+        let labelW: CGFloat
+        let labelAsc: CGFloat
+        let labelDesc: CGFloat
+        let blockW: CGFloat
+        let blockH: CGFloat
+        let barThickness: CGFloat
+        let labelGap: CGFloat
+    }
+
+    private struct ExternalStripPlan {
+        let topHeight: Int
+        let bottomHeight: Int
+        let legendInTopStrip: Bool
+        let legendInBottomStrip: Bool
+        let scaleBarInBottomStrip: Bool
+        let fontSize: CGFloat
+        let padX: CGFloat
+        let padY: CGFloat
+        let swatchGap: CGFloat
+        let chipGap: CGFloat
+        let rowH: CGFloat
+        let rowGap: CGFloat
+        let legendRows: [[ExternalLegendChip]]
+        let scaleBarItems: [ExternalScaleBarItem]
+        let stackScaleBarBelowLegend: Bool
+        let legendBlockH: CGFloat
+        let scaleBlockH: CGFloat
+        let tierGap: CGFloat
+
+        var usesExternalLegend: Bool { legendInTopStrip || legendInBottomStrip }
+
+        static var none: ExternalStripPlan {
+            ExternalStripPlan(
+                topHeight: 0, bottomHeight: 0,
+                legendInTopStrip: false, legendInBottomStrip: false, scaleBarInBottomStrip: false,
+                fontSize: 10, padX: 10, padY: 7, swatchGap: 4, chipGap: 10, rowH: 16, rowGap: 3,
+                legendRows: [], scaleBarItems: [], stackScaleBarBelowLegend: false,
+                legendBlockH: 0, scaleBlockH: 0, tierGap: 0
+            )
+        }
+    }
+
+    private static func visibleLegendChannels(
+        in bundle: ChannelBundle,
+        singleChannel: LoadedChannel?,
+        config: ExportConfiguration
+    ) -> [(offset: Int, element: LoadedChannel)] {
+        guard config.showChannelLegend, !bundle.isLabelMask, !bundle.isStandardRGB else { return [] }
+        if let single = singleChannel {
+            let idx = bundle.channels.firstIndex(where: { $0.id == single.id }) ?? 0
+            return [(idx, single)]
+        }
+        return bundle.channels.enumerated().filter { $0.element.display.isVisible }
+    }
+
+    private static func externalScaleBarTargets(
+        bundle: ChannelBundle,
+        config: ExportConfiguration,
+        panels: [(viewportWidthPx: Double, pxScale: Double, panelMinX: CGFloat?, panelWidth: CGFloat?)]
+    ) -> [ExternalScaleBarTarget] {
+        guard config.showScaleBar, bundle.hasValidCalibration else { return [] }
+        return panels.map {
+            ExternalScaleBarTarget(
+                viewportWidthPx: $0.viewportWidthPx,
+                pxScale: $0.pxScale,
+                physicalSizeXUm: bundle.physicalSizeXUm,
+                panelMinX: $0.panelMinX,
+                panelWidth: $0.panelWidth
+            )
+        }
+    }
+
+    private static func computeExternalStripPlan(
+        canvasWidth: Int,
+        canvasHeight: Int,
+        legendChannels: [(offset: Int, element: LoadedChannel)],
+        scaleBarTargets: [ExternalScaleBarTarget],
+        config: ExportConfiguration
+    ) -> ExternalStripPlan {
+        let placement = config.effectiveChannelLegendPlacement
+        let hasLegend = !legendChannels.isEmpty
+        let legendInTopStrip = hasLegend && placement == .topStrip
+        let legendInBottomStrip = hasLegend && placement == .bottomStrip
+        let wantsExternalScaleBar = !scaleBarTargets.isEmpty && (
+            config.scaleBarInExternalStrip
+            || (legendInBottomStrip && canvasWidth < 420)
+        )
+        guard legendInTopStrip || legendInBottomStrip || wantsExternalScaleBar else {
+            return .none
+        }
+
+        let w = CGFloat(max(1, canvasWidth))
+        let h = CGFloat(max(1, canvasHeight))
+        let m = ExportOverlayMetrics(width: w, height: h, labelSize: config.labelSize)
+        var fontSize = max(10.0, (m.legendFont * 0.96).rounded())
+        let padX = max(10.0, min(32.0, (w * 0.024).rounded()))
+        let padY = max(7.0, (fontSize * 0.56).rounded())
+        let availFullW = max(24.0, w - padX * 2.0)
+
+        // 1. Build calibrated external scale bar items (physically exact lengthDisplayPixels!)
+        var scaleBarItems: [ExternalScaleBarItem] = []
+        if wantsExternalScaleBar {
+            let barFontSize = max(9.5, (m.scaleBarFont * 0.96).rounded())
+            let barFont = CTFontCreateWithName("Menlo-Bold" as CFString, barFontSize, nil)
+            let barThickness = max(3.0, m.barThickness)
+            let labelGap = max(3.0, (barFontSize * 0.32).rounded())
+            let labelColor = CGColor(gray: 0.96, alpha: 1.0)
+
+            for target in scaleBarTargets {
+                let panelAvailW = max(24.0, (target.panelWidth ?? w) - padX * 2.0)
+                guard var spec = computeAdaptiveScaleBar(
+                    viewportWidthPx: target.viewportWidthPx,
+                    scalePxPerImagePx: target.pxScale,
+                    physicalSizeXUm: target.physicalSizeXUm
+                ) else { continue }
+                if spec.lengthDisplayPixels > Double(panelAvailW),
+                   let smaller = computeAdaptiveScaleBar(
+                       viewportWidthPx: target.viewportWidthPx,
+                       scalePxPerImagePx: target.pxScale,
+                       physicalSizeXUm: target.physicalSizeXUm,
+                       maxFraction: Double(panelAvailW / max(1.0, CGFloat(target.viewportWidthPx)))
+                   ) {
+                    spec = smaller
+                }
+
+                var labelLine: CTLine?
+                var labelW: CGFloat = 0
+                var labelAsc: CGFloat = 0
+                var labelDesc: CGFloat = 0
+                if config.showScaleBarLabel {
+                    let attr = NSAttributedString(string: spec.label, attributes: [
+                        NSAttributedString.Key(kCTFontAttributeName as String): barFont,
+                        NSAttributedString.Key(kCTForegroundColorAttributeName as String): labelColor
+                    ])
+                    let line = CTLineCreateWithAttributedString(attr)
+                    labelW = CGFloat(CTLineGetTypographicBounds(line, &labelAsc, &labelDesc, nil))
+                    labelLine = line
+                }
+                let barLen = CGFloat(spec.lengthDisplayPixels).rounded()
+                let blockW = max(barLen, labelW.rounded(.up))
+                let blockH = barThickness + (labelLine != nil ? (labelGap + (labelAsc + labelDesc).rounded(.up)) : 0)
+                let alignLeft = (target.panelMinX == nil) && config.scaleBarCorner.isLeft && !legendInBottomStrip
+                scaleBarItems.append(ExternalScaleBarItem(
+                    spec: spec,
+                    alignLeft: alignLeft,
+                    panelMinX: target.panelMinX,
+                    panelWidth: target.panelWidth,
+                    labelLine: labelLine,
+                    labelW: labelW,
+                    labelAsc: labelAsc,
+                    labelDesc: labelDesc,
+                    blockW: blockW,
+                    blockH: blockH,
+                    barThickness: barThickness,
+                    labelGap: labelGap
+                ))
+            }
+        }
+        let scaleBarInBottomStrip = !scaleBarItems.isEmpty
+        guard legendInTopStrip || legendInBottomStrip || scaleBarInBottomStrip else {
+            return .none
+        }
+        let scaleBlockH = scaleBarItems.map(\.blockH).max() ?? 0
+
+        // 2. Build & wrap horizontal channel chips (never truncating short labels!)
+        var swatchGap = max(4.0, (fontSize * 0.36).rounded())
+        var chipGap = max(10.0, (fontSize * 1.15).rounded())
+        var rowH = max(16.0, (fontSize * 1.50).rounded())
+        var rowGap = max(3.0, (fontSize * 0.28).rounded())
+
+        func buildChips(size sz: CGFloat, swGap: CGFloat) -> [ExternalLegendChip] {
+            let font = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, sz, nil)
+            return legendChannels.map { idx, ch in
+                let rawCustom = config.customChannelNames[ch.index] ?? config.customChannelNames[idx]
+                let custom = rawCustom?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = (custom?.isEmpty == false ? custom! : nil) ?? ch.label
+                let rgb = ch.display.representativeRGB()
+                let col = CGColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
+                let attr = NSAttributedString(string: name, attributes: [
+                    NSAttributedString.Key(kCTFontAttributeName as String): font,
+                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): col
+                ])
+                let line = CTLineCreateWithAttributedString(attr)
+                var asc: CGFloat = 0, desc: CGFloat = 0
+                let textW = CGFloat(CTLineGetTypographicBounds(line, &asc, &desc, nil))
+                let useGrad = ch.display.usesGradientLUT
+                let sw: CGFloat = useGrad ? (sz * 1.45).rounded() : max(7.0, (sz * 0.62).rounded())
+                return ExternalLegendChip(
+                    name: name, line: line, textW: textW, asc: asc, desc: desc,
+                    color: col, display: ch.display, useGrad: useGrad,
+                    swatchW: sw, totalW: sw + swGap + textW
+                )
+            }
+        }
+
+        var legendRows: [[ExternalLegendChip]] = []
+        var stackScaleBarBelowLegend = false
+        var legendBlockH: CGFloat = 0
+
+        if legendInTopStrip || legendInBottomStrip {
+            var chips = buildChips(size: fontSize, swGap: swatchGap)
+            let widestAtBase = chips.map(\.totalW).max() ?? 0
+            var legendAvailW = availFullW
+
+            if legendInBottomStrip && scaleBarInBottomStrip {
+                if scaleBarItems.count > 1 {
+                    stackScaleBarBelowLegend = true
+                } else {
+                    let scaleW = scaleBarItems[0].blockW
+                    let dividerGap = max(14.0, (fontSize * 1.35).rounded())
+                    let sideW = availFullW - scaleW - dividerGap
+                    if sideW >= max(68.0, min(widestAtBase, availFullW * 0.45)) {
+                        legendAvailW = sideW
+                    } else {
+                        stackScaleBarBelowLegend = true
+                    }
+                }
+            }
+
+            // Step font down gently if even a single chip exceeds available row width so short labels never truncate
+            if let widest = chips.map(\.totalW).max(), widest > legendAvailW, fontSize > 8.5 {
+                let ratio = max(0.70, legendAvailW / max(1.0, widest))
+                fontSize = max(8.5, (fontSize * ratio).rounded(.down))
+                swatchGap = max(3.5, (fontSize * 0.36).rounded())
+                chipGap = max(8.0, (fontSize * 1.05).rounded())
+                rowH = max(14.0, (fontSize * 1.48).rounded())
+                rowGap = max(2.5, (fontSize * 0.26).rounded())
+                chips = buildChips(size: fontSize, swGap: swatchGap)
+            }
+
+            // Greedy horizontal wrap (typically 1 row; wraps cleanly to 2 rows on compact crops)
+            var currentRow: [ExternalLegendChip] = []
+            var currentW: CGFloat = 0
+            for chip in chips {
+                let needed = currentRow.isEmpty ? chip.totalW : (currentW + chipGap + chip.totalW)
+                if !currentRow.isEmpty && needed > legendAvailW {
+                    legendRows.append(currentRow)
+                    currentRow = [chip]
+                    currentW = chip.totalW
+                } else {
+                    currentRow.append(chip)
+                    currentW = needed
+                }
+            }
+            if !currentRow.isEmpty { legendRows.append(currentRow) }
+            legendBlockH = CGFloat(legendRows.count) * rowH + CGFloat(max(0, legendRows.count - 1)) * rowGap
+        }
+
+        let tierGap: CGFloat = (legendInBottomStrip && scaleBarInBottomStrip && stackScaleBarBelowLegend)
+            ? max(6.0, (fontSize * 0.60).rounded())
+            : 0.0
+        let topHeight = legendInTopStrip
+            ? Int((padY * 2.0 + legendBlockH + 1.0).rounded(.up))
+            : 0
+        let bottomHeight: Int = {
+            if legendInBottomStrip && scaleBarInBottomStrip {
+                let bodyH = stackScaleBarBelowLegend
+                    ? (legendBlockH + tierGap + scaleBlockH)
+                    : max(legendBlockH, scaleBlockH)
+                return Int((padY * 2.0 + bodyH + 1.0).rounded(.up))
+            } else if legendInBottomStrip {
+                return Int((padY * 2.0 + legendBlockH + 1.0).rounded(.up))
+            } else if scaleBarInBottomStrip {
+                return Int((padY * 2.0 + scaleBlockH + 1.0).rounded(.up))
+            }
+            return 0
+        }()
+
+        return ExternalStripPlan(
+            topHeight: topHeight,
+            bottomHeight: bottomHeight,
+            legendInTopStrip: legendInTopStrip,
+            legendInBottomStrip: legendInBottomStrip,
+            scaleBarInBottomStrip: scaleBarInBottomStrip,
+            fontSize: fontSize,
+            padX: padX,
+            padY: padY,
+            swatchGap: swatchGap,
+            chipGap: chipGap,
+            rowH: rowH,
+            rowGap: rowGap,
+            legendRows: legendRows,
+            scaleBarItems: scaleBarItems,
+            stackScaleBarBelowLegend: stackScaleBarBelowLegend,
+            legendBlockH: legendBlockH,
+            scaleBlockH: scaleBlockH,
+            tierGap: tierGap
+        )
+    }
+
+    private static func attachExternalStrips(to image: CGImage, plan: ExternalStripPlan) throws -> CGImage {
+        guard plan.topHeight > 0 || plan.bottomHeight > 0 else { return image }
+        let width = image.width
+        let totalH = image.height + plan.topHeight + plan.bottomHeight
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil, width: width, height: totalH,
+                bitsPerComponent: 8, bytesPerRow: width * 4, space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+              ) else {
+            throw FieldglassError.exportFailed("Could not allocate external margin strip canvas.")
+        }
+
+        // Matte obsidian darkroom #0B0E13 surround
+        ctx.setFillColor(red: 0.0431, green: 0.0549, blue: 0.0745, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: totalH))
+
+        // 1:1 exact pixel copy of the decorated microscopy image
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: CGRect(x: 0, y: CGFloat(plan.bottomHeight), width: CGFloat(width), height: CGFloat(image.height)))
+
+        let truncFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, plan.fontSize, nil)
+
+        func drawLegendRows(in contentRect: CGRect) {
+            ctx.saveGState()
+            ctx.clip(to: contentRect)
+            let startTopY = contentRect.midY + plan.legendBlockH * 0.5
+            for (rIdx, row) in plan.legendRows.enumerated() {
+                let rowTop = startTopY - CGFloat(rIdx) * (plan.rowH + plan.rowGap)
+                let rowBottom = rowTop - plan.rowH
+                let midY = rowBottom + plan.rowH * 0.5
+                var curX = contentRect.minX
+                for chip in row {
+                    if chip.useGrad {
+                        let barH = max(4.0, (plan.fontSize * 0.48).rounded())
+                        let r = CGRect(x: curX, y: midY - barH * 0.5, width: chip.swatchW, height: barH)
+                        drawMiniGradientSwatch(ctx, in: r, stops: chip.display.gradientStopsRGB(count: 8))
+                    } else {
+                        let dotR = chip.swatchW * 0.46
+                        let dotRect = CGRect(x: curX, y: midY - dotR, width: dotR * 2.0, height: dotR * 2.0)
+                        ctx.setFillColor(chip.color)
+                        ctx.fillEllipse(in: dotRect)
+                        ctx.setStrokeColor(red: 0, green: 0, blue: 0, alpha: 0.55)
+                        ctx.setLineWidth(0.85)
+                        ctx.strokeEllipse(in: dotRect)
+                    }
+                    curX += chip.swatchW + plan.swatchGap
+                    let remW = max(8.0, contentRect.maxX - curX)
+                    var drawLine = chip.line
+                    if chip.textW > remW + 1.0 {
+                        let ellipsis = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: [
+                            NSAttributedString.Key(kCTFontAttributeName as String): truncFont,
+                            NSAttributedString.Key(kCTForegroundColorAttributeName as String): chip.color
+                        ]))
+                        drawLine = CTLineCreateTruncatedLine(chip.line, Double(remW), .end, ellipsis) ?? chip.line
+                    }
+                    let baseY = (rowBottom + (plan.rowH - (chip.asc + chip.desc)) * 0.5 + chip.desc).rounded()
+                    ctx.textPosition = CGPoint(x: curX.rounded(), y: baseY)
+                    CTLineDraw(drawLine, ctx)
+                    curX += chip.textW + plan.chipGap
+                }
+            }
+            ctx.restoreGState()
+        }
+
+        func drawExternalScaleBar(_ item: ExternalScaleBarItem, bandMinY: CGFloat, bandHeight: CGFloat) {
+            let pMinX = item.panelMinX ?? 0
+            let pMaxX = (item.panelMinX ?? 0) + (item.panelWidth ?? CGFloat(width))
+            let barLen = CGFloat(item.spec.lengthDisplayPixels).rounded()
+            let contentBottom = (bandMinY + (bandHeight - item.blockH) * 0.5).rounded()
+
+            let rawBarX: CGFloat = item.alignLeft
+                ? (pMinX + plan.padX)
+                : (pMaxX - plan.padX - barLen)
+            let barX = max(pMinX + plan.padX, min(rawBarX, pMaxX - plan.padX - barLen))
+            let barRect = CGRect(x: barX.rounded(), y: contentBottom, width: barLen, height: item.barThickness)
+
+            ctx.saveGState()
+            let r = min(item.barThickness * 0.5, 2.0)
+            let barPath = CGPath(roundedRect: barRect, cornerWidth: r, cornerHeight: r, transform: nil)
+            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            ctx.addPath(barPath)
+            ctx.fillPath()
+
+            if let line = item.labelLine {
+                let rawLabelX: CGFloat
+                if item.labelW > barLen {
+                    rawLabelX = item.alignLeft ? barRect.minX : (barRect.maxX - item.labelW)
+                } else {
+                    rawLabelX = barRect.midX - item.labelW * 0.5
+                }
+                let labelX = max(pMinX + plan.padX, min(rawLabelX, pMaxX - plan.padX - item.labelW))
+                let baselineY = (barRect.maxY + item.labelGap + item.labelDesc).rounded()
+                ctx.textPosition = CGPoint(x: labelX.rounded(), y: baselineY)
+                CTLineDraw(line, ctx)
+            }
+            ctx.restoreGState()
+        }
+
+        // Top external strip
+        if plan.topHeight > 0 {
+            let topRect = CGRect(
+                x: 0,
+                y: CGFloat(plan.bottomHeight + image.height),
+                width: CGFloat(width),
+                height: CGFloat(plan.topHeight)
+            )
+            // Subtle 1 px divider separating strip from microscopy pixels
+            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 0.14)
+            ctx.fill(CGRect(x: 0, y: topRect.minY, width: CGFloat(width), height: 1.0))
+
+            let contentRect = CGRect(
+                x: plan.padX,
+                y: topRect.minY + 1.0 + plan.padY,
+                width: max(8.0, CGFloat(width) - plan.padX * 2.0),
+                height: max(8.0, topRect.height - 1.0 - plan.padY * 2.0)
+            )
+            drawLegendRows(in: contentRect)
+        }
+
+        // Bottom external strip
+        if plan.bottomHeight > 0 {
+            let botRect = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(plan.bottomHeight))
+            // Subtle 1 px divider separating microscopy pixels from footer bar
+            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 0.14)
+            ctx.fill(CGRect(x: 0, y: botRect.maxY - 1.0, width: CGFloat(width), height: 1.0))
+
+            let usableMinY = plan.padY
+            let usableH = max(8.0, botRect.height - 1.0 - plan.padY * 2.0)
+
+            if plan.legendInBottomStrip && plan.scaleBarInBottomStrip {
+                if plan.stackScaleBarBelowLegend {
+                    let scaleBandY = usableMinY
+                    let legendBandY = usableMinY + plan.scaleBlockH + plan.tierGap
+                    let legendRect = CGRect(
+                        x: plan.padX,
+                        y: legendBandY,
+                        width: max(8.0, CGFloat(width) - plan.padX * 2.0),
+                        height: max(8.0, plan.legendBlockH)
+                    )
+                    drawLegendRows(in: legendRect)
+                    for item in plan.scaleBarItems {
+                        drawExternalScaleBar(item, bandMinY: scaleBandY, bandHeight: plan.scaleBlockH)
+                    }
+                } else {
+                    let scaleW = plan.scaleBarItems.first?.blockW ?? 0
+                    let dividerGap = max(14.0, (plan.fontSize * 1.35).rounded())
+                    let legendRect = CGRect(
+                        x: plan.padX,
+                        y: usableMinY,
+                        width: max(8.0, CGFloat(width) - plan.padX * 2.0 - scaleW - dividerGap),
+                        height: usableH
+                    )
+                    drawLegendRows(in: legendRect)
+                    for item in plan.scaleBarItems {
+                        drawExternalScaleBar(item, bandMinY: usableMinY, bandHeight: usableH)
+                    }
+                }
+            } else if plan.legendInBottomStrip {
+                let legendRect = CGRect(
+                    x: plan.padX,
+                    y: usableMinY,
+                    width: max(8.0, CGFloat(width) - plan.padX * 2.0),
+                    height: usableH
+                )
+                drawLegendRows(in: legendRect)
+            } else if plan.scaleBarInBottomStrip {
+                for item in plan.scaleBarItems {
+                    drawExternalScaleBar(item, bandMinY: usableMinY, bandHeight: usableH)
+                }
+            }
+        }
+
+        guard let finalImg = ctx.makeImage() else {
+            throw FieldglassError.exportFailed("Could not finalize image with external margin strips.")
+        }
+        return finalImg
+    }
+
+    // MARK: - Collision-Free In-Image Channel Legend (Exact CoreText Measurement + 2-Col Narrow Fallback + Same-Corner Stacking)
 
     private static func drawChannelLegend(
         ctx: CGContext,
@@ -1255,23 +2456,37 @@ extension HeadlessExporter {
         allocator: inout ExportCornerAllocator
     ) {
         let m = ExportOverlayMetrics(width: rect.width, height: rect.height, labelSize: labelSize)
-        var fontSize = m.legendFont
-        let margin = m.margin
-        let maxHeight = max(24.0, rect.height * 0.34)
+        let minEdge = min(rect.width, rect.height)
+        let margin: CGFloat = minEdge < 120
+            ? max(4.0, (minEdge * 0.04).rounded())
+            : max(10.0, (minEdge * 0.025).rounded())
+        let minFont: CGFloat = rect.width < 160 ? 7.5 : 9.0
+        var fontSize = max(minFont, m.legendFont)
+        let hardMaxW = max(32.0, rect.width - margin * 2.0)
+        let maxHeight = max(28.0, rect.height * 0.52)
 
         struct Entry {
             let name: String
             let line: CTLine
             let textW: CGFloat
+            let asc: CGFloat
+            let desc: CGFloat
             let color: CGColor
             let display: ChannelDisplaySettings
             let useGrad: Bool
         }
 
+        enum LegendArrangement {
+            case inline
+            case stacked
+            case twoColumn
+        }
+
         func buildEntries(size sz: CGFloat) -> [Entry] {
             let font = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, sz, nil)
             return channels.map { idx, ch in
-                let custom = customNames[idx]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawCustom = customNames[ch.index] ?? customNames[idx]
+                let custom = rawCustom?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let name = (custom?.isEmpty == false ? custom! : nil) ?? ch.label
                 let rgb = ch.display.representativeRGB()
                 let col = CGColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
@@ -1280,80 +2495,209 @@ extension HeadlessExporter {
                     NSAttributedString.Key(kCTForegroundColorAttributeName as String): col
                 ])
                 let line = CTLineCreateWithAttributedString(attr)
-                let w = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-                return Entry(name: name, line: line, textW: w, color: col, display: ch.display, useGrad: ch.display.usesGradientLUT)
+                var asc: CGFloat = 0, desc: CGFloat = 0
+                let w = CGFloat(CTLineGetTypographicBounds(line, &asc, &desc, nil))
+                return Entry(name: name, line: line, textW: w, asc: asc, desc: desc, color: col, display: ch.display, useGrad: ch.display.usesGradientLUT)
             }
         }
 
         func swatchWidth(for e: Entry, sz: CGFloat) -> CGFloat {
-            e.useGrad ? (sz * 1.45).rounded() : max(6.0, (sz * 0.56).rounded())
+            e.useGrad ? (sz * 1.45).rounded() : max(6.5, (sz * 0.60).rounded())
         }
 
         var entries = buildEntries(size: fontSize)
-        var padX = max(4.0, (fontSize * 0.56).rounded())
-        var padY = max(3.0, (fontSize * 0.34).rounded())
-        var swatchGap = max(3.0, (fontSize * 0.34).rounded())
-        var itemGap = max(5.0, (fontSize * 0.80).rounded())
-        var rowH = (fontSize * 1.38).rounded()
+        var padX = max(6.0, (fontSize * 0.62).rounded())
+        var padY = max(4.0, (fontSize * 0.42).rounded())
+        var swatchGap = max(4.0, (fontSize * 0.38).rounded())
+        var itemGap = max(8.0, (fontSize * 0.90).rounded())
+        var rowH = (fontSize * 1.48).rounded()
+
+        func updateMetrics(for sz: CGFloat) {
+            fontSize = sz
+            entries = buildEntries(size: sz)
+            padX = max(5.0, (sz * 0.60).rounded())
+            padY = max(3.5, (sz * 0.40).rounded())
+            swatchGap = max(3.5, (sz * 0.38).rounded())
+            itemGap = max(7.0, (sz * 0.88).rounded())
+            rowH = (sz * 1.48).rounded()
+        }
+
+        func entryWidth(_ e: Entry) -> CGFloat {
+            swatchWidth(for: e, sz: fontSize) + swatchGap + e.textW
+        }
 
         func inlineSize() -> CGSize {
-            let w = entries.reduce(CGFloat(0)) { $0 + swatchWidth(for: $1, sz: fontSize) + swatchGap + $1.textW }
+            let w = entries.reduce(CGFloat(0)) { $0 + entryWidth($1) }
                 + CGFloat(max(0, entries.count - 1)) * itemGap + padX * 2.0
             let h = rowH + padY * 2.0
-            return CGSize(width: w.rounded(), height: h.rounded())
+            return CGSize(width: w.rounded(.up), height: h.rounded(.up))
         }
 
         func stackedSize() -> CGSize {
-            let maxRowW = entries.map { swatchWidth(for: $0, sz: fontSize) + swatchGap + $0.textW }.max() ?? 40
+            let maxRowW = entries.map(entryWidth).max() ?? 40
             let w = maxRowW + padX * 2.0
             let h = CGFloat(entries.count) * rowH + padY * 2.0
-            return CGSize(width: w.rounded(), height: h.rounded())
+            return CGSize(width: w.rounded(.up), height: h.rounded(.up))
         }
 
-        // First try inline layout across corners; if inline collides horizontally with another corner, try stacked!
-        var useStacked = false
-        let inSz = inlineSize()
-        let inlinePick = allocator.chooseCorner(preferred: preferredCorner, size: inSz)
-        let availInlineW = allocator.availableWidth(at: inlinePick.corner)
-        var chosenCorner = inlinePick.corner
+        func twoColumnMetrics() -> (col0W: CGFloat, col1W: CGFloat, rows: Int, size: CGSize) {
+            var col0W: CGFloat = 0
+            var col1W: CGFloat = 0
+            for (i, e) in entries.enumerated() {
+                if i % 2 == 0 { col0W = max(col0W, entryWidth(e)) }
+                else { col1W = max(col1W, entryWidth(e)) }
+            }
+            let rowCount = (entries.count + 1) / 2
+            let w = col0W + (col1W > 0 ? itemGap + col1W : 0) + padX * 2.0
+            let h = CGFloat(rowCount) * rowH + padY * 2.0
+            return (col0W, col1W, rowCount, CGSize(width: w.rounded(.up), height: h.rounded(.up)))
+        }
 
-        if !inlinePick.fitsCleanly || inSz.width > min(rect.width * 0.78, availInlineW) {
-            if entries.count > 1 {
-                useStacked = true
-                // Shrink font slightly if stacked legend would exceed ~32% of image height on tiny crops
-                while stackedSize().height > maxHeight && fontSize > 7.5 {
-                    fontSize = max(7.5, fontSize * 0.86)
-                    entries = buildEntries(size: fontSize)
-                    padX = max(4.0, (fontSize * 0.54).rounded())
-                    padY = max(2.5, (fontSize * 0.30).rounded())
-                    swatchGap = max(2.5, (fontSize * 0.32).rounded())
-                    itemGap = max(4.0, (fontSize * 0.72).rounded())
-                    rowH = (fontSize * 1.32).rounded()
-                }
-                let stPick = allocator.chooseCorner(preferred: preferredCorner, size: stackedSize())
-                chosenCorner = stPick.corner
+        func sizeFor(_ arrangement: LegendArrangement) -> CGSize {
+            switch arrangement {
+            case .inline: return inlineSize()
+            case .stacked: return stackedSize()
+            case .twoColumn: return twoColumnMetrics().size
             }
         }
 
-        let maxAllowedW = max(32.0, min(rect.width - margin * 2.0, allocator.availableWidth(at: chosenCorner)))
-        let rawSize = useStacked ? stackedSize() : inlineSize()
-        let pillW = min(maxAllowedW, rawSize.width)
-        let pillH = min(maxHeight, rawSize.height)
-        let pill = allocator.rectFor(size: CGSize(width: pillW, height: pillH), in: chosenCorner)
+        // Choose cleanest arrangement with exact CoreText widths before any truncation!
+        var arrangement: LegendArrangement = .inline
+        let inSz = inlineSize()
+        let inlineWidthBudget = min(hardMaxW, max(rect.width * 0.65, inSz.width))
+
+        if inSz.width > min(hardMaxW, rect.width * 0.88) || inSz.width > inlineWidthBudget {
+            if entries.count >= 3 && (rect.width < 280 || stackedSize().height > maxHeight) {
+                // On narrow canvases (< 280 px) or tall stacks, step font gently and prefer 2-column compact chip grid before truncating!
+                var twoCol = twoColumnMetrics()
+                while twoCol.size.width > hardMaxW && fontSize > minFont {
+                    updateMetrics(for: max(minFont, (fontSize * 0.88).rounded(.down)))
+                    twoCol = twoColumnMetrics()
+                }
+                if twoCol.size.width <= hardMaxW {
+                    arrangement = .twoColumn
+                } else {
+                    arrangement = .stacked
+                }
+            } else if entries.count > 1 {
+                arrangement = .stacked
+            }
+        }
+
+        // Ensure stacked / twoColumn fits comfortably in width & height without prematurely truncating short labels
+        if arrangement == .stacked {
+            while (stackedSize().width > hardMaxW || stackedSize().height > maxHeight) && fontSize > minFont {
+                updateMetrics(for: max(minFont, (fontSize * 0.88).rounded(.down)))
+            }
+            if entries.count >= 3 && stackedSize().height > maxHeight && twoColumnMetrics().size.width <= hardMaxW {
+                arrangement = .twoColumn
+            }
+        } else if arrangement == .inline {
+            while inlineSize().width > hardMaxW && fontSize > minFont {
+                updateMetrics(for: max(minFont, (fontSize * 0.88).rounded(.down)))
+            }
+            if inlineSize().width > hardMaxW && entries.count > 1 {
+                arrangement = (entries.count >= 3 && twoColumnMetrics().size.width <= hardMaxW) ? .twoColumn : .stacked
+            }
+        }
+
+        // Place pill with breathing-room margin AND same-corner vertical collision avoidance above Scale Bar!
+        func cornerRect(for sz: CGSize, in corner: ExportScaleBarCorner) -> CGRect {
+            let x: CGFloat = corner.isLeft ? (rect.minX + margin) : (rect.maxX - margin - sz.width)
+            let y: CGFloat = corner.isTop ? (rect.maxY - margin - sz.height) : (rect.minY + margin)
+            return CGRect(x: x.rounded(), y: y.rounded(), width: sz.width.rounded(), height: sz.height.rounded())
+        }
+
+        func intersectsOther(_ candidate: CGRect, ignoring ignoredCorner: ExportScaleBarCorner?) -> Bool {
+            let padded = candidate.insetBy(dx: -margin * 0.45, dy: -margin * 0.45)
+            for (c, existing) in allocator.occupied {
+                if c == ignoredCorner { continue }
+                if padded.intersects(existing) { return true }
+            }
+            return false
+        }
+
+        func computePillSize(for arr: LegendArrangement) -> CGSize {
+            let raw = sizeFor(arr)
+            let allowedW = min(hardMaxW, max(rect.width * 0.65, raw.width))
+            return CGSize(width: min(allowedW, raw.width), height: min(maxHeight, raw.height))
+        }
+
+        var pillSize = computePillSize(for: arrangement)
+        var chosenCorner = preferredCorner
+        var pill = cornerRect(for: pillSize, in: preferredCorner)
+        var placed = false
+
+        // 1. If preferredCorner is already occupied (e.g. Scale Bar + Legend both in Bottom-Right or Bottom-Left),
+        //    offset the legend cleanly ABOVE the bottom-corner scale bar (or BELOW a top-corner occupant)!
+        if let existing = allocator.occupied[preferredCorner] {
+            let stackGap = max(8.0, (margin * 0.70).rounded())
+            let x: CGFloat = preferredCorner.isLeft
+                ? (rect.minX + margin)
+                : (rect.maxX - margin - pillSize.width)
+            let y: CGFloat = preferredCorner.isTop
+                ? (existing.minY - stackGap - pillSize.height)
+                : (existing.maxY + stackGap)
+            let stackedAbove = CGRect(x: x.rounded(), y: y.rounded(), width: pillSize.width.rounded(), height: pillSize.height.rounded())
+            let safeRect = rect.insetBy(dx: margin * 0.4, dy: margin * 0.4)
+            if safeRect.contains(stackedAbove) && !intersectsOther(stackedAbove, ignoring: preferredCorner) {
+                pill = stackedAbove
+                chosenCorner = preferredCorner
+                placed = true
+            }
+        } else {
+            // 2. Preferred corner is free: check for horizontal collision with opposite corner
+            let direct = cornerRect(for: pillSize, in: preferredCorner)
+            if !intersectsOther(direct, ignoring: nil) {
+                pill = direct
+                chosenCorner = preferredCorner
+                placed = true
+            } else if arrangement == .inline && entries.count > 1 {
+                // Switch to narrower vertical/2-col layout to stay in the user's preferred corner without colliding!
+                let altArr: LegendArrangement = (entries.count >= 3 && stackedSize().height > maxHeight && twoColumnMetrics().size.width <= hardMaxW) ? .twoColumn : .stacked
+                let altSize = computePillSize(for: altArr)
+                let altDirect = cornerRect(for: altSize, in: preferredCorner)
+                if !intersectsOther(altDirect, ignoring: nil) {
+                    arrangement = altArr
+                    pillSize = altSize
+                    pill = altDirect
+                    chosenCorner = preferredCorner
+                    placed = true
+                }
+            }
+        }
+
+        // 3. Fallback: pick an unoccupied corner via allocator (or keep stacked vertical offset if all corners tight)
+        if !placed {
+            let pick = allocator.chooseCorner(preferred: preferredCorner, size: pillSize)
+            chosenCorner = pick.corner
+            pill = cornerRect(for: pillSize, in: chosenCorner)
+            // If even chosenCorner collides horizontally with opposite corner on a narrow crop, offset vertically
+            if let opp = allocator.occupied[chosenCorner.oppositeHorizontal], pill.insetBy(dx: -4, dy: -4).intersects(opp) {
+                let stackGap = max(8.0, (margin * 0.70).rounded())
+                let shiftedY: CGFloat = chosenCorner.isTop
+                    ? (opp.minY - stackGap - pill.height)
+                    : (opp.maxY + stackGap)
+                let shifted = CGRect(x: pill.minX, y: shiftedY.rounded(), width: pill.width, height: pill.height)
+                if rect.insetBy(dx: 2, dy: 2).contains(shifted) {
+                    pill = shifted
+                }
+            }
+        }
+
         allocator.reserve(chosenCorner, rect: pill)
 
         ctx.saveGState()
-        let cornerR = min(pillH * 0.34, max(6.0, fontSize * 0.42))
+        let cornerR = min(min(pill.width, pill.height) * 0.45, max(6.0, fontSize * 0.50))
         let path = CGPath(roundedRect: pill, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
-        ctx.setFillColor(red: 0.03, green: 0.045, blue: 0.068, alpha: 0.82)
+        ctx.setFillColor(red: 9.0 / 255.0, green: 11.0 / 255.0, blue: 16.0 / 255.0, alpha: 0.80)
         ctx.addPath(path)
         ctx.fillPath()
-        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.16)
-        ctx.setLineWidth(max(0.8, fontSize * 0.055))
+        ctx.setStrokeColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.12)
+        ctx.setLineWidth(1.0)
         ctx.addPath(path)
         ctx.strokePath()
 
-        // Clip cleanly to pill interior so narrow tiles can never spill text outside the pill!
         ctx.addPath(path)
         ctx.clip()
 
@@ -1366,51 +2710,63 @@ extension HeadlessExporter {
                 drawMiniGradientSwatch(ctx, in: r, stops: e.display.gradientStopsRGB(count: 8))
             } else {
                 let dotR = sw * 0.46
+                let dotRect = CGRect(x: x, y: midY - dotR, width: dotR * 2.0, height: dotR * 2.0)
                 ctx.setFillColor(e.color)
-                ctx.fillEllipse(in: CGRect(x: x, y: midY - dotR, width: dotR * 2, height: dotR * 2))
+                ctx.fillEllipse(in: dotRect)
+                ctx.setStrokeColor(red: 0, green: 0, blue: 0, alpha: 0.55)
+                ctx.setLineWidth(0.85)
+                ctx.strokeEllipse(in: dotRect)
             }
         }
 
-        if useStacked {
+        func drawEntry(_ e: Entry, x: CGFloat, rowBottom: CGFloat, maxW: CGFloat) {
+            let midY = rowBottom + rowH * 0.5
+            let sw = swatchWidth(for: e, sz: fontSize)
+            drawSwatch(e, x: x, midY: midY, sw: sw)
+            let textX = x + sw + swatchGap
+            let maxTextW = max(8.0, maxW - sw - swatchGap)
+            var drawLine = e.line
+            if e.textW > maxTextW + 1.0 {
+                let ellipsis = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: [
+                    NSAttributedString.Key(kCTFontAttributeName as String): truncFont,
+                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): e.color
+                ]))
+                drawLine = CTLineCreateTruncatedLine(e.line, Double(maxTextW), .end, ellipsis) ?? e.line
+            }
+            let baseY = (rowBottom + (rowH - (e.asc + e.desc)) * 0.5 + e.desc).rounded()
+            ctx.textPosition = CGPoint(x: textX.rounded(), y: baseY)
+            CTLineDraw(drawLine, ctx)
+        }
+
+        switch arrangement {
+        case .stacked:
+            let innerW = max(8.0, pill.width - padX * 2.0)
             for (i, e) in entries.enumerated() {
                 let rowBottom = pill.maxY - padY - CGFloat(i + 1) * rowH
-                let midY = rowBottom + rowH * 0.5
-                let sw = swatchWidth(for: e, sz: fontSize)
-                let startX = pill.minX + padX
-                drawSwatch(e, x: startX, midY: midY, sw: sw)
-                let textX = startX + sw + swatchGap
-                let maxTextW = max(8.0, pill.maxX - padX - textX)
-                var drawLine = e.line
-                if e.textW > maxTextW {
-                    let ellipsis = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: [
-                        NSAttributedString.Key(kCTFontAttributeName as String): truncFont,
-                        NSAttributedString.Key(kCTForegroundColorAttributeName as String): e.color
-                    ]))
-                    drawLine = CTLineCreateTruncatedLine(e.line, Double(maxTextW), .end, ellipsis) ?? e.line
-                }
-                ctx.textPosition = CGPoint(x: textX, y: (rowBottom + fontSize * 0.26).rounded())
-                CTLineDraw(drawLine, ctx)
+                drawEntry(e, x: pill.minX + padX, rowBottom: rowBottom, maxW: innerW)
             }
-        } else {
-            var curX = pill.minX + padX
-            let midY = pill.midY
-            let baseY = (pill.minY + padY + fontSize * 0.26).rounded()
-            for e in entries {
-                let sw = swatchWidth(for: e, sz: fontSize)
-                drawSwatch(e, x: curX, midY: midY, sw: sw)
-                curX += sw + swatchGap
-                let remW = max(8.0, pill.maxX - padX - curX)
-                var drawLine = e.line
-                if e.textW > remW {
-                    let ellipsis = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: [
-                        NSAttributedString.Key(kCTFontAttributeName as String): truncFont,
-                        NSAttributedString.Key(kCTForegroundColorAttributeName as String): e.color
-                    ]))
-                    drawLine = CTLineCreateTruncatedLine(e.line, Double(remW), .end, ellipsis) ?? e.line
+        case .twoColumn:
+            let metrics = twoColumnMetrics()
+            let innerW = max(8.0, pill.width - padX * 2.0)
+            let col0Max = min(metrics.col0W, innerW)
+            let col1Start = pill.minX + padX + col0Max + itemGap
+            let col1Max = max(8.0, pill.maxX - padX - col1Start)
+            for (i, e) in entries.enumerated() {
+                let rowIdx = i / 2
+                let rowBottom = pill.maxY - padY - CGFloat(rowIdx + 1) * rowH
+                if i % 2 == 0 {
+                    drawEntry(e, x: pill.minX + padX, rowBottom: rowBottom, maxW: col0Max)
+                } else {
+                    drawEntry(e, x: col1Start, rowBottom: rowBottom, maxW: col1Max)
                 }
-                ctx.textPosition = CGPoint(x: curX, y: baseY)
-                CTLineDraw(drawLine, ctx)
-                curX += e.textW + itemGap
+            }
+        case .inline:
+            var curX = pill.minX + padX
+            let rowBottom = pill.minY + (pill.height - rowH) * 0.5
+            for e in entries {
+                let remW = max(8.0, pill.maxX - padX - curX)
+                drawEntry(e, x: curX, rowBottom: rowBottom, maxW: remW)
+                curX += entryWidth(e) + itemGap
             }
         }
         ctx.restoreGState()
@@ -1490,35 +2846,40 @@ extension HeadlessExporter {
                     for pt in roi.points.dropFirst() { path.addLine(to: mapPoint(pt)) }
                 }
             case .point:
+                // Match live canvas .point ROI rendering: filled circle + crisp black rim!
                 let pts = roi.points.isEmpty ? [roi.centroid] : roi.points
-                let arm = max(4.0, m.spotRingRadius * 1.4)
+                let dotR = max(3.5, min(10.0, m.spotRingRadius * 1.05))
+                let rimW = max(1.4, lw * 0.85)
                 for pt in pts {
                     let mp = mapPoint(pt)
-                    path.move(to: CGPoint(x: mp.x - arm, y: mp.y))
-                    path.addLine(to: CGPoint(x: mp.x + arm, y: mp.y))
-                    path.move(to: CGPoint(x: mp.x, y: mp.y - arm))
-                    path.addLine(to: CGPoint(x: mp.x, y: mp.y + arm))
-                    path.addEllipse(in: CGRect(x: mp.x - arm * 0.55, y: mp.y - arm * 0.55, width: arm * 1.1, height: arm * 1.1))
+                    let dotRect = CGRect(x: mp.x - dotR, y: mp.y - dotR, width: dotR * 2.0, height: dotR * 2.0)
+                    ctx.setFillColor(strokeCol)
+                    ctx.fillEllipse(in: dotRect)
+                    ctx.setStrokeColor(CGColor(gray: 0, alpha: 0.92))
+                    ctx.setLineWidth(rimW)
+                    ctx.strokeEllipse(in: dotRect)
                 }
             case .noRoi:
                 continue
             }
 
-            // Subtle interior tint for closed area ROIs
-            if roi.type.isClosedArea {
-                ctx.setFillColor(red: r, green: g, blue: b, alpha: 0.08)
+            if roi.type != .point {
+                // Subtle interior tint for closed area ROIs
+                if roi.type.isClosedArea {
+                    ctx.setFillColor(red: r, green: g, blue: b, alpha: 0.08)
+                    ctx.addPath(path)
+                    ctx.fillPath()
+                }
+                // Black halo + vivid ROI stroke
+                ctx.setStrokeColor(haloCol)
+                ctx.setLineWidth(lw + 2.0)
                 ctx.addPath(path)
-                ctx.fillPath()
+                ctx.strokePath()
+                ctx.setStrokeColor(strokeCol)
+                ctx.setLineWidth(lw)
+                ctx.addPath(path)
+                ctx.strokePath()
             }
-            // Black halo + vivid ROI stroke
-            ctx.setStrokeColor(haloCol)
-            ctx.setLineWidth(lw + 2.0)
-            ctx.addPath(path)
-            ctx.strokePath()
-            ctx.setStrokeColor(strokeCol)
-            ctx.setLineWidth(lw)
-            ctx.addPath(path)
-            ctx.strokePath()
 
             if showLabels, !roi.name.isEmpty {
                 let attr = NSAttributedString(string: roi.name, attributes: [
@@ -1552,6 +2913,34 @@ extension HeadlessExporter {
         ctx.restoreGState()
     }
 
+    private static func segmentIntersectsRect(_ a: CGPoint, _ b: CGPoint, rect: CGRect) -> Bool {
+        var t0: CGFloat = 0.0
+        var t1: CGFloat = 1.0
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let checks: [(CGFloat, CGFloat)] = [
+            (-dx, a.x - rect.minX),
+            (dx, rect.maxX - a.x),
+            (-dy, a.y - rect.minY),
+            (dy, rect.maxY - a.y),
+        ]
+        for (p, q) in checks {
+            if abs(p) < 1e-9 {
+                if q < 0 { return false }
+            } else {
+                let t = q / p
+                if p < 0 {
+                    if t > t1 { return false }
+                    if t > t0 { t0 = t }
+                } else {
+                    if t < t0 { return false }
+                    if t < t1 { t1 = t }
+                }
+            }
+        }
+        return t0 <= t1
+    }
+
     private static func drawRuler(
         ctx: CGContext,
         start: CGPoint,
@@ -1578,6 +2967,12 @@ extension HeadlessExporter {
         let dy = b.y - a.y
         let len = hypot(dx, dy)
         guard len >= 1.0 else { return }
+
+        // Early-return unless the ruler line segment (or width corridor) intersects canvasRect
+        // so cropped exports of unrelated regions never render disembodied length pills!
+        let padBand = widthPx > 1 ? CGFloat(Double(widthPx) * 0.5) * s : 0.0
+        let testRect = padBand > 0 ? canvasRect.insetBy(dx: -padBand, dy: -padBand) : canvasRect
+        guard segmentIntersectsRect(a, b, rect: testRect) else { return }
 
         let ux = dx / len, uy = dy / len
         let nx = -uy, ny = ux
@@ -1691,48 +3086,178 @@ extension HeadlessExporter {
         ctx.restoreGState()
     }
 
-    private static func drawSpotiflowRings(
+    private static func drawSpotiflowOverlays(
         ctx: CGContext,
-        sf: SpotiflowDataset,
         bundle: ChannelBundle,
         channelFilter: LoadedChannel?,
         canvasRect: CGRect,
         pxScale: Double,
+        cropOrigin: CGPoint,
         config: ExportConfiguration
     ) {
         let m = ExportOverlayMetrics(width: canvasRect.width, height: canvasRect.height, labelSize: config.labelSize)
-        let radius = m.spotRingRadius
-        let lw = max(1.1, radius * 0.32)
+        let radius = min(14.0, max(2.5, m.spotRingRadius))
+        let lw = max(1.1, min(3.2, radius * 0.30))
+        let s = CGFloat(pxScale)
+        let emeraldRGB: (CGFloat, CGFloat, CGFloat) = (0.204, 0.827, 0.600)
+        let cyanRGB: (CGFloat, CGFloat, CGFloat) = (0.140, 0.880, 0.980)
+        let amberRGB: (CGFloat, CGFloat, CGFloat) = (0.980, 0.750, 0.140)
+        let redRGB: (CGFloat, CGFloat, CGFloat) = (0.960, 0.300, 0.280)
+
         var tintByNm: [Int: ChannelTint] = [:]
         for ch in bundle.channels {
             if let nm = ch.wavelengthNm { tintByNm[nm] = ch.display.tint }
         }
-        let s = CGFloat(pxScale)
+
+        func argbRGB(_ argb: UInt32) -> (CGFloat, CGFloat, CGFloat) {
+            (
+                CGFloat((argb >> 16) & 0xFF) / 255.0,
+                CGFloat((argb >> 8) & 0xFF) / 255.0,
+                CGFloat(argb & 0xFF) / 255.0
+            )
+        }
+
+        func channelColor(for spot: SpotiflowSpot) -> (CGFloat, CGFloat, CGFloat) {
+            if let matchedCh = bundle.channels.first(where: { SpotiflowReader.spotMatchesChannel(spot, channel: $0) }) {
+                let rgb = matchedCh.display.representativeRGB()
+                return (rgb.r, rgb.g, rgb.b)
+            }
+            if let nm = spot.wavelengthNm {
+                if let t = tintByNm[nm] {
+                    return (CGFloat(t.r), CGFloat(t.g), CGFloat(t.b))
+                }
+                let t = ChannelLoader.defaultTint(forWavelengthNm: nm, fallbackIndex: 0)
+                return (CGFloat(t.r), CGFloat(t.g), CGFloat(t.b))
+            }
+            return emeraldRGB
+        }
+
+        func probabilityColor(for prob: Double) -> (CGFloat, CGFloat, CGFloat) {
+            if prob >= 0.85 { return emeraldRGB }
+            if prob >= 0.60 { return amberRGB }
+            return redRGB
+        }
+
+        let clipBounds = canvasRect.insetBy(dx: -radius * 2.5, dy: -radius * 2.5)
+        let dashLengths: [CGFloat] = [max(2.5, lw * 2.2), max(1.8, lw * 1.5)]
+
+        func drawMarker(style: Int, cx: CGFloat, cy: CGFloat, rgb: (CGFloat, CGFloat, CGFloat), dashed: Bool) {
+            guard clipBounds.contains(CGPoint(x: cx, y: cy)) else { return }
+            if style == 1 {
+                let dotR = max(2.0, radius * 0.62)
+                let rect = CGRect(x: cx - dotR, y: cy - dotR, width: dotR * 2, height: dotR * 2)
+                ctx.setFillColor(red: rgb.0, green: rgb.1, blue: rgb.2, alpha: 0.84)
+                ctx.fillEllipse(in: rect)
+                if dashed {
+                    ctx.saveGState()
+                    ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.65)
+                    ctx.setLineWidth(max(0.8, lw * 0.65))
+                    ctx.strokeEllipse(in: rect)
+                    ctx.restoreGState()
+                }
+            } else if style == 2 {
+                let arm = max(3.0, radius * 1.15)
+                ctx.saveGState()
+                ctx.setStrokeColor(red: rgb.0, green: rgb.1, blue: rgb.2, alpha: 0.92)
+                ctx.setLineWidth(lw)
+                if dashed { ctx.setLineDash(phase: 0, lengths: dashLengths) }
+                ctx.move(to: CGPoint(x: cx - arm, y: cy))
+                ctx.addLine(to: CGPoint(x: cx + arm, y: cy))
+                ctx.move(to: CGPoint(x: cx, y: cy - arm))
+                ctx.addLine(to: CGPoint(x: cx, y: cy + arm))
+                ctx.strokePath()
+                ctx.restoreGState()
+            } else {
+                let rect = CGRect(x: cx - radius, y: cy - radius, width: radius * 2, height: radius * 2)
+                ctx.saveGState()
+                ctx.setStrokeColor(red: rgb.0, green: rgb.1, blue: rgb.2, alpha: 0.92)
+                ctx.setLineWidth(lw)
+                if dashed { ctx.setLineDash(phase: 0, lengths: dashLengths) }
+                ctx.strokeEllipse(in: rect)
+                ctx.restoreGState()
+            }
+        }
+
+        func passesChannelVisibility(_ spot: SpotiflowSpot) -> Bool {
+            // Always honor manualHiddenSpotChannels even on single-channel Split Grid / Per-Channel tiles!
+            if config.manualHiddenSpotChannels.contains(spot.channelLabel) { return false }
+            if let filter = channelFilter {
+                return SpotiflowReader.spotMatchesChannel(spot, channel: filter)
+            }
+            return !config.hiddenSpotChannels.contains(spot.channelLabel)
+        }
+
         ctx.saveGState()
         ctx.clip(to: canvasRect)
-        ctx.setLineWidth(lw)
-        for spot in sf.spots {
-            let effThresh = config.spotChannelThresholds[spot.channelLabel] ?? config.spotProbThreshold
-            guard spot.probability >= effThresh else { continue }
-            if let allowed = config.spotColocAllowedIDs, !allowed.contains(spot.id) { continue }
-            if config.spotCellFilterMode == 1 && !spot.isInsideCell { continue }
-            if config.spotCellFilterMode == 2 && spot.isInsideCell { continue }
-            if let filter = channelFilter {
-                guard SpotiflowReader.spotMatchesChannel(spot, channel: filter) else { continue }
-            } else if config.hiddenSpotChannels.contains(spot.channelLabel) {
-                continue
+        ctx.setLineCap(.round)
+
+        if !config.spotLayers.isEmpty {
+            // Multi-layer WYSIWYG path: ExportSpotLayerSpec coordinates are in full-image pixel space.
+            for layer in config.spotLayers {
+                let isCompare = (layer.compareSharedIDs != nil || layer.compareOnlyBSpots != nil)
+                let filterRaw = (layer.compareFilterRaw ?? "All").trimmingCharacters(in: .whitespacesAndNewlines)
+                let showConsensus = (filterRaw == "All" || filterRaw == "Consensus")
+                let showOnlyA = (filterRaw == "All" || filterRaw == "A Only")
+                let showOnlyB = (filterRaw == "All" || filterRaw == "B Only")
+                let layerRGB = argbRGB(layer.layerColorARGB)
+
+                for spot in layer.spots {
+                    let effThresh = config.spotChannelThresholds[spot.channelLabel] ?? config.spotProbThreshold
+                    guard spot.probability >= effThresh else { continue }
+                    if layer.isActiveLayer, let allowed = config.spotColocAllowedIDs, !allowed.contains(spot.id) { continue }
+                    if config.spotCellFilterMode == 1 && !spot.isInsideCell { continue }
+                    if config.spotCellFilterMode == 2 && spot.isInsideCell { continue }
+                    guard passesChannelVisibility(spot) else { continue }
+
+                    let cx = canvasRect.minX + CGFloat(spot.xPx - Double(cropOrigin.x) + 0.5) * s
+                    let cy = canvasRect.maxY - CGFloat(spot.yPx - Double(cropOrigin.y) + 0.5) * s
+
+                    if isCompare {
+                        let isShared = layer.compareSharedIDs?.contains(spot.id) ?? false
+                        if isShared && !showConsensus { continue }
+                        if !isShared && !showOnlyA { continue }
+                        drawMarker(style: layer.markerStyle, cx: cx, cy: cy, rgb: isShared ? emeraldRGB : cyanRGB, dashed: false)
+                    } else {
+                        let rgb: (CGFloat, CGFloat, CGFloat)
+                        switch layer.colorModeRaw {
+                        case "By Layer":
+                            rgb = layerRGB
+                        case "By Prob":
+                            rgb = probabilityColor(for: spot.probability)
+                        default:
+                            rgb = channelColor(for: spot)
+                        }
+                        drawMarker(style: layer.markerStyle, cx: cx, cy: cy, rgb: rgb, dashed: false)
+                    }
+                }
+
+                if isCompare && showOnlyB, let onlyB = layer.compareOnlyBSpots {
+                    for spot in onlyB {
+                        if config.spotCellFilterMode == 1 && !spot.isInsideCell { continue }
+                        if config.spotCellFilterMode == 2 && spot.isInsideCell { continue }
+                        guard passesChannelVisibility(spot) else { continue }
+                        let cx = canvasRect.minX + CGFloat(spot.xPx - Double(cropOrigin.x) + 0.5) * s
+                        let cy = canvasRect.maxY - CGFloat(spot.yPx - Double(cropOrigin.y) + 0.5) * s
+                        drawMarker(style: layer.markerStyle, cx: cx, cy: cy, rgb: amberRGB, dashed: true)
+                    }
+                }
             }
-            // Match Metal shader & PSF loupe pixel-center convention (+0.5)!
-            let cx = canvasRect.minX + CGFloat(spot.xPx + 0.5) * s
-            let cy = canvasRect.maxY - CGFloat(spot.yPx + 0.5) * s
-            let matchedCh = bundle.channels.first(where: { SpotiflowReader.spotMatchesChannel(spot, channel: $0) })
-            let rgb: (CGFloat, CGFloat, CGFloat) = matchedCh.map { $0.display.representativeRGB() }
-                ?? (spot.wavelengthNm.flatMap { tintByNm[$0] }.map { (CGFloat($0.r), CGFloat($0.g), CGFloat($0.b)) })
-                ?? (CGFloat(ChannelTint.yellow.r), CGFloat(ChannelTint.yellow.g), CGFloat(ChannelTint.yellow.b))
-            let rect = CGRect(x: cx - radius, y: cy - radius, width: radius * 2, height: radius * 2)
-            ctx.setStrokeColor(red: rgb.0, green: rgb.1, blue: rgb.2, alpha: 0.92)
-            ctx.strokeEllipse(in: rect)
+        } else if let sf = bundle.spotiflow, !sf.spots.isEmpty {
+            // Legacy single-dataset path: bundle.spotiflow coordinates are already shifted to bundle's crop origin.
+            for spot in sf.spots {
+                let effThresh = config.spotChannelThresholds[spot.channelLabel] ?? config.spotProbThreshold
+                guard spot.probability >= effThresh else { continue }
+                if let allowed = config.spotColocAllowedIDs, !allowed.contains(spot.id) { continue }
+                if config.spotCellFilterMode == 1 && !spot.isInsideCell { continue }
+                if config.spotCellFilterMode == 2 && spot.isInsideCell { continue }
+                guard passesChannelVisibility(spot) else { continue }
+
+                let cx = canvasRect.minX + CGFloat(spot.xPx + 0.5) * s
+                let cy = canvasRect.maxY - CGFloat(spot.yPx + 0.5) * s
+                drawMarker(style: 0, cx: cx, cy: cy, rgb: channelColor(for: spot), dashed: false)
+            }
         }
+
         ctx.restoreGState()
     }
 
@@ -1748,18 +3273,20 @@ extension HeadlessExporter {
         return ctx.makeImage() ?? image
     }
 
-    private static func applyOutputScaling(_ image: CGImage, outputScale: Int, maxEdge: Int?) -> CGImage {
-        let s = min(max(outputScale, 1), 4)
-        var targetW = image.width * s
-        var targetH = image.height * s
-        var crisp = s > 1
-        if let maxEdge, maxEdge >= 64, max(targetW, targetH) > maxEdge {
-            let ratio = Double(maxEdge) / Double(max(targetW, targetH))
-            targetW = max(1, Int((Double(targetW) * ratio).rounded()))
-            targetH = max(1, Int((Double(targetH) * ratio).rounded()))
-            crisp = false
-        }
-        return resizeImage(image, toWidth: targetW, toHeight: targetH, crisp: crisp)
+    private static func applyOutputScaling(
+        _ image: CGImage,
+        outputScale: Int,
+        minOutputEdgePx: Int = 0,
+        maxEdge: Int?
+    ) -> CGImage {
+        let dims = computeScaledDimensions(
+            width: image.width,
+            height: image.height,
+            outputScale: outputScale,
+            minOutputEdgePx: minOutputEdgePx,
+            maxEdge: maxEdge
+        )
+        return resizeImage(image, toWidth: dims.width, toHeight: dims.height, crisp: dims.crisp)
     }
 
     // MARK: - Multi-Format Writing (PNG / LZW RGB TIFF / JPEG / Lossless 16-bit ImageJ TIFF)
@@ -1793,7 +3320,8 @@ extension HeadlessExporter {
                 let stem = outputURL.deletingPathExtension().lastPathComponent
                 try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
                 for (origIdx, ch) in chosenPairs {
-                    let custom = config.customChannelNames[origIdx]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawCustom = config.customChannelNames[ch.index] ?? config.customChannelNames[origIdx]
+                    let custom = rawCustom?.trimmingCharacters(in: .whitespacesAndNewlines)
                     let displayLabel = (custom?.isEmpty == false ? custom! : ch.label)
                     let safeName = FilenameSlugifier.slug(from: displayLabel, fallback: "ch")
                     let fileURL = baseDir.appendingPathComponent("\(stem)_C\(origIdx + 1)_\(safeName).tif")
@@ -1843,15 +3371,33 @@ extension HeadlessExporter {
                     showClipOverlay: config.showClipOverlay, showMasks: false, showScaleBar: false,
                     maskLayers: [], thresholdOverlay: chThreshold, labelSize: config.labelSize
                 )
-                let scaled = applyOutputScaling(rawImg, outputScale: config.outputScale, maxEdge: config.maxOutputEdge)
-                let effScale = Double(scaled.width) / Double(max(1, single.width))
-                let dec = try decorateImage(
-                    scaled, bundle: single, spotChannelFilter: ch,
-                    config: config, drawBar: config.showScaleBar,
-                    pxScale: effScale, cropOrigin: cropOrigin,
-                    allowLegend: config.showChannelLegend
+                let scaled = applyOutputScaling(
+                    rawImg,
+                    outputScale: config.outputScale,
+                    minOutputEdgePx: config.minOutputEdgePx,
+                    maxEdge: config.maxOutputEdge
                 )
-                let custom = config.customChannelNames[idx]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let effScale = Double(scaled.width) / Double(max(1, single.width))
+                let stripPlan = computeExternalStripPlan(
+                    canvasWidth: scaled.width,
+                    canvasHeight: scaled.height,
+                    legendChannels: visibleLegendChannels(in: single, singleChannel: ch, config: config),
+                    scaleBarTargets: externalScaleBarTargets(
+                        bundle: single,
+                        config: config,
+                        panels: [(viewportWidthPx: Double(scaled.width), pxScale: effScale, panelMinX: nil, panelWidth: nil)]
+                    ),
+                    config: config
+                )
+                let decBase = try decorateImage(
+                    scaled, bundle: single, spotChannelFilter: ch,
+                    config: config, drawBar: config.showScaleBar && !stripPlan.scaleBarInBottomStrip,
+                    pxScale: effScale, cropOrigin: cropOrigin,
+                    allowLegend: config.showChannelLegend && !stripPlan.usesExternalLegend
+                )
+                let dec = try attachExternalStrips(to: decBase, plan: stripPlan)
+                let rawCustom = config.customChannelNames[ch.index] ?? config.customChannelNames[idx]
+                let custom = rawCustom?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let displayLabel = (custom?.isEmpty == false ? custom! : ch.label)
                 let safeName = FilenameSlugifier.slug(from: displayLabel, fallback: "ch")
                 let chURL = baseDir.appendingPathComponent("\(stem)_C\(idx + 1)_\(safeName).\(ext)")
@@ -1891,6 +3437,17 @@ extension HeadlessExporter {
         } catch {
             throw FieldglassError.exportFailed(error.localizedDescription)
         }
+        if format == .png {
+            guard let pngData = encodePNGData(image, dpi: Double(dpi)) else {
+                throw FieldglassError.exportFailed("Could not encode \(outputURL.lastPathComponent).")
+            }
+            do {
+                try pngData.write(to: outputURL, options: .atomic)
+            } catch {
+                throw FieldglassError.exportFailed(error.localizedDescription)
+            }
+            return
+        }
         guard let dest = CGImageDestinationCreateWithURL(outputURL as CFURL, format.utType.identifier as CFString, 1, nil) else {
             throw FieldglassError.exportFailed("Could not create \(outputURL.lastPathComponent).")
         }
@@ -1900,7 +3457,7 @@ extension HeadlessExporter {
         ]
         switch format {
         case .png:
-            props[kCGImagePropertyPNGDictionary] = [kCGImagePropertyPNGCompressionFilter: IMAGEIO_PNG_FILTER_NONE]
+            break
         case .tiffRGB:
             props[kCGImagePropertyTIFFDictionary] = [
                 kCGImagePropertyTIFFCompression: 5, // LZW lossless
@@ -1968,12 +3525,15 @@ extension HeadlessExporter {
             }
         } else if let sole = channelsToWrite.first {
             let lo = Double(sole.display.blackPoint)
-            let hi = Double(max(sole.display.whitePoint, sole.display.blackPoint &+ 1))
+            let hi = max(Double(sole.display.whitePoint), Double(sole.display.blackPoint) + 1.0)
             descLines.append(String(format: "min=%.1f", lo))
             descLines.append(String(format: "max=%.1f", hi))
         }
         if let um = bundle.physicalSizeXUm, um.isFinite, um > 0 {
             descLines.append("unit=um")
+        }
+        if let zUm = bundle.stackDimensions?.spacingZUm, zUm.isFinite, zUm > 0 {
+            descLines.append(String(format: "spacing=%.6g", zUm))
         }
         let descBytes = Array((descLines.joined(separator: "\n") + "\n\0").utf8)
         let softwareBytes = Array("Fieldglass\0".utf8)
@@ -2004,8 +3564,9 @@ extension HeadlessExporter {
         appendLE32(UInt32(numPages), to: &ijMeta)
 
         // 1. Slice / Channel labels (honoring publication customChannelNames when provided!)
-        for ch in channelsToWrite {
-            let custom = customChannelNames[ch.index]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        for (offset, ch) in channelsToWrite.enumerated() {
+            let rawCustom = customChannelNames[ch.index] ?? customChannelNames[offset]
+            let custom = rawCustom?.trimmingCharacters(in: .whitespacesAndNewlines)
             let label = (custom?.isEmpty == false ? custom! : ch.label)
             let units = Array(label.utf16)
             ijCounts.append(UInt32(units.count * 2))
@@ -2015,7 +3576,7 @@ extension HeadlessExporter {
         ijCounts.append(UInt32(numPages * 2 * 8))
         for ch in channelsToWrite {
             appendLE64(Double(ch.display.blackPoint), to: &ijMeta)
-            appendLE64(Double(max(ch.display.whitePoint, ch.display.blackPoint &+ 1)), to: &ijMeta)
+            appendLE64(max(Double(ch.display.whitePoint), Double(ch.display.blackPoint) + 1.0), to: &ijMeta)
         }
         // 3. Per-channel 768-byte ImageJ LUTs (256 R, 256 G, 256 B) with display gamma folded cleanly into the LUT!
         for ch in channelsToWrite {

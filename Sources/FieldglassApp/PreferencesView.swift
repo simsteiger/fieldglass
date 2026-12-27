@@ -73,7 +73,7 @@ struct PreferencesView: View {
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
             footerBar
         }
-        .frame(minWidth: 700, idealWidth: 740, maxWidth: .infinity, minHeight: 540, idealHeight: 620, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
         .onReceive(NotificationCenter.default.publisher(for: .fieldglassHotKeyDidChange).receive(on: DispatchQueue.main)) { _ in
@@ -271,16 +271,70 @@ struct PreferencesView: View {
             }
 
             settingsCard(title: "Floating Utility Panels & QuickView", symbol: "pin") {
-                HStack(spacing: 12) {
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(minimum: 120), alignment: .leading),
+                        GridItem(.flexible(minimum: 120), alignment: .leading),
+                        GridItem(.flexible(minimum: 120), alignment: .leading),
+                        GridItem(.flexible(minimum: 120), alignment: .leading),
+                    ],
+                    alignment: .leading,
+                    spacing: 6
+                ) {
                     floatingToggle("ROI Manager", kind: .roiManager)
                     floatingToggle("Masks Manager", kind: .maskManager)
                     floatingToggle("Spots", kind: .spotManager)
                     floatingToggle("Analysis Studio", kind: .analysisStudio)
-                    Spacer()
+                    floatingToggle("3D Z-View", kind: .zOrtho)
+                    floatingToggle("Export", kind: .exportStudio)
+                    floatingToggle("Spatial", kind: .spatialCompanion)
+                    floatingToggle("Pipeline Runner", kind: .runner)
                 }
-                Text("Pinned panels stay above the canvas while clicking the image.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Darkroom.tertiary)
+
+                HStack(spacing: 8) {
+                    Text("Pinned panels stay above the canvas while clicking the image.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    Button("Default Pins") {
+                        applyFloatingDefaults(
+                            [.roiManager, .maskManager, .spotManager, .analysisStudio],
+                            toast: "Restored default floating panel pins"
+                        )
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Pin ROI Manager, Masks Manager, Spots, and Analysis Studio by default")
+
+                    Button("Unpin All") {
+                        applyFloatingDefaults([], toast: "Unpinned all floating utility panels")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(model.floatingSubwindows.isEmpty)
+                    .help("Unpin every floating utility panel")
+                }
+
+                Rectangle().fill(Darkroom.hairline).frame(height: 1)
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text("Window Positions & Sizes")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text("Clear saved panel frames and re-center utility windows on the active display.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    Button {
+                        model.resetAllWindowPositions()
+                    } label: {
+                        Label("Reset Window Positions", systemImage: "macwindow.on.rectangle")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Clear remembered subwindow positions and restore default frames")
+                }
 
                 Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
@@ -298,6 +352,16 @@ struct PreferencesView: View {
                 }
             }
         }
+    }
+
+    private func applyFloatingDefaults(_ targets: Set<WorkbenchWindowKind>, toast: String) {
+        model.floatingSubwindows = targets
+        UserDefaults.standard.set(targets.map(\.rawValue), forKey: "FGFloatingSubwindows")
+        for kind in WorkbenchWindowKind.allCases where kind != .preferences {
+            model.windowManager?.setFloating(kind, floating: targets.contains(kind))
+        }
+        NotificationCenter.default.post(name: .fieldglassPreferencesDidChange, object: model)
+        model.flashStatus(toast)
     }
 
     private func floatingToggle(_ title: String, kind: WorkbenchWindowKind) -> some View {
@@ -1034,11 +1098,14 @@ struct PreferencesView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: suite.showConsole ? "chevron.down" : "chevron.right")
-                                    .font(.system(size: 9, weight: .bold))
+                                    .font(.system(size: 10, weight: .bold))
                                 Text("Installer Log")
                                     .font(.system(size: 10, weight: .semibold))
                             }
                             .foregroundStyle(Darkroom.secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
 

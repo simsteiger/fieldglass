@@ -64,6 +64,17 @@ struct ChannelSidebarView: View {
             showFilterField = false
             isFilterFocused = false
         }
+        .onChange(of: model.focusSearchSignal) { _, _ in
+            guard model.focusSearchTargetKind == nil else { return }
+            if !model.isSimpleMode && model.activeInspectorTab != .channels {
+                model.activeInspectorTab = .channels
+            }
+            showFilterField = true
+            isFilterFocused = true
+            Task { @MainActor in
+                isFilterFocused = true
+            }
+        }
     }
 
     // MARK: - Tab 1: Channels
@@ -116,6 +127,8 @@ struct ChannelSidebarView: View {
                                         Image(systemName: "xmark.circle.fill")
                                             .font(.system(size: 11))
                                             .foregroundStyle(Darkroom.tertiary)
+                                            .frame(width: 18, height: 18)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                     .help("Clear channel filter")
@@ -672,6 +685,8 @@ private struct FolderImageScrubberStrip: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 10.5))
                             .foregroundStyle(Darkroom.tertiary)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -752,6 +767,7 @@ private struct FolderImageScrubberStrip: View {
 private struct MasksLayerSection: View {
     let model: AppModel
     let bundle: ChannelBundle
+    @ViewState private var colorPickerLayerID: UUID? = nil
 
     private var summaryText: String {
         if !model.maskLayers.isEmpty {
@@ -792,11 +808,15 @@ private struct MasksLayerSection: View {
                 Spacer(minLength: 4)
                 if !bundle.isLabelMask {
                     if hasLoadedMasks {
-                        Button(model.showMasks ? "On" : "Off") {
+                        DarkroomEyeToggle(
+                            isVisible: model.showMasks,
+                            bordered: true,
+                            helpText: model.showMasks
+                                ? "Masks visible on canvas — click to hide (M)"
+                                : "Masks hidden — click to show (M)"
+                        ) {
                             model.toggleMasks()
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMasks))
-                        .help("Toggle segmentation masks (M)")
                     } else if bundle.maskURL != nil {
                         Button {
                             model.toggleMasks()
@@ -815,6 +835,42 @@ private struct MasksLayerSection: View {
                 }
             }
 
+            // Compact inline Display strip (Both | Outlines | Solid + Opacity slider)
+            if hasLoadedMasks && !bundle.isLabelMask {
+                VStack(spacing: 5) {
+                    HStack(spacing: 3) {
+                        ForEach([(0, "Both"), (1, "Outlines"), (2, "Solid")], id: \.0) { code, label in
+                            Button(label) {
+                                model.setMaskRenderStyle(code)
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.maskRenderStyle == code, fill: true))
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        Text("Opacity")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Darkroom.secondary)
+                        Slider(
+                            value: Binding(
+                                get: { Double(model.maskOpacity) },
+                                set: { model.setMaskOpacity(Float($0)) }
+                            ),
+                            in: 0.15...1.0
+                        )
+                        .controlSize(.mini)
+                        Text(verbatim: "\(Int((model.maskOpacity * 100).rounded()))%")
+                            .font(.system(size: 10, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(Darkroom.secondary)
+                            .frame(width: 32, alignment: .trailing)
+                    }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.20)))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+            }
+
             // Inline mask layer roster with object counts & curation pills (opens Masks Manager directly)
             if !model.maskLayers.isEmpty {
                 VStack(spacing: 4) {
@@ -829,9 +885,11 @@ private struct MasksLayerSection: View {
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(Darkroom.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 3)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .padding(.horizontal, 4)
                     }
                 }
             } else if let mA = model.spatialMaskA {
@@ -849,7 +907,9 @@ private struct MasksLayerSection: View {
                 )
             }
 
-            if let table = bundle.cellTable, !bundle.isStandardRGB {
+            if hasLoadedMasks,
+               (model.activeMaskLayer == nil || model.activeMaskLayer?.source == .dips),
+               let table = bundle.cellTable, !bundle.isStandardRGB {
                 CellPopulationStrip(model: model, table: table)
             }
 
@@ -863,14 +923,47 @@ private struct MasksLayerSection: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMaskManager))
                 .help("Open Masks Manager (⇧⌘M)")
 
-                if !bundle.isLabelMask && !hasLoadedMasks {
+                if !bundle.isLabelMask {
                     Button {
                         model.openCellposeForActiveRegion(restrictToROI: model.activeRegionContext != nil)
                     } label: {
                         Label("Segment…", systemImage: "brain.head.profile")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .fixedSize()
                     .help("Run Cellpose / SAM segmentation (⌥⌘C)")
+                }
+            }
+
+            if !bundle.isLabelMask {
+                HStack(spacing: 5) {
+                    Button {
+                        model.presentImportMaskLayerPanel()
+                    } label: {
+                        Label("Import…", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .fixedSize()
+                    .help("Import a label mask TIFF (*_mask.tif)")
+
+                    if model.hasRemovedDiscoveredMaskLayers {
+                        Button("Restore") {
+                            model.restoreDiscoveredMaskLayers()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .fixedSize()
+                        .help("Restore removed discovered mask layers from disk")
+                    }
+
+                    if model.maskLayers.count > 1 {
+                        Spacer(minLength: 2)
+                        Button("Clear All") {
+                            model.clearAllMaskLayers()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .fixedSize()
+                        .help("Remove all mask layers from view (⌘Z to undo)")
+                    }
                 }
             }
         }
@@ -882,6 +975,7 @@ private struct MasksLayerSection: View {
     private func sidebarMaskLayerRow(_ layer: SegmentationMaskLayer) -> some View {
         let isActive = model.activeMaskLayer?.id == layer.id
         let isVisible = layer.isVisible && (model.showMasks || bundle.isLabelMask)
+        let isPerCellRainbow = !model.customColoredMaskLayerIDs.contains(layer.id)
         let col = Color(
             red: Double((layer.colorARGB >> 16) & 0xFF) / 255.0,
             green: Double((layer.colorARGB >> 8) & 0xFF) / 255.0,
@@ -891,11 +985,86 @@ private struct MasksLayerSection: View {
         let hiddenCount = layer.excludedCellIDs.count
 
         return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(col)
-                    .frame(width: 7, height: 7)
-                    .opacity(isVisible ? 1 : 0.3)
+            HStack(spacing: 5) {
+                Button {
+                    colorPickerLayerID = (colorPickerLayerID == layer.id) ? nil : layer.id
+                } label: {
+                    Circle()
+                        .fill(col)
+                        .frame(width: 8.5, height: 8.5)
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 0.7))
+                        .opacity(isVisible ? 1 : 0.35)
+                        .frame(width: 16, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Change \(layer.name) tint or reset to Per-Cell Rainbow")
+                .popover(isPresented: Binding(
+                    get: { colorPickerLayerID == layer.id },
+                    set: { if !$0 { colorPickerLayerID = nil } }
+                ), arrowEdge: .leading) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button {
+                            model.resetMaskLayerColorToPerCell(layer.id)
+                            colorPickerLayerID = nil
+                        } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(AngularGradient(
+                                        colors: [.red, .yellow, .green, .cyan, .blue, .purple, .red],
+                                        center: .center
+                                    ))
+                                    .frame(width: 12, height: 12)
+                                    .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 0.7))
+                                Text("Per-Cell Rainbow")
+                                    .font(.system(size: 11, weight: isPerCellRainbow ? .semibold : .medium))
+                                    .foregroundStyle(Darkroom.text)
+                                Spacer(minLength: 6)
+                                if isPerCellRainbow {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundStyle(WorkbenchPalette.emerald)
+                                }
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4.5)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(isPerCellRainbow ? WorkbenchPalette.emerald.opacity(0.14) : Color.white.opacity(0.05)))
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(isPerCellRainbow ? WorkbenchPalette.emerald.opacity(0.45) : Darkroom.hairline))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Color each cell with a distinct golden-ratio hue")
+
+                        HStack(spacing: 6) {
+                            ForEach(AppModel.roiPaletteNamed, id: \.argb) { sw in
+                                let c = Color(
+                                    red: Double((sw.argb >> 16) & 0xFF) / 255.0,
+                                    green: Double((sw.argb >> 8) & 0xFF) / 255.0,
+                                    blue: Double(sw.argb & 0xFF) / 255.0
+                                )
+                                let isSelectedSwatch = !isPerCellRainbow && layer.colorARGB == sw.argb
+                                Button {
+                                    model.setMaskLayerColor(layer.id, argb: sw.argb)
+                                    colorPickerLayerID = nil
+                                } label: {
+                                    Circle().fill(c).frame(width: 16, height: 16)
+                                        .overlay(Circle().strokeBorder(
+                                            isSelectedSwatch ? Color.white : Color.white.opacity(0.2),
+                                            lineWidth: isSelectedSwatch ? 2 : 0.8
+                                        ))
+                                        .frame(width: 20, height: 20)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help(sw.name)
+                            }
+                        }
+                    }
+                    .padding(9)
+                    .background(Darkroom.card)
+                    .preferredColorScheme(.dark)
+                }
+
                 Text(verbatim: layer.name)
                     .font(.system(size: 11, weight: isActive ? .semibold : .regular))
                     .foregroundStyle(isVisible ? Darkroom.text : Darkroom.tertiary)
@@ -908,17 +1077,27 @@ private struct MasksLayerSection: View {
                     .foregroundStyle(isActive ? WorkbenchPalette.emerald : Darkroom.secondary)
                     .fixedSize()
                 if !bundle.isLabelMask {
-                    Button {
-                        model.toggleMaskLayerVisibility(layer.id)
-                    } label: {
-                        Image(systemName: isVisible ? "eye" : "eye.slash")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(isVisible ? Darkroom.secondary : Darkroom.tertiary)
-                            .frame(width: 22, height: 22)
-                            .contentShape(Rectangle())
+                    HStack(spacing: 1) {
+                        DarkroomEyeToggle(
+                            isVisible: isVisible,
+                            bordered: false,
+                            helpText: isVisible ? "Hide \(layer.name)" : "Show \(layer.name)"
+                        ) {
+                            model.toggleMaskLayerVisibility(layer.id)
+                        }
+
+                        Button {
+                            model.removeMaskLayer(layer.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Darkroom.tertiary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Remove \(layer.name) from view (⌘Z to undo)")
                     }
-                    .buttonStyle(.plain)
-                    .help(isVisible ? "Hide \(layer.name)" : "Show \(layer.name)")
                 }
             }
 
@@ -940,11 +1119,12 @@ private struct MasksLayerSection: View {
                     }
                     Spacer(minLength: 0)
                 }
-                .padding(.leading, 13)
+                .padding(.leading, 18)
             }
         }
         .padding(.horizontal, 7).padding(.vertical, 4.5)
-        .background(RoundedRectangle(cornerRadius: 5).fill(isActive ? Color.white.opacity(0.08) : Color.black.opacity(0.16)))
+        .background(RoundedRectangle(cornerRadius: 5).fill(isActive ? Color.white.opacity(0.09) : Color.black.opacity(0.16)))
+        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(isActive ? col.opacity(0.55) : Color.clear, lineWidth: 1))
         .contentShape(RoundedRectangle(cornerRadius: 5))
         .onTapGesture(count: 2) {
             model.selectMaskLayer(layer.id)
@@ -954,18 +1134,48 @@ private struct MasksLayerSection: View {
         .onTapGesture {
             model.selectMaskLayer(layer.id)
         }
+        .contextMenu {
+            Button("Select") {
+                model.selectMaskLayer(layer.id)
+            }
+            if !bundle.isLabelMask {
+                Button("Toggle Visibility") {
+                    model.toggleMaskLayerVisibility(layer.id)
+                }
+                Button("Duplicate") {
+                    model.duplicateMaskLayer(layer.id)
+                }
+            }
+            Button("Save as TIFF…") {
+                model.saveMaskLayer(layer.id)
+            }
+            if !bundle.isLabelMask {
+                Button("Reset to Per-Cell Rainbow") {
+                    model.resetMaskLayerColorToPerCell(layer.id)
+                }
+                .disabled(isPerCellRainbow)
+                Divider()
+                Button("Remove Layer", role: .destructive) {
+                    model.removeMaskLayer(layer.id)
+                }
+                Button("Clear All Masks", role: .destructive) {
+                    model.clearAllMaskLayers()
+                }
+            }
+        }
         .help("\(layer.name) (\(layer.source.rawValue)) — click to select, double-click to inspect in Masks Manager")
     }
 
     private func sidebarImplicitMaskRow(title: String, count: Int, color: Color) -> some View {
-        HStack(spacing: 6) {
+        let isVisible = model.showMasks || bundle.isLabelMask
+        return HStack(spacing: 6) {
             Circle()
                 .fill(color)
-                .frame(width: 7, height: 7)
-                .opacity(model.showMasks || bundle.isLabelMask ? 1 : 0.3)
+                .frame(width: 8.5, height: 8.5)
+                .opacity(isVisible ? 1 : 0.3)
             Text(verbatim: title)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Darkroom.text)
+                .foregroundStyle(isVisible ? Darkroom.text : Darkroom.tertiary)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -974,9 +1184,38 @@ private struct MasksLayerSection: View {
                 .monospacedDigit()
                 .foregroundStyle(WorkbenchPalette.emerald)
                 .fixedSize()
+            if !bundle.isLabelMask {
+                HStack(spacing: 1) {
+                    DarkroomEyeToggle(
+                        isVisible: isVisible,
+                        bordered: false,
+                        helpText: isVisible ? "Hide \(title)" : "Show \(title)"
+                    ) {
+                        model.toggleMasks()
+                    }
+
+                    Button {
+                        model.syncMaskLayersFromBundle()
+                        if let firstID = model.maskLayers.first?.id {
+                            model.removeMaskLayer(firstID)
+                        } else {
+                            model.clearAllMaskLayers()
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove \(title) from view (⌘Z to undo)")
+                }
+            }
         }
         .padding(.horizontal, 7).padding(.vertical, 4.5)
-        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
+        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(color.opacity(0.45), lineWidth: 1))
         .contentShape(RoundedRectangle(cornerRadius: 5))
         .onTapGesture(count: 2) {
             model.syncMaskLayersFromBundle()
@@ -1037,46 +1276,251 @@ private struct EmptySpotsLayerSection: View {
 private struct ROIsLayerSection: View {
     let model: AppModel
 
+    private var activeCropRect: CGRect? {
+        guard let r = model.spotROIRect,
+              r.width >= AppModel.minROISizePx,
+              r.height >= AppModel.minROISizePx else { return nil }
+        return r
+    }
+
     var body: some View {
         let count = model.managedROIs.count
+        let crop = activeCropRect
+        let flaggedCount = model.managedROIs.filter(\.isFlagged).count
+        let hiddenCount = model.managedROIs.filter { !$0.isVisible }.count
+        let summaryText: String = {
+            if count > 0, crop != nil {
+                return "\(count) ROI\(count == 1 ? "" : "s") + Crop"
+            }
+            if count > 0 {
+                return "\(count) ROI\(count == 1 ? "" : "s")"
+            }
+            if crop != nil {
+                return "Crop Box"
+            }
+            return "None"
+        }()
+
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "selection.pin.in.out")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(count > 0 && model.showManagedROIs ? Darkroom.text : Darkroom.secondary)
+                    .foregroundStyle(((count > 0 && model.showManagedROIs) || crop != nil) ? Darkroom.text : Darkroom.secondary)
                 Text("ROIs")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
-                Text(verbatim: count == 0 ? "None" : "\(count) ROI\(count == 1 ? "" : "s")")
+                Text(verbatim: summaryText)
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(count > 0 ? Darkroom.secondary : Darkroom.tertiary)
+                    .foregroundStyle((count > 0 || crop != nil) ? Darkroom.secondary : Darkroom.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Spacer(minLength: 4)
                 if count > 0 {
-                    Button(model.showManagedROIs ? "On" : "Off") {
-                        model.recordUndo(model.showManagedROIs ? "Hide ROIs" : "Show ROIs")
-                        model.showManagedROIs.toggle()
-                        model.bumpDisplayRevision()
-                        model.requestRedraw()
+                    DarkroomEyeToggle(
+                        isVisible: model.showManagedROIs,
+                        bordered: true,
+                        helpText: model.showManagedROIs
+                            ? "ROIs visible on canvas — click to hide"
+                            : "ROIs hidden — click to show"
+                    ) {
+                        model.setShowManagedROIs(!model.showManagedROIs)
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showManagedROIs))
-                    .help("Show or hide managed ROIs on canvas")
                 }
             }
 
-            HStack(spacing: 6) {
-                Button {
-                    model.toggleROIManager()
-                } label: {
-                    Label("ROI Manager…", systemImage: "selection.pin.in.out")
-                        .frame(maxWidth: .infinity)
+            if flaggedCount > 0 || hiddenCount > 0 {
+                HStack(spacing: 4) {
+                    if flaggedCount > 0 {
+                        Text(verbatim: "\(flaggedCount) flagged")
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Darkroom.amber)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill(Darkroom.amber.opacity(0.14)))
+                    }
+                    if hiddenCount > 0 {
+                        Text(verbatim: "\(hiddenCount) hidden")
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Darkroom.secondary)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill(Color.white.opacity(0.08)))
+                    }
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showROIManager))
-                .help("Open ROI Manager (⇧⌘R)")
+            }
+
+            if let crop {
+                HStack(spacing: 5) {
+                    Image(systemName: "crop")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Darkroom.amber)
+                    Text(verbatim: "Crop Box · \(Int(crop.width.rounded()))×\(Int(crop.height.rounded())) px")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Darkroom.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    Button("Keep (T)") {
+                        model.addCurrentSelectionToROIManager()
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .fixedSize()
+                    .help("Promote Crop Box into ROI Manager (T)")
+                    Button {
+                        model.clearSpotROIRect()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear temporary Crop Box (⌘Z to undo)")
+                }
+                .padding(.horizontal, 7).padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 5).fill(Darkroom.amber.opacity(0.08)))
+                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Darkroom.amber.opacity(0.32)))
+            }
+
+            if !model.managedROIs.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(Array(model.managedROIs.prefix(5))) { roi in
+                        sidebarROIRow(roi)
+                    }
+                    if model.managedROIs.count > 5 {
+                        Button {
+                            model.openROIManager()
+                        } label: {
+                            Text(verbatim: "+\(model.managedROIs.count - 5) more ROI\(model.managedROIs.count - 5 == 1 ? "" : "s") — open ROI Manager…")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Darkroom.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 3)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 5) {
+                    quickRectButton
+                    quickImportROIButton
+                    roiManagerButton
+                }
+                VStack(spacing: 5) {
+                    roiManagerButton
+                    HStack(spacing: 5) {
+                        quickRectButton
+                        quickImportROIButton
+                        Spacer(minLength: 0)
+                    }
+                }
             }
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card.opacity(0.88)))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+    }
+
+    private var quickRectButton: some View {
+        Button {
+            let nextTool: ROIDrawTool = (model.roiDrawTool == .rectangle) ? .none : .rectangle
+            model.setROIDrawTool(nextTool)
+            if nextTool == .rectangle {
+                model.window?.makeKeyAndOrderFront(nil)
+                model.window?.makeFirstResponder(model.canvas)
+            }
+        } label: {
+            Label("Rect", systemImage: ROIDrawTool.rectangle.symbol)
+        }
+        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.roiDrawTool == .rectangle))
+        .fixedSize()
+        .help("Draw a rectangle ROI on the canvas")
+    }
+
+    private var quickImportROIButton: some View {
+        Button {
+            model.presentImportROIPanel()
+        } label: {
+            Label("Import…", systemImage: "square.and.arrow.down")
+        }
+        .buttonStyle(DarkroomButtonStyle(compact: true))
+        .fixedSize()
+        .help("Import Fiji / ImageJ .roi or RoiSet.zip")
+    }
+
+    private var roiManagerButton: some View {
+        Button {
+            model.toggleROIManager()
+        } label: {
+            Label("ROI Manager…", systemImage: "selection.pin.in.out")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showROIManager))
+        .help("Open ROI Manager (⇧⌘R)")
+    }
+
+    private func sidebarROIRow(_ roi: ImageJROI) -> some View {
+        let isSelected = model.selectedROIID == roi.id || model.selectedROIIDs.contains(roi.id)
+        let isVisible = roi.isVisible && model.showManagedROIs
+        let col = Color(
+            red: Double((roi.strokeColorARGB >> 16) & 0xFF) / 255.0,
+            green: Double((roi.strokeColorARGB >> 8) & 0xFF) / 255.0,
+            blue: Double(roi.strokeColorARGB & 0xFF) / 255.0
+        )
+
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(col)
+                .frame(width: 7.5, height: 7.5)
+                .opacity(isVisible ? 1 : 0.3)
+            Text(verbatim: roi.name)
+                .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(isVisible ? Darkroom.text : Darkroom.tertiary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            if roi.isFlagged {
+                Image(systemName: "flag.fill")
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(Darkroom.amber)
+            }
+            HStack(spacing: 1) {
+                DarkroomEyeToggle(
+                    isVisible: isVisible,
+                    bordered: false,
+                    helpText: isVisible ? "Hide \(roi.name)" : "Show \(roi.name)"
+                ) {
+                    model.toggleManagedROIVisibility(roi.id)
+                }
+
+                Button {
+                    model.removeManagedROI(roi.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Delete \(roi.name) (⌘Z to undo)")
+            }
+        }
+        .padding(.horizontal, 7).padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 5).fill(isSelected ? Color.white.opacity(0.09) : Color.black.opacity(0.16)))
+        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(isSelected ? col.opacity(0.55) : Color.clear, lineWidth: 1))
+        .contentShape(RoundedRectangle(cornerRadius: 5))
+        .onTapGesture(count: 2) {
+            model.zoomToManagedROI(roi.id)
+        }
+        .onTapGesture {
+            model.selectROI(roi.id)
+        }
+        .help("\(roi.name) (\(roi.type.displayName)) — click to select, double-click to zoom")
     }
 }
 
@@ -1307,19 +1751,34 @@ private struct ToolsTabModule: View {
                         .foregroundStyle(Darkroom.text)
                     HStack(spacing: 6) {
                         if showCompare {
-                            Button { model.toggleCompare(.wipe) } label: { Label("Wipe", systemImage: "rectangle.split.2x1") }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.activeCompare == .wipe))
-                                .disabled(model.splitGrid)
-                                .help("Compare with Wipe (W)")
-                            Button { model.toggleCompare(.difference) } label: { Label("Residual", systemImage: "plusminus") }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.activeCompare == .difference))
-                                .disabled(model.splitGrid)
-                                .help("Inspect signed pixel residual (D)")
+                            DarkroomTogglePill(
+                                "Wipe",
+                                systemImage: "rectangle.split.2x1",
+                                isOn: model.activeCompare == .wipe,
+                                helpText: "Compare with Wipe (W)"
+                            ) {
+                                model.toggleCompare(.wipe)
+                            }
+                            .disabled(model.splitGrid)
+
+                            DarkroomTogglePill(
+                                "Residual",
+                                systemImage: "plusminus",
+                                isOn: model.activeCompare == .difference,
+                                helpText: "Inspect signed pixel residual (D)"
+                            ) {
+                                model.toggleCompare(.difference)
+                            }
+                            .disabled(model.splitGrid)
                         }
                         if showRawBlink {
-                            Button(model.showRaw ? "Raw" : "Raw Blink") { model.toggleRawBlink() }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showRaw))
-                                .help("Blink corrected ↔ raw sibling (Space)")
+                            DarkroomTogglePill(
+                                "Raw",
+                                isOn: model.showRaw,
+                                helpText: "Toggle raw sibling view (Space blinks)"
+                            ) {
+                                model.toggleRawBlink()
+                            }
                         }
                         Spacer(minLength: 0)
                     }
@@ -1374,8 +1833,11 @@ private struct TimeSeriesSidebarModule: View {
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(Darkroom.secondary)
                     Spacer()
-                    Button(normalized ? "F / F₀" : "Raw uint16") { normalized.toggle() }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: normalized))
+                    DarkroomSegmentedSwitch(
+                        options: [(true, "F/F₀"), (false, "Raw")],
+                        selection: $normalized,
+                        helpText: "Switch between normalized F/F₀ and raw uint16 intensity"
+                    )
                     Button { model.copyTimeSeriesTSV() } label: {
                         Label("TSV", systemImage: "doc.on.doc")
                     }
@@ -1482,11 +1944,15 @@ private struct SpotiflowSidebarModule: View {
             accent: WorkbenchPalette.emerald,
             isActiveAccent: model.showSpotiflowOverlay
         ) {
-            Button(model.showSpotiflowOverlay ? "On" : "Off") {
+            DarkroomEyeToggle(
+                isVisible: model.showSpotiflowOverlay,
+                bordered: true,
+                helpText: model.showSpotiflowOverlay
+                    ? "Spots visible on canvas — click to hide (O)"
+                    : "Spots hidden — click to show (O)"
+            ) {
                 model.toggleSpots()
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotiflowOverlay))
-            .help("Toggle spot overlay (O)")
         } content: {
             HStack(spacing: 5) {
                 Button { model.openSpotManager(tab: .layers) } label: {
@@ -1524,14 +1990,15 @@ private struct SpotiflowSidebarModule: View {
                         let cntStr = run.dataset.totalCount >= 10_000
                             ? String(format: "%.1fk", Double(run.dataset.totalCount) / 1000.0)
                             : Fmt.grouped(run.dataset.totalCount)
+                        let rowVisible = isVisible && model.showSpotiflowOverlay
                         HStack(spacing: 6) {
                             Circle()
                                 .fill(col)
                                 .frame(width: 7, height: 7)
-                                .opacity(isVisible ? 1 : 0.3)
+                                .opacity(rowVisible ? 1 : 0.3)
                             Text(verbatim: name)
                                 .font(.system(size: 11, weight: isActive ? .semibold : .regular))
-                                .foregroundStyle(isVisible ? Darkroom.text : Darkroom.tertiary)
+                                .foregroundStyle(rowVisible ? Darkroom.text : Darkroom.tertiary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -1539,24 +2006,26 @@ private struct SpotiflowSidebarModule: View {
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(Darkroom.secondary)
                                 .fixedSize()
-                            Button {
-                                model.toggleSpotLayerVisibility(run.id)
-                            } label: {
-                                Image(systemName: isVisible ? "eye" : "eye.slash")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(isVisible ? Darkroom.secondary : Darkroom.tertiary)
+                            HStack(spacing: 1) {
+                                DarkroomEyeToggle(
+                                    isVisible: rowVisible,
+                                    bordered: false,
+                                    helpText: rowVisible ? "Hide \(name)" : "Show \(name)"
+                                ) {
+                                    model.toggleSpotLayerVisibility(run.id)
+                                }
+                                Button {
+                                    model.removeSpotLayer(run.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(Darkroom.tertiary)
+                                        .frame(width: 22, height: 22)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove \(name) from session")
                             }
-                            .buttonStyle(.plain)
-                            .help(isVisible ? "Hide \(name)" : "Show \(name)")
-                            Button {
-                                model.removeSpotLayer(run.id)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(Darkroom.tertiary)
-                            }
-                            .buttonStyle(.plain)
-                            .help("Remove \(name) from session")
                         }
                         .padding(.horizontal, 7).padding(.vertical, 4)
                         .background(RoundedRectangle(cornerRadius: 5).fill(isActive ? Color.white.opacity(0.08) : Color.black.opacity(0.16)))
@@ -1573,9 +2042,11 @@ private struct SpotiflowSidebarModule: View {
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(Darkroom.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 3)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .padding(.horizontal, 4)
                     }
                 }
             }
@@ -1673,18 +2144,22 @@ private struct SpotiflowSidebarModule: View {
                                 }
                                 .buttonStyle(DarkroomButtonStyle(compact: true, active: !hidden))
                                 .help("Toggle \(ch.label) spots")
-                                Button("S") { model.soloSpotChannel(ch.id) }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true, active: solo))
-                                    .help("Solo \(ch.label) spots")
+                                DarkroomSoloButton(
+                                    isSoloed: solo,
+                                    helpText: "Solo \(ch.label) spots"
+                                ) {
+                                    model.soloSpotChannel(ch.id)
+                                }
                             }
                         }
-                        Button {
+                        DarkroomTogglePill(
+                            nil,
+                            systemImage: "link",
+                            isOn: model.spotSyncWithImageChannels,
+                            helpText: "Sync visible spot channels with the image's visible/soloed channels"
+                        ) {
                             model.toggleSpotSyncWithImageChannels()
-                        } label: {
-                            Image(systemName: "link")
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotSyncWithImageChannels))
-                        .help("Sync visible spot channels with the image's visible/soloed channels")
                     }
                 }
                 .scrollIndicators(.never)
@@ -1718,14 +2193,27 @@ private struct SpatialPartnerSidebarModule: View {
             if model.partnerChannelStates.isEmpty {
                 HStack(spacing: 5) {
                     if model.canCompare {
-                        Button("Wipe") { model.toggleCompare(.wipe) }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.activeCompare == .wipe))
-                            .help("Compare with Wipe (W)")
-                        Button("Anaglyph") { model.toggleCompare(.anaglyph) }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.activeCompare == .anaglyph))
-                        Button("Blink") { model.togglePartnerBlink() }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showPartnerBlink))
-                            .help("Blink full-frame Primary ↔ Partner (Space)")
+                        DarkroomTogglePill(
+                            "Wipe",
+                            isOn: model.activeCompare == .wipe,
+                            helpText: "Compare with Wipe (W)"
+                        ) {
+                            model.toggleCompare(.wipe)
+                        }
+                        DarkroomTogglePill(
+                            "Anaglyph",
+                            isOn: model.activeCompare == .anaglyph,
+                            helpText: "Compare with Cyan/Magenta Anaglyph"
+                        ) {
+                            model.toggleCompare(.anaglyph)
+                        }
+                        DarkroomTogglePill(
+                            "Blink",
+                            isOn: model.showPartnerBlink,
+                            helpText: "Blink full-frame Primary ↔ Partner (Space)"
+                        ) {
+                            model.togglePartnerBlink()
+                        }
                     }
                     Spacer(minLength: 0)
                 }
@@ -1806,16 +2294,21 @@ private struct SpatialPartnerSidebarModule: View {
                                 Button("Smart") { model.smartContrastPartnerChannel(idx) }
                                     .buttonStyle(DarkroomButtonStyle(compact: true))
                                     .help("Background-suppressing Smart Contrast on \(pch.label)")
+                                DarkroomEyeToggle(
+                                    isVisible: pch.isVisible,
+                                    bordered: true,
+                                    helpText: pch.isVisible ? "Hide \(pch.label)" : "Show \(pch.label)"
+                                ) {
+                                    model.setPartnerChannelVisible(idx, !pch.isVisible)
+                                }
                                 if model.partnerChannelStates.count > 1 {
-                                    Button("S") { model.soloPartnerChannel(idx) }
-                                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isPartnerChannelSoloed(idx)))
-                                        .help("Solo partner channel \(pch.label)")
+                                    DarkroomSoloButton(
+                                        isSoloed: model.isPartnerChannelSoloed(idx),
+                                        helpText: "Solo partner channel \(pch.label)"
+                                    ) {
+                                        model.soloPartnerChannel(idx)
+                                    }
                                 }
-                                Button { model.setPartnerChannelVisible(idx, !pch.isVisible) } label: {
-                                    Image(systemName: pch.isVisible ? "eye" : "eye.slash").frame(width: 14)
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
-                                .help(pch.isVisible ? "Hide \(pch.label)" : "Show \(pch.label)")
                             }
 
                             if isExpanded {
@@ -2006,56 +2499,72 @@ private struct ChannelsStickyHeader: View {
     @Binding var channelFilter: String
     @ViewState private var showPalettePopover = false
     @ViewState private var showDensityPopover = false
+    @ViewState private var nuclearPaletteMode: NuclearPaletteMode = .auto
 
-    private struct PalettePresetOption: Identifiable {
-        let id: String
-        let title: String
-        let detail: String
-        let palette: ColorHarmonyPalette
-        let swatches: [ChannelTint]
+    private enum NuclearPaletteMode: Int, Hashable {
+        case auto = 0
+        case gray = 1
+        case blue = 2
+
+        var neutralNuclearOverride: Bool? {
+            switch self {
+            case .auto: return nil
+            case .gray: return true
+            case .blue: return false
+            }
+        }
     }
 
-    private static let paletteOptions: [PalettePresetOption] = [
-        PalettePresetOption(
-            id: "confocal",
-            title: "Confocal Standard",
-            detail: "Blue · Green · Orange · Magenta",
-            palette: .classicConfocal,
-            swatches: ColorHarmonyPalette.classicConfocal.previewTints
-        ),
-        PalettePresetOption(
-            id: "okabeIto",
-            title: "Okabe-Ito (Colorblind-Safe)",
-            detail: "Cyan · Yellow · Magenta · Orange",
-            palette: .okabeItoColorblind,
-            swatches: ColorHarmonyPalette.okabeItoColorblind.previewTints
-        ),
-        PalettePresetOption(
-            id: "cymg",
-            title: "Publication (C·Y·M·G)",
-            detail: "Cyan · Yellow · Magenta · Gray",
-            palette: .publicationCYMG,
-            swatches: ColorHarmonyPalette.publicationCYMG.previewTints
-        ),
-        PalettePresetOption(
-            id: "highContrast",
-            title: "High-Contrast Multiplex",
-            detail: "Blue · Lime · Rose · Cyan",
-            palette: .highContrastMultiplex,
-            swatches: ColorHarmonyPalette.highContrastMultiplex.previewTints
-        ),
-    ]
+    private var channelOpticalHints: [ChannelOpticalHint] {
+        bundle.channels.map { ChannelOpticalHint(label: $0.label, wavelengthNm: $0.wavelengthNm) }
+    }
 
-    private func isPaletteActive(_ option: PalettePresetOption) -> Bool {
+    private var hasNuclearChannel: Bool {
+        bundle.channels.contains { ch in
+            if let nm = ch.wavelengthNm, nm > 0 { return nm < 450 }
+            let lower = ch.label.lowercased()
+            return lower.contains("dapi") || lower.contains("hoechst") || lower.contains("405")
+        }
+    }
+
+    private var effectiveNuclearOverride: Bool? {
+        hasNuclearChannel ? nuclearPaletteMode.neutralNuclearOverride : nil
+    }
+
+    private var mergeCollisionWarning: String? {
+        let effectiveTints: [ChannelTint] = bundle.channels.map { ch in
+            ch.display.lut == .grayscale ? .gray : ch.display.tint
+        }
+        let visibleIndices = bundle.channels.indices.filter { bundle.channels[$0].display.isVisible }
+        return ColorHarmonyPalette.detectMergeCollisionWarning(
+            tints: effectiveTints,
+            visibleIndices: visibleIndices
+        )
+    }
+
+    private var compactChannelOrderHint: String? {
+        guard bundle.channels.count >= 2, bundle.channels.count <= 6 else { return nil }
+        let tags: [String] = bundle.channels.map { ch in
+            if let nm = ch.wavelengthNm, nm > 0 { return "\(nm)" }
+            let trimmed = ch.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.count <= 6 ? trimmed : String(trimmed.prefix(5)) + "…"
+        }
+        return tags.joined(separator: "·")
+    }
+
+    private func isPaletteActive(_ palette: ColorHarmonyPalette, mappedTints: [ChannelTint]) -> Bool {
         guard !bundle.channels.isEmpty else { return false }
-        guard bundle.channels.allSatisfy({ $0.display.lut == .tint && $0.display.customLUTName == nil }) else { return false }
+        guard bundle.channels.allSatisfy({ $0.display.customLUTName == nil && $0.display.customLUTPath == nil }) else {
+            return false
+        }
+        if palette == .allGrayscale {
+            return bundle.channels.allSatisfy {
+                $0.display.lut == .grayscale || ($0.display.lut == .tint && $0.display.tint == .gray)
+            }
+        }
+        guard bundle.channels.allSatisfy({ $0.display.lut == .tint }) else { return false }
         let currentTints = bundle.channels.map(\.display.tint)
-        let wavelengths = bundle.channels.map(\.wavelengthNm)
-        let wlExpected = option.palette.tints(count: bundle.channels.count, wavelengths: wavelengths)
-        if currentTints == wlExpected { return true }
-        let ordered = option.palette.orderedTints
-        let indexExpected = bundle.channels.indices.map { ordered[$0 % ordered.count] }
-        return currentTints == indexExpected
+        return currentTints == mappedTints
     }
 
     var body: some View {
@@ -2081,75 +2590,7 @@ private struct ChannelsStickyHeader: View {
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: showPalettePopover))
                     .help("Apply stack-level fluorescence color palette")
                     .popover(isPresented: $showPalettePopover, arrowEdge: .leading) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Color Palettes")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(Darkroom.text)
-                            ForEach(Self.paletteOptions) { preset in
-                                let active = isPaletteActive(preset)
-                                Button {
-                                    model.applyColorPalettePreset(preset.id)
-                                    showPalettePopover = false
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        HStack(spacing: 3) {
-                                            ForEach(preset.swatches, id: \.self) { tint in
-                                                Circle()
-                                                    .fill(tint.color)
-                                                    .frame(width: 8, height: 8)
-                                            }
-                                        }
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(verbatim: preset.title)
-                                                .font(.system(size: 11.5, weight: .semibold))
-                                                .foregroundStyle(Darkroom.text)
-                                            Text(verbatim: preset.detail)
-                                                .font(.system(size: 10.5, design: .monospaced))
-                                                .foregroundStyle(Darkroom.tertiary)
-                                        }
-                                        Spacer(minLength: 4)
-                                        if active {
-                                            Image(systemName: "checkmark")
-                                                .font(.system(size: 10.5, weight: .bold))
-                                                .foregroundStyle(WorkbenchPalette.emerald)
-                                        }
-                                    }
-                                    .padding(.horizontal, 8).padding(.vertical, 5.5)
-                                    .background(RoundedRectangle(cornerRadius: 6).fill(active ? WorkbenchPalette.emerald.opacity(0.12) : Color.white.opacity(0.045)))
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            if model.compareBundle != nil {
-                                Divider().overlay(Darkroom.hairline)
-                                Button {
-                                    model.assignSmartCrossModalityColors()
-                                    showPalettePopover = false
-                                } label: {
-                                    HStack(spacing: 7) {
-                                        Image(systemName: "sparkles")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text("Auto Distinct (Cross-Modality)")
-                                                .font(.system(size: 11.5, weight: .semibold))
-                                                .foregroundStyle(Darkroom.text)
-                                            Text("Maximize separation across Primary + Partner")
-                                                .font(.system(size: 10.5))
-                                                .foregroundStyle(Darkroom.tertiary)
-                                        }
-                                        Spacer(minLength: 4)
-                                    }
-                                    .padding(.horizontal, 8).padding(.vertical, 5.5)
-                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.05)))
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(11)
-                        .frame(width: 266)
-                        .background(Darkroom.card)
+                        colorHarmonyPopoverContent
                     }
                 }
                 if bundle.channels.count > 3 {
@@ -2229,7 +2670,7 @@ private struct ChannelsStickyHeader: View {
                 }
             }
 
-            HStack(spacing: 3) {
+            HStack(spacing: isNarrow ? 2.5 : 3) {
                 if bundle.isStandardRGB {
                     Button("Linear 0–65535") { model.resetLinearAll() }
                         .buttonStyle(ContrastStripButtonStyle())
@@ -2237,29 +2678,42 @@ private struct ChannelsStickyHeader: View {
                     Button("1–99%") { model.autoWindowAll() }
                         .buttonStyle(ContrastStripButtonStyle(active: model.isAutoWindowAll))
                         .help("Auto 1–99% across all channels (A)")
-                    Button("Smart") { model.smartBrightnessAll() }
-                        .buttonStyle(ContrastStripButtonStyle(active: model.smartAutoLevelAll > 0))
-                        .help("Toggle Smart Brightness on/off (⇧A)")
-                    Button("Full") { model.toggleFullWindowAll() }
-                        .buttonStyle(ContrastStripButtonStyle(active: model.isFullWindowAll))
-                        .help("Toggle Full data range on/off (⇧F)")
-                    Button { model.toggleContrastLock() } label: {
-                        Image(systemName: model.isContrastLocked ? "lock.fill" : "lock.open")
-                            .font(.system(size: 10.5))
+                    DarkroomTogglePill(
+                        "Smart",
+                        isOn: model.smartAutoLevelAll > 0,
+                        helpText: "Toggle Smart Brightness on/off (⇧A)"
+                    ) {
+                        model.smartBrightnessAll()
                     }
-                    .buttonStyle(ContrastStripButtonStyle(active: model.isContrastLocked, iconOnly: true))
-                    .help(model.isContrastLocked ? "Contrast locked across FOVs (⌘K)" : "Lock B/W, γ & LUT across FOVs (⌘K)")
+                    DarkroomTogglePill(
+                        "Full",
+                        isOn: model.isFullWindowAll,
+                        helpText: "Toggle Full data range on/off (⇧F)"
+                    ) {
+                        model.toggleFullWindowAll()
+                    }
+                    DarkroomTogglePill(
+                        nil,
+                        systemImage: model.isContrastLocked ? "lock.fill" : "lock.open",
+                        isOn: model.isContrastLocked,
+                        activeTint: Darkroom.amber,
+                        helpText: model.isContrastLocked
+                            ? "Contrast locked across FOVs — click to unlock (⌘K)"
+                            : "Lock B/W, γ & LUT across FOVs (⌘K)"
+                    ) {
+                        model.toggleContrastLock()
+                    }
                 }
                 Spacer(minLength: 2)
-                Button { model.toggleClipOverlay() } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "exclamationmark.square")
-                            .font(.system(size: 10))
-                        Text("Clip")
-                    }
+                DarkroomTogglePill(
+                    "Clip",
+                    systemImage: "exclamationmark.square",
+                    isOn: model.showClipOverlay,
+                    activeTint: Darkroom.amber,
+                    helpText: "HiLo clipping & 65535 saturation overlay (C)"
+                ) {
+                    model.toggleClipOverlay()
                 }
-                .buttonStyle(ContrastStripButtonStyle(active: model.showClipOverlay))
-                .help("HiLo clipping & 65535 saturation overlay (C)")
                 Button { model.resetDisplayAll() } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 10.5))
@@ -2272,6 +2726,171 @@ private struct ChannelsStickyHeader: View {
         .padding(.vertical, 8)
         .background(Darkroom.sidebar.opacity(0.98))
         .overlay(alignment: .bottom) { Rectangle().fill(Darkroom.hairline).frame(height: 1) }
+    }
+
+    private var colorHarmonyPopoverContent: some View {
+        let hints = channelOpticalHints
+        let nuclearOverride = effectiveNuclearOverride
+        let warning = mergeCollisionWarning
+        let orderHint = compactChannelOrderHint
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Text("Color Palettes")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+                Spacer(minLength: 4)
+                if let orderHint {
+                    Text(verbatim: orderHint)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+
+            if let warning {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Darkroom.amber)
+                        .padding(.top, 1)
+                    Text(verbatim: warning)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Darkroom.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Darkroom.amber.opacity(0.13)))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.amber.opacity(0.35), lineWidth: 0.75))
+            }
+
+            if hasNuclearChannel {
+                HStack(spacing: 6) {
+                    Text("DAPI:")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Darkroom.secondary)
+                    Spacer(minLength: 4)
+                    DarkroomSegmentedSwitch(
+                        options: [
+                            (NuclearPaletteMode.auto, "Auto"),
+                            (NuclearPaletteMode.gray, "Gray"),
+                            (NuclearPaletteMode.blue, "Blue"),
+                        ],
+                        selection: $nuclearPaletteMode,
+                        compact: true,
+                        helpText: "Auto follows each palette's optical default; Gray or Blue overrides nuclear 405 nm / DAPI live"
+                    )
+                }
+            }
+
+            VStack(spacing: 4) {
+                ForEach(ColorHarmonyPalette.allCases) { palette in
+                    let mapped = palette.assignTints(for: hints, neutralNuclear: nuclearOverride)
+                    let active = isPaletteActive(palette, mappedTints: mapped)
+                    let shownDots = Array(mapped.prefix(6))
+                    let overflowCount = max(0, mapped.count - shownDots.count)
+
+                    Button {
+                        model.applyColorHarmonyPalette(palette, neutralNuclear: nuclearOverride)
+                        showPalettePopover = false
+                    } label: {
+                        HStack(spacing: 8) {
+                            HStack(spacing: 3) {
+                                ForEach(Array(shownDots.enumerated()), id: \.offset) { _, tint in
+                                    Circle()
+                                        .fill(tint.color)
+                                        .frame(width: 8, height: 8)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(Color.white.opacity(tint == .gray ? 0.28 : 0.12), lineWidth: 0.5)
+                                        )
+                                }
+                                if overflowCount > 0 {
+                                    Text(verbatim: "+\(overflowCount)")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(Darkroom.tertiary)
+                                }
+                            }
+                            .frame(minWidth: 44, alignment: .leading)
+
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                HStack(spacing: 5) {
+                                    Text(verbatim: palette.displayName)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(Darkroom.text)
+                                        .lineLimit(1)
+                                    if palette.isColorblindFriendly && palette != .allGrayscale {
+                                        Text("CB-Safe")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(WorkbenchPalette.emerald)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 0.5)
+                                            .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
+                                    }
+                                }
+                                Text(verbatim: palette.subtitle)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(Darkroom.tertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            Spacer(minLength: 4)
+                            if active {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundStyle(WorkbenchPalette.emerald)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(active ? WorkbenchPalette.emerald.opacity(0.12) : Color.white.opacity(0.045))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(active ? WorkbenchPalette.emerald.opacity(0.35) : Color.clear, lineWidth: 0.75)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if model.compareBundle != nil {
+                Divider().overlay(Darkroom.hairline)
+                Button {
+                    model.assignSmartCrossModalityColors()
+                    showPalettePopover = false
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Auto Distinct (Cross-Modality)")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Darkroom.text)
+                            Text("Maximize separation across Primary + Partner")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Darkroom.tertiary)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5.5)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.05)))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(11)
+        .frame(width: 324)
+        .background(Darkroom.card)
     }
 
     private func densityOptionRow(
@@ -2437,15 +3056,22 @@ private struct CompactChannelRow: View {
                     onApplyAllLUT: { model.applyChannelLUTToAll(fromIndex: index) },
                     onReloadLUTs: { model.refreshInstalledFijiLUTs() }
                 )
-                Button { model.toggleVisibility(index) } label: {
-                    Image(systemName: d.isVisible ? "eye" : "eye.slash").frame(width: 14)
+                DarkroomEyeToggle(
+                    isVisible: d.isVisible,
+                    bordered: true,
+                    helpText: index < 9
+                        ? (d.isVisible ? "Hide channel (\(index + 1))" : "Show channel (\(index + 1))")
+                        : (d.isVisible ? "Hide channel" : "Show channel")
+                ) {
+                    model.toggleVisibility(index)
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .help(index < 9 ? "Toggle channel (\(index + 1))" : "Toggle channel")
                 if (model.bundle?.channels.count ?? 0) > 1 {
-                    Button("S") { model.solo(index) }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSoloed(index)))
-                        .help(index < 9 ? "Solo channel (⌥\(index + 1))" : "Solo channel")
+                    DarkroomSoloButton(
+                        isSoloed: model.isSoloed(index),
+                        helpText: index < 9 ? "Solo channel (⌥\(index + 1))" : "Solo channel"
+                    ) {
+                        model.solo(index)
+                    }
                 }
             }
 
@@ -2637,22 +3263,30 @@ private struct ChannelCard: View {
                     onApplyAllLUT: { model.applyChannelLUTToAll(fromIndex: index) },
                     onReloadLUTs: { model.refreshInstalledFijiLUTs() }
                 )
-                Button { model.toggleVisibility(index) } label: {
-                    Image(systemName: d.isVisible ? "eye" : "eye.slash").frame(width: 14)
+                DarkroomEyeToggle(
+                    isVisible: d.isVisible,
+                    bordered: true,
+                    helpText: index < 9
+                        ? (d.isVisible ? "Hide channel (\(index + 1))" : "Show channel (\(index + 1))")
+                        : (d.isVisible ? "Hide channel" : "Show channel")
+                ) {
+                    model.toggleVisibility(index)
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .help(index < 9 ? "Toggle channel (\(index + 1))" : "Toggle channel")
                 if (model.bundle?.channels.count ?? 0) > 1 {
-                    Button("S") { model.solo(index) }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSoloed(index)))
-                        .help(index < 9 ? "Solo channel (⌥\(index + 1))" : "Solo channel")
+                    DarkroomSoloButton(
+                        isSoloed: model.isSoloed(index),
+                        helpText: index < 9 ? "Solo channel (⌥\(index + 1))" : "Solo channel"
+                    ) {
+                        model.solo(index)
+                    }
                 }
                 if let onCollapseToCompact {
                     Button(action: onCollapseToCompact) {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Darkroom.tertiary)
-                            .frame(width: 16, height: 18)
+                            .frame(width: 18, height: 22)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("Collapse back to compact row")
@@ -2997,6 +3631,9 @@ private struct SidebarFooterBar: View {
                         .background(RoundedRectangle(cornerRadius: 3).fill(Color.white.opacity(0.08)))
                 }
                 .foregroundStyle(Darkroom.secondary)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Keyboard Shortcuts (?)")
@@ -3007,6 +3644,8 @@ private struct SidebarFooterBar: View {
                 Button { model.performUndo() } label: {
                     Image(systemName: "arrow.uturn.backward").font(.system(size: 11))
                         .foregroundStyle(Darkroom.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("Undo \(model.undoActionName ?? "") (⌘Z)")
@@ -3025,6 +3664,9 @@ private struct SidebarFooterBar: View {
                         .foregroundStyle(Darkroom.tertiary)
                 }
                 .foregroundStyle(showSavePopover ? Darkroom.text : Darkroom.secondary)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Save Image / Dataset (⌘S) or Save Project (⌃⌘S)")
@@ -3078,6 +3720,9 @@ private struct SidebarFooterBar: View {
                     }
                 }
                 .foregroundStyle(Darkroom.secondary)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Open Fieldglass Settings (⌘,)")

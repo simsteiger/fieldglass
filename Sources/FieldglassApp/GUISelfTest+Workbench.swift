@@ -2113,14 +2113,16 @@ extension GUISelfTest {
             includeSpotsToggleOK = sectionsWith.contains("Spots") && !sectionsWithout.contains("Spots")
         }
 
-        // 32.6: openSpatialCompartments() sets pendingExportInitialPreviewKind == .compartmentAnalysis
+        // 32.6: openSpatialCompartments() routes Export Studio straight into .compartmentAnalysis
         model.closeSubwindow(.exportStudio)
         model.pendingExportInitialPreviewKind = nil
+        model.lastAppliedExportPreviewKind = nil
         let previewRevBefore = model.exportPreviewRequestRevision
         model.openSpatialCompartments()
-        let directCompPreviewOK = (model.pendingExportInitialPreviewKind == .compartmentAnalysis)
         let previewRevDelta = model.exportPreviewRequestRevision - previewRevBefore
         await pump(120)
+        let directCompPreviewOK = (previewRevDelta == 1)
+            && (model.lastAppliedExportPreviewKind == .compartmentAnalysis || model.pendingExportInitialPreviewKind == .compartmentAnalysis)
         model.closeSubwindow(.exportStudio)
 
         // 32.7: DisplayRecipe capture & apply preserves showScaleBar, showMasks, and showClipOverlay

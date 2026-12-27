@@ -293,7 +293,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     static var shared: AppDelegate?
 
     let model = AppModel()
-    let quickView = QuickViewController()
+    private var isQuickViewLoaded = false
+    lazy var quickView: QuickViewController = {
+        isQuickViewLoaded = true
+        let qv = QuickViewController()
+        qv.onPromote = { [weak self] state in
+            self?.promoteFromQuickView(state)
+        }
+        return qv
+    }()
+    private var loadedQuickView: QuickViewController? {
+        isQuickViewLoaded ? quickView : nil
+    }
     lazy var workbenchWindows = WorkbenchWindowManager(model: model)
     private var extraDarkroomWindows: [(window: NSWindow, model: AppModel, workbench: WorkbenchWindowManager)] = []
     private var window: NSWindow?
@@ -321,43 +332,156 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         super.init()
     }
 
-    /// The model the user is looking at: the QuickView HUD's, the focused secondary darkroom window's, or the main window's.
-    private var activeModel: AppModel {
-        if quickView.isKeyPanel { return quickView.model }
-        if let key = NSApp.keyWindow,
-           let match = extraDarkroomWindows.first(where: { $0.window === key || $0.workbench.isWorkbenchWindow(key) }) {
-            return match.model
+    /// Resolves the logical owner (darkroom window, model, workbench manager, and optional workbench kind)
+    /// for any window, walking through `_NSPopoverWindow` parents and routing singleton windows
+    /// (`.preferences`, `.shortcuts`) to the last focused darkroom model.
+    private func resolvedOwner(for rawWindow: NSWindow?) -> (
+        effectiveWindow: NSWindow?,
+        model: AppModel,
+        workbench: WorkbenchWindowManager?,
+        kind: WorkbenchWindowKind?
+    ) {
+        var w = rawWindow
+        while let cur = w, Self.isPopoverWindow(cur), let parent = cur.parent {
+            w = parent
+        }
+        if let w {
+            if let qv = loadedQuickView, w === qv.hudPanel {
+                return (w, qv.model, nil, nil)
+            }
+            if w === self.window {
+                return (w, self.model, self.workbenchWindows, nil)
+            }
+            if let kind = workbenchWindows.kind(for: w) {
+                if kind == .preferences || kind == .shortcuts {
+                    let fallback = resolvedLastFocusedDarkroomModel()
+                    return (w, fallback, workbenchWindows, kind)
+                }
+                return (w, self.model, self.workbenchWindows, kind)
+            }
+            if let extra = extraDarkroomWindows.first(where: { $0.window === w }) {
+                return (w, extra.model, extra.workbench, nil)
+            }
+            if let extra = extraDarkroomWindows.first(where: { $0.workbench.isWorkbenchWindow(w) }) {
+                return (w, extra.model, extra.workbench, extra.workbench.kind(for: w))
+            }
+        }
+        let fallback = resolvedLastFocusedDarkroomModel()
+        let fallbackWB: WorkbenchWindowManager? = {
+            if fallback === self.model { return self.workbenchWindows }
+            return extraDarkroomWindows.first(where: { $0.model === fallback })?.workbench
+        }()
+        return (w, fallback, fallbackWB, nil)
+    }
+
+    private static func isPopoverWindow(_ win: NSWindow) -> Bool {
+        NSStringFromClass(type(of: win)).contains("Popover")
+    }
+
+    private func resolvedLastFocusedDarkroomModel() -> AppModel {
+        if let last = lastFocusedDarkroomModel {
+            if last === model || (loadedQuickView.map { last === $0.model } ?? false)
+                || extraDarkroomWindows.contains(where: { $0.model === last }) {
+                return last
+            }
         }
         return model
+    }
+
+    /// Dismisses the topmost visible popover window attached to (or represented by) `win`.
+    @discardableResult
+    func dismissTopmostPopover(in win: NSWindow) -> Bool {
+        if Self.isPopoverWindow(win), win.isVisible {
+            win.performClose(nil)
+            if win.isVisible { win.close() }
+            return true
+        }
+        if let children = win.childWindows {
+            for child in children.reversed() where child.isVisible && Self.isPopoverWindow(child) {
+                child.performClose(nil)
+                if child.isVisible { child.close() }
+                return true
+            }
+        }
+        return false
+    }
+
+    func canvas(for win: NSWindow?) -> CompositorMTKView? {
+        guard let win else { return nil }
+        if win === window { return model.canvas }
+        if let qv = loadedQuickView, win === qv.hudPanel { return qv.model.canvas }
+        return extraDarkroomWindows.first(where: { $0.window === win })?.model.canvas
+    }
+
+    func isDarkroomDocumentWindow(_ win: NSWindow) -> Bool {
+        win === window || extraDarkroomWindows.contains(where: { $0.window === win })
+    }
+
+    func noteWorkbenchWindowFocused(model focusedModel: AppModel?) {
+        guard let focusedModel else { return }
+        lastFocusedDarkroomModel = focusedModel
+    }
+
+    /// App-scoped & active-darkroom floating level reconciliation:
+    /// - When Fieldglass is active: ONLY `activeOwner`'s pinned workbenches (plus pinned global singletons
+    ///   and pinned cropout darkrooms) have `.floating`; all other darkrooms' workbenches demote to `.normal`.
+    /// - When Fieldglass resigns active: ALL `.floating` workbenches and cropouts demote to `.normal`
+    ///   so Fiji, Safari, Terminal, and Notes never get trapped underneath Fieldglass!
+    func reconcileFloatingLevels(activeOwner: AppModel?, appIsActive: Bool? = nil) {
+        let isActive = appIsActive ?? NSApp.isActive
+        if !isActive {
+            workbenchWindows.setFloatingActive(false, keepPinnedSingletonsFloating: false)
+            for extra in extraDarkroomWindows {
+                extra.workbench.setFloatingActive(false, keepPinnedSingletonsFloating: false)
+                if extra.window.level != .normal {
+                    extra.window.level = .normal
+                }
+            }
+            return
+        }
+
+        let mainIsActive = (activeOwner == nil || activeOwner === model)
+        workbenchWindows.setFloatingActive(mainIsActive, keepPinnedSingletonsFloating: true)
+        for extra in extraDarkroomWindows {
+            let isExtraActive = (activeOwner === extra.model)
+            extra.workbench.setFloatingActive(isExtraActive, keepPinnedSingletonsFloating: false)
+            if extra.model.isCropoutWindowPinned {
+                extra.window.hidesOnDeactivate = false
+                if extra.window.level != .floating {
+                    extra.window.level = .floating
+                }
+            } else if extra.window.level != .normal {
+                extra.window.level = .normal
+            }
+        }
+    }
+
+    /// The model the user is looking at: resolved through popovers, singletons, QuickView, and secondary darkrooms.
+    private var activeModel: AppModel {
+        resolvedOwner(for: NSApp.keyWindow).model
     }
 
     /// Active darkroom/QuickView model even when a global singleton window (Preferences / Shortcuts) is key.
     static var activeWindowModel: AppModel? {
         guard let app = shared else { return nil }
-        if app.quickView.isKeyPanel { return app.quickView.model }
-        if let key = NSApp.keyWindow {
-            if key === app.window { return app.model }
-            if let match = app.extraDarkroomWindows.first(where: { $0.window === key || $0.workbench.isWorkbenchWindow(key) }) {
-                return match.model
-            }
-        }
-        if let last = app.lastFocusedDarkroomModel {
-            if last === app.model || last === app.quickView.model
-                || app.extraDarkroomWindows.contains(where: { $0.model === last }) {
-                return last
-            }
-        }
-        return app.model
+        return app.resolvedOwner(for: NSApp.keyWindow).model
     }
 
-    /// True while a text field (e.g. the numeric B/W entry) has keyboard focus: plain-letter menu
-    /// equivalents must never steal its keystrokes.
+    /// True while an editable text field (e.g. numeric B/W entry, search, rename) has keyboard focus:
+    /// read-only `.textSelection(.enabled)` labels (`isEditable == false`) never block shortcuts!
     private var isEditingText: Bool {
         isEditingText(in: NSApp.keyWindow)
     }
 
     private func isEditingText(in keyWin: NSWindow?) -> Bool {
-        keyWin?.firstResponder is NSTextView
+        guard let fr = keyWin?.firstResponder else { return false }
+        if let text = fr as? NSText {
+            return text.isEditable
+        }
+        if let field = fr as? NSTextField {
+            return field.isEditable
+        }
+        return false
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -373,14 +497,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 rois: rois,
                 spotRuns: spots,
                 windowTitle: title,
-                displayState: displayState
+                displayState: displayState,
+                sourceWindow: self?.window
             )
         }
         WindowSyncManager.shared.register(model)
         NSApp.mainMenu = buildMainMenu()
         installStatusItem()
         NSApp.servicesProvider = self
-        NSUpdateDynamicServices()
+        CompositorPipelines.prewarmAsync()
         applyHotKeyPreset(QuickViewHotKeyPreset.stored, announceConflict: false)
         // Pointer-targeted zoom & pan monitor:
         // AppKit routes trackpad pinch (.magnify) and two-finger double-tap (.smartMagnify) only to `keyWindow`,
@@ -474,17 +599,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             guard let self else { return event }
             return self.handleLocalKeyDownEvent(event, keyWindowOverride: nil)
         }
-        quickView.onPromote = { [weak self] state in
-            self?.promoteFromQuickView(state)
-        }
-
         if !quickViewURLs.isEmpty {
             quickView.show(urls: quickViewURLs)
+            DispatchQueue.main.async { NSUpdateDynamicServices() }
             return
         }
         // --background: menu bar companion only; the window appears on Dock click / Open / Finder.
-        if startInBackground && initialURLs.isEmpty { return }
+        if startInBackground && initialURLs.isEmpty {
+            DispatchQueue.main.async { NSUpdateDynamicServices() }
+            return
+        }
         showMainWindow()
+        DispatchQueue.main.async { NSUpdateDynamicServices() }
         if !initialURLs.isEmpty {
             if openWithSeams { model.pendingOpenWithSeams = true }
             model.handleDroppedURLs(initialURLs)
@@ -565,7 +691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard targetWin.isVisible, targetWin.attachedSheet == nil else { return nil }
         let candidateCanvas: CompositorMTKView? = {
             if targetWin === self.window { return self.model.canvas }
-            if targetWin === self.quickView.hudPanel { return self.quickView.model.canvas }
+            if let qv = self.loadedQuickView, targetWin === qv.hudPanel { return qv.model.canvas }
             if let extra = self.extraDarkroomWindows.first(where: { $0.window === targetWin }) {
                 return extra.model.canvas
             }
@@ -603,10 +729,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return .terminateNow
         }
 
-        // Flush any pending auto-save sidecars first so auto-saved mask edits never cause false prompts.
-        model.flushPendingAutoSaveSidecarIfNeeded()
+        // Flush any pending auto-save sidecars synchronously first so auto-saved mask edits never cause false prompts.
+        model.flushPendingAutoSaveSidecarIfNeeded(synchronous: true)
         for extra in extraDarkroomWindows {
-            extra.model.flushPendingAutoSaveSidecarIfNeeded()
+            extra.model.flushPendingAutoSaveSidecarIfNeeded(synchronous: true)
         }
 
         var guarded: [(window: NSWindow?, model: AppModel)] = []
@@ -618,8 +744,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             where (extra.model.bundle != nil || extra.model.runner.isRunning) && modelNeedsCloseOrQuitGuard(extra.model) {
             guarded.append((extra.window, extra.model))
         }
-        if quickView.model.runner.isRunning {
-            guarded.append((quickView.hudPanel, quickView.model))
+        if let qv = loadedQuickView, qv.model.runner.isRunning {
+            guarded.append((qv.hudPanel, qv.model))
         }
 
         if guarded.isEmpty {
@@ -777,18 +903,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if let m = pointerZoomMonitor { NSEvent.removeMonitor(m); pointerZoomMonitor = nil }
         if let m = mainKeyMonitor { NSEvent.removeMonitor(m); mainKeyMonitor = nil }
         if let m = keyUpMonitor { NSEvent.removeMonitor(m); keyUpMonitor = nil }
-        model.flushPendingAutoSaveSidecarIfNeeded()
+        model.flushPendingAutoSaveSidecarIfNeeded(synchronous: true)
         workbenchWindows.closeAll()
         model.cleanupStagedCropCacheDirectory()
         model.runner.cleanupStagedTempTIFF()
         for extra in extraDarkroomWindows {
-            extra.model.flushPendingAutoSaveSidecarIfNeeded()
+            extra.model.flushPendingAutoSaveSidecarIfNeeded(synchronous: true)
             extra.workbench.closeAll()
             extra.model.cleanupStagedCropCacheDirectory()
             extra.model.runner.cleanupStagedTempTIFF()
         }
-        quickView.model.runner.cleanupStagedTempTIFF()
-        quickView.close()
+        if let qv = loadedQuickView {
+            qv.model.runner.cleanupStagedTempTIFF()
+            qv.close()
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -803,9 +931,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             model.isSpacePanning = false
             model.canvas?.refreshCanvasCursor()
         }
-        if quickView.model.isSpacePanning {
-            quickView.model.isSpacePanning = false
-            quickView.model.canvas?.refreshCanvasCursor()
+        if let qv = loadedQuickView, qv.model.isSpacePanning {
+            qv.model.isSpacePanning = false
+            qv.model.canvas?.refreshCanvasCursor()
         }
         for extra in extraDarkroomWindows where extra.model.isSpacePanning {
             extra.model.isSpacePanning = false
@@ -817,6 +945,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         activeScrollCanvas = nil
         activeMagnifyCanvas = nil
         clearAllSpacePanning()
+        reconcileFloatingLevels(activeOwner: nil, appIsActive: false)
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        reconcileFloatingLevels(activeOwner: Self.activeWindowModel, appIsActive: true)
     }
 
     // MARK: Windows
@@ -827,19 +960,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         WindowSyncManager.shared.register(model)
         model.setCleanView(false) // controls must never be hidden when the window is (re)opened
         if win.isMiniaturized { win.deminiaturize(nil) }
-        let screen = (NSScreen.main ?? win.screen)?.visibleFrame
-        let frame = win.frame
-        let offScreen = screen.map { !$0.intersects(frame) } ?? false
-        if frame.width < win.minSize.width || frame.height < win.minSize.height || offScreen {
-            let size = NSSize(width: 1380, height: 880)
-            if let screen {
-                let w = min(size.width, screen.width)
-                let h = min(size.height, screen.height)
-                win.setFrame(NSRect(x: screen.midX - w / 2, y: screen.midY - h / 2, width: w, height: h), display: true)
-            } else {
-                win.setContentSize(size)
-                win.center()
-            }
+        let targetScreen = win.screen ?? WindowPlacement.bestScreen(for: win.frame) ?? NSScreen.main
+        var frame = win.frame
+        if frame.width < win.minSize.width || frame.height < win.minSize.height {
+            frame.size = NSSize(width: 1380, height: 880)
+        }
+        let clamped = WindowPlacement.ensureOnScreen(frame, preferredScreen: targetScreen)
+        if clamped != win.frame {
+            win.setFrame(clamped, display: true)
         }
         // macOS 14+ frequently ignores a lone activate() from Finder/Services; use every lever.
         // (.activateIgnoringOtherApps is a deprecated no-op since macOS 14, so it is omitted.)
@@ -847,6 +975,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NSRunningApplication.current.activate(options: [.activateAllWindows])
         win.orderFrontRegardless()
         win.makeKeyAndOrderFront(nil)
+        reconcileFloatingLevels(activeOwner: model, appIsActive: true)
     }
 
     private func makeWindow() {
@@ -860,14 +989,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
         win.backgroundColor = NSColor(srgbRed: 0x0B / 255, green: 0x0E / 255, blue: 0x13 / 255, alpha: 1)
-        win.minSize = NSSize(width: 1020, height: 660)
+        win.minSize = NSSize(width: 760, height: 520)
         win.isReleasedWhenClosed = false
-        // Finder double-click brings the window to the user's current Space instead of switching Spaces.
-        win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        // Finder double-click brings the window to the user's current Space and allows native macOS full-screen.
+        win.collectionBehavior = [.moveToActiveSpace, .fullScreenPrimary]
         win.delegate = self
         win.contentView = makeResizableHostingView(ContentView(model: model))
         win.center()
         win.setFrameAutosaveName("FieldglassMainWindow")
+        let ensured = WindowPlacement.ensureOnScreen(win.frame, preferredScreen: win.screen ?? NSScreen.main)
+        if ensured != win.frame {
+            win.setFrame(ensured, display: false)
+        }
         window = win
         model.window = win
     }
@@ -881,14 +1014,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func noteQuickViewFocused() {
         lastFocusedDarkroomModel = quickView.model
+        reconcileFloatingLevels(activeOwner: quickView.model, appIsActive: NSApp.isActive)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         guard let win = notification.object as? NSWindow else { return }
         if win === window {
             lastFocusedDarkroomModel = model
+            reconcileFloatingLevels(activeOwner: model, appIsActive: NSApp.isActive)
         } else if let match = extraDarkroomWindows.first(where: { $0.window === win }) {
             lastFocusedDarkroomModel = match.model
+            reconcileFloatingLevels(activeOwner: match.model, appIsActive: NSApp.isActive)
         }
     }
 
@@ -909,7 +1045,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             targetModel = extraDarkroomWindows.first(where: { $0.window === sender })?.model
         }
         guard let targetModel else { return true }
-        targetModel.flushPendingAutoSaveSidecarIfNeeded()
+        targetModel.flushPendingAutoSaveSidecarIfNeeded(synchronous: true)
 
         let hasUnsavedCrop = targetModel.isUnsavedCropWorkspace && targetModel.bundle != nil
         let hasDirtyMasks = !targetModel.dirtyMaskLayerIDs.isEmpty && targetModel.bundle != nil
@@ -1019,20 +1155,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     private func openGlobalSingletonWorkbenchWindow(_ sheet: ActiveWorkbenchSheet, preferencesTab: PreferencesTab?) {
-        if quickView.isKeyPanel {
-            lastFocusedDarkroomModel = quickView.model
-        } else if let key = NSApp.keyWindow {
-            if key === window {
-                lastFocusedDarkroomModel = model
-            } else if let match = extraDarkroomWindows.first(where: { $0.window === key || $0.workbench.isWorkbenchWindow(key) }) {
-                lastFocusedDarkroomModel = match.model
-            }
+        let owner = resolvedOwner(for: NSApp.keyWindow)
+        if owner.kind != .preferences && owner.kind != .shortcuts {
+            lastFocusedDarkroomModel = owner.model
         }
         if let tab = preferencesTab {
             model.activePreferencesTab = tab
         }
+        let anchorWin = Self.activeWindowModel?.window ?? window
         model.openWorkbenchWindows.insert(sheet.windowKind)
-        workbenchWindows.open(sheet, model: model)
+        workbenchWindows.open(sheet, model: model, anchorWindow: anchorWin)
+    }
+
+    private func toggleOrFocusSingleton(_ sheet: ActiveWorkbenchSheet, preferencesTab: PreferencesTab? = nil) {
+        let kind = sheet.windowKind
+        let owner = resolvedOwner(for: NSApp.keyWindow)
+        if owner.kind == kind, let wb = owner.workbench {
+            wb.close(kind)
+            return
+        }
+        openGlobalSingletonWorkbenchWindow(sheet, preferencesTab: preferencesTab)
+    }
+
+    private func toggleOrFocusWorkbench(
+        _ kind: WorkbenchWindowKind,
+        requiredSpotsTab: SpotsWorkspaceTab? = nil,
+        open: (AppModel) -> Void
+    ) {
+        let owner = resolvedOwner(for: NSApp.keyWindow)
+        if let wb = owner.workbench, owner.kind == kind {
+            if let reqTab = requiredSpotsTab, owner.model.activeSpotsTab != reqTab {
+                open(owner.model)
+                return
+            }
+            wb.close(kind)
+            return
+        }
+        let targetModel: AppModel
+        if owner.model !== loadedQuickView?.model,
+           (owner.model === model && window?.isVisible == true)
+           || extraDarkroomWindows.contains(where: { $0.model === owner.model }) {
+            targetModel = owner.model
+        } else {
+            targetModel = ensureDarkroomWindowVisible()
+        }
+        open(targetModel)
     }
 
     @objc private func menuNewWindow() {
@@ -1042,14 +1209,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         m.onOpenGlobalSingletonWindow = { [weak self] sheet, tab in
             self?.openGlobalSingletonWorkbenchWindow(sheet, preferencesTab: tab)
         }
-        m.onOpenBundleInNewWindow = { [weak self] bundle, masks, rois, spots, title, displayState in
+        m.onOpenBundleInNewWindow = { [weak self, weak m] bundle, masks, rois, spots, title, displayState in
             self?.openWorkspaceInNewWindow(
                 bundle: bundle,
                 maskLayers: masks,
                 rois: rois,
                 spotRuns: spots,
                 windowTitle: title,
-                displayState: displayState
+                displayState: displayState,
+                sourceWindow: m?.window
             )
         }
         WindowSyncManager.shared.register(m)
@@ -1063,32 +1231,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
         win.backgroundColor = NSColor(srgbRed: 0x0B / 255, green: 0x0E / 255, blue: 0x13 / 255, alpha: 1)
-        win.minSize = NSSize(width: 960, height: 620)
+        win.minSize = NSSize(width: 680, height: 480)
         win.isReleasedWhenClosed = false
-        win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        win.collectionBehavior = [.moveToActiveSpace, .fullScreenPrimary]
         win.delegate = self
         win.contentView = makeResizableHostingView(ContentView(model: m))
+        let anchorWin = Self.activeWindowModel?.window ?? window
+        let targetScreen = anchorWin?.screen ?? NSScreen.main
         let offset = CGFloat((extraDarkroomWindows.count + 1) * 28)
-        if let base = window?.frame {
-            win.setFrameOrigin(NSPoint(x: base.minX + offset, y: max(40, base.minY - offset)))
+        if let base = anchorWin?.frame {
+            let proposed = NSRect(x: base.minX + offset, y: base.minY - offset, width: win.frame.width, height: win.frame.height)
+            win.setFrame(WindowPlacement.ensureOnScreen(proposed, preferredScreen: targetScreen), display: false)
         } else {
             win.center()
+            win.setFrame(WindowPlacement.ensureOnScreen(win.frame, preferredScreen: targetScreen), display: false)
         }
         m.window = win
         extraDarkroomWindows.append((win, m, wm))
         NSApp.activate()
         win.makeKeyAndOrderFront(nil)
+        reconcileFloatingLevels(activeOwner: m, appIsActive: true)
     }
 
     /// Spawns a fresh independent darkroom window pre-loaded with a cropped lossless 16-bit workspace
-    /// (including cropped mask layers, translated ROIs, translated spots, active LUTs, and calibration).
+    /// (including cropped mask layers, translated ROIs, translated spots, active LUTs, and calibration),
+    /// using aspect-aware sizing and side-by-side placement beside `sourceWindow`.
     func openWorkspaceInNewWindow(
         bundle: ChannelBundle,
         maskLayers: [SegmentationMaskLayer],
         rois: [ImageJROI],
         spotRuns: [SpotiflowRun],
         windowTitle: String,
-        displayState: CroppedWorkspaceDisplayState = CroppedWorkspaceDisplayState()
+        displayState: CroppedWorkspaceDisplayState = CroppedWorkspaceDisplayState(),
+        sourceWindow: NSWindow? = nil
     ) {
         let m = AppModel()
         let wm = WorkbenchWindowManager(model: m, isSecondaryWindow: true)
@@ -1096,19 +1271,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         m.onOpenGlobalSingletonWindow = { [weak self] sheet, tab in
             self?.openGlobalSingletonWorkbenchWindow(sheet, preferencesTab: tab)
         }
-        m.onOpenBundleInNewWindow = { [weak self] b2, m2, r2, s2, t2, ds2 in
+        m.onOpenBundleInNewWindow = { [weak self, weak m] b2, m2, r2, s2, t2, ds2 in
             self?.openWorkspaceInNewWindow(
                 bundle: b2,
                 maskLayers: m2,
                 rois: r2,
                 spotRuns: s2,
                 windowTitle: t2,
-                displayState: ds2
+                displayState: ds2,
+                sourceWindow: m?.window
             )
         }
         WindowSyncManager.shared.register(m)
+
+        let anchorWin = sourceWindow ?? Self.activeWindowModel?.window ?? window
+        let targetScreen = anchorWin?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let vis = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let minSize = NSSize(width: 680, height: 480)
+
+        // Aspect-aware smart sizing: longer canvas edge ~440–640 pt + sidebar + bottom inspector, clamped to [minSize, vis * 0.72]
+        let imgW = max(1.0, Double(bundle.width))
+        let imgH = max(1.0, Double(bundle.height))
+        let aspect = imgW / imgH
+        let longEdge = min(640.0, max(440.0, max(imgW, imgH)))
+        let canvasW = aspect >= 1.0 ? longEdge : max(320.0, longEdge * aspect)
+        let canvasH = aspect >= 1.0 ? max(320.0, longEdge / aspect) : longEdge
+        let sidebarW = Double(displayState.workspaceMode == .simple ? 280.0 : 316.0)
+        let maxW = max(minSize.width, floor(vis.width * 0.72))
+        let maxH = max(minSize.height, floor(vis.height * 0.72))
+        let targetW = min(max(minSize.width, ceil(canvasW + sidebarW)), maxW)
+        let targetH = min(max(minSize.height, ceil(canvasH + 86.0)), maxH)
+        let targetSize = NSSize(width: targetW, height: targetH)
+
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1240, height: 800),
+            contentRect: NSRect(origin: .zero, size: targetSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -1117,17 +1313,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
         win.backgroundColor = NSColor(srgbRed: 0x0B / 255, green: 0x0E / 255, blue: 0x13 / 255, alpha: 1)
-        win.minSize = NSSize(width: 960, height: 620)
+        win.minSize = minSize
         win.isReleasedWhenClosed = false
-        win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        win.collectionBehavior = [.moveToActiveSpace, .fullScreenPrimary]
         win.delegate = self
         win.contentView = makeResizableHostingView(ContentView(model: m))
-        let offset = CGFloat((extraDarkroomWindows.count + 1) * 30)
-        if let base = NSApp.keyWindow?.frame ?? window?.frame {
-            win.setFrameOrigin(NSPoint(x: base.minX + offset, y: max(40, base.minY - offset)))
-        } else {
-            win.center()
+
+        let flanked = WindowPlacement.flankFrame(
+            size: targetSize,
+            minSize: minSize,
+            relativeTo: anchorWin,
+            screen: targetScreen
+        )
+        let existingCropWindows = extraDarkroomWindows.map(\.window).filter { $0 !== anchorWin && $0.isVisible && !$0.isMiniaturized }
+        let finalFrame = WindowPlacement.cascadeAvoidingCollision(flanked, against: existingCropWindows, on: targetScreen)
+        win.setFrame(WindowPlacement.ensureOnScreen(finalFrame, preferredScreen: targetScreen), display: false)
+
+        m.onToggleCropoutPinned = { [weak self, weak win, weak m] pinned in
+            guard let self, let win, let m else { return }
+            let appActive = NSApp.isActive
+            win.hidesOnDeactivate = false
+            win.level = (pinned && appActive) ? .floating : .normal
+            if pinned && appActive {
+                win.orderFront(nil)
+            }
+            self.reconcileFloatingLevels(activeOwner: m, appIsActive: appActive)
         }
+
         m.window = win
         extraDarkroomWindows.append((win, m, wm))
         m.installCroppedWorkspace(
@@ -1140,6 +1352,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         )
         NSApp.activate()
         win.makeKeyAndOrderFront(nil)
+        reconcileFloatingLevels(activeOwner: m, appIsActive: true)
+    }
+
+    private var visibleDarkroomWindowsOrdered: [NSWindow] {
+        var darkrooms = Set<ObjectIdentifier>()
+        if let w = window { darkrooms.insert(ObjectIdentifier(w)) }
+        for extra in extraDarkroomWindows { darkrooms.insert(ObjectIdentifier(extra.window)) }
+        let ordered = NSApp.orderedWindows.filter {
+            darkrooms.contains(ObjectIdentifier($0)) && $0.isVisible && !$0.isMiniaturized
+        }
+        if ordered.count >= 2 { return ordered }
+        var fallback: [NSWindow] = []
+        if let w = window, w.isVisible, !w.isMiniaturized { fallback.append(w) }
+        for extra in extraDarkroomWindows where extra.window.isVisible && !extra.window.isMiniaturized {
+            if !fallback.contains(where: { $0 === extra.window }) {
+                fallback.append(extra.window)
+            }
+        }
+        return fallback
+    }
+
+    @objc private func menuTileDarkroomWindowsSideBySide() {
+        let visible = visibleDarkroomWindowsOrdered
+        guard visible.count >= 2 else {
+            activeModel.flashStatus("Open at least 2 darkroom windows to tile side by side")
+            return
+        }
+        let first = visible[0]
+        let second = visible[1]
+        let (leftWin, rightWin) = (first.frame.midX <= second.frame.midX) ? (first, second) : (second, first)
+        guard let screen = first.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let vis = screen.visibleFrame
+        let gap: CGFloat = 4
+        let halfW = floor((vis.width - gap) / 2.0)
+        let leftW = max(leftWin.minSize.width, halfW)
+        let rightW = max(rightWin.minSize.width, vis.width - halfW - gap)
+        let leftFrame = WindowPlacement.ensureOnScreen(
+            NSRect(x: vis.minX, y: vis.minY, width: min(leftW, vis.width), height: vis.height),
+            preferredScreen: screen
+        )
+        let rightOriginX = max(vis.minX, vis.maxX - min(rightW, vis.width))
+        let rightFrame = WindowPlacement.ensureOnScreen(
+            NSRect(x: rightOriginX, y: vis.minY, width: min(rightW, vis.width), height: vis.height),
+            preferredScreen: screen
+        )
+        leftWin.setFrame(leftFrame, display: true, animate: true)
+        rightWin.setFrame(rightFrame, display: true, animate: true)
+        first.makeKeyAndOrderFront(nil)
+        activeModel.flashStatus("Tiled 2 darkroom windows side by side")
+    }
+
+    @objc private func menuResetWindowPositions() {
+        workbenchWindows.clearSessionFrames()
+        for extra in extraDarkroomWindows {
+            extra.workbench.clearSessionFrames()
+        }
+        activeModel.resetAllWindowPositions()
     }
 
     @objc private func menuToggleWindowSync() {
@@ -1158,10 +1427,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuOpenSampleDataset() { ensureDarkroomWindowVisible().openSampleDataset() }
     @objc private func menuSaveROIsAndMasksPackage() { activeModel.presentSaveROIsAndMasksPackagePanel() }
     @objc private func menuPreferences() {
-        openGlobalSingletonWorkbenchWindow(.preferences, preferencesTab: nil)
+        toggleOrFocusSingleton(.preferences, preferencesTab: nil)
     }
     @objc private func menuShortcuts() {
-        openGlobalSingletonWorkbenchWindow(.shortcuts, preferencesTab: nil)
+        toggleOrFocusSingleton(.shortcuts, preferencesTab: nil)
     }
     @objc private func menuToggleWorkspaceMode() { activeModel.toggleWorkspaceMode() }
     @objc private func menuPrevFolderImage() { activeModel.stepFolder(by: -1) }
@@ -1169,27 +1438,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuToggleCompactChannelCards() { activeModel.toggleCompactChannelCards() }
     /// Ensures a darkroom window is visible without stealing focus from an active secondary darkroom window.
     private func ensureDarkroomWindowVisible() -> AppModel {
-        if let key = NSApp.keyWindow,
-           let match = extraDarkroomWindows.first(where: { $0.window === key || $0.workbench.isWorkbenchWindow(key) }) {
-            return match.model
+        let owner = resolvedOwner(for: NSApp.keyWindow)
+        if owner.model !== model && owner.model !== loadedQuickView?.model,
+           let extra = extraDarkroomWindows.first(where: { $0.model === owner.model }) {
+            if extra.window.isMiniaturized { extra.window.deminiaturize(nil) }
+            return extra.model
         }
         showMainWindow()
         return model
     }
 
     @objc private func menuMaskManager() {
-        ensureDarkroomWindowVisible().openMaskManager()
+        toggleOrFocusWorkbench(.maskManager) { $0.openMaskManager() }
     }
     @objc private func menuSpotManager() {
-        ensureDarkroomWindowVisible().openSpotManager()
+        toggleOrFocusWorkbench(.spotManager, requiredSpotsTab: .layers) { $0.openSpotManager(tab: .layers) }
     }
     @objc private func menuRunInstantRadialSymmetry() {
         ensureDarkroomWindowVisible().runInstantRadialSymmetryLayer()
     }
+    @objc private func menuFindFilter() {
+        let owner = resolvedOwner(for: NSApp.keyWindow)
+        owner.model.triggerFocusSearch(for: owner.kind)
+    }
+    @objc private func menuDuplicateROI() {
+        guard !isEditingText else { return }
+        let owner = resolvedOwner(for: NSApp.keyWindow)
+        if owner.kind == .roiManager || (owner.model.showManagedROIs && !owner.model.visibleSelectedROIIDs.isEmpty) {
+            owner.model.duplicateSelectedManagedROIs()
+        }
+    }
     @objc private func menuUndo() {
-        if isEditingText,
-           let um = (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager,
-           um.canUndo {
+        if isEditingText {
             NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
             return
         }
@@ -1198,9 +1478,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
     @objc private func menuRedo() {
-        if isEditingText,
-           let um = (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager,
-           um.canRedo {
+        if isEditingText {
             NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
             return
         }
@@ -1280,11 +1558,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 model.openProjectSession(from: paths[0])
             } else if paths.count == 1 {
                 let first = paths[0]
+                let startLoadToken = model.loadToken
+                model.beginImmediateLoadingFeedback(
+                    title: first.lastPathComponent,
+                    stage: "Opening…",
+                    detail: "Scanning sibling channels…",
+                    isRemoteVolume: RecentItemsStore.looksRemote(first.path),
+                    keepMountedIfOpen: true
+                )
                 Task { [weak self] in
                     let stack = await Task.detached(priority: .userInitiated) {
                         ChannelLoader.findSiblingChannelURLs(for: first)
                     }.value
-                    self?.model.reload(urls: stack.isEmpty ? paths : stack)
+                    guard let self, self.model.loadToken == startLoadToken else { return }
+                    self.model.reload(urls: stack.isEmpty ? paths : stack)
                 }
             } else {
                 model.reload(urls: paths)
@@ -1446,7 +1733,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(file, "Open Sample Dataset", #selector(menuOpenSampleDataset), "", [])
         file.addItem(.separator())
         add(file, "Load Sibling Channels", #selector(menuLoadSiblings), "l")
-        add(file, "Compare with…", #selector(menuComparePartner), "d")
+        add(file, "Compare with…", #selector(menuComparePartner), "d", [.control, .command])
         add(file, "Open Spatial Bundle…", #selector(menuOpenSpatialBundle), "b", [.command, .shift])
         file.addItem(.separator())
         add(file, "Save Image / Dataset…", #selector(menuSaveDataset), "s")
@@ -1496,6 +1783,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         pasteItem.target = nil
         let selectAllItem = edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         selectAllItem.target = nil
+        edit.addItem(.separator())
+        add(edit, "Duplicate ROI", #selector(menuDuplicateROI), "d")
+        add(edit, "Find / Filter…", #selector(menuFindFilter), "f")
         addSubmenu(edit, to: main)
 
         // View
@@ -1629,6 +1919,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         add(windowMenu, "Show Fieldglass Window", #selector(menuShowWindow), "")
+        add(windowMenu, "Tile Darkroom Windows Side by Side", #selector(menuTileDarkroomWindowsSideBySide), "")
+        add(windowMenu, "Reset Panel Positions", #selector(menuResetWindowPositions), "")
         add(windowMenu, "Synchronize All Windows (Pan · Zoom · Z)", #selector(menuToggleWindowSync), "y", [.command, .shift])
         windowMenu.addItem(.separator())
         windowMenu.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
@@ -1675,13 +1967,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuDualMask() { activeModel.toggleDualMaskOverlay() }
     @objc private func menuSpatialPoints() { activeModel.toggleSpatialPoints() }
     @objc private func menuSpatialWorkbench() {
-        ensureDarkroomWindowVisible().openSpatialWorkbench()
+        toggleOrFocusWorkbench(.spatialCompanion) { $0.openSpatialWorkbench() }
     }
     @objc private func menuExport() {
-        if quickView.isKeyPanel {
+        if loadedQuickView?.isKeyPanel == true {
             activeModel.presentQuickExportPNGPanel()
         } else {
-            ensureDarkroomWindowVisible().presentExportPanel()
+            toggleOrFocusWorkbench(.exportStudio) { $0.presentExportPanel() }
         }
     }
     @objc private func menuQuickExport() { activeModel.presentQuickExportPNGPanel() }
@@ -1703,7 +1995,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuClearRecent() {
         activeModel.clearRecentItems()
         model.reloadRecentItemsFromStore()
-        quickView.model.reloadRecentItemsFromStore()
+        loadedQuickView?.model.reloadRecentItemsFromStore()
         for extra in extraDarkroomWindows {
             extra.model.reloadRecentItemsFromStore()
         }
@@ -1818,9 +2110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     private var activeWorkbenchWindowKind: WorkbenchWindowKind? {
-        guard let key = NSApp.keyWindow else { return nil }
-        if let k = workbenchWindows.kind(for: key) { return k }
-        return extraDarkroomWindows.compactMap { $0.workbench.kind(for: key) }.first
+        resolvedOwner(for: NSApp.keyWindow).kind
     }
 
     /// Unified key-down router invoked by `mainKeyMonitor` (and directly testable with a synthetic key window).
@@ -1833,33 +2123,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let nonShiftMods = mods.intersection([.command, .control, .option])
         let rawChars = event.charactersIgnoringModifiers ?? ""
         let lowerChars = rawChars.lowercased()
+        let owner = resolvedOwner(for: effectiveKey)
+        let ownerModel = owner.model
+        let ownerWorkbench = owner.workbench
+        let isQuickViewKey = (loadedQuickView?.hudPanel != nil && owner.effectiveWindow === loadedQuickView?.hudPanel)
+        let ownerDarkroomWindow: NSWindow? = {
+            if isQuickViewKey { return loadedQuickView?.hudPanel }
+            if ownerModel === model { return window }
+            return extraDarkroomWindows.first(where: { $0.model === ownerModel })?.window
+        }()
+
+        // Safe ⌘W: close topmost popover first, else close floating workbench window — never close Darkroom behind!
+        if lowerChars == "w", mods == [.command] {
+            if let rawKey = effectiveKey, dismissTopmostPopover(in: rawKey) {
+                return nil
+            }
+            if let hostWin = owner.effectiveWindow, hostWin !== effectiveKey, dismissTopmostPopover(in: hostWin) {
+                return nil
+            }
+            if let wb = ownerWorkbench, let kind = owner.kind {
+                wb.close(kind)
+                return nil
+            }
+            return event
+        }
+
+        // ⌘. in DIPS Runner: stop running job cleanly (never close behind a running subprocess!);
+        // when idle and not editing text, close the Runner window.
+        if rawChars == ".", mods == [.command], owner.kind == .runner {
+            if ownerModel.runner.isRunning {
+                ownerModel.runner.cancel()
+                return nil
+            }
+            if !editing, let wb = ownerWorkbench {
+                wb.close(.runner)
+                return nil
+            }
+        }
+
+        // Universal ⌘F: focus the active window's search / filter field (Sidebar, ROI, Mask, Spot, Spatial, Shortcuts).
+        if lowerChars == "f", mods == [.command] {
+            ownerModel.triggerFocusSearch(for: owner.kind)
+            return nil
+        }
 
         // Universal ⌘Z / ⇧⌘Z Undo & Redo across ALL windows (darkroom, secondary darkrooms,
-        // QuickView, and every floating workbench window). Defer to NSTextView ONLY if its own
-        // undoManager actually has text edits to undo/redo!
+        // QuickView, and every floating workbench window). When editing text, NEVER fall through an empty
+        // text-field undo stack into the microscopy canvas undo stack!
         if lowerChars == "z", (mods == [.command] || mods == [.command, .shift]) {
-            let isRedo = mods.contains(.shift)
-            if editing,
-               let um = (effectiveKey?.firstResponder as? NSTextView)?.undoManager {
-                if isRedo ? um.canRedo : um.canUndo {
-                    return event
-                }
+            if editing {
+                return event
             }
-            let target: AppModel = {
-                if let k = effectiveKey,
-                   let extra = extraDarkroomWindows.first(where: { $0.window === k || $0.workbench.isWorkbenchWindow(k) }) {
-                    return extra.model
-                }
-                return activeModel
-            }()
+            let isRedo = mods.contains(.shift)
             if isRedo {
-                if target.canRedo {
-                    target.performRedo()
+                if ownerModel.canRedo {
+                    ownerModel.performRedo()
                     return nil
                 }
             } else {
-                if target.canUndo {
-                    target.performUndo()
+                if ownerModel.canUndo {
+                    ownerModel.performUndo()
                     return nil
                 }
             }
@@ -1882,31 +2205,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard !editing else { return event }
         guard let key = effectiveKey else { return event }
 
-        // `?` opens the app-wide singleton Shortcuts overlay.
+        // `?` toggles the app-wide singleton Shortcuts overlay.
         if rawChars == "?", nonShiftMods.isEmpty {
-            openGlobalSingletonWorkbenchWindow(.shortcuts, preferencesTab: nil)
+            toggleOrFocusSingleton(.shortcuts, preferencesTab: nil)
             return nil
         }
 
-        let ownerWindow: NSWindow?
-        let ownerModel: AppModel
-        let ownerWorkbench: WorkbenchWindowManager?
-        if keyWindowOverride == nil && quickView.isKeyPanel {
-            ownerWindow = quickView.hudPanel
-            ownerModel = quickView.model
-            ownerWorkbench = nil
-        } else if let extra = extraDarkroomWindows.first(where: { $0.window === key || $0.workbench.isWorkbenchWindow(key) }) {
-            ownerWindow = extra.window
-            ownerModel = extra.model
-            ownerWorkbench = extra.workbench
-        } else {
-            ownerWindow = window
-            ownerModel = model
-            ownerWorkbench = workbenchWindows
+        // ⌘A (Select All when not editing text): ROI Manager selects all filtered ROIs;
+        // Darkroom canvas selects all visible ROIs when ROIs are shown.
+        if lowerChars == "a", mods == [.command] {
+            if owner.kind == .roiManager {
+                ownerModel.roiSelectAllSignal &+= 1
+                return nil
+            }
+            if owner.kind == nil, owner.effectiveWindow === ownerDarkroomWindow, !isQuickViewKey,
+               ownerModel.showManagedROIs, !ownerModel.managedROIs.isEmpty {
+                let visible = ownerModel.managedROIs.filter(\.isVisible)
+                if !visible.isEmpty {
+                    ownerModel.selectAllROIs(visible)
+                    ownerModel.flashStatus("Selected all \(visible.count) visible ROI\(visible.count == 1 ? "" : "s")")
+                    return nil
+                }
+            }
+        }
+
+        // ⌘D (Duplicate ROI when not editing text): works in ROI Manager and on Darkroom canvas.
+        if lowerChars == "d", mods == [.command], !isQuickViewKey {
+            if owner.kind == .roiManager, !ownerModel.effectiveSelectedROIIDs.isEmpty {
+                ownerModel.duplicateSelectedManagedROIs()
+                return nil
+            }
+            if owner.kind == nil, owner.effectiveWindow === ownerDarkroomWindow,
+               ownerModel.showManagedROIs, !ownerModel.visibleSelectedROIIDs.isEmpty {
+                ownerModel.duplicateSelectedManagedROIs()
+                return nil
+            }
         }
 
         // Spacebar: during any active draw/ruler/crop/landmark mode, Space strictly activates temporary pan
-        // (NEVER fires Blink or closes QuickView!). Outside draw tools, suppress key-repeat strobing!
+        // (NEVER fires Blink or clicks random focused buttons!). Outside draw tools, suppress key-repeat strobing
+        // and consume plain Space on Darkroom & canvas-forwarding workbenches even when `!canSpaceBlink`.
         if event.keyCode == 49, nonShiftMods.isEmpty {
             if ownerModel.hasActiveDrawTool {
                 ownerModel.isSpacePanning = true
@@ -1914,24 +2252,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 return nil
             }
             if event.isARepeat { return nil }
-        }
-
-        // Universal ⌘= / ⌘+ / ⌘- zoom support (in addition to unshifted = / -).
-        if mods == [.command] || mods == [.command, .shift] {
-            if rawChars == "=" || rawChars == "+" {
-                if ownerModel.bundle != nil { ownerModel.zoomStep(in: true); return nil }
-            } else if rawChars == "-" {
-                if ownerModel.bundle != nil { ownerModel.zoomStep(in: false); return nil }
+            if owner.kind == nil, !isQuickViewKey, mods.isEmpty, ownerModel.bundle != nil {
+                if ownerModel.canSpaceBlink {
+                    ownerModel.spaceAction()
+                } else {
+                    ownerModel.flashStatus("Space blink needs a partner image (⌃⌘D), DIPS stage, or raw sibling")
+                }
+                return nil
             }
         }
 
-        // Esc handling: LoadingOverlay cancel takes absolute top priority!
+        // Universal ⌘= / ⌘+ / ⌘- / ⌘_ zoom support (excluded in Preferences, Runner, and Shortcuts).
+        if mods == [.command] || mods == [.command, .shift] {
+            let allowZoom = owner.kind.map(supportsFloatingWorkbenchShortcuts) ?? true
+            if allowZoom, ownerModel.bundle != nil {
+                if rawChars == "=" || rawChars == "+" {
+                    ownerModel.zoomStep(in: true)
+                    return nil
+                } else if rawChars == "-" || rawChars == "_" {
+                    ownerModel.zoomStep(in: false)
+                    return nil
+                }
+            }
+        }
+
+        // Hierarchical Esc:
+        // 1. Dismiss topmost popover
+        // 2. Cancel active image load
+        // 3. Cancel active ROI move / resize drag
+        // 4. Floating workbench: cancel active draw tool -> else close workbench
+        // 5. Darkroom: dismiss error banner -> else escapeAction()
         if event.keyCode == 53 {
+            if dismissTopmostPopover(in: key) {
+                return nil
+            }
+            if let hostWin = owner.effectiveWindow, hostWin !== key, dismissTopmostPopover(in: hostWin) {
+                return nil
+            }
             if ownerModel.isLoading {
                 ownerModel.cancelLoad()
                 return nil
             }
-            if let wb = ownerWorkbench, let kind = wb.kind(for: key) {
+            if ownerModel.cancelActiveROIMoveOrResize() {
+                return nil
+            }
+            if let wb = ownerWorkbench, let kind = owner.kind {
                 let isDrawToolHost = (kind == .roiManager || kind == .maskManager || kind == .spotManager || kind == .analysisStudio || kind == .spatialCompanion)
                 if isDrawToolHost, ownerModel.cancelActiveDrawToolOnly() {
                     return nil
@@ -1939,7 +2304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 wb.close(kind)
                 return nil
             }
-            guard key === ownerWindow, key.attachedSheet == nil else { return event }
+            guard owner.effectiveWindow === ownerDarkroomWindow, ownerDarkroomWindow?.attachedSheet == nil else { return event }
             if ownerModel.errorMessage != nil {
                 ownerModel.dismissError()
                 return nil
@@ -1947,16 +2312,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return ownerModel.escapeAction() ? nil : event
         }
 
-        // Unified floating workbench shortcut forwarding (all non-modal floating windows except Preferences & Pipeline Runner).
-        if let wb = ownerWorkbench, let kind = wb.kind(for: key) {
+        // Unified floating workbench shortcut forwarding (all non-modal floating windows except Preferences, Runner & Shortcuts).
+        if let wb = ownerWorkbench, let kind = owner.kind {
             if handleFloatingWorkbenchKeyEvent(event, ownerModel: ownerModel, ownerWorkbench: wb, kind: kind, isEditing: editing) {
                 return nil
             }
         }
 
         // Darkroom non-editing keyboard fallbacks (work even when SwiftUI sidebar/toolbar has focus instead of Metal canvas):
-        if key === ownerWindow, nonShiftMods.isEmpty {
-            // Return / Enter: commit active polygon (>=3 vertices) or multi-point ROI.
+        if owner.kind == nil, owner.effectiveWindow === ownerDarkroomWindow, !isQuickViewKey, nonShiftMods.isEmpty {
+            // Return / Enter: commit active polygon/multi-point -> zoom selected ROI -> zoom selected cell -> zoom selected spot.
             if mods.isEmpty, (event.keyCode == 36 || event.keyCode == 76) {
                 if ownerModel.activePolygonPoints.count >= 3 {
                     ownerModel.commitActivePolygonROI()
@@ -1966,14 +2331,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     ownerModel.commitActiveMultiPointROI()
                     return nil
                 }
+                if ownerModel.showManagedROIs,
+                   let selID = ownerModel.selectedROIID,
+                   ownerModel.visibleSelectedROIIDs.contains(selID) {
+                    ownerModel.zoomToManagedROI(selID)
+                    return nil
+                }
+                if let cell16 = ownerModel.selectedCellID {
+                    ownerModel.selectAndCenter(cell: cell16)
+                    return nil
+                }
+                if let spotID = ownerModel.selectedSpotID,
+                   let targetRun = ownerModel.allSpotiflowRuns.first(where: { $0.id == ownerModel.selectedSpotRunID }) ?? ownerModel.activeSpotiflowRun,
+                   let sp = targetRun.dataset.spots.first(where: { $0.id == spotID }) {
+                    ownerModel.zoomToSpot(sp, runID: targetRun.id)
+                    return nil
+                }
             }
-            // Delete / Forward Delete: pop last active ROI vertex, else delete visible selected managed ROI(s).
+            // Delete / Forward Delete: pop last active ROI vertex -> visible selected managed ROIs ->
+            // undoable Crop box -> undoable Ruler -> undoable hide selected mask cell!
             if mods.isEmpty, (event.keyCode == 51 || event.keyCode == 117) {
                 if ownerModel.popLastActiveROIVertex() {
                     return nil
                 }
                 if ownerModel.showManagedROIs, !ownerModel.visibleSelectedROIIDs.isEmpty {
                     ownerModel.deleteSelectedManagedROI()
+                    return nil
+                }
+                if ownerModel.spotROIRect != nil {
+                    ownerModel.clearSpotROI(recordUndoHistory: true)
+                    ownerModel.flashStatus("Cleared Crop / ROI box (⌘Z to undo)")
+                    return nil
+                }
+                if ownerModel.ruler != nil {
+                    ownerModel.clearRuler(recordUndoHistory: true)
+                    ownerModel.flashStatus("Cleared ruler (⌘Z to undo)")
+                    return nil
+                }
+                if ownerModel.showMasks,
+                   let sel32 = ownerModel.selectedCellID32 ?? ownerModel.selectedCellID.map(UInt32.init) {
+                    ownerModel.toggleExcludeMaskCell(sel32)
                     return nil
                 }
             }
@@ -1989,26 +2386,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 default: break
                 }
             }
-            // Plain ← / → folder & drop-queue browsing in BOTH Simple & Advanced Mode whenever no visible ROI/draw/landmark mode is active!
+            // Plain ← / → folder & drop-queue browsing whenever no visible ROI selection or draw tool is active.
             if mods.isEmpty, (event.keyCode == 123 || event.keyCode == 124),
-               ownerModel.visibleSelectedROIIDs.isEmpty,
-               ownerModel.roiDrawTool == .none,
-               !ownerModel.isPlacingLandmark,
+               (!ownerModel.showManagedROIs || ownerModel.visibleSelectedROIIDs.isEmpty),
+               !ownerModel.hasActiveDrawTool,
                ownerModel.folderTIFFs.count > 1 {
                 ownerModel.stepFolder(by: event.keyCode == 123 ? -1 : 1)
                 return nil
             }
-            // Main/secondary darkroom fallback for Shift+= (`+`) and unshifted `=` when canvas isn't first responder.
-            if (rawChars == "=" || rawChars == "+"), ownerModel.bundle != nil {
-                ownerModel.zoomStep(in: true)
-                return nil
+            // Main/secondary darkroom fallback for Shift+= (`+`), unshifted `=`, Shift+- (`_`), and `-`.
+            if ownerModel.bundle != nil {
+                if rawChars == "=" || rawChars == "+" {
+                    ownerModel.zoomStep(in: true)
+                    return nil
+                }
+                if rawChars == "-" || rawChars == "_" {
+                    ownerModel.zoomStep(in: false)
+                    return nil
+                }
             }
         }
         return event
     }
 
     /// Unified keyboard router for ALL non-modal floating workbench windows.
-    /// Checks context-local keys first, then universal canvas/view/channel/hyperstack shortcuts.
+    /// Checks context-local keys first, then capability-validated universal canvas/view/channel/hyperstack shortcuts.
     /// Keeps `Tab` strictly darkroom-only so macOS keyboard focus navigation in floating windows still works.
     private func handleFloatingWorkbenchKeyEvent(
         _ event: NSEvent,
@@ -2024,11 +2426,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let nonShiftMods = mods.intersection([.command, .control, .option])
         let rawChars = event.charactersIgnoringModifiers ?? ""
         let lowerChars = rawChars.lowercased()
-        let hasBundle = ownerModel.bundle != nil
+        let bundle = ownerModel.bundle
+        let hasBundle = (bundle != nil)
+        let isLabelMask = bundle?.isLabelMask == true
+        let isRGB = bundle?.isStandardRGB == true
+
+        // ⌘⌫ in Spots Manager removes the active spot layer (session-only, undoable).
+        if kind == .spotManager, mods == [.command], (event.keyCode == 51 || event.keyCode == 117) {
+            if let activeID = ownerModel.activeSpotiflowRun?.id {
+                ownerModel.removeSpotLayer(activeID)
+                return true
+            }
+            return false
+        }
+
+        // ⌥+Arrows / ⌥⇧+Arrows in ROI Manager nudge visible selected ROIs (1 px / 10 px).
+        if kind == .roiManager, (mods == [.option] || mods == [.option, .shift]),
+           ownerModel.showManagedROIs, !ownerModel.visibleSelectedROIIDs.isEmpty {
+            let step: Double = mods.contains(.shift) ? 10.0 : 1.0
+            switch event.keyCode {
+            case 123: ownerModel.nudgeSelectedROIs(dx: -step, dy: 0); return true
+            case 124: ownerModel.nudgeSelectedROIs(dx: step, dy: 0); return true
+            case 125: ownerModel.nudgeSelectedROIs(dx: 0, dy: step); return true
+            case 126: ownerModel.nudgeSelectedROIs(dx: 0, dy: -step); return true
+            default: break
+            }
+        }
 
         // Option-modified universal shortcuts (⌥1–9 Solo channel, ⌥←/⌥→ Folder browse)
         if mods == [.option] {
-            if hasBundle, let n = Int(lowerChars), (1...9).contains(n) {
+            if let b = bundle, !isLabelMask, b.channels.count > 1,
+               let n = Int(lowerChars), (1...min(9, b.channels.count)).contains(n) {
                 ownerModel.solo(n - 1)
                 return true
             }
@@ -2048,37 +2476,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 1. Context-local shortcuts (checked before universal canvas shortcuts)
         switch kind {
         case .roiManager:
-            if ownerModel.showManagedROIs, !ownerModel.visibleSelectedROIIDs.isEmpty {
-                let step: Double = mods.contains(.shift) ? 10.0 : 1.0
-                switch event.keyCode {
-                case 123: ownerModel.nudgeSelectedROIs(dx: -step, dy: 0); return true
-                case 124: ownerModel.nudgeSelectedROIs(dx: step, dy: 0); return true
-                case 125: ownerModel.nudgeSelectedROIs(dx: 0, dy: step); return true
-                case 126: ownerModel.nudgeSelectedROIs(dx: 0, dy: -step); return true
-                default: break
-                }
-                if mods.isEmpty, (event.keyCode == 51 || event.keyCode == 117) {
-                    ownerModel.deleteSelectedManagedROI()
+            if mods.isEmpty {
+                if event.keyCode == 125 || event.keyCode == 126 {
+                    ownerModel.roiStepRowDelta = (event.keyCode == 125 ? 1 : -1)
+                    ownerModel.roiStepRowSignal &+= 1
                     return true
                 }
+                if event.keyCode == 51 || event.keyCode == 117 {
+                    if ownerModel.popLastActiveROIVertex() { return true }
+                    if !ownerModel.effectiveSelectedROIIDs.isEmpty {
+                        ownerModel.deleteSelectedROIs()
+                        return true
+                    }
+                }
+                if event.keyCode == 36 || event.keyCode == 76 {
+                    if ownerModel.activePolygonPoints.count >= 3 {
+                        ownerModel.commitActivePolygonROI()
+                        return true
+                    }
+                    if !ownerModel.activeMultiPoints.isEmpty {
+                        ownerModel.commitActiveMultiPointROI()
+                        return true
+                    }
+                    if let selID = ownerModel.selectedROIID ?? ownerModel.effectiveSelectedROIIDs.first {
+                        ownerModel.zoomToManagedROI(selID)
+                        return true
+                    }
+                }
+                if hasBundle {
+                    switch lowerChars {
+                    case "t": ownerModel.addCurrentSelectionToROIManager(); return true
+                    case "r":
+                        if !ownerModel.splitGrid { ownerModel.toggleRulerMode(); return true }
+                    case "x": ownerModel.toggleSpotROIMode(autoOpenInvestigator: false); return true
+                    default: break
+                    }
+                }
             }
-            if mods.isEmpty, hasBundle {
-                switch lowerChars {
-                case "t": ownerModel.addCurrentSelectionToROIManager(); return true
-                case "r": ownerModel.toggleRulerMode(); return true
-                case "x": ownerModel.toggleSpotROIMode(autoOpenInvestigator: false); return true
-                default: break
+        case .maskManager:
+            if mods.isEmpty {
+                if event.keyCode == 125 || event.keyCode == 126 {
+                    ownerModel.maskStepRowDelta = (event.keyCode == 125 ? 1 : -1)
+                    ownerModel.maskStepRowSignal &+= 1
+                    return true
+                }
+                if event.keyCode == 51 || event.keyCode == 117 {
+                    ownerModel.maskDeleteKeySignal &+= 1
+                    return true
+                }
+                if event.keyCode == 36 || event.keyCode == 76 {
+                    if let cell16 = ownerModel.selectedCellID {
+                        ownerModel.selectAndCenter(cell: cell16)
+                        return true
+                    }
+                    if let id32 = ownerModel.selectedCellID32,
+                       let stat = ownerModel.lastMaskStats?.objects.first(where: { $0.id == id32 }) {
+                        ownerModel.focus(onImage: CGPoint(x: stat.centroidX, y: stat.centroidY), atScale: 2.0)
+                        return true
+                    }
                 }
             }
         case .spotManager:
-            if mods.isEmpty, (event.keyCode == 123 || event.keyCode == 124) {
-                let delta = (event.keyCode == 123 ? -1 : 1)
-                if ownerModel.activeSpotInvestigatorListTabIsOverlap {
-                    ownerModel.spotOverlapClusterStepDelta = delta
-                    ownerModel.spotOverlapClusterStepSignal &+= 1
+            if mods.isEmpty {
+                if [123, 124, 125, 126].contains(event.keyCode) {
+                    let delta = (event.keyCode == 123 || event.keyCode == 126) ? -1 : 1
+                    if ownerModel.activeSpotInvestigatorListTabIsOverlap {
+                        ownerModel.spotOverlapClusterStepDelta = delta
+                        ownerModel.spotOverlapClusterStepSignal &+= 1
+                        return true
+                    }
+                    ownerModel.spotStepRowDelta = delta
+                    ownerModel.spotStepRowSignal &+= 1
                     return true
                 }
-                if ownerModel.stepSelectedSpot(by: delta) {
+                if event.keyCode == 36 || event.keyCode == 76,
+                   let spotID = ownerModel.selectedSpotID,
+                   let targetRun = ownerModel.allSpotiflowRuns.first(where: { $0.id == ownerModel.selectedSpotRunID }) ?? ownerModel.activeSpotiflowRun,
+                   let sp = targetRun.dataset.spots.first(where: { $0.id == spotID }) {
+                    ownerModel.zoomToSpot(sp, runID: targetRun.id)
                     return true
                 }
             }
@@ -2094,26 +2569,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     ownerModel.zOrthoStepSignal &+= 1
                     return true
                 }
+                if event.keyCode == 123 || event.keyCode == 124 {
+                    ownerModel.zOrthoStepCellDelta = (event.keyCode == 123 ? -1 : 1)
+                    ownerModel.zOrthoStepCellSignal &+= 1
+                    return true
+                }
             }
         default:
             break
         }
 
-        // 2. Universal Canvas / View / Channel / Compare / Hyperstack shortcuts
-        guard hasBundle else { return false }
+        // 2. Universal Canvas / View / Channel / Compare / Hyperstack shortcuts (strictly capability-validated)
+        guard let b = bundle else { return false }
 
         if mods == [.shift] {
-            if lowerChars == "a" { ownerModel.smartBrightnessAll(); return true }
-            if lowerChars == "f" { ownerModel.toggleFullWindowAll(); return true }
+            if lowerChars == "a" {
+                guard !isLabelMask && !isRGB else { return false }
+                ownerModel.smartBrightnessAll(); return true
+            }
+            if lowerChars == "f" {
+                guard !isLabelMask else { return false }
+                ownerModel.toggleFullWindowAll(); return true
+            }
             if rawChars == "{" || rawChars == "[" {
-                if ownerModel.bundle?.stackDimensions?.hasT == true {
+                if b.stackDimensions?.hasT == true {
                     ownerModel.stepT(-1)
                     return true
                 }
                 return false
             }
             if rawChars == "}" || rawChars == "]" {
-                if ownerModel.bundle?.stackDimensions?.hasT == true {
+                if b.stackDimensions?.hasT == true {
                     ownerModel.stepT(1)
                     return true
                 }
@@ -2123,50 +2609,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 ownerModel.zoomStep(in: true)
                 return true
             }
+            if rawChars == "_" || rawChars == "-" {
+                ownerModel.zoomStep(in: false)
+                return true
+            }
             return false
         }
 
         guard mods.isEmpty else { return false }
 
         if let n = Int(lowerChars), (1...9).contains(n) {
+            guard !isLabelMask, n <= b.channels.count else { return false }
             ownerModel.toggleVisibility(n - 1)
             return true
         }
         if event.keyCode == 49 {
-            if !event.isARepeat, !ownerModel.hasActiveDrawTool, ownerModel.canSpaceBlink {
+            if event.isARepeat || ownerModel.hasActiveDrawTool { return true }
+            if ownerModel.canSpaceBlink {
                 ownerModel.spaceAction()
-                return true
+            } else {
+                ownerModel.flashStatus("Space blink needs a partner image (⌃⌘D), DIPS stage, or raw sibling")
             }
-            return false
+            return true
         }
 
         switch lowerChars {
         case "0": ownerModel.fit(); return true
         case "=", "+": ownerModel.zoomStep(in: true); return true
-        case "-": ownerModel.zoomStep(in: false); return true
-        case "a": ownerModel.autoWindowAll(); return true
-        case "l": ownerModel.toggleLogGamma(); return true
-        case "f": ownerModel.cycleLUT(); return true
-        case "c": ownerModel.toggleClipOverlay(); return true
-        case "m": ownerModel.toggleMasks(); return true
-        case "o": ownerModel.toggleSpots(); return true
-        case "s": ownerModel.toggleSeams(); return true
-        case "b": ownerModel.toggleScaleBar(); return true
-        case "g": ownerModel.toggleSplitGrid(); return true
+        case "-", "_": ownerModel.zoomStep(in: false); return true
+        case "a":
+            guard !isLabelMask && !isRGB else { return false }
+            ownerModel.autoWindowAll(); return true
+        case "l":
+            guard !isLabelMask && !isRGB else { return false }
+            ownerModel.toggleLogGamma(); return true
+        case "f":
+            guard !isLabelMask else { return false }
+            ownerModel.cycleLUT(); return true
+        case "c":
+            guard !isLabelMask else { return false }
+            ownerModel.toggleClipOverlay(); return true
+        case "m":
+            let hasLoadedMask = b.hasMaskOverlay || ownerModel.spatialMaskA != nil || !ownerModel.maskLayers.isEmpty
+            let hasDeferredMask = !isLabelMask && b.maskURL != nil
+            guard !isLabelMask, (hasLoadedMask || hasDeferredMask), !ownerModel.isMaskLoading else { return false }
+            ownerModel.toggleMasks(); return true
+        case "o":
+            guard ownerModel.canShowSpots else { return false }
+            ownerModel.toggleSpots(); return true
+        case "s":
+            guard ownerModel.canShowSeams else { return false }
+            ownerModel.toggleSeams(); return true
+        case "b":
+            guard ownerModel.canShowScaleBar else { return false }
+            ownerModel.toggleScaleBar(); return true
+        case "g":
+            guard ownerModel.canSplitGrid else { return false }
+            ownerModel.toggleSplitGrid(); return true
         case "i":
             if ownerModel.cleanView { ownerModel.setCleanView(false) }
             ownerModel.showProvenancePopover.toggle()
             return true
-        case "w": ownerModel.toggleCompare(.wipe); return true
-        case "d": ownerModel.toggleCompare(.difference); return true
+        case "w":
+            guard !ownerModel.splitGrid && (ownerModel.canCompare || ownerModel.compareMode != .off) else { return false }
+            ownerModel.toggleCompare(.wipe); return true
+        case "d":
+            guard !ownerModel.splitGrid && (ownerModel.canCompare || ownerModel.compareMode != .off) else { return false }
+            ownerModel.toggleCompare(.difference); return true
         case "[":
-            if ownerModel.bundle?.stackDimensions?.hasZ == true { ownerModel.stepZ(-1); return true }
+            if b.stackDimensions?.hasZ == true { ownerModel.stepZ(-1); return true }
             return false
         case "]":
-            if ownerModel.bundle?.stackDimensions?.hasZ == true { ownerModel.stepZ(1); return true }
+            if b.stackDimensions?.hasZ == true { ownerModel.stepZ(1); return true }
             return false
         case "p":
-            if ownerModel.bundle?.stackDimensions?.hasZ == true, !ownerModel.isMIPComputing {
+            if ownerModel.supportsZProjectionModes, !ownerModel.isMIPComputing {
                 ownerModel.toggleMIP()
                 return true
             }
@@ -2175,7 +2692,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             if ownerModel.canPlayCine { ownerModel.toggleCine(); return true }
             return false
         case "r":
-            guard kind != .exportStudio else { return false }
+            guard kind != .exportStudio, !ownerModel.splitGrid else { return false }
             ownerModel.toggleRulerMode(); return true
         case "x":
             guard kind != .exportStudio else { return false }
@@ -2196,7 +2713,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var isMainOrQuickViewKey: Bool {
         let key = NSApp.keyWindow
         let isDarkroom = (key === window) || extraDarkroomWindows.contains { $0.window === key }
-        return (isDarkroom || quickView.isKeyPanel) && key?.sheetParent == nil && key?.attachedSheet == nil
+        return (isDarkroom || loadedQuickView?.isKeyPanel == true) && key?.sheetParent == nil && key?.attachedSheet == nil
     }
 
     private var canHandleCanvasShortcutsInKeyWindow: Bool {
@@ -2239,7 +2756,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuCanvasROI() { plainKey { $0.toggleSpotROIMode(autoOpenInvestigator: false) } }
     @objc private func menuSplitGrid() { plainKey { $0.toggleSplitGrid() } }
     @objc private func menuZOrtho() {
-        ensureDarkroomWindowVisible().openZOrthoForSelectedCell()
+        toggleOrFocusWorkbench(.zOrtho) { $0.openZOrthoForSelectedCell() }
     }
     @objc private func menuWipe() { plainKey { $0.toggleCompare(.wipe) } }
     @objc private func menuDiff() { plainKey { $0.toggleCompare(.difference) } }
@@ -2255,10 +2772,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         ensureDarkroomWindowVisible().openStitchInspector()
     }
     @objc private func menuSpotiflowInvestigator() {
-        ensureDarkroomWindowVisible().openSpotiflowInvestigator()
+        toggleOrFocusWorkbench(.spotManager, requiredSpotsTab: .inspector) { $0.openSpotiflowInvestigator() }
     }
     @objc private func menuROIManager() {
-        ensureDarkroomWindowVisible().openROIManager()
+        toggleOrFocusWorkbench(.roiManager) { $0.openROIManager() }
     }
     @objc private func menuAddSelectionToROI() { plainKey { $0.addCurrentSelectionToROIManager() } }
     @objc private func menuMeasureROIs() {
@@ -2267,7 +2784,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         m.openROIManager()
     }
     @objc private func menuAnalysisStudio() {
-        ensureDarkroomWindowVisible().openAnalysisStudio()
+        toggleOrFocusWorkbench(.analysisStudio) { $0.openAnalysisStudio() }
     }
     @objc private func menuSpatialCompartments() {
         ensureDarkroomWindowVisible().openSpatialCompartments()
@@ -2290,7 +2807,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         activeModel.openInDIPSStudio()
     }
     @objc private func menuRunDIPS() {
-        ensureDarkroomWindowVisible().openRunner()
+        toggleOrFocusWorkbench(.runner) { $0.openRunner() }
     }
     @objc private func menuRunSpotiflow() {
         ensureDarkroomWindowVisible().openRunner(.spots)
@@ -2301,11 +2818,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuSoloChannel(_ sender: NSMenuItem) { activeModel.solo(sender.tag) }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        let model = activeModel
+        let owner = resolvedOwner(for: NSApp.keyWindow)
+        let model = owner.model
         let hasBundle = model.bundle != nil
         let isLabelMask = model.bundle?.isLabelMask == true
         let isRGB = model.bundle?.isStandardRGB == true
-        let inQuickView = quickView.isKeyPanel
+        let inQuickView = (loadedQuickView?.hudPanel != nil && owner.effectiveWindow === loadedQuickView?.hudPanel)
 
         // Menu equivalents lacking Command or Control (plain letters, Shift+A, Shift+F, Option+1-9, Option+Arrows, Space)
         // never hijack text fields, Preferences, or Pipeline Runner — while staying enabled across darkroom, QuickView,
@@ -2391,29 +2909,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(menuSaveRegionDataset):
             return !inQuickView && hasBundle && model.activeRegionContext != nil
         case #selector(menuCopy):
-            if let key = NSApp.keyWindow {
-                let wbKind = workbenchWindows.kind(for: key)
-                    ?? extraDarkroomWindows.compactMap { $0.workbench.kind(for: key) }.first
-                if wbKind == .zOrtho || wbKind == .exportStudio {
-                    return false
-                }
+            let wbKind = activeWorkbenchWindowKind
+            if wbKind == .zOrtho || wbKind == .exportStudio {
+                return false
             }
             return hasBundle
+        case #selector(menuFindFilter):
+            return true
+        case #selector(menuDuplicateROI):
+            guard !isEditingText, !inQuickView, hasBundle else { return false }
+            if activeWorkbenchWindowKind == .roiManager {
+                return !model.effectiveSelectedROIIDs.isEmpty
+            }
+            return model.showManagedROIs && !model.visibleSelectedROIIDs.isEmpty
+        case #selector(menuTileDarkroomWindowsSideBySide):
+            return visibleDarkroomWindowsOrdered.count >= 2
+        case #selector(menuResetWindowPositions):
+            return true
         case #selector(menuUndo):
-            if isEditingText,
-               let um = (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager,
-               um.canUndo {
-                item.title = um.undoMenuItemTitle
-                return true
+            if isEditingText {
+                if let um = (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager, um.canUndo {
+                    item.title = um.undoMenuItemTitle
+                    return true
+                }
+                item.title = "Undo"
+                return false
             }
             item.title = model.undoActionName.map { "Undo \($0)" } ?? "Undo"
             return model.canUndo
         case #selector(menuRedo):
-            if isEditingText,
-               let um = (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager,
-               um.canRedo {
-                item.title = um.redoMenuItemTitle
-                return true
+            if isEditingText {
+                if let um = (NSApp.keyWindow?.firstResponder as? NSTextView)?.undoManager, um.canRedo {
+                    item.title = um.redoMenuItemTitle
+                    return true
+                }
+                item.title = "Redo"
+                return false
             }
             item.title = model.redoActionName.map { "Redo \($0)" } ?? "Redo"
             return model.canRedo
@@ -2488,7 +3019,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return !inQuickView && hasBundle
         case #selector(menuProvenance):
             item.state = model.showProvenancePopover ? .on : .off
-            return !inQuickView && hasBundle
+            return hasBundle
         case #selector(menuLoadSiblings):
             if model.canLoadSiblings {
                 item.title = "Load Sibling Channels (\(model.siblingChannelURLs.count) ch)"
@@ -2575,7 +3106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return hasBundle && !model.splitGrid && activeWorkbenchWindowKind != .exportStudio
         case #selector(menuCanvasROI):
             item.state = (model.spotROIMode || model.spotROIRect != nil) ? .on : .off
-            return !inQuickView && hasBundle && !model.splitGrid && activeWorkbenchWindowKind != .exportStudio
+            return !inQuickView && hasBundle && activeWorkbenchWindowKind != .exportStudio
         case #selector(menuSplitGrid):
             item.state = model.splitGrid ? .on : .off
             return model.canSplitGrid

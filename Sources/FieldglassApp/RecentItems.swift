@@ -168,7 +168,7 @@ enum RecentItemsStore {
         let firstExt = first.pathExtension.lowercased()
         let isSpatialBundle = canonical.count == 1 && firstExt == "fgspatial"
         let isProjectBundle = canonical.count == 1 && firstExt == "fgproject"
-        let isZarrPackage = canonical.count == 1 && (firstExt == "zarr" || OMEZarrReader.isOMEZarrDirectory(first))
+        let isZarrPackage = canonical.count == 1 && (firstExt == "zarr" || bundle.fileFormat == "OME-Zarr")
         let isPackageDir = isSpatialBundle || isProjectBundle || isZarrPackage
         let fmt: String
         if isSpatialBundle {
@@ -231,8 +231,11 @@ enum RecentItemsStore {
         if files.count > maxFiles { files = Array(files.prefix(maxFiles)) }
         saveFiles(files)
 
-        // Sync native macOS Dock / system recent document URL
-        NSDocumentController.shared.noteNewRecentDocumentURL(first)
+        // Sync native macOS Dock / system recent document URL off the critical first-frame paint path.
+        let recentDocURL = first
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            NSDocumentController.shared.noteNewRecentDocumentURL(recentDocURL)
+        }
 
         // Record parent folder (and experiment root if different) into Recent Folders
         // Never add `.zarr`, `.fgspatial`, or `.fgproject` package directories as browsable folders!
@@ -241,7 +244,7 @@ enum RecentItemsStore {
             if isDir && !isPackageDir { return first }
             if isPackageDir { return first.deletingLastPathComponent() }
             if bundle.sourceDirectory.pathExtension.lowercased() == "zarr"
-                || OMEZarrReader.isOMEZarrDirectory(bundle.sourceDirectory) {
+                || bundle.fileFormat == "OME-Zarr" {
                 return bundle.sourceDirectory.deletingLastPathComponent()
             }
             return bundle.sourceDirectory

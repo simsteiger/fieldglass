@@ -482,42 +482,107 @@ public enum ROIMeasurementEngine {
                 spotCount: spotCount
             )
         }
+        let actualN: Int
         var sum = 0.0
         var lo: UInt16 = .max
         var hi: UInt16 = 0
-        var values = [UInt16]()
-        values.reserveCapacity(n)
-        pixels.withUnsafeBufferPointer { buf in
-            let base = buf.baseAddress!
-            let total = buf.count
-            for idx in indices where idx >= 0 && idx < total {
-                let v = base[idx]
-                values.append(v)
-                sum += Double(v)
-                if v < lo { lo = v }
-                if v > hi { hi = v }
+        let mean: Double
+        let variance: Double
+        let median: Double
+
+        if n > 4_096 {
+            // Fast single-pass O(N + 65536) 16-bit histogram: avoids multi-MB pixel copy and O(N log N) sort
+            // while preserving exact centered sample variance (zero catastrophic cancellation) and exact median.
+            var hist = [UInt32](repeating: 0, count: 65_536)
+            var count = 0
+            pixels.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                let total = buf.count
+                hist.withUnsafeMutableBufferPointer { hBuf in
+                    guard let hPtr = hBuf.baseAddress else { return }
+                    for idx in indices where idx >= 0 && idx < total {
+                        let v = base[idx]
+                        hPtr[Int(v)] &+= 1
+                        sum += Double(v)
+                        if v < lo { lo = v }
+                        if v > hi { hi = v }
+                        count += 1
+                    }
+                }
             }
+            actualN = count
+            guard actualN > 0 else {
+                return ChannelROIMeasurement(
+                    channelIndex: channelIndex, channelLabel: label, isPartner: isPartner,
+                    pixelCount: 0, mean: 0, stdDev: 0, median: 0,
+                    minValue: 0, maxValue: 0, intDen: 0, rawIntDen: 0,
+                    spotCount: spotCount
+                )
+            }
+            mean = sum / Double(actualN)
+            let rank1 = (actualN % 2 == 1) ? (actualN / 2 + 1) : (actualN / 2)
+            let rank2 = actualN / 2 + 1
+            var cumulative = 0
+            var med1 = Int(lo)
+            var med2 = Int(lo)
+            var found1 = false
+            var found2 = false
+            var m2 = 0.0
+            hist.withUnsafeBufferPointer { hBuf in
+                guard let hPtr = hBuf.baseAddress else { return }
+                for level in Int(lo)...Int(hi) {
+                    let c = hPtr[level]
+                    if c == 0 { continue }
+                    let d = Double(level) - mean
+                    m2 += Double(c) * d * d
+                    cumulative += Int(c)
+                    if !found1 && cumulative >= rank1 {
+                        med1 = level
+                        found1 = true
+                    }
+                    if !found2 && cumulative >= rank2 {
+                        med2 = level
+                        found2 = true
+                    }
+                }
+            }
+            variance = actualN > 1 ? max(0.0, m2 / Double(actualN - 1)) : 0.0
+            median = (rank1 == rank2) ? Double(med1) : 0.5 * (Double(med1) + Double(med2))
+        } else {
+            var values = [UInt16]()
+            values.reserveCapacity(n)
+            pixels.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                let total = buf.count
+                for idx in indices where idx >= 0 && idx < total {
+                    let v = base[idx]
+                    values.append(v)
+                    sum += Double(v)
+                    if v < lo { lo = v }
+                    if v > hi { hi = v }
+                }
+            }
+            actualN = values.count
+            guard actualN > 0 else {
+                return ChannelROIMeasurement(
+                    channelIndex: channelIndex, channelLabel: label, isPartner: isPartner,
+                    pixelCount: 0, mean: 0, stdDev: 0, median: 0,
+                    minValue: 0, maxValue: 0, intDen: 0, rawIntDen: 0,
+                    spotCount: spotCount
+                )
+            }
+            mean = sum / Double(actualN)
+            var m2 = 0.0
+            for v in values {
+                let d = Double(v) - mean
+                m2 += d * d
+            }
+            variance = actualN > 1 ? max(0.0, m2 / Double(actualN - 1)) : 0.0
+            values.sort()
+            median = actualN % 2 == 1
+                ? Double(values[actualN / 2])
+                : 0.5 * (Double(values[actualN / 2 - 1]) + Double(values[actualN / 2]))
         }
-        let actualN = values.count
-        guard actualN > 0 else {
-            return ChannelROIMeasurement(
-                channelIndex: channelIndex, channelLabel: label, isPartner: isPartner,
-                pixelCount: 0, mean: 0, stdDev: 0, median: 0,
-                minValue: 0, maxValue: 0, intDen: 0, rawIntDen: 0,
-                spotCount: spotCount
-            )
-        }
-        let mean = sum / Double(actualN)
-        var m2 = 0.0
-        for v in values {
-            let d = Double(v) - mean
-            m2 += d * d
-        }
-        let variance = actualN > 1 ? max(0.0, m2 / Double(actualN - 1)) : 0.0
-        values.sort()
-        let median: Double = actualN % 2 == 1
-            ? Double(values[actualN / 2])
-            : 0.5 * (Double(values[actualN / 2 - 1]) + Double(values[actualN / 2]))
         return ChannelROIMeasurement(
             channelIndex: channelIndex,
             channelLabel: label,
@@ -558,10 +623,13 @@ public enum ROIMeasurementEngine {
             headerCols.append("Channel_Spots")
             headerCols.append("ROI_Total_Spots")
         }
+        func fmt(_ v: Double, _ spec: String) -> String {
+            v.isFinite ? String(format: spec, v) : ""
+        }
         var lines = [headerCols.joined(separator: delimiter)]
         for r in results {
-            let areaStr = r.areaUm2.map { String(format: "%.4f", $0) } ?? ""
-            let perimUmStr = r.perimeterUm.map { String(format: "%.4f", $0) } ?? ""
+            let areaStr = r.areaUm2.map { fmt($0, "%.4f") } ?? ""
+            let perimUmStr = r.perimeterUm.map { fmt($0, "%.4f") } ?? ""
             for ch in r.channels {
                 var cols = [
                     escape(r.roiName),
@@ -570,17 +638,17 @@ public enum ROIMeasurementEngine {
                     escape(ch.channelLabel),
                     String(r.pixelCount),
                     areaStr,
-                    String(format: "%.2f", r.perimeterPx),
+                    fmt(r.perimeterPx, "%.2f"),
                     perimUmStr,
-                    String(format: "%.2f", r.centroidX),
-                    String(format: "%.2f", r.centroidY),
-                    String(format: "%.3f", ch.mean),
-                    String(format: "%.3f", ch.stdDev),
-                    String(format: "%.1f", ch.median),
+                    fmt(r.centroidX, "%.2f"),
+                    fmt(r.centroidY, "%.2f"),
+                    fmt(ch.mean, "%.3f"),
+                    fmt(ch.stdDev, "%.3f"),
+                    fmt(ch.median, "%.1f"),
                     String(ch.minValue),
                     String(ch.maxValue),
-                    String(format: "%.2f", ch.intDen),
-                    String(format: "%.0f", ch.rawIntDen),
+                    fmt(ch.intDen, "%.2f"),
+                    fmt(ch.rawIntDen, "%.0f"),
                 ]
                 if includeCells { cols.append(r.cellCount.map(String.init) ?? "") }
                 if includeSpots {

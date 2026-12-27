@@ -668,10 +668,20 @@ public enum MaskStatsEngine {
     /// Formats extracted mask object statistics as clean TSV (for instant Excel/Prism/R paste) or CSV.
     public static func formatTable(_ summary: MaskStatsSummary, delimiter: String = "\t") -> String {
         func esc(_ s: String) -> String {
-            if delimiter == "," && (s.contains(",") || s.contains("\"") || s.contains("\n")) {
-                return "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\""
+            if delimiter == "," {
+                if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+                    return "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\""
+                }
+                return s
             }
             return s
+                .replacingOccurrences(of: delimiter, with: " ")
+                .replacingOccurrences(of: "\t", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+        }
+        func fmt(_ v: Double, _ spec: String) -> String {
+            v.isFinite ? String(format: spec, v) : ""
         }
         let hasROI = summary.objects.contains { $0.roiName != nil }
         let hasSpots = summary.objects.contains { $0.spotCount != nil || $0.channels.contains { $0.spotCount != nil } }
@@ -698,18 +708,18 @@ public enum MaskStatsEngine {
             if hasFlagged { cols.append(obj.isFlagged ? "1" : "0") }
             cols += [
                 "\(obj.areaPx)",
-                obj.areaUm2.map { String(format: "%.3f", $0) } ?? "",
-                String(format: "%.2f", obj.centroidX),
-                String(format: "%.2f", obj.centroidY),
-                String(format: "%.3f", obj.circularity),
+                obj.areaUm2.map { fmt($0, "%.3f") } ?? "",
+                fmt(obj.centroidX, "%.2f"),
+                fmt(obj.centroidY, "%.2f"),
+                fmt(obj.circularity, "%.3f"),
             ]
             if hasSpots { cols.append(obj.spotCount.map(String.init) ?? "") }
             for c in obj.channels {
                 cols += [
-                    String(format: "%.2f", c.mean),
-                    String(format: "%.1f", c.median),
-                    String(format: "%.2f", c.stdDev),
-                    String(format: "%.0f", c.intDen),
+                    fmt(c.mean, "%.2f"),
+                    fmt(c.median, "%.1f"),
+                    fmt(c.stdDev, "%.2f"),
+                    fmt(c.intDen, "%.0f"),
                     "\(c.maxValue)",
                 ]
                 if hasSpots {
