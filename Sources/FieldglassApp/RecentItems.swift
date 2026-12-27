@@ -165,15 +165,23 @@ enum RecentItemsStore {
 
         // Determine format & detail badges cleanly from the loaded bundle (no extra disk I/O!)
         let isDir = canonical.count == 1 && first.hasDirectoryPath
-        let isSpatialBundle = canonical.count == 1 && first.pathExtension.lowercased() == "fgspatial"
+        let firstExt = first.pathExtension.lowercased()
+        let isSpatialBundle = canonical.count == 1 && firstExt == "fgspatial"
+        let isProjectBundle = canonical.count == 1 && firstExt == "fgproject"
+        let isZarrPackage = canonical.count == 1 && (firstExt == "zarr" || OMEZarrReader.isOMEZarrDirectory(first))
+        let isPackageDir = isSpatialBundle || isProjectBundle || isZarrPackage
         let fmt: String
         if isSpatialBundle {
             fmt = "FGSPATIAL"
-        } else if isDir {
-            fmt = "FOLDER"
+        } else if isProjectBundle {
+            fmt = "PROJECT"
+        } else if isZarrPackage {
+            fmt = "OME-ZARR"
         } else if let ff = bundle.fileFormat, !ff.isEmpty {
             fmt = ff.uppercased()
-        } else if first.pathExtension.lowercased() == "ims" {
+        } else if isDir {
+            fmt = "FOLDER"
+        } else if firstExt == "ims" {
             fmt = "IMS"
         } else if bundle.channels.count > 1 && paths.count > 1 {
             fmt = "STACK"
@@ -214,7 +222,7 @@ enum RecentItemsStore {
             parentPath: shortenHome(parentURL.path),
             formatBadge: fmt,
             detailBadge: detailParts.joined(separator: " · "),
-            isDirectory: isDir,
+            isDirectory: isDir && !isPackageDir,
             isRemoteVolume: remote,
             lastOpened: now
         )
@@ -227,8 +235,17 @@ enum RecentItemsStore {
         NSDocumentController.shared.noteNewRecentDocumentURL(first)
 
         // Record parent folder (and experiment root if different) into Recent Folders
+        // Never add `.zarr`, `.fgspatial`, or `.fgproject` package directories as browsable folders!
         var folderCandidates: [(URL, String)] = []
-        let primaryFolder = isDir ? first : bundle.sourceDirectory
+        let primaryFolder: URL = {
+            if isDir && !isPackageDir { return first }
+            if isPackageDir { return first.deletingLastPathComponent() }
+            if bundle.sourceDirectory.pathExtension.lowercased() == "zarr"
+                || OMEZarrReader.isOMEZarrDirectory(bundle.sourceDirectory) {
+                return bundle.sourceDirectory.deletingLastPathComponent()
+            }
+            return bundle.sourceDirectory
+        }()
         folderCandidates.append((primaryFolder.standardizedFileURL, "Last: \(first.lastPathComponent)"))
         if let expRoot = bundle.dipsOverview?.experimentRoot.standardizedFileURL,
            expRoot.path != primaryFolder.standardizedFileURL.path {

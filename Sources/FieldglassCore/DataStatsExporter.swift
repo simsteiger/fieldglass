@@ -146,6 +146,7 @@ public struct DataExportInput: Sendable {
     public let psfResults: [SpotPSFResult]?
     public let cachedMaskStatsFingerprint: String?
     public let maskPlanes32ByID: [UUID: MaskPlane]
+    public let imagePixelGeneration: Int
 
     public init(
         bundle: ChannelBundle,
@@ -170,7 +171,8 @@ public struct DataExportInput: Sendable {
         precomputedCompartmentAnalysis: CompartmentAnalysisResult? = nil,
         psfResults: [SpotPSFResult]? = nil,
         cachedMaskStatsFingerprint: String? = nil,
-        maskPlanes32ByID: [UUID: MaskPlane] = [:]
+        maskPlanes32ByID: [UUID: MaskPlane] = [:],
+        imagePixelGeneration: Int = 0
     ) {
         self.bundle = bundle
         self.partner = partner
@@ -195,6 +197,7 @@ public struct DataExportInput: Sendable {
         self.psfResults = psfResults
         self.cachedMaskStatsFingerprint = cachedMaskStatsFingerprint
         self.maskPlanes32ByID = maskPlanes32ByID
+        self.imagePixelGeneration = imagePixelGeneration
     }
 }
 
@@ -282,8 +285,7 @@ public enum DataStatsExporter {
             ]
         }
         if let filter = selection?.selectedMaskLayerIDs {
-            let kept = layers.filter { filter.contains($0.id) }
-            if !kept.isEmpty { return kept }
+            return layers.filter { filter.contains($0.id) }
         }
         return layers
     }
@@ -311,16 +313,7 @@ public enum DataStatsExporter {
     }
 
     public static func effectiveSpots(for input: DataExportInput, selection: DataExportSelection? = nil) -> [SpotiflowSpot] {
-        if selection?.selectedSpotLayerIDs != nil {
-            return effectiveSpotSources(for: input, selection: selection).flatMap(\.spots)
-        }
-        if !input.spots.isEmpty {
-            return input.spots
-        }
-        if !input.spotRuns.isEmpty {
-            return input.spotRuns.flatMap(\.dataset.spots)
-        }
-        return []
+        effectiveSpotSources(for: input, selection: selection).flatMap(\.spots)
     }
 
     public static func availability(for input: DataExportInput, selection: DataExportSelection? = nil) -> [DataDatasetAvailability] {
@@ -341,11 +334,15 @@ public enum DataStatsExporter {
         let compResult = resolvedCompartmentAnalysis(for: input, selection: selection)
         let overlapResult = resolvedSpotOverlapAnalysis(for: input, selection: selection)
 
+        let summaryCfg = selection?.summaryConfig ?? .publication
         var summarySources: [String] = []
         if roiCount > 0 { summarySources.append("ROIs") }
         if !layers.isEmpty && totalMaskObjects > 0 { summarySources.append("Masks") }
-        if !spots.isEmpty { summarySources.append("Spots") }
+        if summaryCfg.includeSpots && !spots.isEmpty { summarySources.append("Spots") }
         if particleCount > 0 { summarySources.append("Particles") }
+        if compResult != nil { summarySources.append("Compartments") }
+        if summaryCfg.includeSpots && overlapResult != nil { summarySources.append("Spot Overlaps") }
+        if summaryCfg.includeIntensity && input.colocalization != nil { summarySources.append("2D Colocalization") }
 
         return [
             DataDatasetAvailability(
@@ -354,7 +351,7 @@ public enum DataStatsExporter {
                 itemCount: summarySources.count,
                 detail: !summarySources.isEmpty
                     ? "Publication summary of \(summarySources.joined(separator: " + "))"
-                    : "Measure ROIs, masks, spots, or particles first"
+                    : "Measure ROIs, masks, spots, compartments, overlaps, coloc, or particles first"
             ),
             DataDatasetAvailability(
                 kind: .roiMeasurements,
@@ -383,7 +380,7 @@ public enum DataStatsExporter {
             DataDatasetAvailability(
                 kind: .compartmentAnalysis,
                 isAvailable: compResult != nil,
-                itemCount: compResult.map { $0.cells.isEmpty ? $0.matchingSpots.count : $0.cells.count } ?? 0,
+                itemCount: compResult.map { ($0.config.rule == .outsidePrimary || $0.cells.isEmpty) ? $0.matchingSpots.count : $0.cells.count } ?? 0,
                 detail: compResult.map { res in
                     "\(res.cells.count) cells · \(res.matchingSpots.count) spots (\(res.config.rule.shortLabel))"
                 } ?? "Load masks + spots or ≥2 mask layers"
@@ -462,23 +459,28 @@ public enum DataStatsExporter {
     // MARK: - On-the-Fly Resolution Helpers
 
     /// Deterministic freshness fingerprint for cached mask object stats covering layer identity,
-    /// exclusions, flags, raw-vs-corrected mode, channel labels, and active spot list.
+    /// exclusions, flags, raw-vs-corrected mode, Z/T/projection generation, channel labels, and active spot list.
     public static func maskStatsFingerprint(
         for layer: SegmentationMaskLayer,
         bundle: ChannelBundle,
         showRaw: Bool,
-        spots: [SpotiflowSpot]
+        spots: [SpotiflowSpot],
+        imagePixelGeneration: Int = 0
     ) -> String {
         let excludedSig = layer.excludedCellIDs.sorted().map(String.init).joined(separator: ",")
         let flaggedSig = layer.flaggedCellIDs.sorted().map(String.init).joined(separator: ",")
         let chLabels = bundle.channels.map(\.label).joined(separator: "|")
+        let stackSig: String = {
+            guard let dims = bundle.stackDimensions else { return "2d" }
+            return "z\(dims.currentZ)/\(dims.sizeZ):t\(dims.currentT)/\(dims.sizeT):m\(dims.isMIP ? 1 : 0)"
+        }()
         let spotSig: String = {
             if spots.isEmpty { return "0" }
             let firstID = spots.first?.id ?? 0
             let lastID = spots.last?.id ?? 0
             return "\(spots.count):\(firstID):\(lastID)"
         }()
-        return "\(layer.id.uuidString)|\(layer.name)|\(layer.objectCount)|ex=\(excludedSig)|fl=\(flaggedSig)|raw=\(showRaw ? 1 : 0)|ch=\(chLabels)|sp=\(spotSig)"
+        return "\(layer.id.uuidString)|\(layer.name)|\(layer.objectCount)|ex=\(excludedSig)|fl=\(flaggedSig)|raw=\(showRaw ? 1 : 0)|gen=\(imagePixelGeneration)|st=\(stackSig)|ch=\(chLabels)|sp=\(spotSig)"
     }
 
     private static func resolvedROIMeasurements(for input: DataExportInput, selection: DataExportSelection? = nil) -> [ROIMeasurementResult] {
@@ -493,8 +495,11 @@ public enum DataStatsExporter {
         if !rois.isEmpty {
             let layers = effectiveMaskLayers(for: input, selection: selection)
             let firstLayer = layers.first
-            let maskPlane = firstLayer?.effectivePlane()
-            let mask32 = firstLayer.flatMap { input.maskPlanes32ByID[$0.id] }
+            let rawMask32 = firstLayer.flatMap { input.maskPlanes32ByID[$0.id] }
+            let mask32 = (firstLayer != nil && rawMask32 != nil)
+                ? rawMask32!.applyingExclusions(firstLayer!.excludedCellIDs)
+                : nil
+            let maskPlane = firstLayer?.effectivePlane(using: rawMask32)
             let spots = effectiveSpots(for: input, selection: selection)
             let spotsOpt: [SpotiflowSpot]? = spots.isEmpty ? nil : spots
             return ROIMeasurementEngine.measure(
@@ -542,7 +547,8 @@ public enum DataStatsExporter {
                         for: layer,
                         bundle: input.bundle,
                         showRaw: input.showRaw,
-                        spots: spots
+                        spots: spots,
+                        imagePixelGeneration: input.imagePixelGeneration
                     )
                     return providedFP == expectedFP
                 }
@@ -557,19 +563,37 @@ public enum DataStatsExporter {
                     return false
                 }
                 let cachedInCellTotal = cached.objects.compactMap(\.spotCount).reduce(0, +)
-                let w = layer.plane.width
-                let h = layer.plane.height
                 let excluded = layer.excludedCellIDs
                 var expectedInCellTotal = 0
-                layer.plane.pixels.withUnsafeBufferPointer { buf in
-                    guard let ptr = buf.baseAddress else { return }
-                    for sp in spots {
-                        let sx = Int(sp.xPx.rounded(.down))
-                        let sy = Int(sp.yPx.rounded(.down))
-                        guard sx >= 0 && sx < w && sy >= 0 && sy < h else { continue }
-                        let lbl = UInt32(ptr[sy * w + sx])
-                        if lbl > 0 && !excluded.contains(lbl) {
-                            expectedInCellTotal += 1
+                if let mask32 = input.maskPlanes32ByID[layer.id],
+                   mask32.width == layer.plane.width, mask32.height == layer.plane.height {
+                    let w = mask32.width
+                    let h = mask32.height
+                    mask32.labels.withUnsafeBufferPointer { buf in
+                        guard let ptr = buf.baseAddress else { return }
+                        for sp in spots {
+                            let sx = Int(sp.xPx.rounded(.down))
+                            let sy = Int(sp.yPx.rounded(.down))
+                            guard sx >= 0 && sx < w && sy >= 0 && sy < h else { continue }
+                            let lbl = ptr[sy * w + sx]
+                            if lbl > 0 && !excluded.contains(lbl) {
+                                expectedInCellTotal += 1
+                            }
+                        }
+                    }
+                } else {
+                    let w = layer.plane.width
+                    let h = layer.plane.height
+                    layer.plane.pixels.withUnsafeBufferPointer { buf in
+                        guard let ptr = buf.baseAddress else { return }
+                        for sp in spots {
+                            let sx = Int(sp.xPx.rounded(.down))
+                            let sy = Int(sp.yPx.rounded(.down))
+                            guard sx >= 0 && sx < w && sy >= 0 && sy < h else { continue }
+                            let lbl = UInt32(ptr[sy * w + sx])
+                            if lbl > 0 && !excluded.contains(lbl) {
+                                expectedInCellTotal += 1
+                            }
                         }
                     }
                 }
@@ -581,6 +605,20 @@ public enum DataStatsExporter {
             }
         }
         let spotsOpt: [SpotiflowSpot]? = spots.isEmpty ? nil : spots
+        if let mask32 = input.maskPlanes32ByID[layer.id],
+           (mask32.maxLabelID > UInt32(UInt16.max) || layer.objectCount > Int(UInt16.max)) {
+            return MaskStatsEngine.extract(
+                maskPlane32: mask32,
+                layerName: layer.name,
+                bundle: input.bundle,
+                showRaw: input.showRaw,
+                scopeROIs: [],
+                scopeLabel: layer.roiScopeLabel ?? "Full Image",
+                spots: spotsOpt,
+                excludedIDs: layer.excludedCellIDs,
+                flaggedIDs: layer.flaggedCellIDs
+            )
+        }
         return MaskStatsEngine.extract(
             maskPlane: layer.plane,
             layerName: layer.name,
@@ -618,8 +656,7 @@ public enum DataStatsExporter {
 
         let eligibleMasks: [SegmentationMaskLayer] = {
             if let maskSel = cfg.selectedMaskLayerIDs {
-                let kept = allLayers.filter { maskSel.contains($0.id) }
-                if !kept.isEmpty { return kept }
+                return allLayers.filter { maskSel.contains($0.id) }
             }
             return allLayers
         }()
@@ -701,57 +738,37 @@ public enum DataStatsExporter {
 
     // MARK: - Unified Custom Publication Summary
 
-    /// Combines custom summaries of all available quantitative datasets (ROIs, Mask Objects, Spots, Threshold Particles)
-    /// into a single publication-ready `SummaryTableResult` honoring `config`.
-    public static func buildCustomSummary(
+    /// Combines custom summaries of all available quantitative datasets (ROIs, Mask Objects, Spots,
+    /// Threshold Particles, Spatial Compartments, Multi-Color Spot Overlaps, and 2D Colocalization)
+    /// into a single structured `SummaryTableResult` honoring `config` and layer/ROI filters.
+    public static func buildCustomSummaryResult(
         for input: DataExportInput,
         config: SummaryConfig,
         selectedMaskLayerIDs: Set<UUID>? = nil,
         selectedROIIDs: Set<UUID>? = nil,
-        selectedSpotLayerIDs: Set<String>? = nil
+        selectedSpotLayerIDs: Set<String>? = nil,
+        compartmentConfig: CompartmentSelectionConfig? = nil
     ) -> SummaryTableResult {
         let filterSelection = DataExportSelection(
             selectedMaskLayerIDs: selectedMaskLayerIDs,
+            summaryConfig: config,
             selectedSpotLayerIDs: selectedSpotLayerIDs,
-            selectedROIIDs: selectedROIIDs
+            selectedROIIDs: selectedROIIDs,
+            compartmentConfig: compartmentConfig
         )
         let metrics = config.effectiveMetrics
-        var columns: [SummaryColumn] = [
-            SummaryColumn(id: "dataset", title: "Dataset", isNumeric: false),
-            SummaryColumn(id: "group", title: "Group", isNumeric: false),
-            SummaryColumn(id: "measure", title: "Measure", isNumeric: false),
-        ]
-        for m in metrics {
-            columns.append(SummaryColumn(id: "metric_\(m.columnSuffix)", title: m.shortLabel, isNumeric: true))
-        }
+        var subTables: [(datasetName: String, table: SummaryTableResult)] = []
 
-        var combinedRows: [SummaryRow] = []
-        var combinedNotes: [String] = []
-        var seenNotes = Set<String>()
-        var includedDatasets: [String] = []
-
-        func appendSubTable(_ datasetName: String, _ sub: SummaryTableResult) {
+        func collect(_ datasetName: String, _ sub: SummaryTableResult) {
             guard !sub.rows.isEmpty else { return }
-            includedDatasets.append(datasetName)
-            for row in sub.rows {
-                combinedRows.append(SummaryRow(
-                    id: "\(datasetName)::\(row.id)",
-                    groupLabel: row.groupLabel,
-                    metricLabel: row.metricLabel,
-                    cells: [datasetName] + row.cells,
-                    sortValues: [nil] + row.sortValues
-                ))
-            }
-            for note in sub.notes where seenNotes.insert(note).inserted {
-                combinedNotes.append(note)
-            }
+            subTables.append((datasetName, sub))
         }
 
         // 1. ROIs
         let roiResults = resolvedROIMeasurements(for: input, selection: filterSelection)
         if !roiResults.isEmpty {
             let flaggedROIIDs = Set(input.managedROIs.filter(\.isFlagged).map(\.id))
-            appendSubTable("ROIs", SummaryTableEngine.summarizeROIs(roiResults, config: config, flaggedROIIDs: flaggedROIIDs))
+            collect("ROIs", SummaryTableEngine.summarizeROIs(roiResults, config: config, flaggedROIIDs: flaggedROIIDs))
         }
 
         // 2. Mask Objects (all active layers)
@@ -760,7 +777,7 @@ public enum DataStatsExporter {
             let summaries = layers.map { resolvedMaskStats(for: $0, input: input, selection: filterSelection) }.filter { !$0.objects.isEmpty }
             if let first = summaries.first {
                 let extra = Array(summaries.dropFirst())
-                appendSubTable(
+                collect(
                     "Mask Objects",
                     SummaryTableEngine.summarizeMaskObjects(
                         first,
@@ -772,35 +789,108 @@ public enum DataStatsExporter {
             }
         }
 
-        // 3. Spots
-        let spots = effectiveSpots(for: input, selection: filterSelection)
-        if !spots.isEmpty {
-            let pxX = input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil
-            let pxY = input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil
-            let imageAreaUm2: Double? = {
-                guard let sx = pxX, sx > 0 else { return nil }
-                let sy = (pxY != nil && pxY! > 0) ? pxY! : sx
-                return Double(input.bundle.width) * sx * Double(input.bundle.height) * sy
-            }()
-            appendSubTable(
-                "Spots",
-                SummaryTableEngine.summarizeSpots(
-                    spots,
-                    physicalSizeXUm: pxX,
-                    physicalSizeYUm: pxY,
-                    areaUm2: imageAreaUm2,
-                    psfResults: input.psfResults,
+        // 3. Spots (preserving per-spot layer provenance so PSF matching never collides across runs)
+        if config.includeSpots {
+            let spotSources = effectiveSpotSources(for: input, selection: filterSelection)
+            var flatSpots: [SpotiflowSpot] = []
+            var flatSpotLayerIDs: [String] = []
+            for src in spotSources {
+                flatSpots.append(contentsOf: src.spots)
+                flatSpotLayerIDs.append(contentsOf: repeatElement(src.id, count: src.spots.count))
+            }
+            if !flatSpots.isEmpty {
+                let pxX = input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil
+                let pxY = input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil
+                let imageAreaUm2: Double? = {
+                    guard let sx = pxX, sx > 0 else { return nil }
+                    let sy = (pxY != nil && pxY! > 0) ? pxY! : sx
+                    return Double(input.bundle.width) * sx * Double(input.bundle.height) * sy
+                }()
+                collect(
+                    "Spots",
+                    SummaryTableEngine.summarizeSpots(
+                        flatSpots,
+                        physicalSizeXUm: pxX,
+                        physicalSizeYUm: pxY,
+                        areaUm2: imageAreaUm2,
+                        psfResults: input.psfResults,
+                        config: config,
+                        spotLayerIDByIndex: flatSpotLayerIDs
+                    )
+                )
+            }
+        }
+
+        // 4. Threshold Particles
+        if let tp = input.thresholdParticles, !tp.particles.isEmpty {
+            collect(
+                "Particles",
+                SummaryTableEngine.summarizeParticles(
+                    tp.particles,
+                    totalParticleCount: tp.particleCount,
                     config: config
                 )
             )
         }
 
-        // 4. Threshold Particles
-        if let tp = input.thresholdParticles, !tp.particles.isEmpty {
-            appendSubTable(
-                "Particles",
-                SummaryTableEngine.summarizeParticles(tp.particles, config: config)
-            )
+        // 5. Spatial Compartments
+        if let comp = resolvedCompartmentAnalysis(for: input, selection: filterSelection) {
+            collect("Compartments", comp.summarize(config: config))
+        }
+
+        // 6. Multi-Color Spot Overlaps
+        if config.includeSpots, let overlap = resolvedSpotOverlapAnalysis(for: input, selection: filterSelection) {
+            collect("Spot Overlaps", SummaryTableEngine.summarizeSpotOverlaps(overlap, config: config))
+        }
+
+        // 7. 2D Colocalization
+        if config.includeIntensity, let coloc = input.colocalization {
+            collect("2D Colocalization", SummaryTableEngine.summarizeColocalization(coloc, config: config))
+        }
+
+        let anyNeedsValueCol = subTables.contains {
+            $0.table.columns.contains(where: { $0.id == SummaryColumn.scalarValueColumnID })
+        }
+
+        var columns: [SummaryColumn] = [
+            SummaryColumn(id: "dataset", title: "Dataset", isNumeric: false),
+            SummaryColumn(id: "group", title: "Group", isNumeric: false),
+            SummaryColumn(id: "measure", title: "Measure", isNumeric: false),
+        ]
+        for m in metrics {
+            columns.append(SummaryColumn(id: "metric_\(m.columnSuffix)", title: m.shortLabel, isNumeric: true))
+        }
+        if anyNeedsValueCol {
+            columns.append(SummaryColumn(id: SummaryColumn.scalarValueColumnID, title: "Value", isNumeric: true))
+        }
+
+        var combinedRows: [SummaryRow] = []
+        var combinedNotes: [String] = []
+        var seenNotes = Set<String>()
+        var includedDatasets: [String] = []
+
+        for (datasetName, sub) in subTables {
+            includedDatasets.append(datasetName)
+            let subHasValueCol = sub.columns.contains(where: { $0.id == SummaryColumn.scalarValueColumnID })
+            let needsTrailingPad = anyNeedsValueCol && !subHasValueCol
+            for row in sub.rows {
+                var cells = [datasetName] + row.cells
+                var sortVals: [Double?] = [nil] + row.sortValues
+                if needsTrailingPad {
+                    cells.append("")
+                    sortVals.append(nil)
+                }
+                combinedRows.append(SummaryRow(
+                    id: "\(datasetName)::\(row.id)",
+                    groupLabel: row.groupLabel,
+                    metricLabel: row.metricLabel,
+                    cells: cells,
+                    sortValues: sortVals
+                ))
+            }
+            for note in sub.notes where seenNotes.insert(note).inserted {
+                combinedNotes.append(note)
+            }
         }
 
         let presetTag = config.presetName ?? config.grouping.rawValue
@@ -816,7 +906,41 @@ public enum DataStatsExporter {
             subtitle: subtitle,
             columns: columns,
             rows: combinedRows,
-            notes: combinedNotes
+            notes: combinedNotes,
+            effectiveGrouping: config.grouping
+        )
+    }
+
+    /// Convenience overload resolving `SummaryConfig`, layer/ROI filters, and compartment config from `selection`.
+    public static func buildCustomSummaryResult(
+        for input: DataExportInput,
+        selection: DataExportSelection
+    ) -> SummaryTableResult {
+        buildCustomSummaryResult(
+            for: input,
+            config: selection.summaryConfig,
+            selectedMaskLayerIDs: selection.selectedMaskLayerIDs,
+            selectedROIIDs: selection.selectedROIIDs,
+            selectedSpotLayerIDs: selection.selectedSpotLayerIDs,
+            compartmentConfig: selection.compartmentConfig
+        )
+    }
+
+    /// Combines custom summaries of all available quantitative datasets into a single publication-ready
+    /// `SummaryTableResult` honoring `config`.
+    public static func buildCustomSummary(
+        for input: DataExportInput,
+        config: SummaryConfig,
+        selectedMaskLayerIDs: Set<UUID>? = nil,
+        selectedROIIDs: Set<UUID>? = nil,
+        selectedSpotLayerIDs: Set<String>? = nil
+    ) -> SummaryTableResult {
+        buildCustomSummaryResult(
+            for: input,
+            config: config,
+            selectedMaskLayerIDs: selectedMaskLayerIDs,
+            selectedROIIDs: selectedROIIDs,
+            selectedSpotLayerIDs: selectedSpotLayerIDs
         )
     }
 
@@ -1034,15 +1158,16 @@ public enum DataStatsExporter {
 
         switch kind {
         case .customSummary:
-            let table = buildCustomSummary(
+            let table = buildCustomSummaryResult(
                 for: input,
                 config: selection?.summaryConfig ?? summaryConfig,
                 selectedMaskLayerIDs: selection?.selectedMaskLayerIDs,
                 selectedROIIDs: selection?.selectedROIIDs,
-                selectedSpotLayerIDs: selection?.selectedSpotLayerIDs
+                selectedSpotLayerIDs: selection?.selectedSpotLayerIDs,
+                compartmentConfig: selection?.compartmentConfig
             )
             guard !table.rows.isEmpty else {
-                return "No quantitative data available to summarize yet.\nMeasure ROIs, extract mask stats, detect spots, or run particle analysis."
+                return "No quantitative data available to summarize yet.\nMeasure ROIs, extract mask stats, detect spots, or run particle/colocalization analysis."
             }
             return truncate(table.formatTSV())
 
@@ -1075,6 +1200,12 @@ public enum DataStatsExporter {
         case .compartmentAnalysis:
             guard let comp = resolvedCompartmentAnalysis(for: input, selection: selection) else {
                 return "No compartment breakdown available yet.\nLoad masks + spots or ≥2 mask layers."
+            }
+            if comp.config.rule == .outsidePrimary {
+                if !comp.matchingSpots.isEmpty {
+                    return truncate(comp.formatSpotsTable(delimiter: "\t"))
+                }
+                return "Compartment analysis (Outside A) produced 0 matching spots."
             }
             if !comp.cells.isEmpty {
                 return truncate(comp.formatCellsTable(delimiter: "\t"))
@@ -1128,7 +1259,7 @@ public enum DataStatsExporter {
             guard !layers.isEmpty else { return "No segmentation mask layers to write as 16-bit TIFF." }
             var lines = ["Layer\tSource\tObjects\tDimensions\tOutput_File"]
             for (i, l) in layers.enumerated() {
-                let slug = sanitizeSlug(l.name, fallback: "layer_\(i + 1)")
+                let slug = FilenameSlugifier.slug(from: l.name.lowercased(), fallback: "layer_\(i + 1)")
                 lines.append("\(l.name)\t\(l.source.rawValue)\t\(l.objectCount)\t\(l.plane.width)×\(l.plane.height)\tmasks/\(slug)_mask.tif")
             }
             return lines.joined(separator: "\n")
@@ -1172,13 +1303,7 @@ public enum DataStatsExporter {
         sections.append("# Fieldglass Quantitative Summary · \(b.title) · \(b.width)x\(b.height) px · \(calStr)")
 
         if selection.includedKinds.contains(.customSummary) {
-            let summaryTable = buildCustomSummary(
-                for: input,
-                config: selection.summaryConfig,
-                selectedMaskLayerIDs: selection.selectedMaskLayerIDs,
-                selectedROIIDs: selection.selectedROIIDs,
-                selectedSpotLayerIDs: selection.selectedSpotLayerIDs
-            )
+            let summaryTable = buildCustomSummaryResult(for: input, selection: selection)
             if !summaryTable.rows.isEmpty {
                 sections.append("# SECTION: Custom Summary Table\n" + summaryTable.formatTSV().trimmingCharacters(in: .newlines))
             }
@@ -1275,13 +1400,7 @@ public enum DataStatsExporter {
 
         // 0. Custom Publication Summary Table (`custom_summary.csv` & `custom_summary.md`)
         if selection.includedKinds.contains(.customSummary) {
-            let summaryTable = buildCustomSummary(
-                for: input,
-                config: selection.summaryConfig,
-                selectedMaskLayerIDs: selection.selectedMaskLayerIDs,
-                selectedROIIDs: selection.selectedROIIDs,
-                selectedSpotLayerIDs: selection.selectedSpotLayerIDs
-            )
+            let summaryTable = buildCustomSummaryResult(for: input, selection: selection)
             if !summaryTable.rows.isEmpty {
                 let csv = summaryTable.formatCSV()
                 let csvURL = directoryURL.appendingPathComponent("custom_summary.csv")
@@ -1322,7 +1441,7 @@ public enum DataStatsExporter {
             for (idx, layer) in layers.enumerated() {
                 let summary = resolvedMaskStats(for: layer, input: input, selection: selection)
                 guard !summary.objects.isEmpty else { continue }
-                let slug = uniqueSlug(layer.name, fallback: "layer_\(idx + 1)", used: &usedSlugs)
+                let slug = FilenameSlugifier.uniqueSlug(from: layer.name.lowercased(), fallback: "layer_\(idx + 1)", used: &usedSlugs)
                 let filename = "mask_stats_\(slug).csv"
                 let url = directoryURL.appendingPathComponent(filename)
                 let csv = MaskStatsEngine.formatTable(summary, delimiter: ",")
@@ -1417,7 +1536,7 @@ public enum DataStatsExporter {
             try FileManager.default.createDirectory(at: masksDir, withIntermediateDirectories: true)
             var usedSlugs = Set<String>()
             for (idx, layer) in layers.enumerated() {
-                let slug = uniqueSlug(layer.name, fallback: "layer_\(idx + 1)", used: &usedSlugs)
+                let slug = FilenameSlugifier.uniqueSlug(from: layer.name.lowercased(), fallback: "layer_\(idx + 1)", used: &usedSlugs)
                 let filename = "\(slug)_mask.tif"
                 let url = masksDir.appendingPathComponent(filename)
 
@@ -1432,24 +1551,18 @@ public enum DataStatsExporter {
 
                 if let mask32 = highBitMask,
                    (input.maskPlanes32ByID[layer.id] != nil || mask32.maxLabelID > UInt32(UInt16.max)) {
-                    var labels = mask32.labels
-                    if !layer.excludedCellIDs.isEmpty {
-                        let excluded = layer.excludedCellIDs
-                        for i in labels.indices where labels[i] > 0 && excluded.contains(labels[i]) {
-                            labels[i] = 0
-                        }
-                    }
+                    let effective32 = mask32.applyingExclusions(layer.excludedCellIDs)
                     try FieldglassProjectSession.writeUInt32LabelTIFF(
-                        labels: labels,
-                        width: mask32.width,
-                        height: mask32.height,
+                        labels: effective32.labels,
+                        width: effective32.width,
+                        height: effective32.height,
                         physicalSizeXUm: input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil,
                         physicalSizeYUm: input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil,
                         to: url
                     )
                     let activeCount = layer.excludedCellIDs.isEmpty
-                        ? max(layer.activeObjectCount, mask32.uniqueCellCount)
-                        : MaskReader.countUniqueLabels(in: labels).count
+                        ? max(layer.activeObjectCount, effective32.uniqueCellCount)
+                        : effective32.uniqueCellCount
                     record(url, relativePath: "masks/\(filename)", kind: .maskTIFFs, rowCount: activeCount)
                     continue
                 }
@@ -1519,24 +1632,5 @@ public enum DataStatsExporter {
         }
 
         return written
-    }
-
-    private static func sanitizeSlug(_ raw: String, fallback: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-        let cleaned = String(raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
-        var collapsed = cleaned
-        while collapsed.contains("__") {
-            collapsed = collapsed.replacingOccurrences(of: "__", with: "_")
-        }
-        let trimmed = collapsed.trimmingCharacters(in: CharacterSet(charactersIn: "_-")).lowercased()
-        return trimmed.isEmpty ? fallback : trimmed
-    }
-
-    private static func uniqueSlug(_ raw: String, fallback: String, used: inout Set<String>) -> String {
-        let base = sanitizeSlug(raw, fallback: fallback)
-        if used.insert(base).inserted { return base }
-        var n = 2
-        while !used.insert("\(base)_\(n)").inserted { n += 1 }
-        return "\(base)_\(n)"
     }
 }

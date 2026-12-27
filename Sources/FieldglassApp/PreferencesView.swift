@@ -9,7 +9,7 @@ import FieldglassCore
 
 enum PreferencesTab: String, CaseIterable, Identifiable {
     case general = "General"
-    case sidebarAutoSave = "Sidebar & Auto-Save"
+    case sidebarAutoSave = "Workspace"
     case fijiLUTs = "Fiji & LUTs"
     case pythonGPU = "Python & GPU"
     case aiMCPCLI = "AI / MCP & CLI"
@@ -32,6 +32,8 @@ struct PreferencesView: View {
     @ViewState private var copiedMCPConfig = false
     @ViewState private var cliRefreshToken = 0
     @ViewState private var cliInstallError: String? = nil
+    @ViewState private var hotKeyPresetTitle: String = QuickViewHotKeyPreset.stored.title
+    @ViewState private var activeWindowRevision = 0
     private var suite: ManagedSuiteController { model.pythonSuite }
 
     private var activeTab: PreferencesTab {
@@ -50,7 +52,7 @@ struct PreferencesView: View {
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: DarkroomMetrics.spaceSM) {
                     switch activeTab {
                     case .general:
                         generalTab
@@ -64,21 +66,28 @@ struct PreferencesView: View {
                         aiMCPAndCLITab
                     }
                 }
-                .padding(16)
+                .padding(.horizontal, DarkroomMetrics.spaceLG)
+                .padding(.vertical, 10)
             }
 
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
             footerBar
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(minWidth: 700, idealWidth: 740, maxWidth: .infinity, minHeight: 540, idealHeight: 620, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
+        .onReceive(NotificationCenter.default.publisher(for: .fieldglassHotKeyDidChange).receive(on: DispatchQueue.main)) { _ in
+            hotKeyPresetTitle = QuickViewHotKeyPreset.stored.title
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            activeWindowRevision &+= 1
+        }
     }
 
     // MARK: - Top Tab Strip
 
     private var tabHeader: some View {
-        let tabsRow = HStack(spacing: 6) {
+        HStack(spacing: 2) {
             ForEach(PreferencesTab.allCases) { tab in
                 let selected = activeTab == tab
                 Button {
@@ -86,38 +95,33 @@ struct PreferencesView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: tab.symbol)
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                         Text(verbatim: tab.rawValue)
                             .font(.system(size: 11, weight: selected ? .semibold : .medium))
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .foregroundStyle(selected ? Color.black.opacity(0.88) : Darkroom.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .foregroundStyle(selected ? Color.white.opacity(0.96) : Darkroom.secondary)
                     .background(
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(selected ? Color.white.opacity(0.88) : Color.white.opacity(0.04))
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl - 1)
+                            .fill(selected ? Color.white.opacity(0.15) : Color.clear)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7)
-                            .strokeBorder(selected ? Color.clear : Darkroom.hairline)
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl - 1)
+                            .strokeBorder(selected ? Color.white.opacity(0.32) : Color.clear)
                     )
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .fixedSize()
             }
-            Spacer(minLength: 0)
         }
-        return ViewThatFits(in: .horizontal) {
-            tabsRow
-            ScrollView(.horizontal, showsIndicators: false) {
-                tabsRow
-            }
-            .frame(minWidth: 0, maxWidth: .infinity)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(2.5)
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Color.black.opacity(0.28)))
+        .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).strokeBorder(Darkroom.hairline))
+        .padding(.horizontal, DarkroomMetrics.spaceLG)
+        .padding(.vertical, DarkroomMetrics.spaceSM)
         .background(Darkroom.sidebar)
     }
 
@@ -130,12 +134,12 @@ struct PreferencesView: View {
             Button("Done") {
                 model.closeSubwindow(.preferences)
             }
-            .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true))
+            .buttonStyle(DarkroomButtonStyle(compact: true))
             .keyboardShortcut(.cancelAction)
             .help("Close Fieldglass Settings (Esc)")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, DarkroomMetrics.spaceLG)
+        .padding(.vertical, DarkroomMetrics.spaceSM)
         .background(Darkroom.sidebar)
     }
 
@@ -150,14 +154,14 @@ struct PreferencesView: View {
             }
         }()
 
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: DarkroomMetrics.spaceSM) {
             settingsCard(title: "Workspace Mode", symbol: "eye") {
                 HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 1.5) {
                         Text("Default Workspace Mode")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("Auto uses Simple mode for plain images and Advanced mode when masks, spots, ROIs, or DIPS data are present (⌥⌘E).")
+                        Text("Auto uses Simple for plain images and Advanced when masks, spots, ROIs, or DIPS data exist (⌥⌘E).")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -176,33 +180,33 @@ struct PreferencesView: View {
 
             settingsCard(title: "Channel Cards & Playback", symbol: "rectangle.stack") {
                 HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
                         Text("Channel Card Density")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("Toggle live with ⌥⌘L.")
-                            .font(.system(size: 10))
+                        Text("⌥⌘L")
+                            .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(Darkroom.tertiary)
                     }
                     Spacer()
                     HStack(spacing: 4) {
-                        Button("Auto (Focus Active)") { model.setCompactChannelCards(nil) }
+                        Button("Auto (Focus)") { model.setCompactChannelCards(nil) }
                             .buttonStyle(DarkroomButtonStyle(compact: true, active: densityChoice == .auto))
-                        Button("Always Detailed") { model.setCompactChannelCards(false) }
+                        Button("Detailed") { model.setCompactChannelCards(false) }
                             .buttonStyle(DarkroomButtonStyle(compact: true, active: densityChoice == .detailed))
-                        Button("Always Compact") { model.setCompactChannelCards(true) }
+                        Button("Compact") { model.setCompactChannelCards(true) }
                             .buttonStyle(DarkroomButtonStyle(compact: true, active: densityChoice == .compact))
                     }
                 }
 
-                Divider().overlay(Darkroom.hairline)
+                Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
                 HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
                         Text("Cine Playback Speed")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text(verbatim: "Frame rate for Z / T playback (\\).")
+                        Text(verbatim: "Z / T playback (\\)")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
                     }
@@ -217,35 +221,34 @@ struct PreferencesView: View {
             }
 
             settingsCard(title: "Canvas Rendering & Overlays", symbol: "sparkles.rectangle.stack") {
-                HStack(alignment: .center, spacing: 10) {
-                    Toggle(isOn: Binding(
-                        get: { model.showScaleBar },
-                        set: { model.setScaleBarDefault($0) }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Calibrated Scale Bar Default (B)")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(Darkroom.text)
-                            Text("Shown whenever µm/px calibration is present.")
-                                .font(.system(size: 10))
-                                .foregroundStyle(Darkroom.tertiary)
-                        }
+                Toggle(isOn: Binding(
+                    get: { model.showScaleBar },
+                    set: { model.setScaleBarDefault($0) }
+                )) {
+                    HStack(spacing: 6) {
+                        Text("Calibrated Scale Bar Default (B)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text("— Shown whenever µm/px calibration is present")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .lineLimit(1)
                     }
-                    .toggleStyle(.checkbox)
-                    Spacer()
                 }
+                .toggleStyle(.checkbox)
 
                 Toggle(isOn: Binding(
                     get: { model.showPixelGrid },
                     set: { _ in model.togglePixelGrid() }
                 )) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
                         Text("Pixel Grid at ≥800% Zoom")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("Draws 1-pixel borders at ≥800% zoom (excluded from exports).")
+                        Text("— 1-px borders at high zoom (excluded from exports)")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
+                            .lineLimit(1)
                     }
                 }
                 .toggleStyle(.checkbox)
@@ -254,13 +257,14 @@ struct PreferencesView: View {
                     get: { model.peakPreservingMip },
                     set: { _ in model.togglePeakPreservingMip() }
                 )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Peak-Preserving Max Mip Downsampling")
+                    HStack(spacing: 6) {
+                        Text("Peak-Preserving Max Mip")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("Preserves bright puncta when zoomed out below 100%.")
+                        Text("— Preserves bright puncta when zoomed out below 100%")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
+                            .lineLimit(1)
                     }
                 }
                 .toggleStyle(.checkbox)
@@ -278,19 +282,19 @@ struct PreferencesView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(Darkroom.tertiary)
 
-                Divider().overlay(Darkroom.hairline)
+                Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
                 HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
                         Text("QuickView Global Hotkey")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("Change anytime from the menu bar icon.")
+                        Text("— Change anytime from the menu bar icon")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
                     }
                     Spacer()
-                    KeyBadge(label: QuickViewHotKeyPreset.stored.title)
+                    KeyBadge(label: hotKeyPresetTitle)
                 }
             }
         }
@@ -309,7 +313,9 @@ struct PreferencesView: View {
     // MARK: - Tab 2: Sidebar & Auto-Save
 
     private var sidebarAndAutoSaveTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let _ = activeWindowRevision
+        let sidecarTarget = AppDelegate.activeWindowModel ?? model
+        return VStack(alignment: .leading, spacing: 12) {
             settingsCard(title: "Resizable Sidebar Layout", symbol: "arrow.left.and.right") {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -392,9 +398,9 @@ struct PreferencesView: View {
 
                     Spacer(minLength: 6)
 
-                    if model.bundle != nil {
+                    if sidecarTarget.bundle != nil {
                         Button("Save Sidecar Now") {
-                            model.saveSidecarROIsAndMasksNow(silent: false)
+                            sidecarTarget.saveSidecarROIsAndMasksNow(silent: false)
                         }
                         .buttonStyle(DarkroomButtonStyle(compact: true))
                         .help("Write sidecar ROIs and mask layers beside the active image right now")
@@ -552,7 +558,7 @@ struct PreferencesView: View {
                     } label: {
                         Label("Import .lut…", systemImage: "plus")
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: model.fijiAutoRunInstalled))
                 }
             }
         }
@@ -637,16 +643,36 @@ struct PreferencesView: View {
             }
 
             settingsCard(title: "Apple Silicon Metal & PyTorch MPS", symbol: "bolt.shield") {
+                let st = suite.status
+                let mpsAvailable = st?.mpsAvailable == true
+                let dotColor: Color = {
+                    if mpsAvailable { return WorkbenchPalette.emerald }
+                    return st == nil ? Darkroom.secondary : Darkroom.amber
+                }()
+                let pillText: String = {
+                    guard let st else { return "Checking MPS…" }
+                    if !st.exists { return "Suite Not Installed" }
+                    return st.mpsAvailable ? "MPS Active" : "CPU Only"
+                }()
+                let pillColor: Color = {
+                    guard let st else { return Darkroom.secondary }
+                    return (st.exists && st.mpsAvailable) ? WorkbenchPalette.emerald : Darkroom.amber
+                }()
                 HStack(alignment: .top, spacing: 10) {
-                    statusDot(ok: true)
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 8, height: 8)
+                        .padding(.top, 3)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             Text(verbatim: gpuName)
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(Darkroom.text)
-                            statusPill("MPS Active", color: WorkbenchPalette.emerald)
+                            statusPill(pillText, color: pillColor)
                         }
-                        Text("Runs Metal 16-bit compositing on GPU and sets PYTORCH_ENABLE_MPS_FALLBACK=1 for Cellpose and Spotiflow.")
+                        Text(mpsAvailable
+                             ? "Runs Metal 16-bit compositing on GPU and sets PYTORCH_ENABLE_MPS_FALLBACK=1 for Cellpose and Spotiflow."
+                             : "Metal GPU accelerates 16-bit compositing. PyTorch MPS acceleration is \(st?.exists == true ? "unavailable in this Python environment (CPU fallback)" : "inactive until the unified Python suite is installed").")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -830,7 +856,7 @@ struct PreferencesView: View {
                                 systemImage: "arrow.down.circle"
                             )
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: !dipsInstalled))
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
                         .disabled(dipsValidation.isInvalid)
                         .help("Install or update the DIPS CLI from \(dipsValidation.isValidForInstall ? suite.dipsLocalSourcePath : ManagedPythonEnvironment.defaultGitHubDipsURL)")
                     }
@@ -1184,12 +1210,14 @@ struct PreferencesView: View {
 
     private func installCLIBinary() {
         let fm = FileManager.default
-        let exe = Bundle.main.executableURL?.path
-            ?? Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/Fieldglass").path
+        let appBinary = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/Fieldglass").path
+        let exe = fm.isExecutableFile(atPath: appBinary)
+            ? appBinary
+            : (Bundle.main.executableURL?.path ?? appBinary)
         let targetDir = fm.fileExists(atPath: "/opt/homebrew/bin") ? "/opt/homebrew/bin" : "/usr/local/bin"
         let linkPath = "\(targetDir)/fieldglass"
         do {
-            if fm.fileExists(atPath: linkPath) {
+            if (try? fm.attributesOfItem(atPath: linkPath)) != nil {
                 try fm.removeItem(atPath: linkPath)
             }
             try fm.createSymbolicLink(atPath: linkPath, withDestinationPath: exe)
@@ -1234,7 +1262,7 @@ struct PreferencesView: View {
                     } label: {
                         Label(cliPath != nil ? "Re-link CLI" : "Install CLI Tool", systemImage: "link.badge.plus")
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: cliPath == nil))
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
                     .help("Create a symlink for `fieldglass` in /opt/homebrew/bin or /usr/local/bin")
                 }
                 if let cliInstallError {
@@ -1301,7 +1329,7 @@ struct PreferencesView: View {
         symbol: String,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
                 Image(systemName: symbol)
                     .font(.system(size: 11, weight: .semibold))
@@ -1312,10 +1340,11 @@ struct PreferencesView: View {
             }
             content()
         }
-        .padding(13)
+        .padding(.horizontal, DarkroomMetrics.spaceMD)
+        .padding(.vertical, 9)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
+        .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).strokeBorder(Darkroom.hairline))
     }
 
     private func statusDot(ok: Bool) -> some View {

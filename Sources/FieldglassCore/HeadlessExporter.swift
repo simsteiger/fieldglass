@@ -64,6 +64,8 @@ public struct ExportOverlayMetrics: Sendable, Equatable {
 
 public struct ExportMaskLayerSpec: Sendable, Equatable {
     public var plane: TIFFPlane
+    /// Optional effective 32-bit label plane preserving label IDs and exclusions > 65,535.
+    public var mask32: MaskPlane?
     /// ARGB32 color (`0xAARRGGBB`); if `0`, falls back to per-label golden-angle palette.
     public var colorARGB: UInt32
     public var opacity: Float
@@ -72,11 +74,13 @@ public struct ExportMaskLayerSpec: Sendable, Equatable {
 
     public init(
         plane: TIFFPlane,
+        mask32: MaskPlane? = nil,
         colorARGB: UInt32,
         opacity: Float = 0.85,
         style: Int = 0
     ) {
         self.plane = plane
+        self.mask32 = mask32
         self.colorARGB = colorARGB
         self.opacity = opacity
         self.style = style
@@ -192,6 +196,15 @@ public enum HeadlessExporter {
             || (i + width < pixels.count && pixels[i + width] != id)
     }
 
+    @inline(__always)
+    private static func isMaskBorder32(_ labels: [UInt32], at i: Int, id: UInt32, width: Int) -> Bool {
+        let x = i % width
+        return (x > 0 && labels[i - 1] != id)
+            || (x + 1 < width && labels[i + 1] != id)
+            || (i >= width && labels[i - width] != id)
+            || (i + width < labels.count && labels[i + width] != id)
+    }
+
     static func labelPixel(_ pixels: [UInt16], at i: Int, width: Int, over base: SIMD3<Float>? = nil) -> SIMD4<UInt8> {
         let id = pixels[i]
         let color: SIMD3<Float>
@@ -222,11 +235,21 @@ public enum HeadlessExporter {
     ) -> SIMD3<Float> {
         var color = baseRGB
         for layer in layers {
-            guard i < layer.plane.pixels.count else { continue }
-            let id = layer.plane.pixels[i]
-            guard id > 0 else { continue }
-            let edge = isMaskBorder(layer.plane.pixels, at: i, id: id, width: width)
-            let tint = layer.colorARGB == 0 ? palette[Int(id)] : argbToRGB(layer.colorARGB)
+            let id32: UInt32
+            let edge: Bool
+            if let m32 = layer.mask32, i < m32.labels.count, m32.width == width {
+                id32 = m32.labels[i]
+                guard id32 > 0 else { continue }
+                edge = isMaskBorder32(m32.labels, at: i, id: id32, width: width)
+            } else {
+                guard i < layer.plane.pixels.count else { continue }
+                let id16 = layer.plane.pixels[i]
+                guard id16 > 0 else { continue }
+                id32 = UInt32(id16)
+                edge = isMaskBorder(layer.plane.pixels, at: i, id: id16, width: width)
+            }
+            let paletteIdx = Int(id32 <= UInt32(UInt16.max) ? id32 : ((id32 - 1) % 65535) + 1)
+            let tint = layer.colorARGB == 0 ? palette[paletteIdx] : argbToRGB(layer.colorARGB)
             let k = min(1.0, max(0.0, layer.opacity / 0.85))
             switch layer.style {
             case 1: // Outlines only

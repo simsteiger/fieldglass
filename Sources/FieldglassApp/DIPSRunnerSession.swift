@@ -9,9 +9,15 @@ final class DIPSRunnerSession {
     static let executableKey = "FGDipsExecutablePath"
     static let spotiflowPythonKey = "FGSpotiflowPythonPath"
     static let cellposePythonKey = "FGCellposePythonPath"
+    static let zprojectMethods: [String] = ["maximum", "mean", "median", "sum", "minimum", "std", "variance"]
+    private static let nonPythonReadableExtensions: Set<String> = [
+        "zarr", "nrrd", "czi", "nd2", "lif", "lsm", "oib", "oif", "vsi", "heic", "heif", "webp", "jp2"
+    ]
 
     var kind: DIPSCommandKind = .process
     var options = DIPSCommandOptions()
+    /// Single-method projection choice strictly for `.zproject` (decoupled from `.process`'s comma-separated `options.projection`).
+    var zprojectMethod: String = "maximum"
     var inputPath = ""
     private(set) var executableOverride = UserDefaults.standard.string(forKey: DIPSRunnerSession.executableKey) ?? ""
     private(set) var supportsStitchBorderCrop = false
@@ -36,12 +42,45 @@ final class DIPSRunnerSession {
     private(set) var lastCellposeLoadToken: Int?
     private(set) var lastRunSourceLoadToken: Int?
     private(set) var lastCellposeModelName: String?
+    private(set) var lastCellposeObjectCount: Int?
     private(set) var cellposePythonOverride = UserDefaults.standard.string(forKey: DIPSRunnerSession.cellposePythonKey) ?? ""
     @ObservationIgnored private var cellposePrimaryChannelInitialized = false
     @ObservationIgnored private var userPickedCustomCellposePath = false
     @ObservationIgnored private var preparedDenoiseSourceFolder: String?
     @ObservationIgnored private var preparedExperimentRootPath: String?
+    private final class StagedTempFileHolder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var url: URL?
+
+        func replace(with newURL: URL?) {
+            let previous: URL? = lock.withLock {
+                let old = url
+                url = newURL
+                return old
+            }
+            if let previous, previous != newURL {
+                try? FileManager.default.removeItem(at: previous)
+            }
+        }
+
+        func clearAndDelete() {
+            let previous: URL? = lock.withLock {
+                let old = url
+                url = nil
+                return old
+            }
+            if let previous {
+                try? FileManager.default.removeItem(at: previous)
+            }
+        }
+    }
+
+    @ObservationIgnored private let stagedTempTIFFHolder = StagedTempFileHolder()
     @ObservationIgnored var onCellposeSucceeded: (@MainActor (URL, CellposeOutputMode, String, String, String, Int?) -> Void)?
+
+    deinit {
+        stagedTempTIFFHolder.clearAndDelete()
+    }
 
     private(set) var console = ""
     private(set) var isRunning = false
@@ -74,6 +113,8 @@ final class DIPSRunnerSession {
         lastCellposeLoadToken = nil
         lastRunSourceLoadToken = nil
         lastCellposeModelName = nil
+        lastCellposeObjectCount = nil
+        cleanupStagedTempTIFF()
         cellposePrimaryChannelInitialized = false
         userPickedCustomCellposePath = false
         preparedDenoiseSourceFolder = nil
@@ -109,6 +150,7 @@ final class DIPSRunnerSession {
             UserDefaults.standard.set(trimmed, forKey: Self.executableKey)
         }
         refreshStitchOptionSupportIfNeeded()
+        NotificationCenter.default.post(name: .fieldglassPreferencesDidChange, object: self)
     }
 
     func setSpotiflowPythonOverride(_ path: String) {
@@ -120,6 +162,7 @@ final class DIPSRunnerSession {
         } else {
             UserDefaults.standard.set(trimmed, forKey: Self.spotiflowPythonKey)
         }
+        NotificationCenter.default.post(name: .fieldglassPreferencesDidChange, object: self)
     }
 
     func setCellposePythonOverride(_ path: String) {
@@ -130,6 +173,29 @@ final class DIPSRunnerSession {
             UserDefaults.standard.removeObject(forKey: Self.cellposePythonKey)
         } else {
             UserDefaults.standard.set(trimmed, forKey: Self.cellposePythonKey)
+        }
+        NotificationCenter.default.post(name: .fieldglassPreferencesDidChange, object: self)
+    }
+
+    /// Reloads CLI/Python override paths from `UserDefaults` when Preferences change in another window.
+    func reloadOverridesFromDefaults() {
+        let nextExec = UserDefaults.standard.string(forKey: Self.executableKey) ?? ""
+        if executableOverride != nextExec {
+            executableOverride = nextExec
+            cachedExecutableKey = nil
+            probedBorderCropExecutablePath = nil
+            supportsStitchBorderCrop = false
+            refreshStitchOptionSupportIfNeeded()
+        }
+        let nextSpot = UserDefaults.standard.string(forKey: Self.spotiflowPythonKey) ?? ""
+        if spotiflowPythonOverride != nextSpot {
+            spotiflowPythonOverride = nextSpot
+            cachedSpotiflowPythonKey = nil
+        }
+        let nextCellpose = UserDefaults.standard.string(forKey: Self.cellposePythonKey) ?? ""
+        if cellposePythonOverride != nextCellpose {
+            cellposePythonOverride = nextCellpose
+            cachedCellposePythonKey = nil
         }
     }
 
@@ -207,10 +273,15 @@ final class DIPSRunnerSession {
     }
 
     var arguments: [String] {
-        DIPSRunner.buildArguments(
+        var effectiveOptions = options
+        if kind == .zproject {
+            let trimmed = zprojectMethod.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            effectiveOptions.projection = Self.zprojectMethods.contains(trimmed) ? trimmed : "maximum"
+        }
+        return DIPSRunner.buildArguments(
             kind: kind,
             inputURL: inputURL,
-            options: options,
+            options: effectiveOptions,
             supportsBorderCrop: supportsStitchBorderCrop,
             denoiseSourceFolder: resolvedDenoiseSourceFolder
         )
@@ -423,11 +494,11 @@ final class DIPSRunnerSession {
         case "foci":
             cellposeConfig.modelNameOrPath = "cpsam"
             cellposeConfig.secondaryChannelIndex = nil
-            cellposeConfig.diameterPx = 0
-            cellposeConfig.cellprobThreshold = 0.0
-            cellposeConfig.flowThreshold = 0.4
+            cellposeConfig.diameterPx = 10
+            cellposeConfig.flowThreshold = 0.80
+            cellposeConfig.cellprobThreshold = -1.0
             cellposeConfig.minSizePx = 5
-            cellposeConfig.intensityScaling = .log
+            cellposeConfig.intensityScaling = .linear
             cellposeConfig.layerName = "Foci"
         default:
             cellposeConfig.modelNameOrPath = preset
@@ -546,9 +617,19 @@ final class DIPSRunnerSession {
             ? SpotiflowRunner.defaultSpotsDirectory(for: b, fallbackDirectory: b.sourceDirectory)
             : spotiflowOutputURL
         lastSpotiflowOutputURL = outDir
+        let staged: (bundle: ChannelBundle, isStaged2D: Bool)
+        do {
+            staged = try stageBundleToTempTIFFIfNeeded(b)
+        } catch {
+            launchError = "Could not stage image as 16-bit TIFF for Spotiflow: \(error.localizedDescription)"
+            return
+        }
         let spec = SpotiflowRunner.buildSpec(
-            bundle: b, runs: activeRuns, outputSpotsDir: outDir,
-            roiGeometries: roiGeometries, currentZ: currentZ, useMIP: isMIP, currentT: currentT
+            bundle: staged.bundle, runs: activeRuns, outputSpotsDir: outDir,
+            roiGeometries: roiGeometries,
+            currentZ: staged.isStaged2D ? nil : currentZ,
+            useMIP: staged.isStaged2D ? false : isMIP,
+            currentT: staged.isStaged2D ? nil : currentT
         )
         do {
             let (scriptURL, specURL) = try SpotiflowRunner.prepareExecutionFiles(spec: spec)
@@ -556,6 +637,7 @@ final class DIPSRunnerSession {
             launchProcess(executable: py, arguments: ["-u", scriptURL.path, specURL.path],
                           workingDirectory: b.sourceDirectory, header: header)
         } catch {
+            cleanupStagedTempTIFF()
             launchError = "Could not prepare Spotiflow batch: \(error.localizedDescription)"
         }
     }
@@ -589,6 +671,7 @@ final class DIPSRunnerSession {
             ? CellposeRunner.defaultOutputMaskURL(for: b, modelName: cellposeConfig.modelNameOrPath, layerName: cellposeConfig.layerName)
             : cellposeOutputMaskURL
         lastCellposeDidAutoAttach = false
+        lastCellposeObjectCount = nil
         lastCellposeLoadToken = loadToken
         lastCellposeModelName = cellposeConfig.modelNameOrPath
         lastCellposeOutputMode = cellposeConfig.outputMode
@@ -597,15 +680,22 @@ final class DIPSRunnerSession {
             ? (cellposeConfig.modelNameOrPath == "cpsam" ? "CellposeSAM" : URL(fileURLWithPath: cellposeConfig.modelNameOrPath).lastPathComponent)
             : trimmedLayer
         lastCellposeScopeLabel = roiGeometries.isEmpty ? "Full Image" : (roiGeometries.count == 1 ? roiGeometries[0].name : "\(roiGeometries.count) ROIs")
+        let staged: (bundle: ChannelBundle, isStaged2D: Bool)
+        do {
+            staged = try stageBundleToTempTIFFIfNeeded(b)
+        } catch {
+            launchError = "Could not stage image as 16-bit TIFF for Cellpose: \(error.localizedDescription)"
+            return
+        }
         let spec = CellposeRunner.buildSpec(
-            bundle: b,
+            bundle: staged.bundle,
             config: cellposeConfig,
             outputMaskURL: requestedOut,
             activeROIRect: activeROIRect,
             roiGeometries: roiGeometries,
-            currentZ: currentZ,
-            useMIP: isMIP,
-            currentT: currentT
+            currentZ: staged.isStaged2D ? nil : currentZ,
+            useMIP: staged.isStaged2D ? false : isMIP,
+            currentT: staged.isStaged2D ? nil : currentT
         )
         // Always record the actual resolved spec path (after non-overwrite protection) so auto-attach
         // NEVER looks at a stale/pre-redirect path!
@@ -621,8 +711,68 @@ final class DIPSRunnerSession {
             launchProcess(executable: py, arguments: ["-u", scriptURL.path, specURL.path],
                           workingDirectory: b.sourceDirectory, header: header)
         } catch {
+            cleanupStagedTempTIFF()
             launchError = "Could not prepare Cellpose run: \(error.localizedDescription)"
         }
+    }
+
+    /// Stages non-Python-readable image formats (`.zarr`, `.nrrd`, `.czi`, `.nd2`, `.lif`, `.lsm`, `.oib`, `.oif`, `.vsi`,
+    /// `.heic`, `.heif`, `.webp`, `.jp2`, or directory sources) to a clean temporary multi-channel 16-bit TIFF so Cellpose
+    /// and Spotiflow always read exact loaded 16-bit planes without crashing on proprietary/directory inputs.
+    private func stageBundleToTempTIFFIfNeeded(_ bundle: ChannelBundle) throws -> (bundle: ChannelBundle, isStaged2D: Bool) {
+        cleanupStagedTempTIFF()
+        let fm = FileManager.default
+        let needsStaging = bundle.channels.contains { ch in
+            let url = ch.plane.url
+            var isDir: ObjCBool = false
+            let exists = fm.fileExists(atPath: url.path, isDirectory: &isDir)
+            if !exists || isDir.boolValue { return true }
+            return Self.nonPythonReadableExtensions.contains(url.pathExtension.lowercased())
+        }
+        guard needsStaging else { return (bundle, false) }
+
+        let stageDir = fm.temporaryDirectory.appendingPathComponent("FieldglassMLStaging", isDirectory: true)
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        let stagedURL = stageDir.appendingPathComponent("fieldglass-ml-stage-\(UUID().uuidString.prefix(8)).tif")
+        try HeadlessExporter.writeRaw16BitTIFF(bundle: bundle, to: stagedURL, showRaw: false, preserveAllChannels: true)
+        stagedTempTIFFHolder.replace(with: stagedURL)
+
+        let stagedChannels: [LoadedChannel] = bundle.channels.map { ch in
+            let plane = TIFFPlane(url: stagedURL, metadata: ch.plane.metadata, pixels: ch.plane.pixels)
+            return LoadedChannel(
+                id: ch.id,
+                index: ch.index,
+                label: ch.label,
+                wavelengthNm: ch.wavelengthNm,
+                plane: plane,
+                stats: ch.stats,
+                rawSiblingURL: nil,
+                rawPlane: nil,
+                display: ch.display
+            )
+        }
+        let stagedBundle = ChannelBundle(
+            title: bundle.title,
+            sourceDirectory: bundle.sourceDirectory,
+            width: bundle.width,
+            height: bundle.height,
+            channels: stagedChannels,
+            isStandardRGB: bundle.isStandardRGB,
+            physicalSizeXUm: bundle.physicalSizeXUm,
+            physicalSizeYUm: bundle.physicalSizeYUm,
+            fileFormat: "TIFF",
+            isLabelMask: bundle.isLabelMask,
+            maskURL: bundle.maskURL,
+            maskPlane: bundle.maskPlane,
+            maskCellCount: bundle.maskCellCount,
+            stackDimensions: nil,
+            sourceURLs: bundle.sourceURLs
+        )
+        return (stagedBundle, true)
+    }
+
+    func cleanupStagedTempTIFF() {
+        stagedTempTIFFHolder.clearAndDelete()
     }
 
     private func launchProcess(executable: URL, arguments: [String], workingDirectory: URL, header: String) {
@@ -649,6 +799,7 @@ final class DIPSRunnerSession {
         } catch {
             isRunning = false
             finishedAt = Date()
+            cleanupStagedTempTIFF()
             launchError = error.localizedDescription
         }
     }
@@ -686,6 +837,7 @@ final class DIPSRunnerSession {
         isRunning = false
         finishedAt = Date()
         process = nil
+        cleanupStagedTempTIFF()
         if code == 0, !wasCancelled {
             ChannelLoader.invalidateCaches()
             if completedKind == .cellpose {
@@ -694,7 +846,10 @@ final class DIPSRunnerSession {
                    FileManager.default.fileExists(atPath: redirected.path) {
                     lastCellposeOutputMaskURL = redirected
                 }
+                let parsedCount = Self.readCellposeObjectCount(maskURL: lastCellposeOutputMaskURL, console: console)
+                lastCellposeObjectCount = parsedCount
                 if autoAttachCellposeMask,
+                   parsedCount != 0,
                    let maskURL = lastCellposeOutputMaskURL,
                    FileManager.default.fileExists(atPath: maskURL.path),
                    let cb = onCellposeSucceeded {
@@ -709,6 +864,29 @@ final class DIPSRunnerSession {
                 }
             }
         }
+    }
+
+    private static func readCellposeObjectCount(maskURL: URL?, console: String) -> Int? {
+        if let maskURL {
+            let metaURL = maskURL.deletingPathExtension().appendingPathExtension("cellpose.json")
+            if let data = try? Data(contentsOf: metaURL),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let count = obj["cell_count"] as? Int {
+                return count
+            }
+        }
+        // Fallback: parse "[Fieldglass Cellpose] Done in 1.23s (mps) — 7 objects -> /path/..."
+        for line in console.split(separator: "\n").reversed() {
+            if line.contains("[Fieldglass Cellpose] Done in "),
+               let dash = line.range(of: " — "),
+               let objWord = line.range(of: " objects", range: dash.upperBound..<line.endIndex) {
+                let rawNum = line[dash.upperBound..<objWord.lowerBound]
+                    .replacingOccurrences(of: ",", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+                if let n = Int(rawNum) { return n }
+            }
+        }
+        return nil
     }
 
     private static func parseWrittenCellposeMaskPath(from log: String) -> URL? {

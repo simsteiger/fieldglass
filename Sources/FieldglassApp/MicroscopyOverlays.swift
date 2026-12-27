@@ -47,6 +47,10 @@ struct CanvasOverlays: View {
                 }
                 if showWorkbench, model.showSpotiflowOverlay, let ds = model.effectiveSpotiflow {
                     SpotiflowCanvasOverlay(model: model, dataset: ds)
+                    SpotHoverSelectionOverlay(model: model)
+                }
+                if showWorkbench, !model.spotCompartmentHighlightIDs.isEmpty {
+                    SpotCompartmentHighlightOverlay(model: model)
                 }
                 if showWorkbench, (model.showBigWarpLandmarks || model.isPlacingLandmark || model.pendingFixedPoint != nil),
                    (!model.bigWarpLandmarks.isEmpty || model.pendingFixedPoint != nil) {
@@ -63,13 +67,12 @@ struct CanvasOverlays: View {
                     ManagedROIsCanvasOverlay(model: model)
                 }
                 // Live 9×9 Pixel Matrix highlight reticle & chosen center pixel box directly on the image!
-                if showWorkbench, model.showPixelMatrix, let targetCoord = model.pinnedPixelMatrixCoord ?? model.cursor {
-                    PixelMatrixCanvasHighlight(model: model, centerCoord: targetCoord, isPinned: model.pinnedPixelMatrixCoord != nil)
+                if showWorkbench, model.showPixelMatrix {
+                    PixelMatrixCanvasHighlightHost(model: model)
                 }
                 // Synced multi-window remote cursor reticle (visible in sibling windows when Window Sync is ON).
-                if model.syncWindowsEnabled, model.cursor == nil, let remote = model.remoteSyncedCursor,
-                   let b = model.bundle, remote.x >= 0, remote.y >= 0, remote.x < b.width, remote.y < b.height {
-                    SyncedCursorCrosshairOverlay(model: model, coord: remote)
+                if model.syncWindowsEnabled {
+                    SyncedCursorCrosshairHost(model: model)
                 }
 
                 let showLineProfile = model.lineProfile != nil && model.gridLayout == nil
@@ -87,10 +90,10 @@ struct CanvasOverlays: View {
                     .padding(.horizontal, 12)
                     .padding(.bottom, safeCornerBottomPad)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
-                } else if showWorkbench, let id = model.selectedCellID, let b = model.bundle, model.spatialBundle == nil {
+                } else if showWorkbench, let id32 = model.selectedCellID32 ?? model.selectedCellID.map(UInt32.init), let b = model.bundle, model.spatialBundle == nil {
                     let dockTopRight = showLineProfile && canvasH < 720
                     let alignment: Alignment = showLineProfile ? (dockTopRight ? .topTrailing : .topLeading) : .bottomLeading
-                    CellInspectorCard(model: model, bundle: b, id: id)
+                    CellInspectorCard(model: model, bundle: b, id32: id32)
                         .padding(.top, showLineProfile ? cellTopPad : 12)
                         .padding(.horizontal, 12)
                         .padding(.bottom, safeCornerBottomPad)
@@ -176,6 +179,27 @@ struct CanvasOverlays: View {
                         if !hasModalDrawBar, model.showSpotiflowOverlay, let ds = model.effectiveSpotiflow {
                             SpotiflowTopRibbon(model: model, dataset: ds, maxWidth: maxRibbonW)
                         }
+                        if !hasModalDrawBar, !model.spotCompartmentHighlightIDs.isEmpty {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(Color(red: 0.14, green: 0.92, blue: 1.0))
+                                    .frame(width: 7, height: 7)
+                                Text(verbatim: "Compartment Highlight · \(Fmt.grouped(model.spotCompartmentHighlightIDs.count)) spot\(model.spotCompartmentHighlightIDs.count == 1 ? "" : "s")")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(Darkroom.text)
+                                    .lineLimit(1)
+                                Button("Clear") {
+                                    model.clearSpotCompartmentHighlight()
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                                .fixedSize()
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 4.5)
+                            .background(Capsule().fill(Color.black.opacity(0.84)))
+                            .overlay(Capsule().strokeBorder(Color(red: 0.14, green: 0.92, blue: 1.0).opacity(0.60)))
+                            .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+                            .frame(maxWidth: maxRibbonW)
+                        }
                         if model.isPlacingLandmark {
                             HStack(spacing: 6) {
                                 Image(systemName: "plus.viewfinder")
@@ -248,7 +272,7 @@ struct CanvasOverlays: View {
                                 .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
                             }
                         }
-                        if !hasModalDrawBar, model.thresholdEnabled, let b = model.bundle, !b.isLabelMask {
+                        if !hasModalDrawBar, model.thresholdEnabled, !model.isDepthColorProjectionActive, let b = model.bundle, !b.isLabelMask {
                             let cov = model.liveThresholdCoverage()
                             let chLabel = b.channels.indices.contains(model.thresholdChannelIndex) ? b.channels[model.thresholdChannelIndex].label : "Ch 1"
                             let scopeTag = model.analysisScope == .fullImage ? "" : " · \(model.analysisScopeDisplayLabel)"
@@ -268,8 +292,10 @@ struct CanvasOverlays: View {
                                 .buttonStyle(DarkroomButtonStyle(compact: true))
                                 .fixedSize()
                                 Button("Off") {
-                                    model.thresholdEnabled = false
-                                    model.requestRedraw()
+                                    if model.thresholdEnabled {
+                                        model.toggleThresholdOverlay()
+                                        model.bumpDisplayRevision()
+                                    }
                                 }
                                 .buttonStyle(DarkroomButtonStyle(compact: true))
                                 .fixedSize()
@@ -380,6 +406,7 @@ struct CanvasROIActionRibbon: View {
     let model: AppModel
     let region: ActiveRegionContext
     var maxWidth: CGFloat = 760
+    @ViewState private var showAnalyzeActions = false
     @ViewState private var showMoreActions = false
 
     var body: some View {
@@ -417,28 +444,11 @@ struct CanvasROIActionRibbon: View {
                 .foregroundStyle(accent)
             Text(verbatim: "\(region.title) · \(Int(roi.width.rounded()))×\(Int(roi.height.rounded()))")
                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .monospacedDigit()
                 .foregroundStyle(Darkroom.text)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: compact ? 135 : 190, alignment: .leading)
-
-            if !region.isManagedROI {
-                Button { model.addCurrentSelectionToROIManager() } label: {
-                    Label(compact ? "ROI" : "Save ROI", systemImage: "plus")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                .fixedSize()
-                .help("Promote Crop Box into Multi-ROI Manager (T)")
-            }
-
-            if model.canOpenZOrtho {
-                Button { model.openZOrthoForActiveRegion() } label: {
-                    Label("3D Z", systemImage: "cube")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: region.isManagedROI))
-                .fixedSize()
-                .help("Inspect exact region across all Z planes")
-            }
 
             Button { model.copyCroppedImageToClipboard(region.rect, title: region.title) } label: {
                 if compact {
@@ -451,104 +461,142 @@ struct CanvasROIActionRibbon: View {
             .fixedSize()
             .help("Copy cropped publication PNG to clipboard")
 
-            Button { model.openActiveRegionInNewWindow() } label: {
-                if compact {
-                    Image(systemName: "macwindow.badge.plus")
-                } else {
-                    Label("New Window", systemImage: "macwindow.badge.plus")
-                }
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .fixedSize()
-            .help("Open this region in an independent Fieldglass darkroom window (⇧⌘N)")
-
-            Button { model.presentSaveDatasetPanel(cropRect: region.rect, suggestedTitle: region.title) } label: {
-                if compact {
-                    Image(systemName: "square.and.arrow.down")
-                } else {
-                    Label("Save…", systemImage: "square.and.arrow.down")
-                }
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .fixedSize()
-            .help("Save this region as a lossless 16-bit dataset")
-
             Button { model.openExportForActiveRegion() } label: {
                 if compact {
                     Image(systemName: "square.and.arrow.up")
                 } else {
-                    Label("Export", systemImage: "square.and.arrow.up")
+                    Label("Export ROI", systemImage: "square.and.arrow.up")
                 }
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .fixedSize()
             .help("Open Export cropped to this region")
 
-            Button { model.sendActiveRegionToFiji() } label: {
-                Label("Fiji", systemImage: "arrow.up.forward.app")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .fixedSize()
-            .help("Send 16-bit lossless ImageJ crop with native LUTs to Fiji")
-
             Button {
-                showMoreActions.toggle()
+                showMoreActions = false
+                showAnalyzeActions.toggle()
             } label: {
                 HStack(spacing: 3) {
                     Text("Analyze").font(.system(size: 10.5, weight: .semibold))
-                    Image(systemName: "chevron.up").font(.system(size: 7, weight: .bold))
+                    Image(systemName: "chevron.up").font(.system(size: 7.5, weight: .bold))
                 }
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: showMoreActions))
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: showAnalyzeActions))
             .fixedSize()
-            .popover(isPresented: $showMoreActions, arrowEdge: .top) {
+            .popover(isPresented: $showAnalyzeActions, arrowEdge: .top) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(verbatim: "ACTIONS FOR \(region.title.uppercased())")
-                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                    Text(verbatim: "ANALYZE \(region.title.uppercased())")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
                         .tracking(0.6)
                         .foregroundStyle(Darkroom.tertiary)
                     if model.bundle?.isLabelMask != true {
-                        Button { showMoreActions = false; model.openCellposeForActiveRegion(restrictToROI: true, scope: .activeRegion) } label: {
+                        Button { showAnalyzeActions = false; model.openCellposeForActiveRegion(restrictToROI: true, scope: .activeRegion) } label: {
                             Label("Run Cellpose / SAM on Region…", systemImage: "brain.head.profile").frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                        .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
 
-                        Button { showMoreActions = false; model.runner.spotiflowROIScope = .activeRegion; model.openRunner(.spots) } label: {
+                        Button { showAnalyzeActions = false; model.runner.spotiflowROIScope = .activeRegion; model.openRunner(.spots) } label: {
                             Label("Run Spotiflow / RS-FISH on Region…", systemImage: "sparkles").frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
 
-                        Button { showMoreActions = false; model.openThresholdForActiveRegion() } label: {
+                        Button { showAnalyzeActions = false; model.openThresholdForActiveRegion() } label: {
                             Label("GPU Threshold inside Region", systemImage: "slider.horizontal.3").frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
 
                         if (model.bundle?.channels.count ?? 0) >= 2 || model.compareBundle != nil {
-                            Button { showMoreActions = false; model.openColocalizationForActiveRegion() } label: {
+                            Button { showAnalyzeActions = false; model.openColocalizationForActiveRegion() } label: {
                                 Label("2D Colocalization inside Region", systemImage: "circle.grid.cross").frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
                         }
                     }
                     if model.hasActiveSegmentationMask {
                         Button {
-                            showMoreActions = false
+                            showAnalyzeActions = false
                             model.openMaskManager()
                             model.extractActiveMaskStats(scope: .activeRegion)
                         } label: {
                             Label("Extract Mask Object Stats in Region", systemImage: "circle.hexagongrid").frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
                     }
                     if model.effectiveSpotiflow != nil {
-                        Button { showMoreActions = false; model.openSpotsForActiveRegion() } label: {
+                        Button { showAnalyzeActions = false; model.openSpotsForActiveRegion() } label: {
                             Label("Investigate Existing Spots in Region", systemImage: "scope").frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
                     }
                 }
                 .padding(10)
                 .frame(width: 248)
+                .background(Darkroom.sidebar)
+            }
+
+            Button {
+                showAnalyzeActions = false
+                showMoreActions.toggle()
+            } label: {
+                HStack(spacing: 3) {
+                    Text("More").font(.system(size: 10.5, weight: .semibold))
+                    Image(systemName: "chevron.up").font(.system(size: 7.5, weight: .bold))
+                }
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: showMoreActions))
+            .fixedSize()
+            .help("Save ROI, 3D Z-View, New Window, Save 16-bit Dataset, or Send to Fiji")
+            .popover(isPresented: $showMoreActions, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(verbatim: "REGION ACTIONS")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .tracking(0.6)
+                        .foregroundStyle(Darkroom.tertiary)
+
+                    if !region.isManagedROI {
+                        Button { showMoreActions = false; model.addCurrentSelectionToROIManager() } label: {
+                            HStack {
+                                Label("Save as Managed ROI", systemImage: "plus")
+                                Spacer(minLength: 8)
+                                Text("T").font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                    }
+
+                    if model.canOpenZOrtho {
+                        Button { showMoreActions = false; model.openZOrthoForActiveRegion() } label: {
+                            Label("Inspect in 3D Z-View", systemImage: "cube")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                    }
+
+                    Button { showMoreActions = false; model.openActiveRegionInNewWindow() } label: {
+                        HStack {
+                            Label("New Window", systemImage: "macwindow.badge.plus")
+                            Spacer(minLength: 8)
+                            Text("⇧⌘N").font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+
+                    Button { showMoreActions = false; model.presentSaveDatasetPanel(cropRect: region.rect, suggestedTitle: region.title) } label: {
+                        Label("Save 16-bit Dataset…", systemImage: "square.and.arrow.down")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+
+                    Button { showMoreActions = false; model.sendActiveRegionToFiji() } label: {
+                        Label("Send to Fiji", systemImage: "arrow.up.forward.app")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                }
+                .padding(10)
+                .frame(width: 224)
                 .background(Darkroom.sidebar)
             }
 
@@ -1101,10 +1149,43 @@ private struct RulerOverlay: View {
 
 // MARK: - Live multi-channel 1D + 2D Straightened Line Profile + Line Width + 3D Line-Z
 
+@MainActor
+private final class LineProfileStripCache {
+    struct Key: Equatable {
+        let loadToken: Int
+        let textureGeneration: Int
+        let displayRevision: Int
+        let showRaw: Bool
+        let ruler: RulerLine?
+        let widthPx: Int
+        let pointsCount: Int
+        let channelIndex: Int
+        let display: ChannelDisplaySettings
+    }
+
+    private var entries: [Int: (key: Key, image: NSImage)] = [:]
+
+    nonisolated init() {}
+
+    func image(for key: Key, render: () -> CGImage?) -> NSImage? {
+        if let cached = entries[key.channelIndex], cached.key == key {
+            return cached.image
+        }
+        guard let cg = render() else {
+            entries.removeValue(forKey: key.channelIndex)
+            return nil
+        }
+        let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        entries[key.channelIndex] = (key, img)
+        return img
+    }
+}
+
 private struct LineProfilePanel: View {
     let model: AppModel
     var showWorkbench = true
     var maxWidth: CGFloat = 348
+    @ViewState private var stripCache = LineProfileStripCache()
 
     var body: some View {
         if let profile = model.lineProfile, let b = model.bundle {
@@ -1221,9 +1302,22 @@ private struct LineProfilePanel: View {
                             .foregroundStyle(ch.display.tint.color)
                             .frame(width: 40, alignment: .trailing)
                         GeometryReader { geo in
+                            let stripKey = LineProfileStripCache.Key(
+                                loadToken: model.loadToken,
+                                textureGeneration: model.textureGeneration,
+                                displayRevision: model.displayRevision,
+                                showRaw: model.showRaw,
+                                ruler: model.ruler,
+                                widthPx: profile.widthPx,
+                                pointsCount: count,
+                                channelIndex: c,
+                                display: ch.display
+                            )
                             ZStack(alignment: .leading) {
-                                if let img = renderStripCGImage(profile: profile, channelIndex: c, display: ch.display) {
-                                    Image(nsImage: NSImage(cgImage: img, size: NSSize(width: img.width, height: img.height)))
+                                if let nsImg = stripCache.image(for: stripKey, render: {
+                                    renderStripCGImage(profile: profile, channelIndex: c, display: ch.display)
+                                }) {
+                                    Image(nsImage: nsImg)
                                         .resizable()
                                         .interpolation(.none)
                                 }
@@ -1437,8 +1531,8 @@ struct OverlayToggleButtons: View {
                                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                             }
                             Image(systemName: "chevron.down")
-                                .font(.system(size: 7, weight: .bold))
-                                .foregroundStyle(anyManagerActive ? Color.black.opacity(0.65) : Darkroom.tertiary)
+                                .font(.system(size: 7.5, weight: .bold))
+                                .foregroundStyle(anyManagerActive ? Darkroom.secondary : Darkroom.tertiary)
                         }
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: anyManagerActive || showToolsPopover))
@@ -1447,7 +1541,7 @@ struct OverlayToggleButtons: View {
                     .popover(isPresented: $showToolsPopover, arrowEdge: .top) {
                         VStack(alignment: .leading, spacing: 5) {
                             Text("WORKBENCH MANAGERS")
-                                .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
                                 .tracking(0.6)
                                 .foregroundStyle(Darkroom.tertiary)
                                 .padding(.bottom, 1)
@@ -1456,50 +1550,50 @@ struct OverlayToggleButtons: View {
                                     Label("ROI Manager", systemImage: "selection.pin.in.out")
                                     Spacer(minLength: 8)
                                     if !model.managedROIs.isEmpty {
-                                        Text(verbatim: "\(model.managedROIs.count)").font(.system(size: 9.5, design: .monospaced))
+                                        Text(verbatim: "\(model.managedROIs.count)").font(.system(size: 10, design: .monospaced))
                                     }
-                                    Text("⇧⌘R").font(.system(size: 9, design: .monospaced)).foregroundStyle(model.showROIManager ? Color.black.opacity(0.6) : Darkroom.tertiary)
+                                    Text("⇧⌘R").font(.system(size: 10, design: .monospaced)).foregroundStyle(model.showROIManager ? Darkroom.secondary : Darkroom.tertiary)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showROIManager))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showROIManager, fill: true))
 
                             Button { showToolsPopover = false; model.toggleMaskManager() } label: {
                                 HStack {
                                     Label("Masks Manager", systemImage: "circle.hexagongrid")
                                     Spacer(minLength: 8)
                                     if !model.maskLayers.isEmpty {
-                                        Text(verbatim: "\(model.maskLayers.count)").font(.system(size: 9.5, design: .monospaced))
+                                        Text(verbatim: "\(model.maskLayers.count)").font(.system(size: 10, design: .monospaced))
                                     }
-                                    Text("⇧⌘M").font(.system(size: 9, design: .monospaced)).foregroundStyle(model.showMaskManager ? Color.black.opacity(0.6) : Darkroom.tertiary)
+                                    Text("⇧⌘M").font(.system(size: 10, design: .monospaced)).foregroundStyle(model.showMaskManager ? Darkroom.secondary : Darkroom.tertiary)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMaskManager))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMaskManager, fill: true))
 
                             Button { showToolsPopover = false; model.toggleSpotManager() } label: {
                                 HStack {
                                     Label("Spots", systemImage: "sparkles")
                                     Spacer(minLength: 8)
                                     if !model.allSpotiflowRuns.isEmpty {
-                                        Text(verbatim: "\(model.allSpotiflowRuns.count)").font(.system(size: 9.5, design: .monospaced))
+                                        Text(verbatim: "\(model.allSpotiflowRuns.count)").font(.system(size: 10, design: .monospaced))
                                     }
-                                    Text("⇧⌘O").font(.system(size: 9, design: .monospaced)).foregroundStyle((model.showSpotManager || model.showSpotiflowOverlay) ? Color.black.opacity(0.6) : Darkroom.tertiary)
+                                    Text("⇧⌘O").font(.system(size: 10, design: .monospaced)).foregroundStyle((model.showSpotManager || model.showSpotiflowOverlay) ? Darkroom.secondary : Darkroom.tertiary)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager || model.showSpotiflowOverlay))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager || model.showSpotiflowOverlay, fill: true))
                             .disabled(model.bundle?.isLabelMask == true)
 
                             Button { showToolsPopover = false; model.toggleAnalysisStudio() } label: {
                                 HStack {
                                     Label("Analysis Studio", systemImage: "waveform.path.ecg")
                                     Spacer(minLength: 8)
-                                    Text("⇧⌘T").font(.system(size: 9, design: .monospaced)).foregroundStyle(model.showAnalysisStudio ? Color.black.opacity(0.6) : Darkroom.tertiary)
+                                    Text("⇧⌘T").font(.system(size: 10, design: .monospaced)).foregroundStyle(model.showAnalysisStudio ? Darkroom.secondary : Darkroom.tertiary)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showAnalysisStudio))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showAnalysisStudio, fill: true))
                             .disabled(model.bundle?.isLabelMask == true)
                         }
                         .padding(9)
@@ -1734,6 +1828,31 @@ struct ManagedROIsCanvasOverlay: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(false)
+    }
+}
+
+/// Isolates live `model.cursor` observation out of `CanvasOverlays.body` so 120 Hz pointer motion never invalidates sibling overlays.
+private struct PixelMatrixCanvasHighlightHost: View {
+    let model: AppModel
+
+    var body: some View {
+        if let targetCoord = model.pinnedPixelMatrixCoord ?? model.cursor {
+            PixelMatrixCanvasHighlight(model: model, centerCoord: targetCoord, isPinned: model.pinnedPixelMatrixCoord != nil)
+        }
+    }
+}
+
+/// Isolates live `model.cursor` and `model.remoteSyncedCursor` observation out of `CanvasOverlays.body`.
+private struct SyncedCursorCrosshairHost: View {
+    let model: AppModel
+
+    var body: some View {
+        if model.cursor == nil, let remote = model.remoteSyncedCursor {
+            let sz = model.spotOverlayImageSize
+            if remote.x >= 0, remote.y >= 0, CGFloat(remote.x) < sz.width, CGFloat(remote.y) < sz.height {
+                SyncedCursorCrosshairOverlay(model: model, coord: remote)
+            }
+        }
     }
 }
 
@@ -2074,5 +2193,88 @@ struct LUTMenu: View {
             .frame(width: 310)
             .background(Darkroom.card)
         }
+    }
+}
+
+/// Distinct canvas highlight overlay for compartment-filtered spot subsets (`model.spotCompartmentHighlightIDs`).
+/// Kept completely separate from `spotColocHighlightIDs` so compartment highlighting never triggers an "Overlap" ribbon.
+struct SpotCompartmentHighlightOverlay: View {
+    let model: AppModel
+
+    var body: some View {
+        let spots = model.resolvedCompartmentHighlightSpots()
+        let s = max(model.backingScale, 0.5)
+        let tiles = model.renderTiles
+        let channelMeta = model.spotOverlayChannelMeta
+
+        Canvas { ctx, _ in
+            guard !spots.isEmpty else { return }
+            let pxScale = CGFloat(model.scale / s)
+            let origin = model.viewOrigin
+            let haloRadius: CGFloat = min(11.0, max(4.5, pxScale * 2.4))
+            let innerRadius: CGFloat = max(2.2, haloRadius * 0.58)
+            let accent = Color(red: 0.14, green: 0.92, blue: 1.0)
+            let gridCell: CGFloat = 3.0
+            let useThinning = pxScale < 1.25 && spots.count > 2000
+
+            for tile in tiles {
+                guard tile.source == .primary || tile.source == .mergedComposite else { continue }
+                let tileRectPt = CGRect(
+                    x: tile.rect.minX / s,
+                    y: tile.rect.minY / s,
+                    width: tile.rect.width / s,
+                    height: tile.rect.height / s
+                )
+                guard tileRectPt.width > 2, tileRectPt.height > 2 else { continue }
+
+                let ox = (tile.rect.minX + origin.x) / s
+                let oy = (tile.rect.minY + origin.y) / s
+                let padImg = Double(16.0 / max(pxScale, 0.01))
+                let minImgX = Double((tileRectPt.minX - ox) / max(pxScale, 0.001)) - padImg
+                let maxImgX = Double((tileRectPt.maxX - ox) / max(pxScale, 0.001)) + padImg
+                let minImgY = Double((tileRectPt.minY - oy) / max(pxScale, 0.001)) - padImg
+                let maxImgY = Double((tileRectPt.maxY - oy) / max(pxScale, 0.001)) + padImg
+
+                let tileChannel: SpotOverlayChannelInfo? = (tile.source == .primary && tile.channelIndex >= 0 && tile.channelIndex < channelMeta.count)
+                    ? channelMeta[tile.channelIndex]
+                    : nil
+
+                let gridCols = max(1, Int(ceil(tileRectPt.width / gridCell)))
+                let gridRows = max(1, Int(ceil(tileRectPt.height / gridCell)))
+                var occ = useThinning ? [UInt8](repeating: 0, count: gridCols * gridRows) : []
+
+                var outerPath = Path()
+                var innerPath = Path()
+                var drawnCount = 0
+
+                for spot in spots {
+                    let sx = spot.xPx + 0.5
+                    let sy = spot.yPx + 0.5
+                    guard sx >= minImgX && sx <= maxImgX && sy >= minImgY && sy <= maxImgY else { continue }
+                    if let tileChannel, !tileChannel.matches(spot) { continue }
+                    let vx = ox + CGFloat(sx) * pxScale
+                    let vy = oy + CGFloat(sy) * pxScale
+                    if useThinning {
+                        let cx = Int((vx - tileRectPt.minX) / gridCell)
+                        let cy = Int((vy - tileRectPt.minY) / gridCell)
+                        guard cx >= 0 && cx < gridCols && cy >= 0 && cy < gridRows else { continue }
+                        let idx = cy * gridCols + cx
+                        if occ[idx] != 0 { continue }
+                        occ[idx] = 1
+                    }
+                    outerPath.addEllipse(in: CGRect(x: vx - haloRadius, y: vy - haloRadius, width: haloRadius * 2, height: haloRadius * 2))
+                    innerPath.addEllipse(in: CGRect(x: vx - innerRadius, y: vy - innerRadius, width: innerRadius * 2, height: innerRadius * 2))
+                    drawnCount += 1
+                }
+                guard drawnCount > 0 else { continue }
+
+                var tileCtx = ctx
+                tileCtx.clip(to: Path(tileRectPt))
+                tileCtx.stroke(outerPath, with: .color(accent.opacity(0.32)), style: StrokeStyle(lineWidth: 3.0))
+                tileCtx.stroke(outerPath, with: .color(accent.opacity(0.95)), style: StrokeStyle(lineWidth: 1.35))
+                tileCtx.stroke(innerPath, with: .color(Color.white.opacity(0.85)), style: StrokeStyle(lineWidth: 0.85))
+            }
+        }
+        .allowsHitTesting(false)
     }
 }

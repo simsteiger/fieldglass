@@ -203,6 +203,7 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
     public let allAnnotatedSpots: [CompartmentalizedSpotRecord]
     public let cells: [CompartmentalizedCellRecord]
     public let countsByCompartment: [(compartment: String, count: Int)]
+    public let notes: [String]
 
     public init(
         config: CompartmentSelectionConfig,
@@ -212,7 +213,8 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
         matchingSpots: [CompartmentalizedSpotRecord],
         allAnnotatedSpots: [CompartmentalizedSpotRecord],
         cells: [CompartmentalizedCellRecord],
-        countsByCompartment: [(compartment: String, count: Int)]
+        countsByCompartment: [(compartment: String, count: Int)],
+        notes: [String] = []
     ) {
         self.config = config
         self.primaryMaskName = primaryMaskName
@@ -222,6 +224,7 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
         self.allAnnotatedSpots = allAnnotatedSpots
         self.cells = cells
         self.countsByCompartment = countsByCompartment
+        self.notes = notes
     }
 
     public static func == (lhs: CompartmentAnalysisResult, rhs: CompartmentAnalysisResult) -> Bool {
@@ -232,6 +235,7 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
               lhs.matchingSpots == rhs.matchingSpots,
               lhs.allAnnotatedSpots == rhs.allAnnotatedSpots,
               lhs.cells == rhs.cells,
+              lhs.notes == rhs.notes,
               lhs.countsByCompartment.count == rhs.countsByCompartment.count else {
             return false
         }
@@ -355,28 +359,10 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
     }
 
     /// Summarizes per-cell compartment distributions (or compartment spot counts when no masks are loaded)
-    /// using `SummaryTableEngine.computeStats(_:)` for complete statistical parity.
+    /// using `SummaryTableEngine` for complete statistical parity and strict channel stratification.
     public func summarize(config summaryConfig: SummaryConfig) -> SummaryTableResult {
         let metrics = summaryConfig.effectiveMetrics
-        var notes: [String] = []
-
-        func formatStat(
-            _ value: Double?,
-            metric: SummaryMetric,
-            decimals: Int,
-            isIntegerQuantity: Bool
-        ) -> String {
-            guard let v = value, v.isFinite else { return "" }
-            if metric.isIntegerMetric { return String(Int(v.rounded())) }
-            if metric == .cv { return String(format: "%.1f", v) }
-            if isIntegerQuantity {
-                switch metric {
-                case .min, .max, .sum: return String(format: "%.0f", v)
-                default: return String(format: "%.\(decimals)f", v)
-                }
-            }
-            return String(format: "%.\(decimals)f", v)
-        }
+        var summaryNotes: [String] = notes
 
         func makeRow(
             id: String,
@@ -386,35 +372,39 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
             decimals: Int = 2,
             isIntegerQuantity: Bool = false
         ) -> SummaryRow {
-            let stats = SummaryTableEngine.computeStats(values)
-            var rowCells = [groupLabel, metricLabel]
-            var sortValues: [Double?] = [nil, nil]
-            for m in metrics {
-                let v = stats.value(for: m)
-                rowCells.append(formatStat(v, metric: m, decimals: decimals, isIntegerQuantity: isIntegerQuantity))
-                sortValues.append(v)
-            }
-            return SummaryRow(id: id, groupLabel: groupLabel, metricLabel: metricLabel, cells: rowCells, sortValues: sortValues)
+            SummaryTableEngine.makeDistributionRow(
+                id: id,
+                groupLabel: groupLabel,
+                metricLabel: metricLabel,
+                values: values,
+                metrics: metrics,
+                decimals: decimals,
+                isIntegerQuantity: isIntegerQuantity
+            )
         }
 
         if cells.isEmpty {
             if !matchingSpots.isEmpty {
-                return SummaryTableEngine.summarizeSpots(
+                var spotTable = SummaryTableEngine.summarizeSpots(
                     matchingSpots.map(\.spot),
                     config: summaryConfig
                 )
+                if !summaryNotes.isEmpty {
+                    spotTable.notes = summaryNotes + spotTable.notes
+                }
+                return spotTable
             }
-            let columns: [SummaryColumn] = [
-                SummaryColumn(id: "group", title: "Group", isNumeric: false),
-                SummaryColumn(id: "measure", title: "Measure", isNumeric: false),
-            ] + metrics.map { SummaryColumn(id: "metric_\($0.columnSuffix)", title: $0.shortLabel, isNumeric: true) }
-            notes.append("No compartmentalized cells or matching spots available to summarize.")
+            let columns = SummaryTableEngine.makeColumns(groupTitle: "Group", metrics: metrics)
+            if summaryNotes.isEmpty {
+                summaryNotes.append("No compartmentalized cells or matching spots available to summarize.")
+            }
             return SummaryTableResult(
                 title: "Compartment Analysis Summary",
                 subtitle: "0 cells · 0 matching spots",
                 columns: columns,
                 rows: [],
-                notes: notes
+                notes: summaryNotes,
+                effectiveGrouping: .overall
             )
         }
 
@@ -426,9 +416,9 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
         switch summaryConfig.grouping {
         case .overall, .byChannel, .byROI:
             effectiveGrouping = summaryConfig.grouping
-        case .byFlagStatus, .byMaskLayer, .bySignalProfile, .byCellMembership:
+        case .byFlagStatus, .byMaskLayer, .byLayerAndChannel, .bySignalProfile, .byCellMembership:
             effectiveGrouping = .byChannel
-            notes.append("Grouping '\(summaryConfig.grouping.rawValue)' is not applicable to compartment records; displaying By Channel.")
+            summaryNotes.append("Grouping '\(summaryConfig.grouping.rawValue)' is not applicable to compartment records; displaying By Channel.")
         }
 
         let groupTitle: String = {
@@ -439,10 +429,7 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
             default: return "Channel"
             }
         }()
-        let columns: [SummaryColumn] = [
-            SummaryColumn(id: "group", title: groupTitle, isNumeric: false),
-            SummaryColumn(id: "measure", title: "Measure", isNumeric: false),
-        ] + metrics.map { SummaryColumn(id: "metric_\($0.columnSuffix)", title: $0.shortLabel, isNumeric: true) }
+        let columns = SummaryTableEngine.makeColumns(groupTitle: groupTitle, metrics: metrics)
 
         func appendCellGeometryAndTotals(
             idPrefix: String,
@@ -544,6 +531,46 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
             }
         }
 
+        /// Stratifies spot peak intensities strictly by compartment × channel (never pools across channels).
+        func appendCompartmentSpotIntensities(
+            idPrefix: String,
+            roiFilter: String?,
+            into rows: inout [SummaryRow]
+        ) {
+            guard summaryConfig.includeIntensity, summaryConfig.includeSpots, !allAnnotatedSpots.isEmpty else { return }
+            let compOrder = countsByCompartment.map(\.compartment)
+            for (cIdx, compName) in compOrder.enumerated() {
+                for ch in selectedChannels {
+                    let peaks: [Double] = allAnnotatedSpots.compactMap { rec in
+                        guard rec.compartment == compName else { return nil }
+                        if let roiFilter {
+                            let recROI = (rec.roiName?.isEmpty == false) ? rec.roiName! : "Full Image"
+                            guard recROI == roiFilter else { return nil }
+                        }
+                        let recCh = SummaryTableEngine.normalizeChannelLabel(rec.spot.channelLabel, wavelengthNm: rec.spot.wavelengthNm)
+                        guard recCh == ch else { return nil }
+                        return rec.spot.peakIntensity.map(Double.init)
+                    }
+                    guard !peaks.isEmpty else { continue }
+                    let groupLbl: String = {
+                        if let roiFilter { return roiFilter }
+                        return "\(compName) · \(ch)"
+                    }()
+                    let metricLbl: String = roiFilter != nil
+                        ? "\(ch) \(compName) Peak Intensity"
+                        : "Spot Peak Intensity"
+                    rows.append(makeRow(
+                        id: "\(idPrefix).c\(cIdx).ch.\(ch).peak",
+                        groupLabel: groupLbl,
+                        metricLabel: metricLbl,
+                        values: peaks,
+                        decimals: 1,
+                        isIntegerQuantity: true
+                    ))
+                }
+            }
+        }
+
         var rows: [SummaryRow] = []
 
         switch effectiveGrouping {
@@ -578,6 +605,7 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
                         ))
                     }
                 }
+                appendCompartmentSpotIntensities(idPrefix: "comp.overall.spot", roiFilter: nil, into: &rows)
             }
 
         case .byChannel:
@@ -616,6 +644,7 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
                         ))
                     }
                 }
+                appendCompartmentSpotIntensities(idPrefix: "comp.bych.spot", roiFilter: nil, into: &rows)
             }
 
         case .byROI:
@@ -663,6 +692,7 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
                             ))
                         }
                     }
+                    appendCompartmentSpotIntensities(idPrefix: "comp.roi.\(idx).spot", roiFilter: roiKey, into: &rows)
                 }
             }
 
@@ -681,7 +711,8 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
             subtitle: subtitle,
             columns: columns,
             rows: rows,
-            notes: notes
+            notes: summaryNotes,
+            effectiveGrouping: effectiveGrouping
         )
     }
 }
@@ -876,16 +907,6 @@ public enum CompartmentAnalysisEngine {
         return dist
     }
 
-    private static func effectiveMaskPlane32(for layer: SegmentationMaskLayer, raw: MaskPlane) -> MaskPlane {
-        guard !layer.excludedCellIDs.isEmpty else { return raw }
-        var filtered = raw.labels
-        let excluded = layer.excludedCellIDs
-        for i in filtered.indices where filtered[i] > 0 && excluded.contains(filtered[i]) {
-            filtered[i] = 0
-        }
-        return MaskPlane(url: raw.url, width: raw.width, height: raw.height, labels: filtered, sourceFormat: raw.sourceFormat)
-    }
-
     public static func analyze(
         bundle: ChannelBundle,
         spotSources: [LabeledSpotSource],
@@ -932,7 +953,7 @@ public enum CompartmentAnalysisEngine {
                   raw32.width > 0, raw32.height > 0, raw32.labels.count == raw32.width * raw32.height else {
                 return nil
             }
-            return effectiveMaskPlane32(for: layer, raw: raw32)
+            return raw32.applyingExclusions(layer.excludedCellIDs)
         }()
 
         let primaryPlane: TIFFPlane? = {
@@ -952,7 +973,7 @@ public enum CompartmentAnalysisEngine {
                   raw32.width == pw, raw32.height == ph, raw32.labels.count == pw * ph else {
                 return nil
             }
-            return effectiveMaskPlane32(for: layer, raw: raw32)
+            return raw32.applyingExclusions(layer.excludedCellIDs)
         }()
 
         let secondaryPlane: TIFFPlane? = {
@@ -969,6 +990,15 @@ public enum CompartmentAnalysisEngine {
         let hasSecondary = (secondaryPlane32 != nil || secondaryPlane != nil)
         let primaryMaskName = hasPrimary ? primaryLayer?.name : nil
         let secondaryMaskName = hasSecondary ? secondaryLayer?.name : nil
+        var resultNotes: [String] = []
+        let missingRequiredSecondary = effectiveConfig.rule.requiresSecondaryMask && !hasSecondary
+        if missingRequiredSecondary {
+            if effectiveConfig.rule == .cytoplasm {
+                resultNotes.append("Cytoplasm (Mask A − Mask B) requires a secondary (cell/cytoplasm) mask layer; 0 pixels and 0 spots matched.")
+            } else {
+                resultNotes.append("\(effectiveConfig.rule.rawValue) requires a secondary mask layer; 0 pixels and 0 spots matched.")
+            }
+        }
 
         // 2. Resolve active ROIs and ROI pixel membership grid.
         let scopedROIs: [ImageJROI] = {
@@ -1024,11 +1054,38 @@ public enum CompartmentAnalysisEngine {
             var areaPx: Int = 0
             var secondaryOverlapAreaPx: Int = 0
             var secondaryLabels: Set<UInt32> = []
-            var roiCode: UInt16 = 0
+            var primaryROICode: UInt16 = 0
+            var primaryROICount: Int = 0
+            var roiVotes: [UInt16: Int]? = nil
+
+            mutating func recordROI(_ code: UInt16) {
+                guard code > 0 else { return }
+                if roiVotes != nil {
+                    roiVotes![code, default: 0] += 1
+                } else if primaryROICode == 0 || primaryROICode == code {
+                    primaryROICode = code
+                    primaryROICount += 1
+                } else {
+                    roiVotes = [primaryROICode: primaryROICount, code: 1]
+                }
+            }
+
+            var majorityROICode: UInt16 {
+                guard let votes = roiVotes else { return primaryROICode }
+                var bestCode: UInt16 = 0
+                var bestCount = -1
+                for (code, cnt) in votes {
+                    if cnt > bestCount || (cnt == bestCount && code < bestCode) {
+                        bestCode = code
+                        bestCount = cnt
+                    }
+                }
+                return bestCode
+            }
         }
         var cellAccumByID: [UInt32: CellAccum] = [:]
 
-        if hasPrimary, !(enforceROIFilter && scopedROIs.isEmpty) {
+        if hasPrimary, !missingRequiredSecondary, !(enforceROIFilter && scopedROIs.isEmpty) {
             cellAccumByID.reserveCapacity(max(16, primaryLayer?.activeObjectCount ?? 64))
             let sLabels32 = secondaryPlane32?.labels
             let sPixels16 = secondaryPlane?.pixels
@@ -1043,9 +1100,7 @@ public enum CompartmentAnalysisEngine {
                         guard pLbl > 0 else { continue }
                         var acc = cellAccumByID[pLbl] ?? CellAccum()
                         acc.areaPx += 1
-                        if acc.roiCode == 0 && rCode > 0 {
-                            acc.roiCode = rCode
-                        }
+                        acc.recordROI(rCode)
                         let sLbl: UInt32 = sLabels32?[idx] ?? (sPixels16.map { UInt32($0[idx]) } ?? 0)
                         if sLbl > 0 {
                             acc.secondaryOverlapAreaPx += 1
@@ -1064,9 +1119,7 @@ public enum CompartmentAnalysisEngine {
                         guard pLbl > 0 else { continue }
                         var acc = cellAccumByID[pLbl] ?? CellAccum()
                         acc.areaPx += 1
-                        if acc.roiCode == 0 && rCode > 0 {
-                            acc.roiCode = rCode
-                        }
+                        acc.recordROI(rCode)
                         let sLbl: UInt32 = sLabels32?[idx] ?? (sPixels16.map { UInt32($0[idx]) } ?? 0)
                         if sLbl > 0 {
                             acc.secondaryOverlapAreaPx += 1
@@ -1190,9 +1243,9 @@ public enum CompartmentAnalysisEngine {
                     case .outsidePrimary:
                         passesRule = (labelA == 0)
                     case .cytoplasm:
-                        passesRule = (labelA > 0 && labelB == 0)
+                        passesRule = hasSecondary && (labelA > 0 && labelB == 0)
                     case .both:
-                        passesRule = (labelA > 0 && labelB > 0)
+                        passesRule = hasSecondary && (labelA > 0 && labelB > 0)
                     case .primaryRim:
                         passesRule = (labelA > 0 && (edgeDist ?? Int.max) <= rimWidth)
                     case .primaryInterior:
@@ -1244,8 +1297,9 @@ public enum CompartmentAnalysisEngine {
             for cid in sortedCellIDs {
                 guard let acc = cellAccumByID[cid] else { continue }
                 let cs = cellSpotsByID[cid] ?? CellSpotAccum()
-                let roiName: String? = (acc.roiCode > 0 && Int(acc.roiCode - 1) < scopedROIs.count)
-                    ? scopedROIs[Int(acc.roiCode - 1)].name
+                let winCode = acc.majorityROICode
+                let roiName: String? = (winCode > 0 && Int(winCode - 1) < scopedROIs.count)
+                    ? scopedROIs[Int(winCode - 1)].name
                     : nil
                 let secFrac = acc.areaPx > 0
                     ? Double(acc.secondaryOverlapAreaPx) / Double(acc.areaPx)
@@ -1320,7 +1374,8 @@ public enum CompartmentAnalysisEngine {
             matchingSpots: matching,
             allAnnotatedSpots: allAnnotated,
             cells: cellRecords,
-            countsByCompartment: countsOrdered
+            countsByCompartment: countsOrdered,
+            notes: resultNotes
         )
     }
 

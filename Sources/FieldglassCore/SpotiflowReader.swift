@@ -53,11 +53,10 @@ public enum SpotiflowReader {
         let fov = fieldToken(in: stem)
         let baseStem = cleanStem(stem)
 
-        let localCandidateDirs: [URL] = [
+        let dedicatedLocalDirs: [URL] = [
             dir.appendingPathComponent("_spots", isDirectory: true),
             dir.appendingPathComponent("spots", isDirectory: true),
-            dir.appendingPathComponent("_detect", isDirectory: true),
-            dir
+            dir.appendingPathComponent("_detect", isDirectory: true)
         ]
         let ancestorCandidateDirs: [URL] = [
             parent.appendingPathComponent("_spots", isDirectory: true),
@@ -163,24 +162,25 @@ public enum SpotiflowReader {
             return runs
         }
 
-        // First collect across local spots folders (`_spots/`, `spots/`) and sibling image directory so
-        // e.g. `_spots/` Spotiflow runs and sibling `*_rsfish.csv` / `*trackmate*.csv` both appear.
-        var localRuns: [SpotiflowRun] = []
-        for searchDir in dedupeDirs(localCandidateDirs) {
-            localRuns.append(contentsOf: collectRuns(from: searchDir))
-        }
-        if !localRuns.isEmpty {
-            return localRuns
-        }
-
-        // Fallback to parent / grandparent `_spots/` folders (standard DIPS wavelength-subfolder layout).
-        for searchDir in dedupeDirs(ancestorCandidateDirs) {
-            let runs = collectRuns(from: searchDir)
-            if !runs.isEmpty {
-                return runs
+        // Collect and deduplicate across ALL local dedicated (`_spots/`, `spots/`, `_detect/`),
+        // ancestor dedicated (standard DIPS wavelength-subfolder layout), AND local sibling CSVs
+        // so a single local RS-FISH CSV next to the image NEVER blocks discovery of parent `_spots/` or `_detect/` runs!
+        let allCandidateDirs = dedupeDirs(dedicatedLocalDirs + ancestorCandidateDirs + [dir])
+        var allRuns: [SpotiflowRun] = []
+        var seenRunIDs = Set<String>()
+        var seenFileSets = Set<String>()
+        for searchDir in allCandidateDirs {
+            for run in collectRuns(from: searchDir) {
+                let csvSig = run.dataset.channels
+                    .map { $0.csvURL.standardizedFileURL.path }
+                    .sorted()
+                    .joined(separator: "|")
+                guard seenRunIDs.insert(run.id).inserted else { continue }
+                if !csvSig.isEmpty && !seenFileSets.insert(csvSig).inserted { continue }
+                allRuns.append(run)
             }
         }
-        return []
+        return allRuns
     }
 
     /// Searches standard DIPS `_spots/` directories and sibling files next to `imageURLs` (returns primary run).
@@ -394,19 +394,38 @@ public enum SpotiflowReader {
                     return csvURL.deletingPathExtension().lastPathComponent
                 }()
 
-                let ix = min(max(Int(row.x.rounded()), 0), max(0, width - 1))
-                let iy = min(max(Int(row.y.rounded()), 0), max(0, height - 1))
-                let rawCell = maskPlane?.sample(x: ix, y: iy)
+                // Unified floor pixel lookup matching MaskStatsEngine & CompartmentAnalysisEngine;
+                // strictly reject out-of-bounds or non-finite coordinates rather than clamping or trapping.
+                let floorX: Int
+                let floorY: Int
+                let inBounds: Bool
+                if row.x.isFinite, row.y.isFinite,
+                   row.x >= 0, row.y >= 0,
+                   row.x < Double(width), row.y < Double(height) {
+                    floorX = Int(row.x.rounded(.down))
+                    floorY = Int(row.y.rounded(.down))
+                    inBounds = floorX >= 0 && floorX < width && floorY >= 0 && floorY < height
+                } else {
+                    floorX = -1
+                    floorY = -1
+                    inBounds = false
+                }
+                let rawCell: UInt16? = inBounds ? maskPlane?.sample(x: floorX, y: floorY) : nil
                 let cellID: UInt16? = (rawCell ?? 0) > 0 ? rawCell : row.cellID
                 let peak: UInt16? = {
                     if let intensity = row.intensity, intensity.isFinite, intensity > 0 {
                         if intensity >= 1.0 {
-                            return UInt16(clamping: Int(intensity.rounded()))
+                            let clamped = min(max(intensity, 0.0), Double(UInt16.max))
+                            return UInt16(clamped.rounded())
                         }
-                        return channelObj.map { sampleLocalPeak(plane: $0.plane, cx: ix, cy: iy) }
-                            ?? UInt16(clamping: Int((intensity * 65535.0).rounded()))
+                        if inBounds, let sampled = channelObj.map({ sampleLocalPeak(plane: $0.plane, cx: floorX, cy: floorY) }) {
+                            return sampled
+                        }
+                        let scaled = min(max(intensity * Double(UInt16.max), 0.0), Double(UInt16.max))
+                        return UInt16(scaled.rounded())
                     }
-                    return channelObj.map { sampleLocalPeak(plane: $0.plane, cx: ix, cy: iy) }
+                    guard inBounds else { return nil }
+                    return channelObj.map { sampleLocalPeak(plane: $0.plane, cx: floorX, cy: floorY) }
                 }()
 
                 let spot = SpotiflowSpot(

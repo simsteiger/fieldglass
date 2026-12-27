@@ -134,9 +134,11 @@ public enum FijiLUTLibrary {
         let lock = NSLock()
         var discovered: [FijiLUT]?
         var byPath: [String: FijiLUT] = [:]
+        var missingPaths: Set<String> = []
     }
 
     private static let cache = CacheBox()
+    private static let maxNegativeCacheEntries = 256
 
     /// Cached list of installed Fiji & user LUTs (refreshed on demand via `reloadInstalledLUTs()`).
     public static func installedLUTs() -> [FijiLUT] {
@@ -150,7 +152,10 @@ public enum FijiLUTLibrary {
         cache.lock.lock()
         cache.discovered = fresh
         for l in fresh {
-            if let p = l.sourceURL?.path { cache.byPath[p] = l }
+            if let p = l.sourceURL?.path {
+                cache.byPath[p] = l
+                cache.missingPaths.remove(p)
+            }
         }
         cache.lock.unlock()
         return fresh
@@ -160,6 +165,7 @@ public enum FijiLUTLibrary {
         let fresh = discoverInstalledLUTs()
         cache.lock.lock()
         cache.discovered = fresh
+        cache.missingPaths.removeAll()
         for l in fresh {
             if let p = l.sourceURL?.path { cache.byPath[p] = l }
         }
@@ -167,18 +173,38 @@ public enum FijiLUTLibrary {
         return fresh
     }
 
+    /// Clears all cached LUT discovery entries, path hits, and negative missing-path entries.
+    public static func clearCache() {
+        cache.lock.lock()
+        cache.discovered = nil
+        cache.byPath.removeAll()
+        cache.missingPaths.removeAll()
+        cache.lock.unlock()
+    }
+
     /// Fast lookup of a custom Fiji LUT by path or case-insensitive name.
     public static func lookup(name: String?, path: String? = nil) -> FijiLUT? {
         if let path, !path.isEmpty {
             cache.lock.lock()
             let hit = cache.byPath[path]
+            let isKnownMissing = (hit == nil) && cache.missingPaths.contains(path)
             cache.lock.unlock()
             if let hit { return hit }
-            if let loaded = load(from: URL(fileURLWithPath: path)) {
-                cache.lock.lock()
-                cache.byPath[path] = loaded
-                cache.lock.unlock()
-                return loaded
+            if !isKnownMissing {
+                if let loaded = load(from: URL(fileURLWithPath: path)) {
+                    cache.lock.lock()
+                    cache.byPath[path] = loaded
+                    cache.missingPaths.remove(path)
+                    cache.lock.unlock()
+                    return loaded
+                } else {
+                    cache.lock.lock()
+                    if cache.missingPaths.count >= maxNegativeCacheEntries {
+                        cache.missingPaths.removeAll()
+                    }
+                    cache.missingPaths.insert(path)
+                    cache.lock.unlock()
+                }
             }
         }
         guard let name, !name.isEmpty else { return nil }

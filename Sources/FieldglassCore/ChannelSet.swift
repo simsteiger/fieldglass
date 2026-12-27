@@ -192,8 +192,8 @@ public enum ChannelLoader {
     /// All image formats supported for directory scrubbing (`←`/`→` and folder scrubber).
     public static let browsableImageExtensions: Set<String> = [
         "tif", "tiff", "btf", "tf8", "qptiff", "svs", "ims",
-        "png", "jpg", "jpeg", "webp", "heic",
-        "npy", "nrrd", "czi", "nd2", "lif"
+        "png", "jpg", "jpeg", "webp", "heic", "heif", "bmp", "jp2",
+        "npy", "nrrd", "czi", "nd2", "lif", "lsm", "oib", "oif", "vsi"
     ]
 
     private static let tiffAndIMSExtensions: Set<String> = [
@@ -372,6 +372,91 @@ public enum ChannelLoader {
         IMSReader.invalidateCache()
     }
 
+    private static func loadOMEZarr(
+        url: URL,
+        zIndex: Int?,
+        tIndex: Int,
+        mip: Bool,
+        projectionKind: ZProjectionKind = .max
+    ) throws -> ChannelBundle {
+        let base = try OMEZarrReader.load(url: url, zIndex: zIndex, tIndex: tIndex)
+        guard mip, let dims = base.stackDimensions, dims.sizeZ > 1 else {
+            return base
+        }
+
+        let numCh = base.channels.count
+        var slicesByChannel = Array(repeating: [[UInt16]](), count: numCh)
+        for ci in 0..<numCh {
+            slicesByChannel[ci].reserveCapacity(dims.sizeZ)
+        }
+
+        for z in 0..<dims.sizeZ {
+            if Task.isCancelled { throw CancellationError() }
+            let sliceBundle: ChannelBundle = (z == dims.currentZ)
+                ? base
+                : try OMEZarrReader.load(url: url, zIndex: z, tIndex: dims.currentT)
+            for ci in 0..<min(numCh, sliceBundle.channels.count) {
+                slicesByChannel[ci].append(sliceBundle.channels[ci].plane.pixels)
+            }
+        }
+
+        let projectedChannels: [LoadedChannel] = base.channels.enumerated().map { ci, ch in
+            let projectedPixels = ZProjectionEngine.project(
+                slices: slicesByChannel[ci],
+                width: base.width,
+                height: base.height,
+                kind: projectionKind
+            )
+            let plane = TIFFPlane(url: ch.plane.url, metadata: ch.plane.metadata, pixels: projectedPixels)
+            let stats = HistogramMath.computeStats(pixels: projectedPixels)
+            let win = HistogramMath.defaultWindow(for: stats)
+            var display = ch.display
+            display.blackPoint = win.black
+            display.whitePoint = win.white
+            return LoadedChannel(
+                id: ch.id,
+                index: ch.index,
+                label: ch.label,
+                wavelengthNm: ch.wavelengthNm,
+                plane: plane,
+                stats: stats,
+                rawSiblingURL: ch.rawSiblingURL,
+                rawPlane: ch.rawPlane,
+                display: display
+            )
+        }
+
+        let mipDims = StackDimensions(
+            sizeC: dims.sizeC,
+            sizeZ: dims.sizeZ,
+            sizeT: dims.sizeT,
+            currentZ: dims.currentZ,
+            currentT: dims.currentT,
+            spacingZUm: dims.spacingZUm,
+            isMIP: true
+        )
+        return ChannelBundle(
+            title: base.title,
+            sourceDirectory: base.sourceDirectory,
+            width: base.width,
+            height: base.height,
+            channels: projectedChannels,
+            isStandardRGB: base.isStandardRGB,
+            physicalSizeXUm: base.physicalSizeXUm,
+            physicalSizeYUm: base.physicalSizeYUm,
+            fileFormat: base.fileFormat,
+            isLabelMask: base.isLabelMask,
+            maskURL: base.maskURL,
+            maskPlane: base.maskPlane,
+            maskCellCount: base.maskCellCount,
+            stackDimensions: mipDims,
+            sourceURLs: base.sourceURLs,
+            overviewDownsampleFactor: base.overviewDownsampleFactor,
+            originalWidth: base.originalWidth,
+            originalHeight: base.originalHeight
+        )
+    }
+
     private static func loadUniversalFormatIfApplicable(
         _ single: URL,
         zIndex: Int?,
@@ -386,13 +471,13 @@ public enum ChannelLoader {
             return try StandardImageReader.load(url: single)
         case .numpy:
             progress?(LoadProgressUpdate(stage: "Decoding NumPy .npy array…", detail: single.lastPathComponent, fraction: 0.45))
-            return try NumPyReader.load(url: single)
+            return try NumPyReader.load(url: single, zIndex: zIndex, mip: mip)
         case .nrrd:
             progress?(LoadProgressUpdate(stage: "Decoding NRRD scientific volume…", detail: single.lastPathComponent, fraction: 0.45))
             return try NRRDReader.load(url: single)
         case .omeZarr:
-            progress?(LoadProgressUpdate(stage: "Reading OME-Zarr / NGFF multiscale store…", detail: single.lastPathComponent, fraction: 0.45))
-            return try OMEZarrReader.load(url: single, zIndex: zIndex, tIndex: tIndex)
+            progress?(LoadProgressUpdate(stage: mip ? "Computing OME-Zarr Z-projection…" : "Reading OME-Zarr / NGFF multiscale store…", detail: single.lastPathComponent, fraction: 0.45))
+            return try loadOMEZarr(url: single, zIndex: zIndex, tIndex: tIndex, mip: mip)
         case .bioFormats:
             progress?(LoadProgressUpdate(stage: "Converting \(single.pathExtension.uppercased()) via Bio-Formats cache…", detail: single.lastPathComponent, fraction: 0.20))
             let converted = try BioFormatsImportCache.resolveConvertedOMETIFF(for: single)
@@ -438,7 +523,14 @@ public enum ChannelLoader {
                                  progress: LoadProgressHandler? = nil) throws -> ChannelBundle {
         guard bundle.stackDimensions != nil else { return bundle }
         if bundle.fileFormat == "OME-Zarr", let root = bundle.sourceURLs.first {
-            var next = try OMEZarrReader.load(url: root, zIndex: zIndex, tIndex: tIndex)
+            var next = try loadOMEZarr(url: root, zIndex: zIndex, tIndex: tIndex, mip: mip, projectionKind: projectionKind)
+            for i in next.channels.indices where i < bundle.channels.count {
+                next.channels[i].display = bundle.channels[i].display
+            }
+            return next
+        }
+        if bundle.fileFormat == "NumPy .npy", let root = bundle.sourceURLs.first {
+            var next = try NumPyReader.load(url: root, zIndex: zIndex, mip: mip, projectionKind: projectionKind)
             for i in next.channels.indices where i < bundle.channels.count {
                 next.channels[i].display = bundle.channels[i].display
             }

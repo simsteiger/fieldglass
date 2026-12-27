@@ -4,7 +4,7 @@ A fluorescence microscopy viewer for Apple silicon Macs. Inspect Z-stacks, compa
 
 [Get Fieldglass](#installation) · [Quickstart](https://simsteiger.github.io/fieldglass/getting-started/quickstart/) · [File formats](https://simsteiger.github.io/fieldglass/guides/formats-and-workspaces/) · [Keyboard shortcuts](https://simsteiger.github.io/fieldglass/reference/shortcuts/)
 
-![Fieldglass split-channel view of a 31-slice Imaris Z-stack](docs/assets/hero-split-grid.png)
+![Fieldglass 4-channel fluorescence split-channel view with live histograms and Metal GPU compositing](docs/assets/hero-split-grid.png)
 
 [![CI](https://img.shields.io/github/actions/workflow/status/simsteiger/fieldglass/ci.yml?style=flat-square&label=CI)](.github/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/Docs-GitHub%20Pages-4B5563?style=flat-square)](https://simsteiger.github.io/fieldglass/)

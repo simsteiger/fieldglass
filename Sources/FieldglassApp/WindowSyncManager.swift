@@ -116,10 +116,20 @@ final class WindowSyncManager {
         isBroadcasting = true
         defer { isBroadcasting = false }
         prune()
+        if imageCoord == nil {
+            for entry in entries {
+                guard let target = entry.model, target !== source else { continue }
+                if target.remoteSyncedCursor != nil {
+                    target.remoteSyncedCursor = nil
+                    target.requestRedraw()
+                }
+            }
+            return
+        }
         let sourceSize = source.bundle.map { ($0.width, $0.height) }
         for entry in entries {
             guard let target = entry.model, target !== source, let tb = target.bundle else { continue }
-            if imageCoord != nil, let (sw, sh) = sourceSize {
+            if let (sw, sh) = sourceSize {
                 let tw = tb.width
                 let th = tb.height
                 if abs(sw - tw) > max(4, sw / 20) || abs(sh - th) > max(4, sh / 20) {

@@ -690,6 +690,7 @@ public struct StackDimensions: Sendable, Equatable {
 
     public var hasZ: Bool { sizeZ > 1 }
     public var hasT: Bool { sizeT > 1 }
+    public var isMultiPlane: Bool { hasZ || hasT }
 
     public init(
         sizeC: Int,
@@ -2324,5 +2325,33 @@ public struct SpotiflowSpatialIndex: Sendable {
             }
         }
         return out
+    }
+
+    /// Visits every spot whose bucket intersects `[minX...maxX] × [minY...maxY]` (exact bounds check included).
+    public func forEachSpot(
+        inMinX minX: Double,
+        maxX: Double,
+        minY: Double,
+        maxY: Double,
+        _ body: (SpotiflowSpot) -> Void
+    ) {
+        guard minX.isFinite, maxX.isFinite, minY.isFinite, maxY.isFinite else { return }
+        let minCX = Int64(floor(minX / cellSize))
+        let maxCX = Int64(floor(maxX / cellSize))
+        let minCY = Int64(floor(minY / cellSize))
+        let maxCY = Int64(floor(maxY / cellSize))
+        guard minCX <= maxCX && minCY <= maxCY else { return }
+        for cy in minCY...maxCY {
+            for cx in minCX...maxCX {
+                let key = (cx << 32) ^ (cy & 0xFFFF_FFFF)
+                guard let indices = buckets[key] else { continue }
+                for idx in indices {
+                    let s = spots[idx]
+                    if s.xPx >= minX && s.xPx <= maxX && s.yPx >= minY && s.yPx <= maxY {
+                        body(s)
+                    }
+                }
+            }
+        }
     }
 }

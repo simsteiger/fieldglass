@@ -31,7 +31,11 @@ final class QuickViewController: NSObject, NSWindowDelegate {
     func show(urls: [URL]) {
         let panel = ensurePanel()
         model.hint = nil
-        model.reload(urls: urls)
+        if urls.contains(where: { ["fgproject", "roi", "lut"].contains($0.pathExtension.lowercased()) }) {
+            model.handleDroppedURLs(urls)
+        } else {
+            model.reload(urls: urls)
+        }
         present(panel)
     }
 
@@ -50,6 +54,10 @@ final class QuickViewController: NSObject, NSWindowDelegate {
     func close() {
         panel?.orderOut(nil)
         model.clear()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        AppDelegate.shared?.noteQuickViewFocused()
     }
 
     /// Opt-in global hotkey: close if open, otherwise QuickView whatever is selected in Finder.
@@ -141,7 +149,12 @@ final class QuickViewController: NSObject, NSWindowDelegate {
             splitGrid: model.splitGrid,
             scale: model.scale,
             center: model.center,
-            isFitMode: model.isFitMode
+            isFitMode: model.isFitMode,
+            zProjectionMode: model.zProjectionMode,
+            preDepthColorDisplay: model.preDepthColorDisplay,
+            ruler: model.ruler,
+            rulerLineWidthPx: model.rulerLineWidthPx,
+            rulerProfileMode: model.rulerProfileMode
         )
         close() // hide the HUD and free its textures first, so nothing is held twice
         onPromote?(state)
@@ -301,7 +314,11 @@ struct QuickViewHUD: View {
                 }
                 VStack(spacing: 8) {
                     if let message = model.errorMessage {
-                        ErrorBanner(message: message) { model.dismissError() }
+                        ErrorBanner(
+                            message: message,
+                            actionTitle: model.errorActionTitle,
+                            onAction: model.errorAction
+                        ) { model.dismissError() }
                     }
                     if let status = model.statusMessage {
                         StatusToast(text: status)

@@ -252,7 +252,7 @@ struct ZOrthoViewerView: View {
                 Button { exportPNG() } label: {
                     Label("Export PNG…", systemImage: "square.and.arrow.up")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
             }
             Button {
                 model.toggleSubwindowFloating(.zOrtho)
@@ -264,7 +264,7 @@ struct ZOrthoViewerView: View {
             .help(isPinned ? "Pinned above canvas" : "Pin 3D Orthogonal Z-View above canvas")
 
             Button("Done") { model.closeSubwindow(.zOrtho) }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .buttonStyle(DarkroomButtonStyle(compact: true))
                 .keyboardShortcut(.cancelAction)
                 .help("Close 3D Orthogonal Z-View (Esc)")
         }
@@ -409,7 +409,7 @@ struct ZOrthoViewerView: View {
                 let smart = ZOrthoExtractor.smartCutoutWindow(for: ch.voxels)
                 var cur = effectiveDisplay(for: ch)
                 cur.blackPoint = smart.black
-                cur.whitePoint = max(smart.white, smart.black &+ 1)
+                cur.whitePoint = max(smart.white, min(65534, smart.black) + 1)
                 cur.gamma = smart.gamma
                 channelOverrides[ch.id] = cur
                 channelPresetMode[ch.id] = .cutoutSmart
@@ -420,7 +420,7 @@ struct ZOrthoViewerView: View {
                 let smart = ZOrthoExtractor.smartCutoutWindow(for: ch.pixels)
                 var cur = effectiveDisplay(for: ch)
                 cur.blackPoint = smart.black
-                cur.whitePoint = max(smart.white, smart.black &+ 1)
+                cur.whitePoint = max(smart.white, min(65534, smart.black) + 1)
                 cur.gamma = smart.gamma
                 channelOverrides[ch.id] = cur
                 channelPresetMode[ch.id] = .cutoutSmart
@@ -440,7 +440,7 @@ struct ZOrthoViewerView: View {
                 let p = ZOrthoExtractor.percentileCutoutWindow(for: ch.voxels)
                 var cur = effectiveDisplay(for: ch)
                 cur.blackPoint = p.black
-                cur.whitePoint = max(p.white, p.black &+ 1)
+                cur.whitePoint = max(p.white, min(65534, p.black) + 1)
                 cur.gamma = 1.0
                 channelOverrides[ch.id] = cur
                 channelPresetMode[ch.id] = .cutoutPercentile
@@ -451,7 +451,7 @@ struct ZOrthoViewerView: View {
                 let p = ZOrthoExtractor.percentileCutoutWindow(for: ch.pixels)
                 var cur = effectiveDisplay(for: ch)
                 cur.blackPoint = p.black
-                cur.whitePoint = max(p.white, p.black &+ 1)
+                cur.whitePoint = max(p.white, min(65534, p.black) + 1)
                 cur.gamma = 1.0
                 channelOverrides[ch.id] = cur
                 channelPresetMode[ch.id] = .cutoutPercentile
@@ -478,7 +478,7 @@ struct ZOrthoViewerView: View {
             let smart = ZOrthoExtractor.smartCutoutWindow(for: ch.voxels)
             var cur = effectiveDisplay(for: ch)
             cur.blackPoint = smart.black
-            cur.whitePoint = max(smart.white, smart.black &+ 1)
+            cur.whitePoint = max(smart.white, min(65534, smart.black) + 1)
             cur.gamma = smart.gamma
             channelOverrides[ch.id] = cur
             channelPresetMode[ch.id] = .cutoutSmart
@@ -499,7 +499,7 @@ struct ZOrthoViewerView: View {
         guard let ch = vol.channels.first(where: { $0.id == id }) else { return }
         var cur = effectiveDisplay(for: ch)
         mutate(&cur)
-        cur.whitePoint = max(cur.whitePoint, cur.blackPoint &+ 1)
+        cur.whitePoint = max(cur.whitePoint, min(65534, cur.blackPoint) + 1)
         channelOverrides[id] = cur
         if markCustom { channelPresetMode[id] = .custom }
         rerenderOrtho(vol)
@@ -507,50 +507,101 @@ struct ZOrthoViewerView: View {
 
     // MARK: - Tri-Planar Orthogonal Body (Merged OR Split Per-Channel View + Rich Sidebar)
 
+    private struct MergedOrthoLayout {
+        let pad: CGFloat
+        let gap: CGFloat
+        let panelHeaderH: CGFloat
+        let panelPadH: CGFloat
+        let zBand: CGFloat
+        let xyW: CGFloat
+        let xyH: CGFloat
+    }
+
+    private func computeMergedOrthoLayout(vol: CellZOrthoVolume, stageSize: CGSize) -> MergedOrthoLayout {
+        let pad: CGFloat = 12
+        let gap: CGFloat = 10
+        let panelHeaderH: CGFloat = 28
+        let panelPadH: CGFloat = 14
+        let availW = max(200, stageSize.width - pad * 2)
+        let availH = max(200, stageSize.height - pad * 2)
+        let volW = max(1.0, Double(vol.width))
+        let volH = max(1.0, Double(vol.height))
+        let zPhysPx = max(1.0, Double(vol.sizeZ) * max(0.05, vol.zAspectRatio))
+        let contentW = max(140.0, Double(availW - panelPadH * 2 - gap))
+        let contentH = max(140.0, Double(availH - panelHeaderH * 2 - gap))
+        let ptsPerXYPx = min(contentW / (volW + zPhysPx), contentH / (volH + zPhysPx))
+        let rawZBand = zPhysPx * ptsPerXYPx
+        let zBand: CGFloat = max(48.0, CGFloat(rawZBand))
+        let xyScale: Double = rawZBand >= 48.0
+            ? ptsPerXYPx
+            : min(max(40.0, contentW - Double(zBand)) / volW, max(40.0, contentH - Double(zBand)) / volH)
+        let xyW = CGFloat(volW * xyScale)
+        let xyH = CGFloat(volH * xyScale)
+        return MergedOrthoLayout(
+            pad: pad, gap: gap, panelHeaderH: panelHeaderH, panelPadH: panelPadH,
+            zBand: zBand, xyW: xyW, xyH: xyH
+        )
+    }
+
     private func triPlanarBody(_ vol: CellZOrthoVolume) -> some View {
-        return HStack(spacing: 0) {
-            if splitChannelsMode && vol.channels.count > 1 {
-                splitChannelsOrthoStage(vol)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                mergedTriPlanarStage(vol)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+        let maxZ = max(0, vol.sizeZ - 1)
+        let clampedZ = min(max(0, crossZ), maxZ)
+        return GeometryReader { totalGeo in
+            let sidebarW: CGFloat = 324
+            let stageSize = CGSize(width: max(200, totalGeo.size.width - sidebarW - 1), height: max(200, totalGeo.size.height))
+            let layout = computeMergedOrthoLayout(vol: vol, stageSize: stageSize)
+            let isSplit = splitChannelsMode && vol.channels.count > 1
+            let showGeometryInSidebar = isSplit || layout.zBand < 150
 
-            Rectangle().fill(Darkroom.hairline).frame(width: 1)
+            HStack(spacing: 0) {
+                if isSplit {
+                    splitChannelsOrthoStage(vol)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    mergedTriPlanarStage(vol, layout: layout, showCornerGeometry: !showGeometryInSidebar)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
 
-            // Right scrollable control sidebar (324 pt — spacious & zero clipping)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 11) {
-                    // 1. Z-Plane & Projection
-                    Text("Z-PLANE & PROJECTION")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .tracking(0.8)
-                        .foregroundStyle(Darkroom.secondary)
+                Rectangle().fill(Darkroom.hairline).frame(width: 1)
 
-                    HStack(spacing: 6) {
-                        Button {
-                            crossZ = max(0, crossZ - 1); orthoMIP = false; rerenderOrtho(vol)
-                        } label: { Image(systemName: "chevron.left") }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .disabled(crossZ <= 0)
+                // Right scrollable control sidebar (324 pt — spacious & zero clipping)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 11) {
+                        // 1. Z-Plane & Projection
+                        Text("Z-PLANE & PROJECTION")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .tracking(0.8)
+                            .foregroundStyle(Darkroom.secondary)
 
-                        Slider(
-                            value: Binding(
-                                get: { Double(crossZ) },
-                                set: { crossZ = Int($0.rounded()); orthoMIP = false; rerenderOrtho(vol) }
-                            ),
-                            in: 0...Double(max(1, vol.sizeZ - 1)),
-                            step: 1
-                        )
-                        .controlSize(.small)
+                        HStack(spacing: 6) {
+                            Button {
+                                crossZ = max(0, clampedZ - 1); orthoMIP = false; rerenderOrtho(vol)
+                            } label: { Image(systemName: "chevron.left") }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .disabled(vol.sizeZ <= 1 || clampedZ <= 0)
 
-                        Button {
-                            crossZ = min(vol.sizeZ - 1, crossZ + 1); orthoMIP = false; rerenderOrtho(vol)
-                        } label: { Image(systemName: "chevron.right") }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .disabled(crossZ >= vol.sizeZ - 1)
-                    }
+                            Slider(
+                                value: Binding(
+                                    get: { Double(min(max(0, crossZ), maxZ)) },
+                                    set: {
+                                        guard vol.sizeZ > 1 else { crossZ = 0; return }
+                                        crossZ = min(max(0, Int($0.rounded())), maxZ)
+                                        orthoMIP = false
+                                        rerenderOrtho(vol)
+                                    }
+                                ),
+                                in: 0...Double(max(1, maxZ)),
+                                step: 1
+                            )
+                            .controlSize(.small)
+                            .disabled(vol.sizeZ <= 1)
+
+                            Button {
+                                crossZ = min(maxZ, clampedZ + 1); orthoMIP = false; rerenderOrtho(vol)
+                            } label: { Image(systemName: "chevron.right") }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .disabled(vol.sizeZ <= 1 || clampedZ >= maxZ)
+                        }
 
                     HStack(spacing: 5) {
                         Button {
@@ -605,7 +656,7 @@ struct ZOrthoViewerView: View {
                         } label: {
                             Label(isAllCutoutSmart ? "Smart Cutout On" : "Smart (Cutout)", systemImage: "wand.and.stars")
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: !isAllCutoutSmart, active: isAllCutoutSmart))
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: isAllCutoutSmart))
                         .help("1st click: auto-brighten strictly to this 3D cutout's voxels (great for dim/empty regions). 2nd click: return to overall image settings.")
 
                         Button {
@@ -691,12 +742,18 @@ struct ZOrthoViewerView: View {
                             orthoChannelCard(ch, in: vol)
                         }
                     }
+
+                    if showGeometryInSidebar {
+                        Divider().overlay(Darkroom.hairline)
+                        orthoGeometryCard(vol: vol, compactCorner: false)
+                    }
                 }
                 .padding(12)
             }
             .scrollIndicators(.never)
-            .frame(width: 324)
+            .frame(width: sidebarW)
             .background(Darkroom.sidebar)
+            }
         }
     }
 
@@ -797,21 +854,13 @@ struct ZOrthoViewerView: View {
                 }
 
                 Text(verbatim: ch.label)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(on ? Darkroom.text : Darkroom.tertiary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
 
-                Text(verbatim: Fmt.grouped(Int(voxVal)))
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundStyle(Darkroom.tertiary)
-
-                Spacer(minLength: 0)
-
-                Button("Smart") {
-                    toggleSmartCutout(channel: ch, in: vol)
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: isSmart))
-                .help("1st click: Smart Brightness for \(ch.label) cutout. 2nd click: return \(ch.label) to overall image settings.")
+                Spacer(minLength: 4)
 
                 Button {
                     soloChannelID = nil
@@ -821,6 +870,7 @@ struct ZOrthoViewerView: View {
                     Image(systemName: on ? "eye" : "eye.slash").frame(width: 13)
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
+                .help(on ? "Hide \(ch.label)" : "Show \(ch.label)")
 
                 if vol.channels.count > 1 {
                     Button("S") {
@@ -834,19 +884,20 @@ struct ZOrthoViewerView: View {
                         rerenderOrtho(vol)
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: solo))
+                    .help("Solo \(ch.label)")
                 }
             }
 
             // Compact inline Black & White range sliders + LUT readout
             HStack(spacing: 5) {
-                Text("B").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
+                Text("B").font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
                 Slider(
                     value: Binding(
                         get: { Double(disp.blackPoint) },
                         set: { val in
                             let b = UInt16(clamping: Int(val.rounded()))
                             updateChannel(ch.id, in: vol) {
-                                $0.blackPoint = min(b, max(0, $0.whitePoint &- 1))
+                                $0.blackPoint = min(b, $0.whitePoint > 0 ? $0.whitePoint - 1 : 0)
                             }
                         }
                     ),
@@ -854,14 +905,14 @@ struct ZOrthoViewerView: View {
                 )
                 .controlSize(.mini)
 
-                Text("W").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
+                Text("W").font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
                 Slider(
                     value: Binding(
                         get: { Double(disp.whitePoint) },
                         set: { val in
                             let w = UInt16(clamping: Int(val.rounded()))
                             updateChannel(ch.id, in: vol) {
-                                $0.whitePoint = max(w, $0.blackPoint &+ 1)
+                                $0.whitePoint = max(w, min(65534, $0.blackPoint) + 1)
                             }
                         }
                     ),
@@ -870,298 +921,305 @@ struct ZOrthoViewerView: View {
                 .controlSize(.mini)
             }
 
-            HStack(spacing: 4) {
-                Text(verbatim: "\(Fmt.grouped(disp.blackPoint)) – \(Fmt.grouped(disp.whitePoint))")
-                    .font(.system(size: 9.5, design: .monospaced))
+            HStack(spacing: 6) {
+                Text(verbatim: "\(Fmt.grouped(disp.blackPoint))–\(Fmt.grouped(disp.whitePoint))")
+                    .font(.system(size: 10, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(Darkroom.secondary)
+                    .lineLimit(1)
                 if abs(disp.gamma - 1.0) > 0.01 {
-                    Text(verbatim: String(format: "γ %.2f", disp.gamma))
-                        .font(.system(size: 9, design: .monospaced))
+                    Text(verbatim: String(format: "γ%.2f", disp.gamma))
+                        .font(.system(size: 10, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundStyle(WorkbenchPalette.gold)
+                        .fixedSize()
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 2)
                 if let activeCustomLUTName {
-                    Text(verbatim: "\(activeCustomLUTName) .lut")
-                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    Text(verbatim: activeCustomLUTName)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(swatchColor)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 } else if disp.lut != .tint {
                     Text(verbatim: disp.lut.shortLabel)
-                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Darkroom.secondary)
+                        .fixedSize()
                 }
-                if isSmart {
-                    Text("cutout")
-                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(WorkbenchPalette.emerald)
+                Text(verbatim: Fmt.grouped(Int(voxVal)))
+                    .font(.system(size: 10, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(Darkroom.tertiary)
+                    .fixedSize()
+                    .help("Raw voxel intensity at crosshair (X:\(crossX), Y:\(crossY), Z:\(crossZ + 1))")
+                Button("Smart") {
+                    toggleSmartCutout(channel: ch, in: vol)
                 }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: isSmart))
+                .fixedSize()
+                .help("1st click: Smart Brightness for \(ch.label) cutout. 2nd click: return \(ch.label) to overall image settings.")
             }
         }
         .padding(.horizontal, 8).padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(on ? swatchColor.opacity(0.35) : Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
+        .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).strokeBorder(on ? swatchColor.opacity(0.35) : Darkroom.hairline))
         .opacity(on ? 1 : 0.6)
     }
 
     // MARK: - Merged Tri-Planar Stage (Pixel-Aligned XY / XZ / YZ)
 
-    private func mergedTriPlanarStage(_ vol: CellZOrthoVolume) -> some View {
-        GeometryReader { outer in
-            let pad: CGFloat = 12
-            let gap: CGFloat = 10
-            let panelHeaderH: CGFloat = 28
-            let panelPadH: CGFloat = 14
-            let availW = max(200, outer.size.width - pad * 2)
-            let availH = max(200, outer.size.height - pad * 2)
-            let volW = max(1.0, Double(vol.width))
-            let volH = max(1.0, Double(vol.height))
-            let zPhysPx = max(1.0, Double(vol.sizeZ) * max(0.05, vol.zAspectRatio))
-            let contentW = max(140.0, Double(availW - panelPadH * 2 - gap))
-            let contentH = max(140.0, Double(availH - panelHeaderH * 2 - gap))
-            let ptsPerXYPx = min(contentW / (volW + zPhysPx), contentH / (volH + zPhysPx))
-            let rawZBand = zPhysPx * ptsPerXYPx
-            let zBand: CGFloat = max(48.0, CGFloat(rawZBand))
-            let xyScale: Double = rawZBand >= 48.0
-                ? ptsPerXYPx
-                : min(max(40.0, contentW - Double(zBand)) / volW, max(40.0, contentH - Double(zBand)) / volH)
-            let xyW = CGFloat(volW * xyScale)
-            let xyH = CGFloat(volH * xyScale)
+    private func orthoGeometryCard(vol: CellZOrthoVolume, compactCorner: Bool) -> some View {
+        let clampedZ = min(max(0, crossZ), max(0, vol.sizeZ - 1))
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("ORTHO GEOMETRY")
+                .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                .tracking(0.8)
+                .foregroundStyle(Darkroom.tertiary)
+            metricRow("XYZ", "\(crossX), \(crossY), z\(clampedZ + 1)/\(vol.sizeZ)")
+            if let dz = vol.spacingZUm {
+                metricRow("Depth", String(format: "%.2f / %.2f µm", Double(clampedZ) * dz, Double(max(0, vol.sizeZ - 1)) * dz))
+            }
+            if let dx = vol.physicalSizeXUm {
+                metricRow("Field", String(format: "%.1f × %.1f µm", Double(vol.width) * dx, Double(vol.height) * (vol.physicalSizeYUm ?? dx)))
+            }
+            metricRow("Z/XY", String(format: "%.2f×", vol.zAspectRatio))
+            metricRow("Blend", mergeMode.rawValue)
+            if compactCorner {
+                Spacer(minLength: 0)
+                Text("Drag any plane to slice.")
+                    .font(.system(size: 9))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+        }
+        .padding(9)
+        .frame(maxWidth: compactCorner ? nil : .infinity, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+    }
 
-            VStack(alignment: .leading, spacing: gap) {
-                HStack(alignment: .top, spacing: gap) {
-                    // XY Plane
-                    orthoPanel(title: orthoMIP ? "XY · MIP (\(vol.sizeZ) Z)" : "XY · Z \(crossZ + 1)/\(vol.sizeZ)", accent: WorkbenchPalette.gold) {
-                        ZStack {
-                            if let xyImage {
-                                Image(nsImage: xyImage)
-                                    .resizable()
-                                    .interpolation(.none)
-                            }
-                            Canvas { ctx, size in
-                                let fx = (CGFloat(crossX) + 0.5) / CGFloat(max(1, vol.width)) * size.width
-                                let fy = (CGFloat(crossY) + 0.5) / CGFloat(max(1, vol.height)) * size.height
-                                var hLine = Path(); hLine.move(to: CGPoint(x: 0, y: fy)); hLine.addLine(to: CGPoint(x: size.width, y: fy))
-                                var vLine = Path(); vLine.move(to: CGPoint(x: fx, y: 0)); vLine.addLine(to: CGPoint(x: fx, y: size.height))
-                                ctx.stroke(hLine, with: .color(WorkbenchPalette.gold.opacity(0.65)), lineWidth: 1)
-                                ctx.stroke(vLine, with: .color(WorkbenchPalette.gold.opacity(0.65)), lineWidth: 1)
-
-                                if showCellOutline, let cid = vol.highlightCellID, let mask = vol.maskCrop, mask.count == vol.width * vol.height {
-                                    let cw = size.width / CGFloat(max(1, vol.width))
-                                    let ch = size.height / CGFloat(max(1, vol.height))
-                                    var contour = Path()
-                                    for py in 0..<vol.height {
-                                        let row = py * vol.width
-                                        for px in 0..<vol.width where mask[row + px] == cid {
-                                            let edge = (px == 0 || mask[row + px - 1] != cid)
-                                                || (px + 1 == vol.width || mask[row + px + 1] != cid)
-                                                || (py == 0 || mask[(py - 1) * vol.width + px] != cid)
-                                                || (py + 1 == vol.height || mask[(py + 1) * vol.width + px] != cid)
-                                            if edge {
-                                                contour.addRect(CGRect(x: CGFloat(px) * cw, y: CGFloat(py) * ch, width: max(1.2, cw), height: max(1.2, ch)))
-                                            }
-                                        }
-                                    }
-                                    ctx.fill(contour, with: .color(WorkbenchPalette.gold.opacity(0.85)))
-                                }
-
-                                if showSpotsOverlay && !vol.localSpots.isEmpty {
-                                    let visChannels = vol.channels.filter { visibleChannelIDs.contains($0.id) }
-                                    for sp in vol.localSpots {
-                                        let matchedCh = visChannels.first { ch in
-                                            if let cNm = ch.wavelengthNm, let sNm = sp.nm { return cNm == sNm }
-                                            return ch.label.lowercased() == sp.channelLabel.lowercased()
-                                        }
-                                        let anyChMatch = vol.channels.contains { ch in
-                                            if let cNm = ch.wavelengthNm, let sNm = sp.nm { return cNm == sNm }
-                                            return ch.label.lowercased() == sp.channelLabel.lowercased()
-                                        }
-                                        if anyChMatch && matchedCh == nil { continue }
-                                        let spotColor = matchedCh.map { effectiveDisplay(for: $0).tint.color }
-                                            ?? model.spotChannelColor(wavelengthNm: sp.nm, label: sp.channelLabel)
-                                        let sx = CGFloat(sp.x + 0.5) / CGFloat(max(1, vol.width)) * size.width
-                                        let sy = CGFloat(sp.y + 0.5) / CGFloat(max(1, vol.height)) * size.height
-                                        let r: CGFloat = 4.2
-                                        ctx.stroke(
-                                            Path(ellipseIn: CGRect(x: sx - r, y: sy - r, width: r * 2, height: r * 2)),
-                                            with: .color(spotColor.opacity(0.92)),
-                                            lineWidth: 1.35
-                                        )
-                                    }
-                                }
-                            }
-                            .allowsHitTesting(false)
-                        }
-                        .frame(width: xyW, height: xyH)
-                        .contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance: 0).onChanged { val in
-                            let nx = min(max(val.location.x / max(1, xyW), 0), 0.9999)
-                            let ny = min(max(val.location.y / max(1, xyH), 0), 0.9999)
-                            let nextX = Int(nx * Double(vol.width))
-                            let nextY = Int(ny * Double(vol.height))
-                            if nextX != crossX || nextY != crossY {
-                                crossX = nextX; crossY = nextY
-                                rerenderOrtho(vol)
-                            }
-                        })
-                    }
-
-                    // YZ Plane (exact same height `xyH` as XY!)
-                    orthoPanel(title: orthoMIP ? "YZ · MIP" : "YZ · X=\(crossX)", accent: Color(red: 0.14, green: 0.88, blue: 0.98)) {
-                        ZStack {
-                            if let yzImage {
-                                Image(nsImage: yzImage)
-                                    .resizable()
-                                    .interpolation(.none)
-                            }
-                            Canvas { ctx, size in
-                                let fz = (CGFloat(crossZ) + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.width
-                                let fy = (CGFloat(crossY) + 0.5) / CGFloat(max(1, vol.height)) * size.height
-                                var vLine = Path(); vLine.move(to: CGPoint(x: fz, y: 0)); vLine.addLine(to: CGPoint(x: fz, y: size.height))
-                                var hLine = Path(); hLine.move(to: CGPoint(x: 0, y: fy)); hLine.addLine(to: CGPoint(x: size.width, y: fy))
-                                ctx.stroke(vLine, with: .color(Color(red: 0.14, green: 0.88, blue: 0.98).opacity(0.75)), lineWidth: 1)
-                                ctx.stroke(hLine, with: .color(WorkbenchPalette.gold.opacity(0.65)), lineWidth: 1)
-
-                                if showSpotsOverlay && !vol.localSpots.isEmpty && vol.sizeZ > 0 {
-                                    let visChannels = vol.channels.filter { visibleChannelIDs.contains($0.id) }
-                                    for sp in vol.localSpots {
-                                        guard let sz = sp.z else { continue }
-                                        let dist = abs(sp.x - Double(crossX))
-                                        guard orthoMIP || dist <= 2.5 else { continue }
-                                        let matchedCh = visChannels.first { ch in
-                                            if let cNm = ch.wavelengthNm, let sNm = sp.nm { return cNm == sNm }
-                                            return ch.label.lowercased() == sp.channelLabel.lowercased()
-                                        }
-                                        let anyChMatch = vol.channels.contains { ch in
-                                            if let cNm = ch.wavelengthNm, let sNm = sp.nm { return cNm == sNm }
-                                            return ch.label.lowercased() == sp.channelLabel.lowercased()
-                                        }
-                                        if anyChMatch && matchedCh == nil { continue }
-                                        let spotColor = matchedCh.map { effectiveDisplay(for: $0).tint.color }
-                                            ?? model.spotChannelColor(wavelengthNm: sp.nm, label: sp.channelLabel)
-                                        let alpha = orthoMIP ? 0.88 : max(0.35, 0.92 - dist * 0.22)
-                                        let sx = CGFloat(sz + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.width
-                                        let sy = CGFloat(sp.y + 0.5) / CGFloat(max(1, vol.height)) * size.height
-                                        let r: CGFloat = 4.0
-                                        ctx.stroke(
-                                            Path(ellipseIn: CGRect(x: sx - r, y: sy - r, width: r * 2, height: r * 2)),
-                                            with: .color(spotColor.opacity(alpha)),
-                                            lineWidth: 1.3
-                                        )
-                                    }
-                                }
-                            }
-                            .allowsHitTesting(false)
-                        }
-                        .frame(width: zBand, height: xyH)
-                        .contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance: 0).onChanged { val in
-                            let nz = min(max(val.location.x / max(1, zBand), 0), 0.9999)
-                            let ny = min(max(val.location.y / max(1, xyH), 0), 0.9999)
-                            let nextZ = Int(nz * Double(vol.sizeZ))
-                            let nextY = Int(ny * Double(vol.height))
-                            if nextZ != crossZ || nextY != crossY || orthoMIP {
-                                orthoMIP = false
-                                crossZ = nextZ; crossY = nextY
-                                rerenderOrtho(vol)
-                            }
-                        })
-                    }
-                }
-
-                // XZ Plane (exact same width `xyW` as XY!)
-                HStack(alignment: .top, spacing: gap) {
-                    orthoPanel(title: orthoMIP ? "XZ · MIP" : "XZ · Y=\(crossY)", accent: Color(red: 0.14, green: 0.88, blue: 0.98)) {
-                        ZStack {
-                            if let xzImage {
-                                Image(nsImage: xzImage)
-                                    .resizable()
-                                    .interpolation(.none)
-                            }
-                            Canvas { ctx, size in
-                                let fx = (CGFloat(crossX) + 0.5) / CGFloat(max(1, vol.width)) * size.width
-                                let fz = (CGFloat(crossZ) + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.height
-                                var vLine = Path(); vLine.move(to: CGPoint(x: fx, y: 0)); vLine.addLine(to: CGPoint(x: fx, y: size.height))
-                                var hLine = Path(); hLine.move(to: CGPoint(x: 0, y: fz)); hLine.addLine(to: CGPoint(x: size.width, y: fz))
-                                ctx.stroke(vLine, with: .color(WorkbenchPalette.gold.opacity(0.65)), lineWidth: 1)
-                                ctx.stroke(hLine, with: .color(Color(red: 0.14, green: 0.88, blue: 0.98).opacity(0.75)), lineWidth: 1)
-
-                                if showSpotsOverlay && !vol.localSpots.isEmpty && vol.sizeZ > 0 {
-                                    let visChannels = vol.channels.filter { visibleChannelIDs.contains($0.id) }
-                                    for sp in vol.localSpots {
-                                        guard let sz = sp.z else { continue }
-                                        let dist = abs(sp.y - Double(crossY))
-                                        guard orthoMIP || dist <= 2.5 else { continue }
-                                        let matchedCh = visChannels.first { ch in
-                                            if let cNm = ch.wavelengthNm, let sNm = sp.nm { return cNm == sNm }
-                                            return ch.label.lowercased() == sp.channelLabel.lowercased()
-                                        }
-                                        let anyChMatch = vol.channels.contains { ch in
-                                            if let cNm = ch.wavelengthNm, let sNm = sp.nm { return cNm == sNm }
-                                            return ch.label.lowercased() == sp.channelLabel.lowercased()
-                                        }
-                                        if anyChMatch && matchedCh == nil { continue }
-                                        let spotColor = matchedCh.map { effectiveDisplay(for: $0).tint.color }
-                                            ?? model.spotChannelColor(wavelengthNm: sp.nm, label: sp.channelLabel)
-                                        let alpha = orthoMIP ? 0.88 : max(0.35, 0.92 - dist * 0.22)
-                                        let sx = CGFloat(sp.x + 0.5) / CGFloat(max(1, vol.width)) * size.width
-                                        let sy = CGFloat(sz + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.height
-                                        let r: CGFloat = 4.0
-                                        ctx.stroke(
-                                            Path(ellipseIn: CGRect(x: sx - r, y: sy - r, width: r * 2, height: r * 2)),
-                                            with: .color(spotColor.opacity(alpha)),
-                                            lineWidth: 1.3
-                                        )
-                                    }
-                                }
-                            }
-                            .allowsHitTesting(false)
-                        }
-                        .frame(width: xyW, height: zBand)
-                        .contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance: 0).onChanged { val in
-                            let nx = min(max(val.location.x / max(1, xyW), 0), 0.9999)
-                            let nz = min(max(val.location.y / max(1, zBand), 0), 0.9999)
-                            let nextX = Int(nx * Double(vol.width))
-                            let nextZ = Int(nz * Double(vol.sizeZ))
-                            if nextX != crossX || nextZ != crossZ || orthoMIP {
-                                orthoMIP = false
-                                crossX = nextX; crossZ = nextZ
-                                rerenderOrtho(vol)
-                            }
-                        })
-                    }
-
-                    // Bottom-right calibration summary tile
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("ORTHO GEOMETRY")
-                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                            .tracking(0.8)
-                            .foregroundStyle(Darkroom.tertiary)
-                        metricRow("XYZ", "\(crossX), \(crossY), z\(crossZ + 1)/\(vol.sizeZ)")
-                        if let dz = vol.spacingZUm {
-                            metricRow("Depth", String(format: "%.2f / %.2f µm", Double(crossZ) * dz, Double(max(0, vol.sizeZ - 1)) * dz))
-                        }
-                        if let dx = vol.physicalSizeXUm {
-                            metricRow("Field", String(format: "%.1f × %.1f µm", Double(vol.width) * dx, Double(vol.height) * (vol.physicalSizeYUm ?? dx)))
-                        }
-                        metricRow("Z/XY", String(format: "%.2f×", vol.zAspectRatio))
-                        metricRow("Blend", mergeMode.rawValue)
-                        Spacer(minLength: 0)
-                        Text("Drag any plane to slice.")
-                            .font(.system(size: 9))
-                            .foregroundStyle(Darkroom.tertiary)
-                    }
-                    .padding(9)
-                    .frame(width: zBand + panelPadH, height: zBand + panelHeaderH, alignment: .topLeading)
-                    .clipped()
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+    private func drawOrthoOutline(into ctx: GraphicsContext, size: CGSize, vol: CellZOrthoVolume) {
+        guard showCellOutline, let cid = vol.highlightCellID, let mask = vol.maskCrop, mask.count == vol.width * vol.height else { return }
+        let cw = size.width / CGFloat(max(1, vol.width))
+        let ch = size.height / CGFloat(max(1, vol.height))
+        var contour = Path()
+        for py in 0..<vol.height {
+            let row = py * vol.width
+            for px in 0..<vol.width where mask[row + px] == cid {
+                let edge = (px == 0 || mask[row + px - 1] != cid)
+                    || (px + 1 == vol.width || mask[row + px + 1] != cid)
+                    || (py == 0 || mask[(py - 1) * vol.width + px] != cid)
+                    || (py + 1 == vol.height || mask[(py + 1) * vol.width + px] != cid)
+                if edge {
+                    contour.addRect(CGRect(x: CGFloat(px) * cw, y: CGFloat(py) * ch, width: max(1.2, cw), height: max(1.2, ch)))
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-            .padding(pad)
         }
+        ctx.fill(contour, with: .color(WorkbenchPalette.gold.opacity(0.85)))
+    }
+
+    private func matchedOrthoSpotColor(
+        _ sp: (x: Double, y: Double, z: Double?, nm: Int?, channelLabel: String, prob: Double),
+        in vol: CellZOrthoVolume,
+        onlyChannelID: Int?
+    ) -> Color? {
+        let activeChannels: [CellZOrthoVolume.ChannelVolume] = {
+            if let cid = onlyChannelID {
+                return vol.channels.filter { $0.id == cid }
+            }
+            return vol.channels.filter { visibleChannelIDs.contains($0.id) }
+        }()
+        let matchedCh = activeChannels.first { ch in
+            if let cNm = ch.wavelengthNm, let sNm = sp.nm { return cNm == sNm }
+            return ch.label.lowercased() == sp.channelLabel.lowercased()
+        }
+        let anyChMatch = vol.channels.contains { ch in
+            if let cNm = ch.wavelengthNm, let sNm = sp.nm { return cNm == sNm }
+            return ch.label.lowercased() == sp.channelLabel.lowercased()
+        }
+        if (onlyChannelID != nil || anyChMatch) && matchedCh == nil { return nil }
+        return matchedCh.map { effectiveDisplay(for: $0).tint.color }
+            ?? model.spotChannelColor(wavelengthNm: sp.nm, label: sp.channelLabel)
+    }
+
+    private func mergedTriPlanarStage(_ vol: CellZOrthoVolume, layout: MergedOrthoLayout, showCornerGeometry: Bool) -> some View {
+        let pad = layout.pad
+        let gap = layout.gap
+        let panelHeaderH = layout.panelHeaderH
+        let panelPadH = layout.panelPadH
+        let zBand = layout.zBand
+        let xyW = layout.xyW
+        let xyH = layout.xyH
+        let maxZ = max(0, vol.sizeZ - 1)
+        let clampedZ = min(max(0, crossZ), maxZ)
+
+        return VStack(alignment: .leading, spacing: gap) {
+            HStack(alignment: .top, spacing: gap) {
+                // XY Plane
+                orthoPanel(title: orthoMIP ? "XY · MIP (\(vol.sizeZ) Z)" : "XY · Z \(clampedZ + 1)/\(vol.sizeZ)", accent: WorkbenchPalette.gold) {
+                    ZStack {
+                        if let xyImage {
+                            Image(nsImage: xyImage)
+                                .resizable()
+                                .interpolation(.none)
+                        }
+                        Canvas { ctx, size in
+                            let fx = (CGFloat(crossX) + 0.5) / CGFloat(max(1, vol.width)) * size.width
+                            let fy = (CGFloat(crossY) + 0.5) / CGFloat(max(1, vol.height)) * size.height
+                            var hLine = Path(); hLine.move(to: CGPoint(x: 0, y: fy)); hLine.addLine(to: CGPoint(x: size.width, y: fy))
+                            var vLine = Path(); vLine.move(to: CGPoint(x: fx, y: 0)); vLine.addLine(to: CGPoint(x: fx, y: size.height))
+                            ctx.stroke(hLine, with: .color(WorkbenchPalette.gold.opacity(0.65)), lineWidth: 1)
+                            ctx.stroke(vLine, with: .color(WorkbenchPalette.gold.opacity(0.65)), lineWidth: 1)
+
+                            drawOrthoOutline(into: ctx, size: size, vol: vol)
+
+                            if showSpotsOverlay && !vol.localSpots.isEmpty {
+                                for sp in vol.localSpots {
+                                    guard let spotColor = matchedOrthoSpotColor(sp, in: vol, onlyChannelID: nil) else { continue }
+                                    let sx = CGFloat(sp.x + 0.5) / CGFloat(max(1, vol.width)) * size.width
+                                    let sy = CGFloat(sp.y + 0.5) / CGFloat(max(1, vol.height)) * size.height
+                                    let r: CGFloat = 4.2
+                                    ctx.stroke(
+                                        Path(ellipseIn: CGRect(x: sx - r, y: sy - r, width: r * 2, height: r * 2)),
+                                        with: .color(spotColor.opacity(0.92)),
+                                        lineWidth: 1.35
+                                    )
+                                }
+                            }
+                        }
+                        .allowsHitTesting(false)
+                    }
+                    .frame(width: xyW, height: xyH)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { val in
+                        let nx = min(max(val.location.x / max(1, xyW), 0), 0.9999)
+                        let ny = min(max(val.location.y / max(1, xyH), 0), 0.9999)
+                        let nextX = Int(nx * Double(vol.width))
+                        let nextY = Int(ny * Double(vol.height))
+                        if nextX != crossX || nextY != crossY {
+                            crossX = nextX; crossY = nextY
+                            rerenderOrtho(vol)
+                        }
+                    })
+                }
+
+                // YZ Plane (exact same height `xyH` as XY!)
+                orthoPanel(title: orthoMIP ? "YZ · MIP" : "YZ · X=\(crossX)", accent: Color(red: 0.14, green: 0.88, blue: 0.98)) {
+                    ZStack {
+                        if let yzImage {
+                            Image(nsImage: yzImage)
+                                .resizable()
+                                .interpolation(.none)
+                        }
+                        Canvas { ctx, size in
+                            let fz = (CGFloat(clampedZ) + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.width
+                            let fy = (CGFloat(crossY) + 0.5) / CGFloat(max(1, vol.height)) * size.height
+                            var vLine = Path(); vLine.move(to: CGPoint(x: fz, y: 0)); vLine.addLine(to: CGPoint(x: fz, y: size.height))
+                            var hLine = Path(); hLine.move(to: CGPoint(x: 0, y: fy)); hLine.addLine(to: CGPoint(x: size.width, y: fy))
+                            ctx.stroke(vLine, with: .color(Color(red: 0.14, green: 0.88, blue: 0.98).opacity(0.75)), lineWidth: 1)
+                            ctx.stroke(hLine, with: .color(WorkbenchPalette.gold.opacity(0.65)), lineWidth: 1)
+
+                            if showSpotsOverlay && !vol.localSpots.isEmpty && vol.sizeZ > 0 {
+                                for sp in vol.localSpots {
+                                    guard let sz = sp.z else { continue }
+                                    let dist = abs(sp.x - Double(crossX))
+                                    guard orthoMIP || dist <= 2.5 else { continue }
+                                    guard let spotColor = matchedOrthoSpotColor(sp, in: vol, onlyChannelID: nil) else { continue }
+                                    let alpha = orthoMIP ? 0.88 : max(0.35, 0.92 - dist * 0.22)
+                                    let sx = CGFloat(sz + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.width
+                                    let sy = CGFloat(sp.y + 0.5) / CGFloat(max(1, vol.height)) * size.height
+                                    let r: CGFloat = 4.0
+                                    ctx.stroke(
+                                        Path(ellipseIn: CGRect(x: sx - r, y: sy - r, width: r * 2, height: r * 2)),
+                                        with: .color(spotColor.opacity(alpha)),
+                                        lineWidth: 1.3
+                                    )
+                                }
+                            }
+                        }
+                        .allowsHitTesting(false)
+                    }
+                    .frame(width: zBand, height: xyH)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { val in
+                        let nz = min(max(val.location.x / max(1, zBand), 0), 0.9999)
+                        let ny = min(max(val.location.y / max(1, xyH), 0), 0.9999)
+                        let nextZ = min(max(0, Int(nz * Double(vol.sizeZ))), maxZ)
+                        let nextY = Int(ny * Double(vol.height))
+                        if nextZ != crossZ || nextY != crossY || orthoMIP {
+                            orthoMIP = false
+                            crossZ = nextZ; crossY = nextY
+                            rerenderOrtho(vol)
+                        }
+                    })
+                }
+            }
+
+            // XZ Plane (exact same width `xyW` as XY!)
+            HStack(alignment: .top, spacing: gap) {
+                orthoPanel(title: orthoMIP ? "XZ · MIP" : "XZ · Y=\(crossY)", accent: Color(red: 0.14, green: 0.88, blue: 0.98)) {
+                    ZStack {
+                        if let xzImage {
+                            Image(nsImage: xzImage)
+                                .resizable()
+                                .interpolation(.none)
+                        }
+                        Canvas { ctx, size in
+                            let fx = (CGFloat(crossX) + 0.5) / CGFloat(max(1, vol.width)) * size.width
+                            let fz = (CGFloat(clampedZ) + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.height
+                            var vLine = Path(); vLine.move(to: CGPoint(x: fx, y: 0)); vLine.addLine(to: CGPoint(x: fx, y: size.height))
+                            var hLine = Path(); hLine.move(to: CGPoint(x: 0, y: fz)); hLine.addLine(to: CGPoint(x: size.width, y: fz))
+                            ctx.stroke(vLine, with: .color(WorkbenchPalette.gold.opacity(0.65)), lineWidth: 1)
+                            ctx.stroke(hLine, with: .color(Color(red: 0.14, green: 0.88, blue: 0.98).opacity(0.75)), lineWidth: 1)
+
+                            if showSpotsOverlay && !vol.localSpots.isEmpty && vol.sizeZ > 0 {
+                                for sp in vol.localSpots {
+                                    guard let sz = sp.z else { continue }
+                                    let dist = abs(sp.y - Double(crossY))
+                                    guard orthoMIP || dist <= 2.5 else { continue }
+                                    guard let spotColor = matchedOrthoSpotColor(sp, in: vol, onlyChannelID: nil) else { continue }
+                                    let alpha = orthoMIP ? 0.88 : max(0.35, 0.92 - dist * 0.22)
+                                    let sx = CGFloat(sp.x + 0.5) / CGFloat(max(1, vol.width)) * size.width
+                                    let sy = CGFloat(sz + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.height
+                                    let r: CGFloat = 4.0
+                                    ctx.stroke(
+                                        Path(ellipseIn: CGRect(x: sx - r, y: sy - r, width: r * 2, height: r * 2)),
+                                        with: .color(spotColor.opacity(alpha)),
+                                        lineWidth: 1.3
+                                    )
+                                }
+                            }
+                        }
+                        .allowsHitTesting(false)
+                    }
+                    .frame(width: xyW, height: zBand)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { val in
+                        let nx = min(max(val.location.x / max(1, xyW), 0), 0.9999)
+                        let nz = min(max(val.location.y / max(1, zBand), 0), 0.9999)
+                        let nextX = Int(nx * Double(vol.width))
+                        let nextZ = min(max(0, Int(nz * Double(vol.sizeZ))), maxZ)
+                        if nextX != crossX || nextZ != crossZ || orthoMIP {
+                            orthoMIP = false
+                            crossX = nextX; crossZ = nextZ
+                            rerenderOrtho(vol)
+                        }
+                    })
+                }
+
+                // Bottom-right calibration summary tile (only on canvas when zBand >= 150; otherwise in right sidebar!)
+                if showCornerGeometry {
+                    orthoGeometryCard(vol: vol, compactCorner: true)
+                        .frame(width: zBand + panelPadH, height: zBand + panelHeaderH, alignment: .topLeading)
+                        .clipped()
+                } else {
+                    Color.clear
+                        .frame(width: zBand + panelPadH, height: zBand + panelHeaderH)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .padding(pad)
     }
 
     // MARK: - Split Per-Channel 3D Ortho Stage (Compare Each Channel + Merged Composite Side-by-Side!)
@@ -1171,6 +1229,7 @@ struct ZOrthoViewerView: View {
         let items = activeChannels.isEmpty ? vol.channels : activeChannels
         let cols = items.count >= 2 ? 2 : 1
         let gridCols = Array(repeating: GridItem(.flexible(), spacing: 10), count: cols)
+        let clampedZ = min(max(0, crossZ), max(0, vol.sizeZ - 1))
 
         return ScrollView {
             LazyVGrid(columns: gridCols, spacing: 10) {
@@ -1178,17 +1237,19 @@ struct ZOrthoViewerView: View {
                     let disp = effectiveDisplay(for: ch)
                     let imgs = splitOrthoImages[ch.id]
                     miniOrthoCard(
-                        title: "\(ch.label) · \(orthoMIP ? "MIP" : "Z \(crossZ + 1)/\(vol.sizeZ)")",
+                        title: "\(ch.label) · \(orthoMIP ? "MIP" : "Z \(clampedZ + 1)/\(vol.sizeZ)")",
                         accent: representativeColor(for: disp),
                         xy: imgs?.xy, xz: imgs?.xz, yz: imgs?.yz,
-                        vol: vol
+                        vol: vol,
+                        onlyChannelID: ch.id
                     )
                 }
                 miniOrthoCard(
                     title: "Composite (\(mergeMode.rawValue))",
                     accent: WorkbenchPalette.emerald,
                     xy: xyImage, xz: xzImage, yz: yzImage,
-                    vol: vol
+                    vol: vol,
+                    onlyChannelID: nil
                 )
             }
             .padding(12)
@@ -1201,13 +1262,19 @@ struct ZOrthoViewerView: View {
         xy: NSImage?,
         xz: NSImage?,
         yz: NSImage?,
-        vol: CellZOrthoVolume
+        vol: CellZOrthoVolume,
+        onlyChannelID: Int?
     ) -> some View {
         let aspect = CGFloat(vol.width) / CGFloat(max(1, vol.height))
         let maxSide: CGFloat = 210
         let xyW: CGFloat = aspect >= 1 ? maxSide : max(96, maxSide * aspect)
         let xyH: CGFloat = aspect >= 1 ? max(96, maxSide / aspect) : maxSide
         let zBand: CGFloat = 68
+        let maxZ = max(0, vol.sizeZ - 1)
+        let clampedZ = min(max(0, crossZ), maxZ)
+        let ringR: CGFloat = onlyChannelID == nil ? 3.8 : 3.2
+        let ringLineW: CGFloat = onlyChannelID == nil ? 1.25 : 1.1
+
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 5) {
                 Circle().fill(accent).frame(width: 7, height: 7)
@@ -1226,6 +1293,21 @@ struct ZOrthoViewerView: View {
                         var vL = Path(); vL.move(to: CGPoint(x: fx, y: 0)); vL.addLine(to: CGPoint(x: fx, y: size.height))
                         ctx.stroke(hL, with: .color(WorkbenchPalette.gold.opacity(0.55)), lineWidth: 0.9)
                         ctx.stroke(vL, with: .color(WorkbenchPalette.gold.opacity(0.55)), lineWidth: 0.9)
+
+                        drawOrthoOutline(into: ctx, size: size, vol: vol)
+
+                        if showSpotsOverlay && !vol.localSpots.isEmpty {
+                            for sp in vol.localSpots {
+                                guard let spotColor = matchedOrthoSpotColor(sp, in: vol, onlyChannelID: onlyChannelID) else { continue }
+                                let sx = CGFloat(sp.x + 0.5) / CGFloat(max(1, vol.width)) * size.width
+                                let sy = CGFloat(sp.y + 0.5) / CGFloat(max(1, vol.height)) * size.height
+                                ctx.stroke(
+                                    Path(ellipseIn: CGRect(x: sx - ringR, y: sy - ringR, width: ringR * 2, height: ringR * 2)),
+                                    with: .color(spotColor.opacity(0.92)),
+                                    lineWidth: ringLineW
+                                )
+                            }
+                        }
                     }
                     .allowsHitTesting(false)
                 }
@@ -1247,12 +1329,29 @@ struct ZOrthoViewerView: View {
                 ZStack {
                     if let yz { Image(nsImage: yz).resizable().interpolation(.none) }
                     Canvas { ctx, size in
-                        let fz = (CGFloat(crossZ) + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.width
+                        let fz = (CGFloat(clampedZ) + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.width
                         let fy = (CGFloat(crossY) + 0.5) / CGFloat(max(1, vol.height)) * size.height
                         var vL = Path(); vL.move(to: CGPoint(x: fz, y: 0)); vL.addLine(to: CGPoint(x: fz, y: size.height))
                         var hL = Path(); hL.move(to: CGPoint(x: 0, y: fy)); hL.addLine(to: CGPoint(x: size.width, y: fy))
                         ctx.stroke(vL, with: .color(Color(red: 0.14, green: 0.88, blue: 0.98).opacity(0.7)), lineWidth: 0.9)
                         ctx.stroke(hL, with: .color(WorkbenchPalette.gold.opacity(0.55)), lineWidth: 0.9)
+
+                        if showSpotsOverlay && !vol.localSpots.isEmpty && vol.sizeZ > 0 {
+                            for sp in vol.localSpots {
+                                guard let sz = sp.z else { continue }
+                                let dist = abs(sp.x - Double(crossX))
+                                guard orthoMIP || dist <= 2.5 else { continue }
+                                guard let spotColor = matchedOrthoSpotColor(sp, in: vol, onlyChannelID: onlyChannelID) else { continue }
+                                let alpha = orthoMIP ? 0.88 : max(0.35, 0.92 - dist * 0.22)
+                                let sx = CGFloat(sz + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.width
+                                let sy = CGFloat(sp.y + 0.5) / CGFloat(max(1, vol.height)) * size.height
+                                ctx.stroke(
+                                    Path(ellipseIn: CGRect(x: sx - ringR, y: sy - ringR, width: ringR * 2, height: ringR * 2)),
+                                    with: .color(spotColor.opacity(alpha)),
+                                    lineWidth: ringLineW
+                                )
+                            }
+                        }
                     }
                     .allowsHitTesting(false)
                 }
@@ -1263,7 +1362,7 @@ struct ZOrthoViewerView: View {
                 .gesture(DragGesture(minimumDistance: 0).onChanged { val in
                     let nz = min(max(val.location.x / max(1, zBand), 0), 0.9999)
                     let ny = min(max(val.location.y / max(1, xyH), 0), 0.9999)
-                    let nextZ = Int(nz * Double(vol.sizeZ))
+                    let nextZ = min(max(0, Int(nz * Double(vol.sizeZ))), maxZ)
                     let nextY = Int(ny * Double(vol.height))
                     if nextZ != crossZ || nextY != crossY || orthoMIP {
                         orthoMIP = false
@@ -1276,11 +1375,28 @@ struct ZOrthoViewerView: View {
                 if let xz { Image(nsImage: xz).resizable().interpolation(.none) }
                 Canvas { ctx, size in
                     let fx = (CGFloat(crossX) + 0.5) / CGFloat(max(1, vol.width)) * size.width
-                    let fz = (CGFloat(crossZ) + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.height
+                    let fz = (CGFloat(clampedZ) + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.height
                     var vL = Path(); vL.move(to: CGPoint(x: fx, y: 0)); vL.addLine(to: CGPoint(x: fx, y: size.height))
                     var hL = Path(); hL.move(to: CGPoint(x: 0, y: fz)); hL.addLine(to: CGPoint(x: size.width, y: fz))
                     ctx.stroke(vL, with: .color(WorkbenchPalette.gold.opacity(0.55)), lineWidth: 0.9)
                     ctx.stroke(hL, with: .color(Color(red: 0.14, green: 0.88, blue: 0.98).opacity(0.7)), lineWidth: 0.9)
+
+                    if showSpotsOverlay && !vol.localSpots.isEmpty && vol.sizeZ > 0 {
+                        for sp in vol.localSpots {
+                            guard let sz = sp.z else { continue }
+                            let dist = abs(sp.y - Double(crossY))
+                            guard orthoMIP || dist <= 2.5 else { continue }
+                            guard let spotColor = matchedOrthoSpotColor(sp, in: vol, onlyChannelID: onlyChannelID) else { continue }
+                            let alpha = orthoMIP ? 0.88 : max(0.35, 0.92 - dist * 0.22)
+                            let sx = CGFloat(sp.x + 0.5) / CGFloat(max(1, vol.width)) * size.width
+                            let sy = CGFloat(sz + 0.5) / CGFloat(max(1, vol.sizeZ)) * size.height
+                            ctx.stroke(
+                                Path(ellipseIn: CGRect(x: sx - ringR, y: sy - ringR, width: ringR * 2, height: ringR * 2)),
+                                with: .color(spotColor.opacity(alpha)),
+                                lineWidth: ringLineW
+                            )
+                        }
+                    }
                 }
                 .allowsHitTesting(false)
             }
@@ -1292,7 +1408,7 @@ struct ZOrthoViewerView: View {
                 let nx = min(max(val.location.x / max(1, xyW), 0), 0.9999)
                 let nz = min(max(val.location.y / max(1, zBand), 0), 0.9999)
                 let nextX = Int(nx * Double(vol.width))
-                let nextZ = Int(nz * Double(vol.sizeZ))
+                let nextZ = min(max(0, Int(nz * Double(vol.sizeZ))), maxZ)
                 if nextX != crossX || nextZ != crossZ || orthoMIP {
                     orthoMIP = false
                     crossX = nextX; crossZ = nextZ
@@ -1368,7 +1484,7 @@ struct ZOrthoViewerView: View {
                 } label: {
                     Label(isAllCutoutSmart ? "Smart Cutout On" : "Smart (Cutout)", systemImage: "wand.and.stars")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: !isAllCutoutSmart, active: isAllCutoutSmart))
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: isAllCutoutSmart))
                 .help("1st click: auto-brighten strictly to this Line-Z cutout. 2nd click: return to overall image settings.")
 
                 Button("1–99% Cutout") {
@@ -1665,7 +1781,7 @@ struct ZOrthoViewerView: View {
                         }
                         crossX = initX
                         crossY = initY
-                        crossZ = initZ
+                        crossZ = min(max(0, initZ), max(0, vol.sizeZ - 1))
                         var bounds: [Int: (UInt16, UInt16)] = [:]
                         for ch in vol.channels {
                             var lo = ch.blackPoint, hi = ch.whitePoint
@@ -1673,7 +1789,7 @@ struct ZOrthoViewerView: View {
                                 if v < lo { lo = v }
                                 if v > hi { hi = v }
                             }
-                            bounds[ch.id] = (lo, max(hi, lo &+ 64))
+                            bounds[ch.id] = (lo, max(hi, UInt16(min(65535, Int(lo) + 64))))
                         }
                         channelRangeBounds = bounds
                         let validIDs = Set(vol.channels.map(\.id))
@@ -1702,14 +1818,14 @@ struct ZOrthoViewerView: View {
                                 case .cutoutSmart:
                                     let smart = ZOrthoExtractor.smartCutoutWindow(for: ch.voxels)
                                     cur.blackPoint = smart.black
-                                    cur.whitePoint = max(smart.white, smart.black &+ 1)
+                                    cur.whitePoint = max(smart.white, min(65534, smart.black) + 1)
                                     cur.gamma = smart.gamma
                                     channelPresetMode[ch.id] = .cutoutSmart
                                     modified = true
                                 case .cutoutPercentile:
                                     let p = ZOrthoExtractor.percentileCutoutWindow(for: ch.voxels)
                                     cur.blackPoint = p.black
-                                    cur.whitePoint = max(p.white, p.black &+ 1)
+                                    cur.whitePoint = max(p.white, min(65534, p.black) + 1)
                                     cur.gamma = 1.0
                                     channelPresetMode[ch.id] = .cutoutPercentile
                                     modified = true
@@ -1754,14 +1870,14 @@ struct ZOrthoViewerView: View {
                                 case .cutoutSmart:
                                     let smart = ZOrthoExtractor.smartCutoutWindow(for: ch.pixels)
                                     cur.blackPoint = smart.black
-                                    cur.whitePoint = max(smart.white, smart.black &+ 1)
+                                    cur.whitePoint = max(smart.white, min(65534, smart.black) + 1)
                                     cur.gamma = smart.gamma
                                     channelPresetMode[ch.id] = .cutoutSmart
                                     modified = true
                                 case .cutoutPercentile:
                                     let p = ZOrthoExtractor.percentileCutoutWindow(for: ch.pixels)
                                     cur.blackPoint = p.black
-                                    cur.whitePoint = max(p.white, p.black &+ 1)
+                                    cur.whitePoint = max(p.white, min(65534, p.black) + 1)
                                     cur.gamma = 1.0
                                     channelPresetMode[ch.id] = .cutoutPercentile
                                     modified = true
@@ -2098,12 +2214,18 @@ struct ZOrthoViewerView: View {
         let panel = NSSavePanel()
         panel.title = volume != nil ? "Export 3D Tri-Planar Ortho PNG" : "Export Oblique Line-Z PNG"
         panel.allowedContentTypes = [.png]
+        panel.directoryURL = model.bundle?.sourceDirectory
         panel.nameFieldStringValue = volume != nil ? "fieldglass_3d_ortho.png" : "fieldglass_line_z.png"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { return }
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            model.flashStatus("Failed to export \(url.lastPathComponent)")
+            return
+        }
         CGImageDestinationAddImage(dest, cg, nil)
         if CGImageDestinationFinalize(dest) {
             model.flashStatus("Exported \(url.lastPathComponent)")
+        } else {
+            model.flashStatus("Failed to write \(url.lastPathComponent)")
         }
     }
 }

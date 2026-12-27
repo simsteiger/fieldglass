@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import FieldglassCore
 
 // MARK: - Masks Manager (⇧⌘M)
@@ -21,25 +22,90 @@ struct MaskManagerView: View {
     @FocusState private var renameFieldFocused: Bool
     @ViewState private var colorPickerLayerID: UUID?
     @ViewState private var showExportPopover = false
+    @ViewState private var showDisplayPopover = false
+    @ViewState private var showSegmentPopover = false
     @ViewState private var objectFilterText = ""
     @ViewState private var curationFilter: MaskCurationFilter = .active
     @ViewState private var selectedObjectID: UInt32?
     @ViewState private var selectedHiddenID: UInt32?
     @ViewState private var tableSortSpec: ScientificSortSpec? = ScientificSortSpec(columnID: "id", direction: .ascending)
     @ViewState private var hiddenSortSpec: ScientificSortSpec? = ScientificSortSpec(columnID: "id", direction: .ascending)
+    @ViewState private var summarySortSpec: ScientificSortSpec? = nil
     @ViewState private var showSummaryTable = false
     @ViewState private var additionalLayerStatsCache: [MaskStatsSummary] = []
     @ViewState private var additionalLayerStatsKey: String = ""
     @ViewState private var additionalLayerStatsToken: Int = 0
     @ViewState private var multiLayerSummaryTask: Task<Void, Never>?
 
+    // Memoized object table, sorted rows, and summary cache (avoids rebuilding & re-sorting on every body pass)
+    @ViewState private var cachedObjectTableColumns: [ScientificTableColumn] = []
+    @ViewState private var cachedObjectTableByRowID: [String: MaskObjectStat] = [:]
+    @ViewState private var cachedSortedRows: [ScientificTableRow] = []
+    @ViewState private var cachedSortedObjects: [MaskObjectStat] = []
+    @ViewState private var cachedObjectTableKey: String = ""
+    @ViewState private var cachedObjectSummary: SummaryTableResult? = nil
+    @ViewState private var cachedObjectSummaryKey: String = ""
+
+    private var needsMultiLayerSummary: Bool {
+        model.sharedSummaryConfig.grouping == .byMaskLayer
+            || model.sharedSummaryConfig.grouping == .byLayerAndChannel
+    }
+
+    private static func uint32SetSignature(_ ids: Set<UInt32>) -> String {
+        guard !ids.isEmpty else { return "0" }
+        var hash: UInt64 = 14695981039346656037
+        for v in ids.sorted() {
+            hash ^= UInt64(v)
+            hash &*= 1099511628211
+        }
+        return "\(ids.count):\(hash)"
+    }
+
     private var multiLayerSummaryKey: String {
+        guard needsMultiLayerSummary else {
+            return "off|\(model.sharedSummaryConfig.grouping.rawValue)"
+        }
         let activeID = model.activeMaskLayer?.id
         let others = model.maskLayers.filter { $0.id != activeID && $0.isVisible }
-        let sig = others.map {
-            "\($0.id.uuidString):\($0.name):\($0.objectCount):\($0.excludedCellIDs.count):\($0.flaggedCellIDs.count)"
+        let sig = others.map { layer in
+            let exclSig = Self.uint32SetSignature(layer.excludedCellIDs)
+            let flagSig = Self.uint32SetSignature(layer.flaggedCellIDs)
+            let has32 = model.maskPlanes32ByID[layer.id] != nil ? 1 : 0
+            return "\(layer.id.uuidString):\(layer.name):\(layer.objectCount):e=\(exclSig):f=\(flagSig):p32=\(has32)"
         }.joined(separator: "|")
-        return "\(model.sharedSummaryConfig.grouping.rawValue)|\(model.maskStatsScope.rawValue)|\(model.imagePixelGeneration)|\(model.showRaw ? 1 : 0)|\(model.maskLayerVersionToken)|\(sig)"
+        let roiSig = model.managedROIs.map { "\($0.id.uuidString):\($0.isVisible ? 1 : 0):\($0.name)" }.joined(separator: ",")
+        let selROISig = model.effectiveSelectedROIIDs.map(\.uuidString).sorted().joined(separator: ",")
+        let spotRunID = model.activeSpotiflowRunID ?? ""
+        let spotThreshStr = String(format: "%.3f", model.spotProbThreshold)
+        let hiddenSpotSig = model.hiddenSpotChannels.sorted().joined(separator: ",")
+        let perChThreshSig = model.spotChannelThresholds.keys.sorted().map { ch in
+            "\(ch)=\(String(format: "%.3f", model.spotChannelThresholds[ch] ?? model.spotProbThreshold))"
+        }.joined(separator: ",")
+        let spotSig = "\(spotRunID):\(model.spotRevisionToken):\(model.allSpotiflowRuns.count):\(model.hiddenSpotLayerIDs.count):\(spotThreshStr):\(hiddenSpotSig):\(perChThreshSig):\(model.spotCellFilter.rawValue)"
+        return "\(model.sharedSummaryConfig.grouping.rawValue)|\(model.maskStatsScope.rawValue)|\(model.roiGeometryRevision)|\(roiSig)|\(selROISig)|\(curationFilter.rawValue)|\(objectFilterText)|\(model.imagePixelGeneration)|\(model.showRaw ? 1 : 0)|\(model.maskLayerVersionToken)|\(sig)|\(spotSig)"
+    }
+
+    private var objectTableCacheKey: String {
+        let statsSig: String = {
+            guard let s = model.lastMaskStats else { return "nil" }
+            let fp = model.lastMaskStatsFingerprint ?? ""
+            return "\(s.objectCount)|\(s.totalAreaPx)|\(s.layerName)|\(s.scopeLabel)|\(s.channelLabels.count)|\(String(format: "%.3f", s.elapsedMs))|\(fp)"
+        }()
+        let sortSig = tableSortSpec.map { "\($0.columnID):\($0.direction.rawValue)" } ?? "none"
+        let tintSig = model.bundle?.channels.map(\.display.tint.name).joined(separator: ",") ?? ""
+        return "\(statsSig)|\(model.maskLayerVersionToken)|\(model.imagePixelGeneration)|\(model.showRaw ? 1 : 0)|\(curationFilter.rawValue)|\(objectFilterText)|\(sortSig)|\(tintSig)"
+    }
+
+    private var objectSummaryCacheKey: String {
+        let cfg = model.sharedSummaryConfig
+        let metricsSig = cfg.effectiveMetrics.map(\.rawValue).joined(separator: ",")
+        let chSig = cfg.selectedChannelLabels.map { $0.sorted().joined(separator: ",") } ?? "all"
+        let sumSig = "\(cfg.grouping.rawValue)|\(metricsSig)|\(cfg.includeGeometry)|\(cfg.includeIntensity)|\(cfg.includeSpots)|\(chSig)"
+        let extraSig = needsMultiLayerSummary
+            ? "\(multiLayerSummaryKey)|\(additionalLayerStatsKey):\(additionalLayerStatsCache.count)"
+            : "single"
+        let hasCellTable = (model.bundle?.cellTable != nil) ? 1 : 0
+        return "\(objectTableCacheKey)||\(sumSig)|\(extraSig)|\(hasCellTable)"
     }
 
     private var isLabelMask: Bool {
@@ -51,6 +117,10 @@ struct MaskManagerView: View {
     }
 
     var body: some View {
+        attachSecondaryObservers(attachPrimaryObservers(rootContent))
+    }
+
+    private var rootContent: some View {
         VStack(spacing: 0) {
             headerBar
             Divider().overlay(Darkroom.hairline)
@@ -72,45 +142,98 @@ struct MaskManagerView: View {
             if model.lastMaskStats == nil && !model.maskLayers.isEmpty && !model.isExtractingMaskStats {
                 model.extractActiveMaskStats()
             }
+            refreshObjectTableCache()
             refreshMultiLayerSummaryIfNeeded()
         }
         .onDisappear {
             multiLayerSummaryTask?.cancel()
             multiLayerSummaryTask = nil
         }
-        .onChange(of: modelSelectedCellID32) { _, newID in
-            selectedObjectID = newID
-        }
-        .onChange(of: model.activeMaskLayerID) { _, _ in
-            selectedObjectID = nil
-            selectedHiddenID = nil
-            model.setSelectedCell(id32: nil)
-            refreshMultiLayerSummaryIfNeeded()
-        }
-        .onChange(of: model.imagePixelGeneration) { _, _ in
-            selectedObjectID = modelSelectedCellID32
-            if !model.maskLayers.isEmpty {
-                model.extractActiveMaskStats()
+    }
+
+    private func attachPrimaryObservers<V: View>(_ content: V) -> some View {
+        content
+            .onChange(of: modelSelectedCellID32) { _, newID in
+                selectedObjectID = newID
             }
-        }
-        .onChange(of: model.showRaw) { _, _ in
-            if !model.maskLayers.isEmpty {
-                model.extractActiveMaskStats()
+            .onChange(of: model.activeMaskLayerID) { _, _ in
+                selectedObjectID = nil
+                selectedHiddenID = nil
+                model.setSelectedCell(id32: nil)
+                refreshMultiLayerSummaryIfNeeded()
             }
-        }
-        .onChange(of: renameFieldFocused) { _, focused in
-            if !focused {
-                editingLayerID = nil
+            .onChange(of: model.imagePixelGeneration) { _, _ in
+                selectedObjectID = modelSelectedCellID32
+                if !model.maskLayers.isEmpty {
+                    model.extractActiveMaskStats()
+                }
             }
+            .onChange(of: model.showRaw) { _, _ in
+                if !model.maskLayers.isEmpty {
+                    model.extractActiveMaskStats()
+                }
+            }
+    }
+
+    private func attachSecondaryObservers<V: View>(_ content: V) -> some View {
+        content
+            .onChange(of: model.roiGeometryRevision) { _, _ in
+                if model.maskStatsScope != .fullImage && !model.maskLayers.isEmpty {
+                    model.extractActiveMaskStats()
+                }
+                refreshMultiLayerSummaryIfNeeded()
+            }
+            .onChange(of: renameFieldFocused) { _, focused in
+                if !focused {
+                    editingLayerID = nil
+                }
+            }
+            .onChange(of: multiLayerSummaryKey) { _, _ in
+                refreshMultiLayerSummaryIfNeeded()
+            }
+            .onChange(of: objectSummaryCacheKey) { _, _ in
+                refreshObjectTableCache()
+            }
+    }
+
+    private func refreshObjectTableCache() {
+        let tableKey = objectTableCacheKey
+        let summaryKey = objectSummaryCacheKey
+        let stats = model.lastMaskStats
+
+        if tableKey != cachedObjectTableKey {
+            let objects = filteredObjects
+            let chLabels = stats?.channelLabels ?? (model.bundle?.channels.map(\.label) ?? [])
+            let table = buildObjectTableModel(objects: objects, chLabels: chLabels)
+            let sortedRows = ScientificDataTableSorter.sort(table.rows, by: tableSortSpec)
+            let sortedObjs = sortedRows.compactMap { table.objectByRowID[$0.id] }
+            cachedObjectTableColumns = table.columns
+            cachedObjectTableByRowID = table.objectByRowID
+            cachedSortedRows = sortedRows
+            cachedSortedObjects = sortedObjs
+            cachedObjectTableKey = tableKey
         }
-        .onChange(of: multiLayerSummaryKey) { _, _ in
-            refreshMultiLayerSummaryIfNeeded()
+
+        if summaryKey != cachedObjectSummaryKey {
+            let extraSummaries: [MaskStatsSummary] = (needsMultiLayerSummary && additionalLayerStatsKey == multiLayerSummaryKey)
+                ? additionalLayerStatsCache
+                : []
+            cachedObjectSummary = stats.map { s in
+                let filteredSummary = buildFilteredMaskStatsSummary(from: s, objects: cachedSortedObjects)
+                return SummaryTableEngine.summarizeMaskObjects(
+                    filteredSummary,
+                    additionalLayers: extraSummaries,
+                    cellTable: model.bundle?.cellTable,
+                    config: model.sharedSummaryConfig
+                )
+            }
+            cachedObjectSummaryKey = summaryKey
         }
     }
 
     private func refreshMultiLayerSummaryIfNeeded() {
         multiLayerSummaryTask?.cancel()
-        guard model.sharedSummaryConfig.grouping == .byMaskLayer,
+        guard needsMultiLayerSummary,
               model.maskLayers.count > 1,
               let b = model.bundle,
               !model.isDepthColorProjectionActive else {
@@ -131,23 +254,49 @@ struct MaskManagerView: View {
         let resolved = model.resolveROIsForScope(model.maskStatsScope)
         let rawFlag = model.showRaw
         let spots = model.effectiveSpotiflow != nil ? model.filteredSpotiflowSpots(ignoringImageSync: true) : nil
+        let planes32Snapshot = model.resolvedMaskPlanes32ByID()
+        let activeCuration = curationFilter
+        let filterQuery = objectFilterText
         additionalLayerStatsToken &+= 1
         let token = additionalLayerStatsToken
 
         multiLayerSummaryTask = Task {
             let summaries = await Task.detached(priority: .userInitiated) { () -> [MaskStatsSummary] in
                 otherLayers.map { layer in
-                    MaskStatsEngine.extract(
-                        maskPlane: layer.plane,
-                        layerName: layer.name,
-                        bundle: b,
-                        showRaw: rawFlag,
-                        scopeROIs: resolved.rois,
-                        scopeLabel: resolved.label,
-                        spots: spots,
-                        excludedIDs: layer.excludedCellIDs,
-                        flaggedIDs: layer.flaggedCellIDs
+                    let extracted: MaskStatsSummary
+                    if let plane32 = planes32Snapshot[layer.id],
+                       plane32.width == layer.plane.width,
+                       plane32.height == layer.plane.height {
+                        extracted = MaskStatsEngine.extract(
+                            maskPlane32: plane32,
+                            layerName: layer.name,
+                            bundle: b,
+                            showRaw: rawFlag,
+                            scopeROIs: resolved.rois,
+                            scopeLabel: resolved.label,
+                            spots: spots,
+                            excludedIDs: layer.excludedCellIDs,
+                            flaggedIDs: layer.flaggedCellIDs
+                        )
+                    } else {
+                        extracted = MaskStatsEngine.extract(
+                            maskPlane: layer.plane,
+                            layerName: layer.name,
+                            bundle: b,
+                            showRaw: rawFlag,
+                            scopeROIs: resolved.rois,
+                            scopeLabel: resolved.label,
+                            spots: spots,
+                            excludedIDs: layer.excludedCellIDs,
+                            flaggedIDs: layer.flaggedCellIDs
+                        )
+                    }
+                    let matchingObjects = Self.filterMaskObjects(
+                        extracted.objects,
+                        curationFilter: activeCuration,
+                        query: filterQuery
                     )
+                    return Self.buildFilteredSummary(from: extracted, objects: matchingObjects)
                 }
             }.value
             await MainActor.run {
@@ -185,18 +334,74 @@ struct MaskManagerView: View {
             Divider().frame(height: 16).overlay(Darkroom.hairline)
 
             if !isLabelMask {
-                Button {
-                    model.openCellposeForActiveRegion(
-                        restrictToROI: false,
-                        scope: model.managedROIs.isEmpty ? .fullImage : .allManagedROIs
-                    )
-                } label: {
-                    Label("Segment…", systemImage: "brain.head.profile")
+                if model.activeMaskLayer != nil {
+                    Button {
+                        showSegmentPopover.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "brain.head.profile").font(.system(size: 10.5))
+                            Text("Segment…")
+                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+                        }
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .fixedSize()
+                    .disabled(model.bundle == nil)
+                    .help("Segment a new mask layer, merge ROI into active layer, or create from Threshold")
+                    .popover(isPresented: $showSegmentPopover, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            exportMenuRow(
+                                title: "New Cellpose / SAM Layer…",
+                                symbol: "square.stack.3d.up",
+                                enabled: model.bundle != nil
+                            ) {
+                                showSegmentPopover = false
+                                model.openCellposeForActiveRegion(
+                                    restrictToROI: false,
+                                    scope: model.managedROIs.isEmpty ? .fullImage : .allManagedROIs,
+                                    outputMode: .addNewLayer
+                                )
+                            }
+                            exportMenuRow(
+                                title: "Segment ROI & Merge into Active…",
+                                symbol: "plus.circle",
+                                enabled: model.bundle != nil && model.activeMaskLayer != nil
+                            ) {
+                                showSegmentPopover = false
+                                model.openCellposeForActiveRegion(
+                                    restrictToROI: true,
+                                    outputMode: .mergeIntoActive
+                                )
+                            }
+                            Divider().overlay(Darkroom.hairline).padding(.vertical, 2)
+                            exportMenuRow(
+                                title: "Create from Threshold…",
+                                symbol: "waveform.path.ecg",
+                                enabled: model.bundle != nil
+                            ) {
+                                showSegmentPopover = false
+                                model.analysisStudioTab = .threshold
+                                model.openAnalysisStudio()
+                            }
+                        }
+                        .padding(8)
+                        .frame(width: 248)
+                        .background(Darkroom.card)
+                    }
+                } else {
+                    Button {
+                        model.openCellposeForActiveRegion(
+                            restrictToROI: false,
+                            scope: model.managedROIs.isEmpty ? .fullImage : .allManagedROIs
+                        )
+                    } label: {
+                        Label("Segment…", systemImage: "brain.head.profile")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .fixedSize()
+                    .disabled(model.bundle == nil)
+                    .help("Run Cellpose / SAM on Full Image or ROIs")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                .fixedSize()
-                .disabled(model.bundle == nil)
-                .help("Run Cellpose / SAM on Full Image or ROIs")
 
                 Button {
                     model.presentImportMaskLayerPanel()
@@ -322,70 +527,46 @@ struct MaskManagerView: View {
 
     private var layersPane: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 5) {
-                    Text(verbatim: "LAYERS (\(model.maskLayers.count))")
-                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                        .tracking(0.5)
-                        .foregroundStyle(Darkroom.secondary)
-                    Spacer(minLength: 4)
-                    Button {
-                        model.setAutoSaveROIsAndMasks(!model.autoSaveROIsAndMasks)
-                    } label: {
-                        Label("Auto-Save", systemImage: model.autoSaveROIsAndMasks ? "checkmark.circle.fill" : "circle")
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.autoSaveROIsAndMasks))
-                    .help("Save ROIs and modified mask layers beside the image automatically")
-
-                    if !isLabelMask {
-                        Button(model.showMasks ? "Show" : "Hidden") {
-                            model.toggleMasks()
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMasks))
-                        .disabled(model.maskLayers.isEmpty)
-                        .help("Toggle mask overlay on canvas (M)")
-                    }
+            HStack(spacing: 5) {
+                Text(verbatim: "Layers (\(model.maskLayers.count))")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Darkroom.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    model.setAutoSaveROIsAndMasks(!model.autoSaveROIsAndMasks)
+                } label: {
+                    Label("Auto-Save", systemImage: model.autoSaveROIsAndMasks ? "checkmark.circle.fill" : "circle")
                 }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.autoSaveROIsAndMasks))
+                .fixedSize()
+                .help("Save ROIs and modified mask layers beside the image automatically")
 
                 if !isLabelMask {
-                    HStack(spacing: 4) {
-                        Text("Style")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Darkroom.tertiary)
-                        ForEach([(0, "Outline + Fill"), (1, "Outlines"), (2, "Solid")], id: \.0) { code, label in
-                            Button(label) {
-                                model.maskRenderStyle = code
-                                UserDefaults.standard.set(code, forKey: "FGExportMaskStyle")
-                                if !model.showMasks && !model.maskLayers.isEmpty { model.toggleMasks() }
-                                model.bumpMaskLayerVersion()
-                                model.requestRedraw()
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.maskRenderStyle == code))
-                        }
-                        Spacer(minLength: 0)
+                    Button {
+                        showDisplayPopover.toggle()
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 10))
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: showDisplayPopover))
+                    .fixedSize()
+                    .disabled(model.maskLayers.isEmpty)
+                    .help("Mask render style and opacity")
+                    .popover(isPresented: $showDisplayPopover, arrowEdge: .bottom) {
+                        maskDisplayPopoverContent
                     }
 
-                    HStack(spacing: 6) {
-                        Text("Opacity")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Darkroom.tertiary)
-                        Slider(
-                            value: Binding(
-                                get: { Double(model.maskOpacity) },
-                                set: {
-                                    model.maskOpacity = Float($0)
-                                    model.requestRedraw()
-                                }
-                            ),
-                            in: 0.15...1.0
-                        )
-                        .controlSize(.mini)
-                        Text(verbatim: "\(Int((model.maskOpacity * 100).rounded()))%")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(Darkroom.secondary)
-                            .monospacedDigit()
-                            .frame(width: 36, alignment: .trailing)
+                    Button {
+                        model.toggleMasks()
+                    } label: {
+                        Image(systemName: model.showMasks ? "eye" : "eye.slash")
+                            .font(.system(size: 10.5))
                     }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMasks))
+                    .fixedSize()
+                    .disabled(model.maskLayers.isEmpty)
+                    .help(model.showMasks ? "Hide mask overlay on canvas (M)" : "Show mask overlay on canvas (M)")
                 }
             }
             .padding(.horizontal, 10)
@@ -416,26 +597,26 @@ struct MaskManagerView: View {
                                 model.openCellposeForActiveRegion(restrictToROI: false)
                             } label: {
                                 Label("Segment (Cellpose / SAM)…", systemImage: "brain.head.profile")
-                                    .frame(maxWidth: 204)
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                            .frame(maxWidth: 204)
 
                             Button {
                                 model.analysisStudioTab = .threshold
                                 model.openAnalysisStudio()
                             } label: {
                                 Label("Create from Threshold…", systemImage: "waveform.path.ecg")
-                                    .frame(maxWidth: 204)
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                            .frame(maxWidth: 204)
 
                             Button {
                                 model.presentImportMaskLayerPanel()
                             } label: {
                                 Label("Import *_mask.tif…", systemImage: "square.and.arrow.down")
-                                    .frame(maxWidth: 204)
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                            .frame(maxWidth: 204)
                         }
                         .padding(.top, 2)
                     }
@@ -450,39 +631,6 @@ struct MaskManagerView: View {
                     }
                     .padding(8)
                 }
-
-                if !isLabelMask, let active = model.activeMaskLayer {
-                    Divider().overlay(Darkroom.hairline)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(verbatim: "ACTIVE: \(active.name)")
-                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                            .tracking(0.3)
-                            .foregroundStyle(Darkroom.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Button {
-                            model.openCellposeForActiveRegion(restrictToROI: true, outputMode: .mergeIntoActive)
-                        } label: {
-                            Label("Segment ROI & Merge…", systemImage: "plus.circle")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: false))
-                        .help("Run Cellpose / SAM on a region and merge unique labels into \(active.name)")
-                        Button {
-                            model.openCellposeForActiveRegion(restrictToROI: false, outputMode: .addNewLayer)
-                        } label: {
-                            Label("New Cellpose Layer…", systemImage: "square.stack.3d.up")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: false))
-                        .help("Run Cellpose / SAM into a separate mask layer")
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(9)
-                    .background(Darkroom.card.opacity(0.65))
-                }
             }
 
             Divider().overlay(Darkroom.hairline)
@@ -495,6 +643,58 @@ struct MaskManagerView: View {
                 .background(Darkroom.sidebar.opacity(0.5))
         }
         .background(Darkroom.sidebar.opacity(0.35))
+    }
+
+    private var maskDisplayPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Mask Display")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Darkroom.text)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Style")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.secondary)
+                HStack(spacing: 4) {
+                    ForEach([(0, "Outline + Fill"), (1, "Outlines"), (2, "Solid")], id: \.0) { code, label in
+                        Button(label) {
+                            model.maskRenderStyle = code
+                            UserDefaults.standard.set(code, forKey: "FGExportMaskStyle")
+                            if !model.showMasks && !model.maskLayers.isEmpty { model.toggleMasks() }
+                            model.bumpMaskLayerVersion()
+                            model.requestRedraw()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.maskRenderStyle == code, fill: true))
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("Opacity")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.secondary)
+                Slider(
+                    value: Binding(
+                        get: { Double(model.maskOpacity) },
+                        set: {
+                            model.maskOpacity = Float($0)
+                            model.requestRedraw()
+                        }
+                    ),
+                    in: 0.15...1.0
+                )
+                .controlSize(.mini)
+                Text(verbatim: "\(Int((model.maskOpacity * 100).rounded()))%")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Darkroom.secondary)
+                    .monospacedDigit()
+                    .frame(width: 36, alignment: .trailing)
+            }
+        }
+        .padding(12)
+        .frame(width: 268)
+        .background(Darkroom.card)
+        .preferredColorScheme(.dark)
     }
 
     private func layerRow(_ layer: SegmentationMaskLayer) -> some View {
@@ -670,16 +870,44 @@ struct MaskManagerView: View {
 
     // MARK: Right Pane — Direct Mask Object Quantification & Curation
 
-    private var filteredObjects: [MaskObjectStat] {
-        guard let stats = model.lastMaskStats else { return [] }
-        let q = objectFilterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return stats.objects.filter { obj in
+    nonisolated private static func filterMaskObjects(
+        _ objects: [MaskObjectStat],
+        curationFilter: MaskCurationFilter,
+        query: String
+    ) -> [MaskObjectStat] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return objects.filter { obj in
             if curationFilter == .flagged && !obj.isFlagged { return false }
             guard !q.isEmpty else { return true }
             return "\(obj.id)".contains(q)
                 || "#\(obj.id)".contains(q)
                 || (obj.roiName?.lowercased().contains(q) == true)
         }
+    }
+
+    nonisolated private static func buildFilteredSummary(
+        from stats: MaskStatsSummary,
+        objects: [MaskObjectStat]
+    ) -> MaskStatsSummary {
+        guard objects.count != stats.objects.count else { return stats }
+        let totalPx = objects.reduce(0) { $0 + $1.areaPx }
+        let umAreas = objects.compactMap(\.areaUm2)
+        let totalUm2: Double? = (!objects.isEmpty && umAreas.count == objects.count) ? umAreas.reduce(0, +) : nil
+        return MaskStatsSummary(
+            layerName: stats.layerName,
+            scopeLabel: stats.scopeLabel,
+            objectCount: objects.count,
+            totalAreaPx: totalPx,
+            totalAreaUm2: totalUm2,
+            objects: objects,
+            channelLabels: stats.channelLabels,
+            elapsedMs: stats.elapsedMs
+        )
+    }
+
+    private var filteredObjects: [MaskObjectStat] {
+        guard let stats = model.lastMaskStats else { return [] }
+        return Self.filterMaskObjects(stats.objects, curationFilter: curationFilter, query: objectFilterText)
     }
 
     private func filteredHiddenIDs(_ hiddenIDs: [UInt32]) -> [UInt32] {
@@ -712,6 +940,15 @@ struct MaskManagerView: View {
     private func channelAccentColor(at idx: Int) -> Color? {
         guard let channels = model.bundle?.channels, channels.indices.contains(idx) else { return nil }
         return channels[idx].display.tint.color
+    }
+
+    private func shortChannelColumnHeader(_ label: String) -> String {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = trimmed.range(of: "·") {
+            let after = trimmed[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !after.isEmpty { return after }
+        }
+        return trimmed
     }
 
     private func buildObjectTableModel(
@@ -765,10 +1002,11 @@ struct MaskManagerView: View {
         }
         for (idx, lbl) in chLabels.enumerated() {
             let accent = channelAccentColor(at: idx)
+            let shortName = shortChannelColumnHeader(lbl)
             columns.append(ScientificTableColumn(
                 id: "chMean_\(idx)",
-                title: "\(lbl) Mean",
-                width: .fixed(88),
+                title: "\(shortName) Mean",
+                width: .fixed(94),
                 alignment: .trailing,
                 accentColor: accent,
                 help: "Mean 16-bit intensity in \(lbl)"
@@ -776,8 +1014,8 @@ struct MaskManagerView: View {
             if hasSpots {
                 columns.append(ScientificTableColumn(
                     id: "chSpots_\(idx)",
-                    title: "\(lbl) Spots",
-                    width: .fixed(82),
+                    title: "\(shortName) Spots",
+                    width: .fixed(90),
                     alignment: .trailing,
                     accentColor: accent,
                     help: "Per-channel spots inside object for \(lbl)"
@@ -791,7 +1029,6 @@ struct MaskManagerView: View {
             alignment: .center
         ))
 
-        let activeSelID = selectedObjectID ?? modelSelectedCellID32
         var rows: [ScientificTableRow] = []
         rows.reserveCapacity(objects.count)
         var objectByRowID: [String: MaskObjectStat] = [:]
@@ -799,7 +1036,6 @@ struct MaskManagerView: View {
 
         for obj in objects {
             let rowID = "\(obj.id)"
-            let isSel = activeSelID == obj.id
             let areaText: String = {
                 if hasCalibratedArea {
                     if let a = obj.areaUm2 { return String(format: "%.1f", a) }
@@ -812,9 +1048,9 @@ struct MaskManagerView: View {
             var cells: [String: ScientificCellContent] = [
                 "id": ScientificCellContent(
                     "#\(obj.id)",
-                    textColor: isSel ? WorkbenchPalette.emerald : (obj.isFlagged ? Darkroom.amber : Darkroom.text),
+                    textColor: obj.isFlagged ? Darkroom.amber : Darkroom.text,
                     isMonospaced: true,
-                    isBold: isSel || obj.isFlagged,
+                    isBold: obj.isFlagged,
                     sortNumber: Double(obj.id)
                 ),
                 "area": ScientificCellContent(
@@ -843,10 +1079,11 @@ struct MaskManagerView: View {
                         sortText: "Flagged"
                     )
                     : ScientificCellContent(
-                        "Active",
+                        "—",
                         textColor: Darkroom.tertiary,
+                        isMonospaced: true,
                         sortNumber: 0,
-                        sortText: "Active"
+                        sortText: ""
                     ),
             ]
             if hasROI {
@@ -916,7 +1153,11 @@ struct MaskManagerView: View {
                 cells: [
                     "id": ScientificCellContent("\(cid)", textColor: Darkroom.text, isMonospaced: true, isBold: true, sortNumber: Double(cid)),
                     "layer": ScientificCellContent(layerName, textColor: Darkroom.secondary),
-                    "status": ScientificCellContent("Hidden", textColor: Darkroom.secondary, sortText: "Hidden"),
+                    "status": ScientificCellContent(
+                        "",
+                        badge: ScientificCellBadge("Hidden", color: Darkroom.secondary),
+                        sortText: "Hidden"
+                    ),
                     "flagged": isFlagged
                         ? ScientificCellContent("Yes", textColor: Darkroom.amber, sortNumber: 1, sortText: "Yes")
                         : ScientificCellContent("No", textColor: Darkroom.tertiary, sortNumber: 0, sortText: "No"),
@@ -929,34 +1170,21 @@ struct MaskManagerView: View {
     }
 
     private func buildFilteredMaskStatsSummary(from stats: MaskStatsSummary, objects: [MaskObjectStat]) -> MaskStatsSummary {
-        guard objects.count != stats.objects.count else { return stats }
-        let totalPx = objects.reduce(0) { $0 + $1.areaPx }
-        let umAreas = objects.compactMap(\.areaUm2)
-        let totalUm2: Double? = (!objects.isEmpty && umAreas.count == objects.count) ? umAreas.reduce(0, +) : nil
-        return MaskStatsSummary(
-            layerName: stats.layerName,
-            scopeLabel: stats.scopeLabel,
-            objectCount: objects.count,
-            totalAreaPx: totalPx,
-            totalAreaUm2: totalUm2,
-            objects: objects,
-            channelLabels: stats.channelLabels,
-            elapsedMs: stats.elapsedMs
-        )
+        Self.buildFilteredSummary(from: stats, objects: objects)
     }
 
     private var objectStatsPane: some View {
         let stats = model.lastMaskStats
-        let objects = filteredObjects
         let chLabels = stats?.channelLabels ?? (model.bundle?.channels.map(\.label) ?? [])
         let flaggedCount = model.activeMaskFlaggedCount
         let allHiddenIDs = (model.activeMaskLayer?.excludedCellIDs ?? []).sorted()
         let visibleHiddenIDs = filteredHiddenIDs(allHiddenIDs)
         let activeLayerName = model.activeMaskLayer?.name ?? stats?.layerName ?? "Primary Mask"
 
-        let objectTable = buildObjectTableModel(objects: objects, chLabels: chLabels)
-        let sortedObjectRows = ScientificDataTableSorter.sort(objectTable.rows, by: tableSortSpec)
-        let sortedObjects = sortedObjectRows.compactMap { objectTable.objectByRowID[$0.id] }
+        let objectColumns = cachedObjectTableColumns
+        let objectByRowID = cachedObjectTableByRowID
+        let sortedObjectRows = cachedSortedRows
+        let sortedObjects = cachedSortedObjects
 
         let hiddenTable = buildHiddenTableModel(hiddenIDs: visibleHiddenIDs, layerName: activeLayerName)
         let sortedHiddenRows = ScientificDataTableSorter.sort(hiddenTable.rows, by: hiddenSortSpec)
@@ -964,7 +1192,7 @@ struct MaskManagerView: View {
         let effectiveSelectedID32 = selectedObjectID ?? modelSelectedCellID32
         let selectedObject: MaskObjectStat? = {
             guard curationFilter != .hidden, let sid = effectiveSelectedID32 else { return nil }
-            return stats?.objects.first(where: { $0.id == sid })
+            return objectByRowID["\(sid)"] ?? stats?.objects.first(where: { $0.id == sid })
         }()
 
         // Fix [P2 1.5]: Honest fallback indicator when ROI-scoped with 0 visible ROIs
@@ -982,28 +1210,22 @@ struct MaskManagerView: View {
         }()
 
         let availableSummaryGroupings: [SummaryGrouping] = {
-            var list: [SummaryGrouping] = [.overall, .byChannel, .byROI, .byFlagStatus, .byMaskLayer]
+            var list: [SummaryGrouping] = [.overall, .byChannel, .byROI, .byFlagStatus, .byMaskLayer, .byLayerAndChannel]
             if model.bundle?.cellTable != nil {
                 list.append(.bySignalProfile)
             }
             return list
         }()
 
-        let extraSummaries: [MaskStatsSummary] = (model.sharedSummaryConfig.grouping == .byMaskLayer && additionalLayerStatsKey == multiLayerSummaryKey)
-            ? additionalLayerStatsCache
-            : []
-        let summaryResult: SummaryTableResult? = stats.map { s in
-            let filteredSummary = buildFilteredMaskStatsSummary(from: s, objects: sortedObjects)
-            return SummaryTableEngine.summarizeMaskObjects(
-                filteredSummary,
-                additionalLayers: extraSummaries,
-                cellTable: model.bundle?.cellTable,
-                config: model.sharedSummaryConfig
-            )
-        }
+        let summaryResult = cachedObjectSummary
         let stem = model.bundle?.title ?? "Fieldglass"
         let isHiddenTab = (curationFilter == .hidden)
-        let canExportCurrentTab = isHiddenTab ? !sortedHiddenRows.isEmpty : !sortedObjects.isEmpty
+        let showingSummary = !isHiddenTab && showSummaryTable && (summaryResult != nil) && !sortedObjects.isEmpty
+        let canExportCurrentTab: Bool = {
+            if isHiddenTab { return !sortedHiddenRows.isEmpty }
+            if showingSummary, let summaryResult { return !summaryResult.rows.isEmpty }
+            return !sortedObjects.isEmpty
+        }()
 
         return VStack(spacing: 0) {
             // Row 1: Adaptive header with Objects count, curation shortcuts, refresh & filtered export
@@ -1021,8 +1243,8 @@ struct MaskManagerView: View {
                         .lineLimit(1)
                         .fixedSize()
                 } else if let s = stats {
-                    let countText = (objects.count < s.objectCount)
-                        ? "\(Fmt.grouped(objects.count))/\(Fmt.grouped(s.objectCount)) · \(String(format: "%.0f ms", s.elapsedMs))"
+                    let countText = (sortedObjects.count < s.objectCount)
+                        ? "\(Fmt.grouped(sortedObjects.count))/\(Fmt.grouped(s.objectCount)) · \(String(format: "%.0f ms", s.elapsedMs))"
                         : "\(Fmt.grouped(s.objectCount)) active · \(String(format: "%.0f ms", s.elapsedMs))"
                     Text(verbatim: countText)
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -1071,61 +1293,84 @@ struct MaskManagerView: View {
                 .disabled(model.maskLayers.isEmpty || model.isExtractingMaskStats)
                 .help("Refresh object stats")
 
-                Button {
-                    if isHiddenTab {
-                        let tsv = ScientificDataTableExporter.format(
-                            columns: hiddenTable.columns,
-                            rows: sortedHiddenRows,
-                            delimiter: "\t"
-                        )
-                        ScientificDataTableExporter.copyToPasteboard(tsv)
-                        model.flashStatus("Copied \(Fmt.grouped(sortedHiddenRows.count)) hidden object\(sortedHiddenRows.count == 1 ? "" : "s") (TSV)")
-                    } else {
-                        model.copyMaskStatsTSV(objects: sortedObjects)
+                TableExportToolbarButtons(
+                    showSummary: !isHiddenTab && showingSummary,
+                    isDisabled: !canExportCurrentTab,
+                    detailCopyLabel: isHiddenTab ? "Copy Hidden TSV" : "Copy TSV",
+                    detailCSVLabel: isHiddenTab ? "Hidden CSV…" : "CSV…",
+                    copyHelp: isHiddenTab
+                        ? "Copy visible hidden/excluded objects as tab-separated values"
+                        : (showingSummary
+                           ? "Copy the displayed mask summary table as tab-separated values"
+                           : "Copy visible filtered & sorted table rows as tab-separated values"),
+                    csvHelp: isHiddenTab
+                        ? "Export visible hidden/excluded objects as CSV"
+                        : (showingSummary
+                           ? "Export the displayed mask summary table as CSV"
+                           : "Export visible filtered & sorted table rows as CSV"),
+                    onCopyTSV: {
+                        if isHiddenTab {
+                            let tsv = ScientificDataTableExporter.format(
+                                columns: hiddenTable.columns,
+                                rows: sortedHiddenRows,
+                                delimiter: "\t"
+                            )
+                            ClipboardAndSaveHelper.copyText(
+                                tsv,
+                                status: "Copied \(Fmt.grouped(sortedHiddenRows.count)) hidden object\(sortedHiddenRows.count == 1 ? "" : "s") (TSV)",
+                                model: model
+                            )
+                        } else if showingSummary, let summaryResult {
+                            ClipboardAndSaveHelper.exportSummaryOrDetailTSV(
+                                showSummary: true,
+                                summary: summaryResult,
+                                summarySortSpec: summarySortSpec,
+                                detailTSV: { "" },
+                                summaryStatus: "Copied mask summary TSV (\(summaryResult.rows.count) rows)",
+                                detailStatus: "",
+                                model: model
+                            )
+                        } else {
+                            model.copyMaskStatsTSV(objects: sortedObjects)
+                        }
+                    },
+                    onExportCSV: {
+                        if isHiddenTab {
+                            let csv = ScientificDataTableExporter.format(
+                                columns: hiddenTable.columns,
+                                rows: sortedHiddenRows,
+                                delimiter: ","
+                            )
+                            let safeLayer = FilenameSlugifier.slug(from: activeLayerName, fallback: "mask")
+                            ClipboardAndSaveHelper.presentTextSavePanel(
+                                title: "Export Hidden Mask Objects (CSV)",
+                                defaultFilename: "\(stem)_\(safeLayer)_hidden_objects.csv",
+                                allowedContentTypes: [.commaSeparatedText],
+                                content: csv,
+                                successStatus: { url in
+                                    "Exported \(Fmt.grouped(sortedHiddenRows.count)) hidden objects to \(url.lastPathComponent)"
+                                },
+                                model: model
+                            )
+                        } else if showingSummary, let summaryResult {
+                            ClipboardAndSaveHelper.exportSummaryOrDetailCSV(
+                                showSummary: true,
+                                summary: summaryResult,
+                                summarySortSpec: summarySortSpec,
+                                detailCSV: { "" },
+                                summaryFilename: "\(stem)_mask_summary.csv",
+                                detailFilename: "\(stem)_mask_stats.csv",
+                                summaryTitle: "Export Mask Summary (CSV)",
+                                summarySuccessStatus: { url, count in
+                                    "Exported mask summary (\(count) rows) to \(url.lastPathComponent)"
+                                },
+                                model: model
+                            )
+                        } else {
+                            model.exportMaskStatsCSV(objects: sortedObjects)
+                        }
                     }
-                } label: {
-                    Label(isHiddenTab ? "Copy Hidden TSV" : "Copy TSV", systemImage: "doc.on.doc")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                .fixedSize()
-                .disabled(!canExportCurrentTab)
-                .help(isHiddenTab
-                      ? "Copy visible hidden/excluded objects as tab-separated values"
-                      : "Copy visible filtered & sorted table rows as tab-separated values")
-
-                Button {
-                    if isHiddenTab {
-                        let csv = ScientificDataTableExporter.format(
-                            columns: hiddenTable.columns,
-                            rows: sortedHiddenRows,
-                            delimiter: ","
-                        )
-                        let safeLayer = activeLayerName.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
-                        ScientificDataTableExporter.presentSavePanel(
-                            text: csv,
-                            suggestedFilename: "\(stem)_\(safeLayer)_hidden_objects.csv",
-                            title: "Export Hidden Mask Objects (CSV)",
-                            contentType: .commaSeparatedText,
-                            directoryURL: model.bundle?.sourceDirectory,
-                            onSaved: { url in
-                                model.flashStatus("Exported \(Fmt.grouped(sortedHiddenRows.count)) hidden objects to \(url.lastPathComponent)")
-                            },
-                            onError: { err in
-                                model.errorMessage = "CSV export failed: \(err)"
-                            }
-                        )
-                    } else {
-                        model.exportMaskStatsCSV(objects: sortedObjects)
-                    }
-                } label: {
-                    Label(isHiddenTab ? "Hidden CSV…" : "CSV…", systemImage: "tablecells")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .fixedSize()
-                .disabled(!canExportCurrentTab)
-                .help(isHiddenTab
-                      ? "Export visible hidden/excluded objects as CSV"
-                      : "Export visible filtered & sorted table rows as CSV")
+                )
             }
 
             ViewThatFits(in: .horizontal) {
@@ -1247,8 +1492,11 @@ struct MaskManagerView: View {
                     ),
                     availableGroupings: availableSummaryGroupings,
                     availableChannels: chLabels,
+                    effectiveGrouping: summaryResult.effectiveGrouping,
                     showCategoryToggles: true,
                     showSummaryTable: $showSummaryTable,
+                    summarySortSpec: summarySortSpec,
+                    hideDuplicateTSVCSV: showSummaryTable,
                     suggestedCSVFilename: "\(stem)_mask_summary.csv",
                     exportDirectoryURL: model.bundle?.sourceDirectory,
                     onFeedback: { model.flashStatus($0) }
@@ -1267,19 +1515,19 @@ struct MaskManagerView: View {
                 hiddenObjectsPane(
                     allHiddenCount: allHiddenIDs.count,
                     hiddenColumns: hiddenTable.columns,
-                    hiddenRows: hiddenTable.rows
+                    hiddenRows: sortedHiddenRows
                 )
             } else if showSummaryTable, let summaryResult, !sortedObjects.isEmpty {
-                ScientificSummaryTableView(result: summaryResult)
+                ScientificSummaryTableView(result: summaryResult, sortSpec: $summarySortSpec)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScientificDataTable(
-                    columns: objectTable.columns,
-                    rows: objectTable.rows,
+                    columns: objectColumns,
+                    rows: sortedObjectRows,
                     sortSpec: $tableSortSpec,
                     selectedRowID: effectiveSelectedID32.map { "\($0)" },
                     onSelectRow: { row in
-                        if let obj = objectTable.objectByRowID[row.id] {
+                        if let obj = objectByRowID[row.id] {
                             selectedObjectID = obj.id
                             model.setSelectedCell(id32: obj.id)
                             if !model.showMasks { model.showMasks = true }
@@ -1287,7 +1535,7 @@ struct MaskManagerView: View {
                         }
                     },
                     onDoubleClickRow: { row in
-                        if let obj = objectTable.objectByRowID[row.id] {
+                        if let obj = objectByRowID[row.id] {
                             selectedObjectID = obj.id
                             model.zoomToMaskObject(obj)
                         }
@@ -1300,8 +1548,9 @@ struct MaskManagerView: View {
                         : (stats == nil
                            ? "Select a mask layer or click refresh to measure segmented objects."
                            : "Clear the search filter or broaden your scope to see objects."),
+                    preSorted: true,
                     rowContextMenu: { row in
-                        if let obj = objectTable.objectByRowID[row.id] {
+                        if let obj = objectByRowID[row.id] {
                             Button("Zoom to Object #\(obj.id)") {
                                 selectedObjectID = obj.id
                                 model.zoomToMaskObject(obj)
@@ -1447,7 +1696,10 @@ struct MaskManagerView: View {
             }
             VStack(alignment: .leading, spacing: 5) {
                 info
-                actions
+                ScrollView(.horizontal, showsIndicators: false) {
+                    actions
+                        .padding(.trailing, 4)
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -1487,7 +1739,7 @@ struct MaskManagerView: View {
                         model.unhideAllMaskCells()
                         curationFilter = .active
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
                 }
                 .padding(.horizontal, 12).padding(.vertical, 7)
                 .background(Darkroom.sidebar.opacity(0.45))
@@ -1514,6 +1766,7 @@ struct MaskManagerView: View {
                 emptySubtitle: allHiddenCount == 0
                     ? "Hide an object from the table or canvas to exclude it non-destructively from overlays, stats, and exports."
                     : "Clear the search box to view all \(allHiddenCount) hidden objects.",
+                preSorted: true,
                 rowContextMenu: { row in
                     if let cid = UInt32(row.id) {
                         Button("Restore Cell #\(cid)") {

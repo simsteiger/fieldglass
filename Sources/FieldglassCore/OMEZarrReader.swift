@@ -281,11 +281,10 @@ public enum OMEZarrReader {
     }
 
     private static func parseHexTint(_ hex: String) -> ChannelTint? {
-        let clean = hex.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
-        guard clean.count == 6, let val = UInt32(clean, radix: 16) else { return nil }
-        let r = Float((val >> 16) & 0xFF) / 255.0
-        let g = Float((val >> 8) & 0xFF) / 255.0
-        let b = Float(val & 0xFF) / 255.0
-        return ChannelTint(name: "#\(clean.uppercased())", r: r, g: g, b: b)
+        guard let argb = ColorHexParser.parseARGB(hex) else { return nil }
+        let r = Float((argb >> 16) & 0xFF) / 255.0
+        let g = Float((argb >> 8) & 0xFF) / 255.0
+        let b = Float(argb & 0xFF) / 255.0
+        return ChannelTint(name: ColorHexParser.formatRGBHex(argb), r: r, g: g, b: b)
     }
 }

@@ -63,6 +63,10 @@ struct ROIManagerView: View {
     @FocusState private var renameFieldFocused: Bool
     @ViewState private var colorPickerROIID: UUID?
     @ViewState private var batchColorPopover = false
+    @ViewState private var showShapeFilterPopover = false
+    @ViewState private var showStatusFilterPopover = false
+    @ViewState private var showHeaderOverflowPopover = false
+    @ViewState private var showSelectedMorePopover = false
     @ViewState private var searchQuery = ""
     @ViewState private var shapeFilter: ROIShapeFilter = .all
     @ViewState private var curationFilter: ROICurationFilter = .all
@@ -70,8 +74,37 @@ struct ROIManagerView: View {
     @ViewState private var showSelectedROIOnly = false
     @ViewState private var channelFilter: Int = 0 // 0 = All, 1 = Primary, 2 = Partner
     @ViewState private var tableSortSpec: ScientificSortSpec? = nil
+    @ViewState private var summarySortSpec: ScientificSortSpec? = nil
     @ViewState private var selectedTableRowID: String? = nil
     @ViewState private var showSummaryTable = false
+
+    private var activeListFilterReasons: [String] {
+        var reasons: [String] = []
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty { reasons.append("search “\(q)”") }
+        if shapeFilter != .all { reasons.append("\(shapeFilter.rawValue) shape") }
+        if curationFilter != .all { reasons.append("\(curationFilter.rawValue) filter") }
+        return reasons
+    }
+
+    private var activeMeasurementFilterReasons: [String] {
+        var reasons = activeListFilterReasons
+        if showSelectedROIOnly { reasons.append("Selected Only") }
+        if effectiveChannelFilter == 1 {
+            reasons.append("Primary channel")
+        } else if effectiveChannelFilter == 2 {
+            reasons.append("Partner channel")
+        }
+        return reasons
+    }
+
+    private func resetROIFilters() {
+        searchQuery = ""
+        shapeFilter = .all
+        curationFilter = .all
+        showSelectedROIOnly = false
+        channelFilter = 0
+    }
 
     private var visibleROIs: [ImageJROI] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -179,7 +212,7 @@ struct ROIManagerView: View {
             Button { ExportDataBridge.presentDataBundleFolderExport(model: model) } label: {
                 Label(compact ? "Export…" : "Export Measurements…", systemImage: "folder.badge.plus")
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
             .fixedSize()
             .disabled(model.bundle == nil)
             .help("Export measurements folder (ROI CSV, mask stats, spots, RoiSet.zip & manifest)")
@@ -187,7 +220,7 @@ struct ROIManagerView: View {
             Button { model.openActiveInFiji() } label: {
                 Label("Fiji", systemImage: "arrow.up.forward.app")
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+            .buttonStyle(DarkroomButtonStyle(compact: true))
             .fixedSize()
             .help("Open image + all ROIs directly inside Fiji's ROI Manager")
 
@@ -251,7 +284,7 @@ struct ROIManagerView: View {
                 } label: {
                     Label("Promote", systemImage: "plus")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Promote active Crop Box (X) or Ruler (R) into the ROI Manager (T)")
             }
 
@@ -261,7 +294,7 @@ struct ROIManagerView: View {
                 } label: {
                     Label("Cell #\(cid)→ROI", systemImage: "hexagon")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Convert selected mask Cell #\(cid) into a tight Polygon ROI")
             }
         }
@@ -276,16 +309,19 @@ struct ROIManagerView: View {
         let filtered = visibleROIs
         let selIDs = model.effectiveSelectedROIIDs
         let multiCount = selIDs.count
+        let flaggedROICount = model.managedROIs.filter(\.isFlagged).count
+        let visibleFlaggedCount = model.managedROIs.filter { $0.isFlagged && $0.isVisible }.count
+        let hiddenROICount = model.managedROIs.filter { !$0.isVisible }.count
 
         return VStack(spacing: 0) {
-            // Top controls: count + Auto-Save + Follow + Show All + Clear
+            // Top controls: count + Auto-Center + Show + Auto-Save + Overflow menu
             VStack(spacing: 6) {
                 HStack(spacing: 5) {
-                    Text(verbatim: "ROIS (\(filtered.count)\(filtered.count == model.managedROIs.count ? "" : "/\(model.managedROIs.count)"))")
-                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                        .tracking(0.5)
+                    Text(verbatim: "ROIs (\(filtered.count)\(filtered.count == model.managedROIs.count ? "" : "/\(model.managedROIs.count)"))")
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Darkroom.secondary)
-                    Spacer()
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
                     Button {
                         model.roiFollowSelection.toggle()
                     } label: {
@@ -307,6 +343,50 @@ struct ROIManagerView: View {
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: model.autoSaveROIsAndMasks))
                     .help("Automatically save <image>.fieldglass_rois.zip beside the image and restore on next open")
+
+                    if !model.managedROIs.isEmpty {
+                        Button {
+                            showHeaderOverflowPopover.toggle()
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: showHeaderOverflowPopover))
+                        .help("Selection & bulk ROI actions")
+                        .popover(isPresented: $showHeaderOverflowPopover, arrowEdge: .bottom) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                roiPopoverMenuRow(title: "Select All Visible (\(filtered.count))", symbol: "checkmark.square") {
+                                    showHeaderOverflowPopover = false
+                                    model.selectAllROIs(filtered)
+                                }
+                                roiPopoverMenuRow(title: "Invert Selection", symbol: "arrow.left.arrow.right") {
+                                    showHeaderOverflowPopover = false
+                                    model.invertROISelection(filtered)
+                                }
+                                if visibleFlaggedCount > 0 {
+                                    roiPopoverMenuRow(title: "Hide Flagged (\(visibleFlaggedCount))", symbol: "eye.slash") {
+                                        showHeaderOverflowPopover = false
+                                        model.hideFlaggedManagedROIs()
+                                    }
+                                }
+                                if hiddenROICount > 0 {
+                                    roiPopoverMenuRow(title: "Delete Hidden (\(hiddenROICount))", symbol: "trash") {
+                                        showHeaderOverflowPopover = false
+                                        model.deleteHiddenManagedROIs()
+                                    }
+                                }
+                                Divider().overlay(Darkroom.hairline).padding(.vertical, 2)
+                                roiPopoverMenuRow(title: "Clear All ROIs", symbol: "trash", tint: Darkroom.clipRed) {
+                                    showHeaderOverflowPopover = false
+                                    model.clearAllManagedROIs()
+                                }
+                            }
+                            .padding(8)
+                            .frame(width: 210)
+                            .background(Darkroom.card)
+                            .preferredColorScheme(.dark)
+                        }
+                    }
                 }
 
                 // Search + Sort bar
@@ -338,103 +418,120 @@ struct ROIManagerView: View {
                     .frame(width: 78)
                 }
 
-                // Shape filter pills
-                HStack(spacing: 3) {
-                    ForEach(ROIShapeFilter.allCases) { f in
-                        Button(f.rawValue) { shapeFilter = f }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: shapeFilter == f))
+                // Compact single Filter row: Shape ▾ + Status ▾ (+ active removable tokens)
+                HStack(spacing: 5) {
+                    Button {
+                        showShapeFilterPopover.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(shapeFilter == .all ? "Shape" : shapeFilter.rawValue)
+                            Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold))
+                        }
                     }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: shapeFilter != .all || showShapeFilterPopover))
+                    .popover(isPresented: $showShapeFilterPopover, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(ROIShapeFilter.allCases) { f in
+                                roiPopoverCheckRow(title: f.rawValue, checked: shapeFilter == f) {
+                                    shapeFilter = f
+                                    showShapeFilterPopover = false
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .frame(width: 140)
+                        .background(Darkroom.card)
+                        .preferredColorScheme(.dark)
+                    }
+
+                    if !model.managedROIs.isEmpty {
+                        Button {
+                            showStatusFilterPopover.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(curationFilter == .all ? "Status" : curationFilter.rawValue)
+                                Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold))
+                            }
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: curationFilter != .all || showStatusFilterPopover))
+                        .popover(isPresented: $showStatusFilterPopover, arrowEdge: .bottom) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                roiPopoverCheckRow(title: "All", checked: curationFilter == .all) {
+                                    curationFilter = .all; showStatusFilterPopover = false
+                                }
+                                roiPopoverCheckRow(title: "Visible", checked: curationFilter == .visible) {
+                                    curationFilter = .visible; showStatusFilterPopover = false
+                                }
+                                roiPopoverCheckRow(title: "Flagged\(flaggedROICount > 0 ? " (\(flaggedROICount))" : "")", checked: curationFilter == .flagged) {
+                                    curationFilter = .flagged; showStatusFilterPopover = false
+                                }
+                                roiPopoverCheckRow(title: "Hidden\(hiddenROICount > 0 ? " (\(hiddenROICount))" : "")", checked: curationFilter == .hidden) {
+                                    curationFilter = .hidden; showStatusFilterPopover = false
+                                }
+                            }
+                            .padding(8)
+                            .frame(width: 156)
+                            .background(Darkroom.card)
+                            .preferredColorScheme(.dark)
+                        }
+                    }
+
+                    if shapeFilter != .all {
+                        activeFilterToken(shapeFilter.rawValue) { shapeFilter = .all }
+                    }
+                    if curationFilter != .all {
+                        activeFilterToken(curationFilter.rawValue) { curationFilter = .all }
+                    }
+
                     Spacer(minLength: 0)
                 }
 
-                // Curation status filter pills (All | Visible | Flagged | Hidden)
-                let flaggedROICount = model.managedROIs.filter(\.isFlagged).count
-                let visibleFlaggedCount = model.managedROIs.filter { $0.isFlagged && $0.isVisible }.count
-                let hiddenROICount = model.managedROIs.filter { !$0.isVisible }.count
-                if !model.managedROIs.isEmpty {
-                    HStack(spacing: 3) {
-                        Button("All") { curationFilter = .all }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: curationFilter == .all))
-                        Button("Visible") { curationFilter = .visible }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: curationFilter == .visible))
-                        Button("Flagged\(flaggedROICount > 0 ? " (\(flaggedROICount))" : "")") { curationFilter = .flagged }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: curationFilter == .flagged))
-                        Button("Hidden\(hiddenROICount > 0 ? " (\(hiddenROICount))" : "")") { curationFilter = .hidden }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: curationFilter == .hidden))
-                        Spacer(minLength: 0)
-                    }
-                }
-
-                // Multi-selection & batch curation strip (shown when ≥ 1 ROI exists)
-                if !model.managedROIs.isEmpty {
+                // Batch selection strip — shown ONLY when ≥ 1 ROI is selected!
+                if multiCount >= 1 {
                     HStack(spacing: 4) {
-                        Button("All") { model.selectAllROIs(filtered) }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
                         Button("Invert") { model.invertROISelection(filtered) }
                             .buttonStyle(DarkroomButtonStyle(compact: true))
-                        if multiCount >= 1 {
-                            Button {
-                                batchColorPopover.toggle()
-                            } label: {
-                                Image(systemName: "paintpalette").font(.system(size: 9.5))
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("Recolor \(multiCount) selected ROI(s)")
-                            .popover(isPresented: $batchColorPopover, arrowEdge: .bottom) {
-                                palettePopoverView(currentARGB: nil) { argb in
-                                    model.setSelectedROIsColor(argb)
-                                    batchColorPopover = false
-                                }
-                            }
-                            Button {
-                                let anyUnflagged = model.managedROIs.contains { selIDs.contains($0.id) && !$0.isFlagged }
-                                model.flagSelectedManagedROIs(anyUnflagged)
-                            } label: {
-                                Image(systemName: "flag").font(.system(size: 9.5))
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("Flag / unflag \(multiCount) selected ROI(s)")
-
-                            Button {
-                                let anyHidden = model.managedROIs.contains { selIDs.contains($0.id) && !$0.isVisible }
-                                model.setSelectedROIsVisible(anyHidden)
-                            } label: {
-                                Image(systemName: "eye").font(.system(size: 9.5))
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("Toggle visibility of \(multiCount) selected ROI(s)")
-
-                            Button {
-                                model.deleteSelectedROIs()
-                            } label: {
-                                Label("Del (\(multiCount))", systemImage: "trash")
-                                    .foregroundStyle(Darkroom.clipRed)
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("Delete \(multiCount) selected ROI(s) (⌘Z to undo)")
+                        Button {
+                            batchColorPopover.toggle()
+                        } label: {
+                            Image(systemName: "paintpalette").font(.system(size: 9.5))
                         }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Recolor \(multiCount) selected ROI(s)")
+                        .popover(isPresented: $batchColorPopover, arrowEdge: .bottom) {
+                            palettePopoverView(currentARGB: nil) { argb in
+                                model.setSelectedROIsColor(argb)
+                                batchColorPopover = false
+                            }
+                        }
+                        Button {
+                            let anyUnflagged = model.managedROIs.contains { selIDs.contains($0.id) && !$0.isFlagged }
+                            model.flagSelectedManagedROIs(anyUnflagged)
+                        } label: {
+                            Image(systemName: "flag").font(.system(size: 9.5))
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Flag / unflag \(multiCount) selected ROI(s)")
+
+                        Button {
+                            let anyHidden = model.managedROIs.contains { selIDs.contains($0.id) && !$0.isVisible }
+                            model.setSelectedROIsVisible(anyHidden)
+                        } label: {
+                            Image(systemName: "eye").font(.system(size: 9.5))
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Toggle visibility of \(multiCount) selected ROI(s)")
+
                         Spacer(minLength: 0)
-                        Button("Clear") { model.clearAllManagedROIs() }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("Clear all ROIs (⌘Z to undo)")
-                    }
 
-                    if visibleFlaggedCount > 0 || hiddenROICount > 0 {
-                        HStack(spacing: 4) {
-                            if visibleFlaggedCount > 0 {
-                                Button("Hide Flagged (\(visibleFlaggedCount))") {
-                                    model.hideFlaggedManagedROIs()
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
-                            }
-                            if hiddenROICount > 0 {
-                                Button("Del Hidden (\(hiddenROICount))") {
-                                    model.deleteHiddenManagedROIs()
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
-                            }
-                            Spacer(minLength: 0)
+                        Button {
+                            model.deleteSelectedROIs()
+                        } label: {
+                            Label("Del (\(multiCount))", systemImage: "trash")
+                                .foregroundStyle(Darkroom.clipRed)
                         }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Delete \(multiCount) selected ROI(s) (⌘Z to undo)")
                     }
                 }
             }
@@ -464,9 +561,9 @@ struct ROIManagerView: View {
                             model.window?.makeFirstResponder(model.canvas)
                         } label: {
                             Label("Draw Rectangle", systemImage: "rectangle")
-                                .frame(maxWidth: 186)
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                        .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                        .frame(maxWidth: 186)
                         .disabled(model.bundle == nil)
 
                         if model.spotROIRect != nil || model.ruler != nil {
@@ -474,42 +571,71 @@ struct ROIManagerView: View {
                                 model.addCurrentSelectionToROIManager()
                             } label: {
                                 Label("Promote Active Selection", systemImage: "plus")
-                                    .frame(maxWidth: 186)
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                            .frame(maxWidth: 186)
                         }
 
                         Button {
                             model.presentImportROIPanel()
                         } label: {
                             Label("Import .roi / RoiSet…", systemImage: "square.and.arrow.down")
-                                .frame(maxWidth: 186)
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                        .frame(maxWidth: 186)
                         .disabled(model.bundle == nil)
                     }
                     .padding(.top, 2)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filtered.isEmpty {
+                let reasons = activeListFilterReasons
+                VStack(spacing: 10) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 24, weight: .light))
+                        .foregroundStyle(Darkroom.amber)
+                    Text(verbatim: "0 of \(model.managedROIs.count) ROI\(model.managedROIs.count == 1 ? "" : "s") match")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                    if !reasons.isEmpty {
+                        Text(verbatim: "Active filters: \(reasons.joined(separator: " · "))")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Darkroom.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 18)
+                    }
+                    Button("Reset Filters") {
+                        resetROIFilters()
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 5) {
                         ForEach(filtered) { roi in
-                            roiRow(roi, ordered: filtered)
+                            ROIManagerRowView(
+                                model: model,
+                                roi: roi,
+                                ordered: filtered,
+                                editingROIID: $editingROIID,
+                                renameDraft: $renameDraft,
+                                renameFieldFocused: $renameFieldFocused,
+                                colorPickerROIID: $colorPickerROIID
+                            )
                         }
                     }
                     .padding(8)
                 }
 
-                // Selected ROI(s) Direct Actions Footer — crisp 2-column LazyVGrid, ZERO clipping!
+                // Selected ROI(s) Direct Actions Footer — clean, symmetrical full-width actions
                 if multiCount >= 2 {
                     Divider().overlay(Darkroom.hairline)
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
-                            Text(verbatim: "\(multiCount) SELECTED ROIS · BATCH ACTIONS")
-                                .font(.system(size: 9, weight: .bold, design: .rounded))
-                                .tracking(0.5)
-                                .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
+                            Text(verbatim: "\(multiCount) Selected ROIs")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Darkroom.secondary)
                                 .lineLimit(1)
                             Spacer(minLength: 4)
                             if model.hasActiveSegmentationMask {
@@ -517,21 +643,20 @@ struct ROIManagerView: View {
                                     model.openMaskManager()
                                     model.extractActiveMaskStats(scope: .selectedROIs)
                                 } label: {
-                                    Label("Inspect Masks…", systemImage: "circle.hexagongrid")
+                                    Label("Masks…", systemImage: "circle.hexagongrid")
                                 }
                                 .buttonStyle(DarkroomButtonStyle(compact: true))
                                 .help("Open Masks Manager scoped to these \(multiCount) selected ROIs")
                             }
                         }
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)], spacing: 5) {
-                            if model.bundle?.isLabelMask != true {
+                        if model.bundle?.isLabelMask != true {
+                            HStack(spacing: 6) {
                                 Button {
                                     model.openCellposeForActiveRegion(restrictToROI: true, scope: .selectedROIs)
                                 } label: {
                                     Label("CellposeSAM (\(multiCount))", systemImage: "brain.head.profile")
-                                        .frame(maxWidth: .infinity)
                                 }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                                .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
                                 .help("Run CellposeSAM strictly across these \(multiCount) ROIs (MPS/GPU)")
 
                                 Button {
@@ -539,41 +664,23 @@ struct ROIManagerView: View {
                                     model.openRunner(.spots)
                                 } label: {
                                     Label("Spotiflow (\(multiCount))", systemImage: "sparkles")
-                                        .frame(maxWidth: .infinity)
                                 }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                                .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
                             }
-                            Button {
-                                model.deleteSelectedROIs()
-                            } label: {
-                                Label("Delete \(multiCount) ROIs", systemImage: "trash")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
                         }
                     }
                     .padding(9)
                     .background(Darkroom.card.opacity(0.65))
                 } else if let selID = model.selectedROIID, let sel = model.managedROIs.first(where: { $0.id == selID }) {
                     Divider().overlay(Darkroom.hairline)
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 7) {
                         HStack(spacing: 5) {
-                            Text(verbatim: "SELECTED: \(sel.name.uppercased())")
-                                .font(.system(size: 9, weight: .bold, design: .rounded))
-                                .tracking(0.5)
+                            Text(verbatim: sel.name)
+                                .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(Darkroom.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             Spacer(minLength: 4)
-                            if model.hasActiveSegmentationMask {
-                                Button {
-                                    model.extractMaskStatsForROI(sel.id)
-                                } label: {
-                                    Label("Masks…", systemImage: "circle.hexagongrid")
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
-                                .help("Open Masks Manager scoped to \(sel.name)")
-                            }
                             if model.canUndo {
                                 Button { model.performUndo() } label: {
                                     Image(systemName: "arrow.uturn.backward").font(.system(size: 9.5))
@@ -581,54 +688,83 @@ struct ROIManagerView: View {
                                 .buttonStyle(DarkroomButtonStyle(compact: true))
                                 .help("Undo \(model.undoActionName ?? "") (⌘Z)")
                             }
-                        }
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)], spacing: 5) {
-                            Button { model.copyCroppedImageToClipboard(sel.bounds, title: sel.name) } label: {
-                                Label("Copy PNG", systemImage: "doc.on.doc").frame(maxWidth: .infinity)
+                            Button {
+                                showSelectedMorePopover.toggle()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text("More")
+                                    Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold))
+                                }
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: showSelectedMorePopover))
+                            .popover(isPresented: $showSelectedMorePopover, arrowEdge: .top) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    roiPopoverMenuRow(title: "Copy PNG", symbol: "doc.on.doc") {
+                                        showSelectedMorePopover = false
+                                        model.copyCroppedImageToClipboard(sel.bounds, title: sel.name)
+                                    }
+                                    roiPopoverMenuRow(title: "New Window", symbol: "macwindow.badge.plus") {
+                                        showSelectedMorePopover = false
+                                        model.openCropInNewWindow(sel.bounds, title: sel.name)
+                                    }
+                                    if model.canOpenZOrtho {
+                                        roiPopoverMenuRow(title: "3D Z-View", symbol: "cube") {
+                                            showSelectedMorePopover = false
+                                            model.openZOrthoForRect(sel.bounds, title: sel.name)
+                                        }
+                                    }
+                                    roiPopoverMenuRow(title: "Fiji Crop", symbol: "arrow.up.forward.app") {
+                                        showSelectedMorePopover = false
+                                        model.sendRectToFiji(sel.bounds, label: sel.name)
+                                    }
+                                    if model.bundle?.isLabelMask != true || model.hasActiveSegmentationMask {
+                                        Divider().overlay(Darkroom.hairline).padding(.vertical, 2)
+                                    }
+                                    if model.bundle?.isLabelMask != true {
+                                        roiPopoverMenuRow(title: "Threshold ROI", symbol: "waveform.path.ecg") {
+                                            showSelectedMorePopover = false
+                                            model.openThresholdForROI(sel.id)
+                                        }
+                                        if (model.bundle?.channels.count ?? 0) >= 2 || model.compareBundle != nil {
+                                            roiPopoverMenuRow(title: "Coloc ROI", symbol: "circle.lefthalf.filled.righthalf.striped.horizontal") {
+                                                showSelectedMorePopover = false
+                                                model.openColocalizationForROI(sel.id)
+                                            }
+                                        }
+                                    }
+                                    if model.hasActiveSegmentationMask {
+                                        roiPopoverMenuRow(title: "Masks…", symbol: "circle.hexagongrid") {
+                                            showSelectedMorePopover = false
+                                            model.extractMaskStatsForROI(sel.id)
+                                        }
+                                    }
+                                }
+                                .padding(8)
+                                .frame(width: 190)
+                                .background(Darkroom.card)
+                                .preferredColorScheme(.dark)
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            if model.bundle?.isLabelMask != true {
+                                Button { model.openCellposeForROI(sel.id) } label: {
+                                    Label("CellposeSAM", systemImage: "brain.head.profile")
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                                .help("Run CellposeSAM strictly inside \(sel.name) (adds new mask layer)")
+                            } else {
+                                Button { model.openCropInNewWindow(sel.bounds, title: sel.name) } label: {
+                                    Label("New Window", systemImage: "macwindow.badge.plus")
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                            }
 
                             Button { model.openExportForRect(sel.bounds) } label: {
-                                Label("Export…", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
+                                Label("Export…", systemImage: "square.and.arrow.up")
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-
-                            Button { model.openCropInNewWindow(sel.bounds, title: sel.name) } label: {
-                                Label("New Window", systemImage: "macwindow.badge.plus").frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-
-                            if model.canOpenZOrtho {
-                                Button { model.openZOrthoForRect(sel.bounds, title: sel.name) } label: {
-                                    Label("3D Z-View", systemImage: "cube").frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
-                            }
-
-                            Button { model.sendRectToFiji(sel.bounds, label: sel.name) } label: {
-                                Label("Fiji Crop", systemImage: "arrow.up.forward.app").frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-
-                            if model.bundle?.isLabelMask != true {
-                                Button { model.openThresholdForROI(sel.id) } label: {
-                                    Text("Threshold ROI").frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
-
-                                if (model.bundle?.channels.count ?? 0) >= 2 || model.compareBundle != nil {
-                                    Button { model.openColocalizationForROI(sel.id) } label: {
-                                        Text("Coloc ROI").frame(maxWidth: .infinity)
-                                    }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                                }
-
-                                Button { model.openCellposeForROI(sel.id) } label: {
-                                    Label("CellposeSAM", systemImage: "brain.head.profile").frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                                .help("Run CellposeSAM strictly inside \(sel.name) (adds new mask layer)")
-                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                            .help("Crop & Export \(sel.name)")
                         }
                     }
                     .padding(9)
@@ -647,6 +783,64 @@ struct ROIManagerView: View {
                 .background(Darkroom.sidebar.opacity(0.5))
         }
         .background(Darkroom.sidebar.opacity(0.35))
+    }
+
+    private func activeFilterToken(_ label: String, onClear: @escaping () -> Void) -> some View {
+        Button(action: onClear) {
+            HStack(spacing: 3) {
+                Text(verbatim: label)
+                    .font(.system(size: 10, weight: .medium))
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+            }
+            .foregroundStyle(Darkroom.text)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 3)
+            .background(Color.white.opacity(0.11), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7))
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("Clear \(label) filter")
+    }
+
+    private func roiPopoverMenuRow(title: String, symbol: String, tint: Color? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(tint ?? Darkroom.secondary)
+                    .frame(width: 15)
+                Text(verbatim: title)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(tint ?? Darkroom.text)
+                Spacer()
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func roiPopoverCheckRow(title: String, checked: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: checked ? "checkmark" : "")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+                    .frame(width: 12)
+                Text(verbatim: title)
+                    .font(.system(size: 11.5, weight: checked ? .semibold : .regular))
+                    .foregroundStyle(checked ? Darkroom.text : Darkroom.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4.5)
+            .background(RoundedRectangle(cornerRadius: 5).fill(checked ? Color.white.opacity(0.10) : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func palettePopoverView(currentARGB: UInt32?, onPick: @escaping (UInt32) -> Void) -> some View {
@@ -670,208 +864,6 @@ struct ROIManagerView: View {
         }
         .padding(8)
         .background(Darkroom.card)
-    }
-
-    private func roiRow(_ roi: ImageJROI, ordered: [ImageJROI]) -> some View {
-        let selIDs = model.effectiveSelectedROIIDs
-        let isSelected = selIDs.contains(roi.id)
-        let isPrimary = model.selectedROIID == roi.id
-        let r = Double((roi.strokeColorARGB >> 16) & 0xFF) / 255.0
-        let g = Double((roi.strokeColorARGB >> 8) & 0xFF) / 255.0
-        let b = Double(roi.strokeColorARGB & 0xFF) / 255.0
-        let swatch = Color(red: r, green: g, blue: b)
-        let roiMeas = model.roiMeasurements.first(where: { $0.roiID == roi.id })
-        let umArea: String? = {
-            guard let pxUm = model.bundle?.physicalSizeXUm, pxUm > 0,
-                  let a = roiMeas?.areaUm2 else { return nil }
-            return String(format: "%.1f µm²", a)
-        }()
-
-        return HStack(spacing: 6) {
-            // Multi-select checkbox
-            Button {
-                model.selectROI(roi.id, toggleMulti: true, inOrderedList: ordered)
-            } label: {
-                Image(systemName: isSelected ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 11))
-                    .foregroundStyle(isSelected ? swatch : Darkroom.tertiary)
-            }
-            .buttonStyle(.plain)
-            .help("Toggle selection for batch actions")
-
-            // Real Color Swatch Button + Popover (NEVER .borderlessButton Menu!)
-            Button {
-                colorPickerROIID = (colorPickerROIID == roi.id) ? nil : roi.id
-            } label: {
-                Circle()
-                    .fill(swatch)
-                    .frame(width: 10, height: 10)
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 0.7))
-                    .opacity(roi.isVisible ? 1 : 0.35)
-            }
-            .buttonStyle(.plain)
-            .help("Change ROI color")
-            .popover(isPresented: Binding(
-                get: { colorPickerROIID == roi.id },
-                set: { if !$0 { colorPickerROIID = nil } }
-            ), arrowEdge: .trailing) {
-                palettePopoverView(currentARGB: roi.strokeColorARGB) { argb in
-                    model.setManagedROIColor(roi.id, argb: argb)
-                    colorPickerROIID = nil
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                if editingROIID == roi.id {
-                    TextField("ROI name", text: $renameDraft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .focused($renameFieldFocused)
-                        .onAppear { renameFieldFocused = true }
-                        .onSubmit {
-                            model.renameManagedROI(roi.id, to: renameDraft)
-                            editingROIID = nil
-                            renameFieldFocused = false
-                        }
-                        .onExitCommand {
-                            editingROIID = nil
-                            renameFieldFocused = false
-                        }
-                } else {
-                    Text(verbatim: roi.name)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Darkroom.text)
-                        .lineLimit(1)
-                        .onTapGesture(count: 2) {
-                            renameDraft = roi.name
-                            editingROIID = roi.id
-                            renameFieldFocused = true
-                        }
-                }
-                let dimText = "\(roi.type.displayName) · \(Int(roi.bounds.width.rounded()))×\(Int(roi.bounds.height.rounded())) px"
-                Text(verbatim: umArea.map { "\(dimText) · \($0)" } ?? dimText)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(Darkroom.tertiary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                if roiMeas?.cellCount != nil || roiMeas?.spotCount != nil {
-                    HStack(spacing: 5) {
-                        if let cc = roiMeas?.cellCount {
-                            Button {
-                                model.extractMaskStatsForROI(roi.id)
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Text(verbatim: "\(cc) cell\(cc == 1 ? "" : "s")")
-                                    Image(systemName: "arrow.up.forward")
-                                        .font(.system(size: 7, weight: .bold))
-                                }
-                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 5).padding(.vertical, 1.5)
-                                .foregroundStyle(WorkbenchPalette.emerald)
-                                .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
-                            }
-                            .buttonStyle(.plain)
-                            .help("Open Masks Manager scoped to \(roi.name)")
-                        }
-                        if let sc = roiMeas?.spotCount {
-                            Text(verbatim: "\(sc) spot\(sc == 1 ? "" : "s")")
-                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 5).padding(.vertical, 1.5)
-                                .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
-                                .background(Capsule().fill(Color(red: 0.14, green: 0.92, blue: 1.0).opacity(0.14)))
-                        }
-                    }
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            Button { model.toggleFlagManagedROI(roi.id) } label: {
-                Image(systemName: roi.isFlagged ? "flag.fill" : "flag").font(.system(size: 10))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(roi.isFlagged ? Darkroom.amber : Darkroom.tertiary)
-            .help(roi.isFlagged ? "Unflag \(roi.name)" : "Flag \(roi.name)")
-
-            Button { model.openCropInNewWindow(roi.bounds, title: roi.name) } label: {
-                Image(systemName: "macwindow.badge.plus").font(.system(size: 10))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Darkroom.secondary)
-            .help("Open \(roi.name) in a new darkroom window")
-
-            Button { model.duplicateManagedROI(roi.id) } label: {
-                Image(systemName: "plus.square.on.square").font(.system(size: 10))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Darkroom.secondary)
-            .help("Duplicate \(roi.name)")
-
-            Button { model.toggleManagedROIVisibility(roi.id) } label: {
-                Image(systemName: roi.isVisible ? "eye" : "eye.slash").font(.system(size: 10.5))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(roi.isVisible ? Darkroom.secondary : Darkroom.tertiary)
-            .help("Toggle ROI visibility on canvas")
-
-            Button { model.removeManagedROI(roi.id) } label: {
-                Image(systemName: "trash").font(.system(size: 10))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Darkroom.tertiary)
-            .help("Delete ROI (⌘Z to undo)")
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 7).fill(isSelected ? Color.white.opacity(isPrimary ? 0.12 : 0.08) : Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(isSelected ? swatch.opacity(isPrimary ? 0.80 : 0.45) : Darkroom.hairline))
-        .contentShape(RoundedRectangle(cornerRadius: 7))
-        .onHover { inside in
-            model.hoveredROIID = inside ? roi.id : (model.hoveredROIID == roi.id ? nil : model.hoveredROIID)
-        }
-        .onTapGesture {
-            let mods = NSEvent.modifierFlags
-            model.selectROI(roi.id, toggleMulti: mods.contains(.command), rangeExtend: mods.contains(.shift), inOrderedList: ordered)
-        }
-        .contextMenu {
-            Button("Zoom to ROI") { model.zoomToManagedROI(roi.id) }
-            Button("Rename…") {
-                renameDraft = roi.name
-                editingROIID = roi.id
-                renameFieldFocused = true
-            }
-            Button("Duplicate") { model.duplicateManagedROI(roi.id) }
-            Button(roi.isFlagged ? "Unflag ROI" : "Flag ROI") { model.toggleFlagManagedROI(roi.id) }
-            Button(roi.isVisible ? "Hide ROI" : "Show ROI") { model.toggleManagedROIVisibility(roi.id) }
-            Divider()
-            Button("Open in New Window") { model.openCropInNewWindow(roi.bounds, title: roi.name) }
-            Button("Copy Cropped PNG") { model.copyCroppedImageToClipboard(roi.bounds, title: roi.name) }
-            Button("Crop & Export…") { model.openExportForRect(roi.bounds) }
-            if model.canOpenZOrtho {
-                Button("3D Orthogonal Z-View") { model.openZOrthoForRect(roi.bounds, title: roi.name) }
-            }
-            Button("Send 16-bit Crop to Fiji") { model.sendRectToFiji(roi.bounds, label: roi.name) }
-            Divider()
-            if model.bundle?.isLabelMask != true {
-                Button("Run CellposeSAM inside ROI…") {
-                    model.openCellposeForROI(roi.id)
-                }
-                Button("GPU Threshold inside ROI") { model.openThresholdForROI(roi.id) }
-                if (model.bundle?.channels.count ?? 0) >= 2 || model.compareBundle != nil {
-                    Button("2D Colocalization inside ROI") { model.openColocalizationForROI(roi.id) }
-                }
-            }
-            if model.hasActiveSegmentationMask {
-                Button("Inspect Masks in ROI…") {
-                    model.extractMaskStatsForROI(roi.id)
-                }
-            }
-            if model.effectiveSpotiflow != nil {
-                Button("Investigate Spots in ROI") { model.selectROI(roi.id); model.openSpotsForActiveRegion() }
-            }
-            Divider()
-            Button("Delete ROI", role: .destructive) { model.removeManagedROI(roi.id) }
-        }
     }
 
     // MARK: Right Pane — Full-Width Multi-Channel Measurement Table (with Channel Color Dots, Cells & Spots!)
@@ -977,13 +969,16 @@ struct ROIManagerView: View {
     }
 
     private func displayChannelName(for ch: ChannelROIMeasurement) -> String {
-        guard ch.isPartner else { return ch.channelLabel }
-        let trimmed = ch.channelLabel.trimmingCharacters(in: .whitespaces)
-        if trimmed.lowercased().hasPrefix("partner:") {
-            let stripped = String(trimmed.dropFirst("partner:".count)).trimmingCharacters(in: .whitespaces)
-            return stripped.isEmpty ? ch.channelLabel : stripped
+        var clean = ch.channelLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ch.isPartner && clean.lowercased().hasPrefix("partner:") {
+            let stripped = String(clean.dropFirst("partner:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty { clean = stripped }
         }
-        return ch.channelLabel
+        if let range = clean.range(of: "·") {
+            let after = clean[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !after.isEmpty { return after }
+        }
+        return clean
     }
 
     private func buildMeasurementTableModel(
@@ -1273,58 +1268,21 @@ struct ROIManagerView: View {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    private func copyDisplayedEntriesTSV(_ entries: [ROIMeasurementTableEntry], roiCount: Int, isFiltered: Bool) {
-        guard !entries.isEmpty else {
-            model.flashStatus("No visible ROI measurements to copy")
-            return
-        }
-        let tsv = formatSortedROIMeasurementRows(entries, delimiter: "\t")
-        ScientificDataTableExporter.copyToPasteboard(tsv)
-        let prefix = isFiltered ? "Copied \(roiCount) filtered" : "Copied \(roiCount)"
-        model.flashStatus("\(prefix) ROI measurement\(roiCount == 1 ? "" : "s") (\(entries.count) rows, TSV)")
-    }
-
-    private func exportDisplayedEntriesCSV(_ entries: [ROIMeasurementTableEntry], roiCount: Int, isFiltered: Bool) {
-        guard !entries.isEmpty else {
-            model.flashStatus("No ROI measurements to export")
-            return
-        }
-        let stem = model.bundle?.title ?? "Fieldglass"
-        let csv = formatSortedROIMeasurementRows(entries, delimiter: ",")
-        ScientificDataTableExporter.presentSavePanel(
-            text: csv,
-            suggestedFilename: isFiltered ? "\(stem)_filtered_measurements.csv" : "\(stem)_measurements.csv",
-            title: isFiltered ? "Export Filtered ROI Measurements (CSV)" : "Export ROI Measurements (CSV)",
-            contentType: .commaSeparatedText,
-            directoryURL: model.bundle?.sourceDirectory,
-            onSaved: { dest in
-                model.flashStatus("Exported \(roiCount) ROI measurement\(roiCount == 1 ? "" : "s") (\(entries.count) rows) to \(dest.lastPathComponent)")
-            },
-            onError: { err in
-                model.errorMessage = "CSV export failed: \(err)"
-            }
-        )
-    }
-
     private func exportAllMeasurementsCSV(_ measurements: [ROIMeasurementResult]) {
         guard !measurements.isEmpty else {
             model.flashStatus("No ROI measurements to export")
             return
         }
         let stem = model.bundle?.title ?? "Fieldglass"
-        let csv = ROIMeasurementEngine.formatTable(measurements, delimiter: ",")
-        ScientificDataTableExporter.presentSavePanel(
-            text: csv,
-            suggestedFilename: "\(stem)_measurements.csv",
+        ClipboardAndSaveHelper.presentTextSavePanel(
             title: "Export All ROI Measurements (CSV)",
-            contentType: .commaSeparatedText,
-            directoryURL: model.bundle?.sourceDirectory,
-            onSaved: { dest in
-                model.flashStatus("Exported \(measurements.count) ROI measurement\(measurements.count == 1 ? "" : "s") to \(dest.lastPathComponent)")
+            defaultFilename: "\(stem)_measurements.csv",
+            allowedContentTypes: [.commaSeparatedText],
+            content: ROIMeasurementEngine.formatTable(measurements, delimiter: ","),
+            successStatus: { dest in
+                "Exported \(measurements.count) ROI measurement\(measurements.count == 1 ? "" : "s") to \(dest.lastPathComponent)"
             },
-            onError: { err in
-                model.errorMessage = "CSV export failed: \(err)"
-            }
+            model: model
         )
     }
 
@@ -1368,11 +1326,11 @@ struct ROIManagerView: View {
 
         return VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Text("MEASUREMENTS (16-BIT)")
-                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                    .tracking(0.5)
-                    .foregroundStyle(Darkroom.secondary)
+                Text("Measurements")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
                     .lineLimit(1)
+                    .fixedSize()
 
                 if totalCount > 0 {
                     let countLabel = isFiltered
@@ -1385,6 +1343,25 @@ struct ROIManagerView: View {
                         .foregroundStyle(isFiltered ? Darkroom.amber : WorkbenchPalette.emerald)
                         .background(Capsule().fill((isFiltered ? Darkroom.amber : WorkbenchPalette.emerald).opacity(0.14)))
                         .lineLimit(1)
+                        .fixedSize()
+                }
+
+                if model.managedROIs.count > 1 {
+                    Button(showSelectedROIOnly ? "Selected Only" : "All Filtered") {
+                        showSelectedROIOnly.toggle()
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: showSelectedROIOnly))
+                    .fixedSize()
+                }
+
+                if hasPartner {
+                    HStack(spacing: 2) {
+                        ForEach([(0, "All Ch"), (1, "Primary"), (2, "Partner")], id: \.0) { code, label in
+                            Button(label) { channelFilter = code }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, active: channelFilter == code))
+                        }
+                    }
+                    .fixedSize()
                 }
 
                 Spacer(minLength: 4)
@@ -1395,29 +1372,56 @@ struct ROIManagerView: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .help("Recompute measurements now")
 
-                Button {
-                    copyDisplayedEntriesTSV(sortedEntries, roiCount: rows.count, isFiltered: isFiltered)
-                } label: {
-                    Label(isFiltered ? "Copy Filtered TSV" : "Copy TSV", systemImage: "doc.on.doc")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                .disabled(sortedEntries.isEmpty)
-                .help(isFiltered
-                      ? "Copy the \(sortedEntries.count) filtered & sorted ROI rows shown below as TSV"
-                      : "Copy all ROI measurements shown below in current sort order as TSV")
+                let showingSummary = showSummaryTable && !rows.isEmpty
+                TableExportToolbarButtons(
+                    showSummary: showingSummary,
+                    isDisabled: showingSummary ? summaryResult.rows.isEmpty : sortedEntries.isEmpty,
+                    detailCopyLabel: isFiltered ? "Copy Filtered TSV" : "Copy TSV",
+                    detailCSVLabel: isFiltered ? "Filtered CSV…" : "CSV…",
+                    copyHelp: showingSummary
+                        ? "Copy the displayed ROI summary table as TSV"
+                        : (isFiltered
+                           ? "Copy the \(sortedEntries.count) filtered & sorted ROI rows shown below as TSV"
+                           : "Copy all ROI measurements shown below in current sort order as TSV"),
+                    csvHelp: showingSummary
+                        ? "Export the displayed ROI summary table as CSV"
+                        : (isFiltered
+                           ? "Export the \(sortedEntries.count) filtered & sorted ROI rows as CSV"
+                           : "Export ROI measurements in current sort order as CSV"),
+                    onCopyTSV: {
+                        let prefix = isFiltered ? "Copied \(rows.count) filtered" : "Copied \(rows.count)"
+                        ClipboardAndSaveHelper.exportSummaryOrDetailTSV(
+                            showSummary: showingSummary,
+                            summary: summaryResult,
+                            summarySortSpec: summarySortSpec,
+                            detailTSV: { formatSortedROIMeasurementRows(sortedEntries, delimiter: "\t") },
+                            summaryStatus: "Copied ROI summary TSV (\(summaryResult.rows.count) rows)",
+                            detailStatus: "\(prefix) ROI measurement\(rows.count == 1 ? "" : "s") (\(sortedEntries.count) rows, TSV)",
+                            model: model
+                        )
+                    },
+                    onExportCSV: {
+                        ClipboardAndSaveHelper.exportSummaryOrDetailCSV(
+                            showSummary: showingSummary,
+                            summary: summaryResult,
+                            summarySortSpec: summarySortSpec,
+                            detailCSV: { formatSortedROIMeasurementRows(sortedEntries, delimiter: ",") },
+                            summaryFilename: "\(stem)_roi_summary.csv",
+                            detailFilename: isFiltered ? "\(stem)_filtered_measurements.csv" : "\(stem)_measurements.csv",
+                            summaryTitle: "Export ROI Summary (CSV)",
+                            detailTitle: isFiltered ? "Export Filtered ROI Measurements (CSV)" : "Export ROI Measurements (CSV)",
+                            summarySuccessStatus: { dest, count in
+                                "Exported ROI summary (\(count) rows) to \(dest.lastPathComponent)"
+                            },
+                            detailSuccessStatus: { dest in
+                                "Exported \(rows.count) ROI measurement\(rows.count == 1 ? "" : "s") (\(sortedEntries.count) rows) to \(dest.lastPathComponent)"
+                            },
+                            model: model
+                        )
+                    }
+                )
 
-                Button {
-                    exportDisplayedEntriesCSV(sortedEntries, roiCount: rows.count, isFiltered: isFiltered)
-                } label: {
-                    Label(isFiltered ? "Filtered CSV…" : "CSV…", systemImage: "tablecells")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .disabled(sortedEntries.isEmpty)
-                .help(isFiltered
-                      ? "Export the \(sortedEntries.count) filtered & sorted ROI rows as CSV"
-                      : "Export ROI measurements in current sort order as CSV")
-
-                if isFiltered && totalCount > 0 {
+                if !showingSummary && isFiltered && totalCount > 0 {
                     Button("All CSV…") {
                         exportAllMeasurementsCSV(model.roiMeasurements)
                     }
@@ -1428,31 +1432,6 @@ struct ROIManagerView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(Darkroom.sidebar.opacity(0.6))
-
-            if model.managedROIs.count > 1 || hasPartner {
-                HStack(spacing: 6) {
-                    if model.managedROIs.count > 1 {
-                        Button(showSelectedROIOnly ? "Selected Only" : "All Filtered") {
-                            showSelectedROIOnly.toggle()
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: showSelectedROIOnly))
-                    }
-
-                    if hasPartner {
-                        HStack(spacing: 2) {
-                            ForEach([(0, "All Ch"), (1, "Primary"), (2, "Partner")], id: \.0) { code, label in
-                                Button(label) { channelFilter = code }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true, active: channelFilter == code))
-                            }
-                        }
-                    }
-
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 7)
-                .background(Darkroom.sidebar.opacity(0.6))
-            }
 
             if model.isDepthColorProjectionActive {
                 Divider().overlay(Darkroom.hairline)
@@ -1486,8 +1465,11 @@ struct ROIManagerView: View {
                     ),
                     availableGroupings: [.byChannel, .overall, .byROI, .byFlagStatus],
                     availableChannels: availableChannels,
+                    effectiveGrouping: summaryResult.effectiveGrouping,
                     showCategoryToggles: true,
                     showSummaryTable: $showSummaryTable,
+                    summarySortSpec: summarySortSpec,
+                    hideDuplicateTSVCSV: showSummaryTable,
                     suggestedCSVFilename: "\(stem)_roi_summary.csv",
                     exportDirectoryURL: model.bundle?.sourceDirectory,
                     onFeedback: { model.flashStatus($0) }
@@ -1497,12 +1479,35 @@ struct ROIManagerView: View {
             Divider().overlay(Darkroom.hairline)
 
             if showSummaryTable && !rows.isEmpty {
-                ScientificSummaryTableView(result: summaryResult)
+                ScientificSummaryTableView(result: summaryResult, sortSpec: $summarySortSpec)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if sortedTableRows.isEmpty && isFiltered && totalCount > 0 {
+                let reasons = activeMeasurementFilterReasons
+                VStack(spacing: 10) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 24, weight: .light))
+                        .foregroundStyle(Darkroom.amber)
+                    Text("No ROI measurements match the active filter")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                    Text(verbatim: reasons.isEmpty
+                         ? "Broaden your search, shape, or curation filter to view measurements."
+                         : "Active filters: \(reasons.joined(separator: " · "))")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Darkroom.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    Button("Reset Filters") {
+                        resetROIFilters()
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Darkroom.canvas)
             } else {
                 ScientificDataTable(
                     columns: tableModel.columns,
-                    rows: tableModel.rows,
+                    rows: sortedTableRows,
                     sortSpec: $tableSortSpec,
                     selectedRowID: activeSelectedRowID,
                     onSelectRow: { row in
@@ -1516,12 +1521,9 @@ struct ROIManagerView: View {
                             model.zoomToManagedROI(entry.result.roiID)
                         }
                     },
-                    emptyTitle: (isFiltered && totalCount > 0)
-                        ? "No ROI measurements match the active filter"
-                        : "No ROI measurements yet",
-                    emptySubtitle: (isFiltered && totalCount > 0)
-                        ? "Broaden your search, shape, or curation filter to view measurements."
-                        : "Measurements update as you draw, move, resize, or import ROIs.",
+                    emptyTitle: "No ROI measurements yet",
+                    emptySubtitle: "Measurements update as you draw, move, resize, or import ROIs.",
+                    preSorted: true,
                     rowContextMenu: { row in
                         if let entry = tableModel.entryByRowID[row.id] {
                             let roiID = entry.result.roiID
@@ -1553,5 +1555,282 @@ struct ROIManagerView: View {
             return match.display.tint.color
         }
         return Darkroom.secondary
+    }
+}
+
+private struct ROIManagerRowView: View {
+    let model: AppModel
+    let roi: ImageJROI
+    let ordered: [ImageJROI]
+    @Binding var editingROIID: UUID?
+    @Binding var renameDraft: String
+    var renameFieldFocused: FocusState<Bool>.Binding
+    @Binding var colorPickerROIID: UUID?
+
+    @ViewState private var isRowHovered = false
+    @ViewState private var showRowActionsPopover = false
+
+    var body: some View {
+        let selIDs = model.effectiveSelectedROIIDs
+        let isSelected = selIDs.contains(roi.id)
+        let isPrimary = model.selectedROIID == roi.id
+        let revealSecondary = isRowHovered || isSelected
+        let r = Double((roi.strokeColorARGB >> 16) & 0xFF) / 255.0
+        let g = Double((roi.strokeColorARGB >> 8) & 0xFF) / 255.0
+        let b = Double(roi.strokeColorARGB & 0xFF) / 255.0
+        let swatch = Color(red: r, green: g, blue: b)
+        let roiMeas = model.roiMeasurements.first(where: { $0.roiID == roi.id })
+        let umArea: String? = {
+            guard let pxUm = model.bundle?.physicalSizeXUm, pxUm > 0,
+                  let a = roiMeas?.areaUm2 else { return nil }
+            return String(format: "%.2f µm²", a)
+        }()
+
+        HStack(spacing: 6) {
+            Button {
+                model.selectROI(roi.id, toggleMulti: true, inOrderedList: ordered)
+            } label: {
+                Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 11))
+                    .foregroundStyle(isSelected ? swatch : Darkroom.tertiary)
+            }
+            .buttonStyle(.plain)
+            .help("Toggle selection for batch actions")
+
+            Button {
+                colorPickerROIID = (colorPickerROIID == roi.id) ? nil : roi.id
+            } label: {
+                Circle()
+                    .fill(swatch)
+                    .frame(width: 10, height: 10)
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 0.7))
+                    .opacity(roi.isVisible ? 1 : 0.35)
+            }
+            .buttonStyle(.plain)
+            .help("Change ROI color")
+            .popover(isPresented: Binding(
+                get: { colorPickerROIID == roi.id },
+                set: { if !$0 { colorPickerROIID = nil } }
+            ), arrowEdge: .trailing) {
+                HStack(spacing: 6) {
+                    ForEach(AppModel.roiPaletteNamed, id: \.argb) { sw in
+                        let c = Color(
+                            red: Double((sw.argb >> 16) & 0xFF) / 255.0,
+                            green: Double((sw.argb >> 8) & 0xFF) / 255.0,
+                            blue: Double(sw.argb & 0xFF) / 255.0
+                        )
+                        Button {
+                            model.setManagedROIColor(roi.id, argb: sw.argb)
+                            colorPickerROIID = nil
+                        } label: {
+                            Circle().fill(c).frame(width: 16, height: 16)
+                                .overlay(Circle().strokeBorder(roi.strokeColorARGB == sw.argb ? Color.white : Color.white.opacity(0.25),
+                                                               lineWidth: roi.strokeColorARGB == sw.argb ? 2 : 0.8))
+                        }
+                        .buttonStyle(.plain)
+                        .help(sw.name)
+                    }
+                }
+                .padding(8)
+                .background(Darkroom.card)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    if editingROIID == roi.id {
+                        TextField("ROI name", text: $renameDraft)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .focused(renameFieldFocused)
+                            .onAppear { renameFieldFocused.wrappedValue = true }
+                            .onSubmit {
+                                model.renameManagedROI(roi.id, to: renameDraft)
+                                editingROIID = nil
+                                renameFieldFocused.wrappedValue = false
+                            }
+                            .onExitCommand {
+                                editingROIID = nil
+                                renameFieldFocused.wrappedValue = false
+                            }
+                    } else {
+                        Text(verbatim: roi.name)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Darkroom.text)
+                            .lineLimit(1)
+                            .onTapGesture(count: 2) {
+                                renameDraft = roi.name
+                                editingROIID = roi.id
+                                renameFieldFocused.wrappedValue = true
+                            }
+                    }
+                    Spacer(minLength: 4)
+                    HStack(spacing: 6) {
+                        if roi.isFlagged {
+                            Button { model.toggleFlagManagedROI(roi.id) } label: {
+                                Image(systemName: "flag.fill").font(.system(size: 9.5))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Darkroom.amber)
+                            .help("Unflag \(roi.name)")
+                        }
+
+                        Button { model.toggleManagedROIVisibility(roi.id) } label: {
+                            Image(systemName: roi.isVisible ? "eye" : "eye.slash").font(.system(size: 10.5))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(roi.isVisible ? Darkroom.secondary : Darkroom.tertiary)
+                        .help("Toggle ROI visibility on canvas")
+
+                        if revealSecondary || showRowActionsPopover {
+                            Button { showRowActionsPopover.toggle() } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .frame(width: 16, height: 14)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(showRowActionsPopover ? Darkroom.text : Darkroom.secondary)
+                            .help("ROI actions for \(roi.name)")
+                            .popover(isPresented: $showRowActionsPopover, arrowEdge: .trailing) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    rowActionPopoverButton(
+                                        title: roi.isFlagged ? "Unflag ROI" : "Flag ROI",
+                                        symbol: roi.isFlagged ? "flag.slash" : "flag",
+                                        tint: roi.isFlagged ? Darkroom.amber : nil
+                                    ) {
+                                        showRowActionsPopover = false
+                                        model.toggleFlagManagedROI(roi.id)
+                                    }
+                                    rowActionPopoverButton(title: "Open in New Window", symbol: "macwindow.badge.plus") {
+                                        showRowActionsPopover = false
+                                        model.openCropInNewWindow(roi.bounds, title: roi.name)
+                                    }
+                                    rowActionPopoverButton(title: "Duplicate", symbol: "plus.square.on.square") {
+                                        showRowActionsPopover = false
+                                        model.duplicateManagedROI(roi.id)
+                                    }
+                                    Divider().overlay(Darkroom.hairline).padding(.vertical, 2)
+                                    rowActionPopoverButton(title: "Delete ROI", symbol: "trash", tint: Darkroom.clipRed) {
+                                        showRowActionsPopover = false
+                                        model.removeManagedROI(roi.id)
+                                    }
+                                }
+                                .padding(7)
+                                .frame(width: 176)
+                                .background(Darkroom.card)
+                                .preferredColorScheme(.dark)
+                            }
+                        }
+                    }
+                    .fixedSize()
+                }
+                let dimText = "\(roi.type.displayName) · \(Int(roi.bounds.width.rounded()))×\(Int(roi.bounds.height.rounded())) px"
+                Text(verbatim: umArea.map { "\(dimText) · \($0)" } ?? dimText)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                if roiMeas?.cellCount != nil || roiMeas?.spotCount != nil {
+                    HStack(spacing: 5) {
+                        if let cc = roiMeas?.cellCount {
+                            Button {
+                                model.extractMaskStatsForROI(roi.id)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(verbatim: "\(cc) cell\(cc == 1 ? "" : "s")")
+                                    Image(systemName: "arrow.up.forward")
+                                        .font(.system(size: 7, weight: .bold))
+                                }
+                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                .foregroundStyle(WorkbenchPalette.emerald)
+                                .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Open Masks Manager scoped to \(roi.name)")
+                        }
+                        if let sc = roiMeas?.spotCount {
+                            Text(verbatim: "\(sc) spot\(sc == 1 ? "" : "s")")
+                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
+                                .background(Capsule().fill(Color(red: 0.14, green: 0.92, blue: 1.0).opacity(0.14)))
+                        }
+                    }
+                }
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 7).fill(isSelected ? Color.white.opacity(isPrimary ? 0.12 : 0.08) : Darkroom.card))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(isSelected ? swatch.opacity(isPrimary ? 0.80 : 0.45) : Darkroom.hairline))
+        .contentShape(RoundedRectangle(cornerRadius: 7))
+        .onHover { inside in
+            isRowHovered = inside
+            model.hoveredROIID = inside ? roi.id : (model.hoveredROIID == roi.id ? nil : model.hoveredROIID)
+        }
+        .onTapGesture {
+            let mods = NSEvent.modifierFlags
+            model.selectROI(roi.id, toggleMulti: mods.contains(.command), rangeExtend: mods.contains(.shift), inOrderedList: ordered)
+        }
+        .contextMenu {
+            Button("Zoom to ROI") { model.zoomToManagedROI(roi.id) }
+            Button("Rename…") {
+                renameDraft = roi.name
+                editingROIID = roi.id
+                renameFieldFocused.wrappedValue = true
+            }
+            Button("Duplicate") { model.duplicateManagedROI(roi.id) }
+            Button(roi.isFlagged ? "Unflag ROI" : "Flag ROI") { model.toggleFlagManagedROI(roi.id) }
+            Button(roi.isVisible ? "Hide ROI" : "Show ROI") { model.toggleManagedROIVisibility(roi.id) }
+            Divider()
+            Button("Open in New Window") { model.openCropInNewWindow(roi.bounds, title: roi.name) }
+            Button("Copy Cropped PNG") { model.copyCroppedImageToClipboard(roi.bounds, title: roi.name) }
+            Button("Crop & Export…") { model.openExportForRect(roi.bounds) }
+            if model.canOpenZOrtho {
+                Button("3D Orthogonal Z-View") { model.openZOrthoForRect(roi.bounds, title: roi.name) }
+            }
+            Button("Send 16-bit Crop to Fiji") { model.sendRectToFiji(roi.bounds, label: roi.name) }
+            Divider()
+            if model.bundle?.isLabelMask != true {
+                Button("Run CellposeSAM inside ROI…") {
+                    model.openCellposeForROI(roi.id)
+                }
+                Button("GPU Threshold inside ROI") { model.openThresholdForROI(roi.id) }
+                if (model.bundle?.channels.count ?? 0) >= 2 || model.compareBundle != nil {
+                    Button("2D Colocalization inside ROI") { model.openColocalizationForROI(roi.id) }
+                }
+            }
+            if model.hasActiveSegmentationMask {
+                Button("Inspect Masks in ROI…") {
+                    model.extractMaskStatsForROI(roi.id)
+                }
+            }
+            if model.effectiveSpotiflow != nil {
+                Button("Investigate Spots in ROI") { model.selectROI(roi.id); model.openSpotsForActiveRegion() }
+            }
+            Divider()
+            Button("Delete ROI", role: .destructive) { model.removeManagedROI(roi.id) }
+        }
+    }
+
+    private func rowActionPopoverButton(title: String, symbol: String, tint: Color? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(tint ?? Darkroom.secondary)
+                    .frame(width: 15)
+                Text(verbatim: title)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(tint ?? Darkroom.text)
+                Spacer()
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }

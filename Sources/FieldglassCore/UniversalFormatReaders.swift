@@ -200,51 +200,92 @@ public enum NumPyReader {
         return Header(descr: descr, fortranOrder: fortran, shape: shape, dataOffset: dataOffset)
     }
 
-    public static func load(url: URL) throws -> ChannelBundle {
+    public static func load(
+        url: URL,
+        zIndex: Int? = nil,
+        mip: Bool = false,
+        projectionKind: ZProjectionKind = .max
+    ) throws -> ChannelBundle {
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         let header = try parseHeader(data, url: url)
         guard !header.fortranOrder else {
             throw FieldglassError.fileUnreadable(url, "Fortran-ordered .npy arrays are not yet supported (save with np.ascontiguousarray).")
         }
 
-        // Interpret 2D (H, W) or 3D (C, H, W) / (H, W, C) when last dim <= 4
+        // Interpret 2D (H, W) or 3D:
+        // - (H, W, C) when last dim <= 4 and H, W > 16 (channels-last RGB/RGBA)
+        // - (Z, H, W) when dim0 > 12 and W > 4 (single-channel 3D Z-stack, avoiding GPU >12ch overflow)
+        // - (C, H, W) otherwise (multichannel CYX)
         let cCount: Int
+        let zCount: Int
         let height: Int
         let width: Int
         let isChannelsLast: Bool
+        let isZStack: Bool
         if header.shape.count == 2 {
-            cCount = 1; height = header.shape[0]; width = header.shape[1]; isChannelsLast = false
+            cCount = 1; zCount = 1; height = header.shape[0]; width = header.shape[1]; isChannelsLast = false; isZStack = false
         } else if header.shape.count == 3 {
             if header.shape[2] <= 4 && header.shape[0] > 16 && header.shape[1] > 16 {
-                height = header.shape[0]; width = header.shape[1]; cCount = header.shape[2]; isChannelsLast = true
+                height = header.shape[0]; width = header.shape[1]; cCount = header.shape[2]; zCount = 1; isChannelsLast = true; isZStack = false
+            } else if header.shape[0] > 12 && header.shape[2] > 4 {
+                cCount = 1; zCount = header.shape[0]; height = header.shape[1]; width = header.shape[2]; isChannelsLast = false; isZStack = true
             } else {
-                cCount = header.shape[0]; height = header.shape[1]; width = header.shape[2]; isChannelsLast = false
+                cCount = header.shape[0]; zCount = 1; height = header.shape[1]; width = header.shape[2]; isChannelsLast = false; isZStack = false
             }
         } else {
-            throw FieldglassError.fileUnreadable(url, "Unsupported .npy rank \(header.shape.count) (expected 2D YX or 3D CYX/YXC).")
+            throw FieldglassError.fileUnreadable(url, "Unsupported .npy rank \(header.shape.count) (expected 2D YX or 3D ZYX/CYX/YXC).")
         }
-        guard width > 0, height > 0, cCount > 0 else {
+        guard width > 0, height > 0, cCount > 0, zCount > 0 else {
             throw FieldglassError.fileUnreadable(url, "Invalid .npy dimensions.")
         }
 
         let planePixels = width * height
-        let totalElems = planePixels * cCount
+        let totalElems = planePixels * (isZStack ? zCount : cCount)
         let payload = data.subdata(in: header.dataOffset..<data.count)
         let flatU16 = try decodeNumericElementsToUInt16(payload: payload, descr: header.descr, count: totalElems, url: url)
 
         var planes: [[UInt16]] = []
-        planes.reserveCapacity(cCount)
-        if isChannelsLast {
-            for c in 0..<cCount {
-                var p = [UInt16](repeating: 0, count: planePixels)
-                for i in 0..<planePixels { p[i] = flatU16[i * cCount + c] }
-                planes.append(p)
-            }
-        } else {
-            for c in 0..<cCount {
-                let start = c * planePixels
+        let stackDims: StackDimensions?
+        if isZStack {
+            let targetZ = min(max(0, zIndex ?? (zCount / 2)), zCount - 1)
+            let useMIP = mip && zCount > 1
+            if useMIP {
+                var slices: [[UInt16]] = []
+                slices.reserveCapacity(zCount)
+                for z in 0..<zCount {
+                    let start = z * planePixels
+                    slices.append(Array(flatU16[start..<(start + planePixels)]))
+                }
+                let projected = ZProjectionEngine.project(slices: slices, width: width, height: height, kind: projectionKind)
+                planes.append(projected)
+            } else {
+                let start = targetZ * planePixels
                 planes.append(Array(flatU16[start..<(start + planePixels)]))
             }
+            stackDims = StackDimensions(
+                sizeC: 1,
+                sizeZ: zCount,
+                sizeT: 1,
+                currentZ: targetZ,
+                currentT: 0,
+                spacingZUm: nil,
+                isMIP: useMIP
+            )
+        } else {
+            planes.reserveCapacity(cCount)
+            if isChannelsLast {
+                for c in 0..<cCount {
+                    var p = [UInt16](repeating: 0, count: planePixels)
+                    for i in 0..<planePixels { p[i] = flatU16[i * cCount + c] }
+                    planes.append(p)
+                }
+            } else {
+                for c in 0..<cCount {
+                    let start = c * planePixels
+                    planes.append(Array(flatU16[start..<(start + planePixels)]))
+                }
+            }
+            stackDims = nil
         }
 
         let isFloat = header.descr.contains("f")
@@ -273,7 +314,7 @@ public enum NumPyReader {
             title: url.lastPathComponent, sourceDirectory: url.deletingLastPathComponent(),
             width: width, height: height, channels: channels, isStandardRGB: isRGB,
             physicalSizeXUm: nil, fileFormat: "NumPy .npy", isLabelMask: false,
-            maskURL: nil, maskPlane: nil, maskCellCount: 0, stackDimensions: nil,
+            maskURL: nil, maskPlane: nil, maskCellCount: 0, stackDimensions: stackDims,
             sourceURLs: [url]
         )
     }
@@ -565,8 +606,8 @@ public enum BioFormatsImportCache {
         let attrs = try? fm.attributesOfItem(atPath: url.path)
         let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
         let mtime = Int((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
-        let key = "\(url.deletingPathExtension().lastPathComponent)_\(size)_\(mtime)"
-            .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+        let stem = FilenameSlugifier.slug(from: url.deletingPathExtension().lastPathComponent, fallback: "image")
+        let key = "\(stem)_\(size)_\(mtime)"
         let dir = cacheDirectory()
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let cached = dir.appendingPathComponent("\(key).ome.tif")

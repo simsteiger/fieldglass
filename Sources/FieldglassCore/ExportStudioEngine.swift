@@ -451,6 +451,27 @@ extension HeadlessExporter {
         return layers.map { layer in
             var copy = layer
             copy.plane = cropPlane(layer.plane, crop: crop)
+            if let m32 = layer.mask32 {
+                let c = crop.clamped(toWidth: m32.width, height: m32.height)
+                var out = [UInt32](repeating: 0, count: c.width * c.height)
+                m32.labels.withUnsafeBufferPointer { src in
+                    out.withUnsafeMutableBufferPointer { dst in
+                        guard let sp = src.baseAddress, let dp = dst.baseAddress else { return }
+                        for row in 0..<c.height {
+                            let sOff = (c.y + row) * m32.width + c.x
+                            let dOff = row * c.width
+                            dp.advanced(by: dOff).update(from: sp.advanced(by: sOff), count: c.width)
+                        }
+                    }
+                }
+                copy.mask32 = MaskPlane(
+                    url: m32.url,
+                    width: c.width,
+                    height: c.height,
+                    labels: out,
+                    sourceFormat: m32.sourceFormat
+                )
+            }
             return copy
         }
     }
@@ -1774,7 +1795,7 @@ extension HeadlessExporter {
                 for (origIdx, ch) in chosenPairs {
                     let custom = config.customChannelNames[origIdx]?.trimmingCharacters(in: .whitespacesAndNewlines)
                     let displayLabel = (custom?.isEmpty == false ? custom! : ch.label)
-                    let safeName = sanitizeFilenameComponent(displayLabel)
+                    let safeName = FilenameSlugifier.slug(from: displayLabel, fallback: "ch")
                     let fileURL = baseDir.appendingPathComponent("\(stem)_C\(origIdx + 1)_\(safeName).tif")
                     var single = cropped
                     single.channels = [ch]
@@ -1832,7 +1853,7 @@ extension HeadlessExporter {
                 )
                 let custom = config.customChannelNames[idx]?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let displayLabel = (custom?.isEmpty == false ? custom! : ch.label)
-                let safeName = sanitizeFilenameComponent(displayLabel)
+                let safeName = FilenameSlugifier.slug(from: displayLabel, fallback: "ch")
                 let chURL = baseDir.appendingPathComponent("\(stem)_C\(idx + 1)_\(safeName).\(ext)")
                 try writeDisplayImage(dec, format: config.format, dpi: config.dpi, to: chURL)
                 written.append(chURL)
@@ -2146,16 +2167,5 @@ extension HeadlessExporter {
             lut[512 + i] = UInt8(min(255, max(0, Int((rgb.z * 255.0).rounded()))))
         }
         return lut
-    }
-
-    private static func sanitizeFilenameComponent(_ raw: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
-        var s = String(cleaned)
-        while s.contains("__") {
-            s = s.replacingOccurrences(of: "__", with: "_")
-        }
-        let trimmed = s.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
-        return trimmed.isEmpty ? "ch" : trimmed
     }
 }

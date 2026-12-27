@@ -6,25 +6,45 @@ import FieldglassCore
 // MARK: - Label colour (mirrors MSL labelColor)
 
 enum LabelPalette {
+    static func hue(_ id: UInt16) -> Double {
+        (Double(id) * 0.6180339887).truncatingRemainder(dividingBy: 1)
+    }
+
     static func color(_ id: UInt16) -> Color {
         let f = Double(id)
-        let h = (f * 0.6180339887).truncatingRemainder(dividingBy: 1)
+        let h = hue(id)
         let s = 0.62 + 0.30 * (f * 0.3819660113).truncatingRemainder(dividingBy: 1)
         let v = 0.88 + 0.12 * (f * 0.7548776662).truncatingRemainder(dividingBy: 1)
         return Color(hue: h, saturation: s, brightness: v)
     }
+
+    /// High-contrast (> 8:1 WCAG on darkroom cards) luminous pastel tint matching the label hue.
+    static func pillTextColor(_ id: UInt16) -> Color {
+        Color(hue: hue(id), saturation: 0.26, brightness: 0.99)
+    }
+
+    /// Subtle darkroom tonal fill matching the label hue.
+    static func pillFillColor(_ id: UInt16) -> Color {
+        Color(hue: hue(id), saturation: 0.72, brightness: 0.76).opacity(0.28)
+    }
+
+    /// Crisp hairline stroke matching the label hue.
+    static func pillBorderColor(_ id: UInt16) -> Color {
+        Color(hue: hue(id), saturation: 0.68, brightness: 0.92).opacity(0.48)
+    }
 }
 
-/// `Cell #142` (vivid, label-coloured) or `bg` for label 0.
+/// `Cell #142` (high-contrast tonal label badge) or `bg` for label 0.
 struct CellIDPill: View {
     let id: UInt16
 
     var body: some View {
         Text(verbatim: id == 0 ? "bg" : "Cell #\(id)")
             .font(.system(size: 10, weight: .bold, design: .monospaced))
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .foregroundStyle(id == 0 ? Darkroom.secondary : Color.black.opacity(0.85))
-            .background(Capsule().fill(id == 0 ? Color.white.opacity(0.08) : LabelPalette.color(id)))
+            .padding(.horizontal, 7).padding(.vertical, 2)
+            .foregroundStyle(id == 0 ? Darkroom.secondary : LabelPalette.pillTextColor(id))
+            .background(Capsule().fill(id == 0 ? Color.white.opacity(0.08) : LabelPalette.pillFillColor(id)))
+            .overlay(Capsule().strokeBorder(id == 0 ? Color.white.opacity(0.14) : LabelPalette.pillBorderColor(id), lineWidth: 0.8))
     }
 }
 
@@ -341,8 +361,10 @@ struct HyperstackBar: View {
                     }
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isMIP))
-                .disabled(model.isMIPComputing)
-                .help("\(model.zProjectionMode.rawValue) Z-Projection across all \(d.sizeZ) Z slices (P)")
+                .disabled(model.isMIPComputing || !model.supportsZProjectionModes)
+                .help(model.supportsZProjectionModes
+                      ? "\(model.zProjectionMode.rawValue) Z-Projection across all \(d.sizeZ) Z slices (P)"
+                      : "Z-Projections are unavailable for this format or single-plane stack")
 
                 Button {
                     showZProjPopover.toggle()
@@ -351,8 +373,10 @@ struct HyperstackBar: View {
                         .font(.system(size: 8, weight: .semibold))
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: showZProjPopover))
-                .disabled(model.isMIPComputing)
-                .help("Choose Z-Projection mode: Max (MIP), Mean, Sum, StdDev, or Depth Color")
+                .disabled(model.isMIPComputing || !model.supportsZProjectionModes)
+                .help(model.supportsZProjectionModes
+                      ? "Choose Z-Projection mode: Max (MIP), Mean, Sum, StdDev, or Depth Color"
+                      : "Z-Projections are unavailable for this format or single-plane stack")
                 .popover(isPresented: $showZProjPopover, arrowEdge: .top) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Z-PROJECTION MODE")

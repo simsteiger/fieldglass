@@ -21,6 +21,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify Swift toolchain
+        id: swift
+        run: |
+          swift --version
+          SWIFT_VER="$(swift --version | head -n 1 | shasum -a 256 | cut -c1-12)"
+          echo "ver=${SWIFT_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Swift release .build artifacts
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: swift-release-${{ runner.os }}-${{ steps.swift.outputs.ver }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift') }}
+          restore-keys: |
+            swift-release-${{ runner.os }}-${{ steps.swift.outputs.ver }}-
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

@@ -18,6 +18,16 @@ enum Darkroom {
     static let mono = Font.system(size: 11, weight: .regular, design: .monospaced)
 }
 
+enum DarkroomMetrics {
+    static let spaceXS: CGFloat = 4
+    static let spaceSM: CGFloat = 8
+    static let spaceMD: CGFloat = 12
+    static let spaceLG: CGFloat = 16
+    static let radiusBadge: CGFloat = 4
+    static let radiusControl: CGFloat = 6
+    static let radiusCard: CGFloat = 8
+}
+
 extension Color {
     init(hex: UInt32) {
         self.init(red: Double((hex >> 16) & 0xFF) / 255,
@@ -718,7 +728,7 @@ struct CursorReadoutView: View {
                         .foregroundStyle(Darkroom.clipRed)
                         .fixedSize()
                 }
-                if model.spatialMaskA != nil || model.spatialMaskB != nil {
+                if model.showDualMaskOverlay && (model.spatialMaskA != nil || model.spatialMaskB != nil) {
                     let pair = model.labelIDs32(at: p)
                     if pair.a != nil || pair.b != nil {
                         let text: String = model.spatialMaskB != nil
@@ -731,6 +741,14 @@ struct CursorReadoutView: View {
                             .background(Capsule().fill(Color(red: 0.14, green: 0.92, blue: 1.00).opacity(0.14)))
                             .fixedSize()
                     }
+                } else if let b = model.bundle, let m32 = model.activeMask32Plane(for: b),
+                          let lbl32 = m32.label(x: p.x, y: p.y), lbl32 > 0 {
+                    Text(verbatim: "Cell #\(lbl32)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                        .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.00))
+                        .background(Capsule().fill(Color(red: 0.14, green: 0.92, blue: 1.00).opacity(0.14)))
+                        .fixedSize()
                 } else if let label = model.labelID(at: p) {
                     CellIDPill(id: label)
                         .fixedSize()
@@ -1009,16 +1027,18 @@ struct LoadingOverlay: View {
 // MARK: - Shared controls
 
 struct DarkroomButtonStyle: ButtonStyle {
-    var compact = false
-    var prominent = false
-    var active = false
+    var compact: Bool = false
+    var prominent: Bool = false
+    var active: Bool = false
+    var fill: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
         DarkroomButtonBody(
             configuration: configuration,
             compact: compact,
             prominent: prominent,
-            active: active
+            active: active,
+            fill: fill
         )
     }
 }
@@ -1028,22 +1048,52 @@ private struct DarkroomButtonBody: View {
     let compact: Bool
     let prominent: Bool
     let active: Bool
+    let fill: Bool
 
     @Environment(\.isEnabled) private var isEnabled
     @ViewState private var isHovered = false
 
     var body: some View {
-        let baseFill: Double = active ? 0.88
-            : (configuration.isPressed ? 0.18 : (isHovered && isEnabled ? (prominent ? 0.17 : 0.11) : (prominent ? 0.11 : 0.05)))
+        let fillOpacity: Double = {
+            if prominent {
+                return configuration.isPressed ? 0.80 : (isHovered && isEnabled ? 0.98 : 0.92)
+            }
+            if active {
+                return configuration.isPressed ? 0.22 : (isHovered && isEnabled ? 0.19 : 0.15)
+            }
+            return configuration.isPressed ? 0.14 : (isHovered && isEnabled ? 0.10 : 0.05)
+        }()
+
+        let borderColor: Color = {
+            if prominent {
+                return Color.clear
+            }
+            if active {
+                return Color.white.opacity(isHovered && isEnabled ? 0.44 : 0.36)
+            }
+            return Color.white.opacity(isHovered && isEnabled ? 0.20 : 0.11)
+        }()
+
+        let foregroundColor: Color = {
+            if prominent {
+                return Darkroom.canvas
+            }
+            if active {
+                return Color.white.opacity(0.96)
+            }
+            return Darkroom.text
+        }()
+
         configuration.label
-            .font(.system(size: compact ? 11.5 : 12.5, weight: .medium))
+            .font(.system(size: compact ? 11.5 : 12.5, weight: (prominent || active) ? .semibold : .medium))
             .lineLimit(1)
-            .fixedSize(horizontal: compact, vertical: false)
-            .padding(.horizontal, compact ? 8 : 12)
-            .padding(.vertical, compact ? 4 : 6)
-            .foregroundStyle(active ? Color.black.opacity(0.88) : Darkroom.text)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(baseFill)))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(isHovered && isEnabled && !active ? Color.white.opacity(0.18) : Darkroom.hairline))
+            .truncationMode(.tail)
+            .frame(maxWidth: fill ? .infinity : nil)
+            .padding(.horizontal, compact ? DarkroomMetrics.spaceSM : DarkroomMetrics.spaceMD)
+            .padding(.vertical, compact ? DarkroomMetrics.spaceXS : 6)
+            .foregroundStyle(foregroundColor)
+            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Color.white.opacity(fillOpacity)))
+            .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(borderColor))
             .opacity(isEnabled ? 1.0 : 0.36)
             .contentShape(Rectangle())
             .onHover { isHovered = $0 }

@@ -66,7 +66,13 @@ struct ProcessInspectorView: View {
         .background(Darkroom.sidebar)
         .preferredColorScheme(.dark)
         .onAppear { bootstrap() }
-        .onChange(of: model.textureGeneration) { _, _ in bootstrap() }
+        .onChange(of: model.loadToken) { _, _ in
+            guard !model.isLoading else { return }
+            bootstrap()
+        }
+        .onChange(of: model.isLoading) { _, loading in
+            if !loading { bootstrap() }
+        }
         .onChange(of: viewMode) { renderCurrent() }
         .onChange(of: sliderValue) { renderCurrent() }
         .onChange(of: selectedWavelength) { renderCurrent() }
@@ -346,21 +352,33 @@ struct ProcessInspectorView: View {
                 ctx.tiles.map { ("\($0.gridCol),\($0.gridRow)", $0) },
                 uniquingKeysWith: { first, _ in first }
             )
-            VStack(spacing: 4) {
-                ForEach(0..<rows, id: \.self) { r in
-                    HStack(spacing: 4) {
-                        ForEach(0..<cols, id: \.self) { c in
-                            if let tile = byPos["\(c),\(r)"] {
-                                tileGridCell(tile: tile, ctx: ctx)
-                            } else {
-                                RoundedRectangle(cornerRadius: 5)
-                                    .fill(Color.white.opacity(0.02))
-                                    .frame(height: 44)
+            let tileMinW: CGFloat = 54
+            let spacing: CGFloat = 4
+            let gridMinW = max(324, CGFloat(cols) * tileMinW + CGFloat(max(0, cols - 1)) * spacing)
+            let naturalH = CGFloat(rows) * 44 + CGFloat(max(0, rows - 1)) * spacing
+            let needsHScroll = CGFloat(cols) * tileMinW + CGFloat(max(0, cols - 1)) * spacing > 324
+            let viewportH = min(naturalH + (needsHScroll ? 10 : 0), 260)
+
+            ScrollView([.horizontal, .vertical]) {
+                VStack(spacing: spacing) {
+                    ForEach(0..<rows, id: \.self) { r in
+                        HStack(spacing: spacing) {
+                            ForEach(0..<cols, id: \.self) { c in
+                                if let tile = byPos["\(c),\(r)"] {
+                                    tileGridCell(tile: tile, ctx: ctx)
+                                } else {
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .fill(Color.white.opacity(0.02))
+                                        .frame(minWidth: tileMinW, maxWidth: .infinity)
+                                        .frame(height: 44)
+                                }
                             }
                         }
                     }
                 }
+                .frame(minWidth: gridMinW)
             }
+            .frame(height: viewportH)
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
@@ -387,8 +405,8 @@ struct ProcessInspectorView: View {
                         .foregroundStyle(on ? Color.black.opacity(0.65) : Darkroom.tertiary)
                 }
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 42)
+            .frame(minWidth: 54, maxWidth: .infinity)
+            .frame(height: 44)
             .background(RoundedRectangle(cornerRadius: 6).fill(on ? Color.white.opacity(0.90) : Color.white.opacity(0.05)))
             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(on ? Color.white : (cached != nil ? WorkbenchPalette.emerald.opacity(0.35) : Darkroom.hairline)))
         }
@@ -872,8 +890,8 @@ struct ProcessInspectorView: View {
 
     private var sliderLeftCaption: String {
         switch viewMode {
-        case .curtain:  return "0% Raw"
-        case .blend:    return "0% Raw"
+        case .curtain:  return "100% Raw"
+        case .blend:    return "100% Raw"
         case .anaglyph: return "Raw Only"
         case .ffcGain:  return "Image Only"
         }

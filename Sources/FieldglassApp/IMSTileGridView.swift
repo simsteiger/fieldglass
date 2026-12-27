@@ -270,53 +270,67 @@ struct IMSTileGridView: View {
     }
 
     private func tileCardsPane(_ grid: IMSTileGrid) -> some View {
-        ScrollView {
-            let sorted = grid.tiles.sorted {
-                if $0.gridRow != $1.gridRow { return $0.gridRow < $1.gridRow }
-                return $0.gridCol < $1.gridCol
-            }
-            let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: max(1, grid.gridCols))
-            LazyVGrid(columns: columns, spacing: 10) {
-                ForEach(sorted) { tile in
-                    Button { openTile(tile) } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ZStack(alignment: .topLeading) {
-                                if let img = tileImages[tile.id] {
-                                    Image(nsImage: img)
-                                        .resizable()
-                                        .aspectRatio(1, contentMode: .fit)
-                                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                                } else {
-                                    RoundedRectangle(cornerRadius: 6).fill(Darkroom.card).aspectRatio(1, contentMode: .fit)
-                                }
-                                Text(verbatim: "F\(tile.id) · r\(tile.gridRow)c\(tile.gridCol)")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(Darkroom.text)
-                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(Capsule().fill(Color.black.opacity(0.72)))
-                                    .padding(6)
-                            }
-                            HStack {
-                                Text(verbatim: "\(tile.widthPx)×\(tile.heightPx) · \(tile.sizeZ)Z")
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(Darkroom.secondary)
-                                Spacer()
-                                Text(verbatim: String(format: "%.0f MB", Double(tile.fileSizeBytes) / 1_048_576.0))
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(Darkroom.tertiary)
-                            }
-                        }
-                        .padding(8)
-                        .background(RoundedRectangle(cornerRadius: 9).fill(Darkroom.card))
-                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(
-                            hoveredTileID == tile.id ? WorkbenchPalette.emerald : Darkroom.hairline, lineWidth: hoveredTileID == tile.id ? 1.5 : 1
-                        ))
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { inside in hoveredTileID = inside ? tile.id : (hoveredTileID == tile.id ? nil : hoveredTileID) }
+        GeometryReader { geo in
+            let cols = max(1, grid.gridCols)
+            let minColW: CGFloat = 140
+            let spacing: CGFloat = 10
+            let pad: CGFloat = 14
+            let contentMinW = max(
+                geo.size.width - pad * 2,
+                CGFloat(cols) * minColW + CGFloat(max(0, cols - 1)) * spacing
+            )
+            ScrollView([.horizontal, .vertical]) {
+                let sorted = grid.tiles.sorted {
+                    if $0.gridRow != $1.gridRow { return $0.gridRow < $1.gridRow }
+                    return $0.gridCol < $1.gridCol
                 }
+                let columns = Array(repeating: GridItem(.flexible(minimum: minColW), spacing: spacing), count: cols)
+                LazyVGrid(columns: columns, spacing: spacing) {
+                    ForEach(sorted) { tile in
+                        Button { openTile(tile) } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ZStack(alignment: .topLeading) {
+                                    if let img = tileImages[tile.id] {
+                                        Image(nsImage: img)
+                                            .resizable()
+                                            .aspectRatio(1, contentMode: .fit)
+                                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    } else {
+                                        RoundedRectangle(cornerRadius: 6).fill(Darkroom.card).aspectRatio(1, contentMode: .fit)
+                                    }
+                                    Text(verbatim: "F\(tile.id) · r\(tile.gridRow)c\(tile.gridCol)")
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(Darkroom.text)
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(Capsule().fill(Color.black.opacity(0.72)))
+                                        .padding(6)
+                                }
+                                HStack {
+                                    Text(verbatim: "\(tile.widthPx)×\(tile.heightPx) · \(tile.sizeZ)Z")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(Darkroom.secondary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Text(verbatim: String(format: "%.0f MB", Double(tile.fileSizeBytes) / 1_048_576.0))
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(Darkroom.tertiary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(minWidth: minColW)
+                            .padding(8)
+                            .background(RoundedRectangle(cornerRadius: 9).fill(Darkroom.card))
+                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(
+                                hoveredTileID == tile.id ? WorkbenchPalette.emerald : Darkroom.hairline, lineWidth: hoveredTileID == tile.id ? 1.5 : 1
+                            ))
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { inside in hoveredTileID = inside ? tile.id : (hoveredTileID == tile.id ? nil : hoveredTileID) }
+                    }
+                }
+                .frame(minWidth: contentMinW)
+                .padding(pad)
             }
-            .padding(14)
         }
     }
 

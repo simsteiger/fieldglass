@@ -34,7 +34,7 @@ The Metal fragment compositor renders up to **12 primary channels (`texture(0..1
 
 Toggle **Compact / Detailed Channel Cards (++opt+cmd+l++)** to adapt sidebar density for high-plex stacks (or choose `Auto (Focus Active)`, `Always Detailed`, or `Always Compact` in **Settings (++cmd+comma++)**). When more than 6 channels are loaded, a live channel search filter appears automatically.
 
-![8-channel multiplex NumPy stack rendered simultaneously on Metal GPU with sidebar channel filter and Fiji LUT picker](../assets/multiplex-8ch-metal.png)
+![8-channel multiplex stack rendered simultaneously on Metal GPU with sidebar channel filter, ROI selection, and 9x9 raw uint16 pixel matrix](../assets/multiplex-8ch-metal.png)
 
 ---
 
@@ -64,5 +64,5 @@ See [Apple Silicon Benchmarks](../reference/benchmarks.md) for measured load, up
 - **Mipmapped Zoom-Out (`< 85%`)**: Compute-generated mipmaps suppress aliasing shimmer on dense nuclei and puncta. Enable **Peak-Preserving Max Mip** in **Settings (++cmd+comma++)** to keep diffraction-limited spots visible when zoomed out.
 - **Integer-Snapped Zoom-In (`≥ 100%` to `3200%`)**: Nearest-texel sampling with an optional 1-device-px **Pixel Grid** (`≥ 800%`) preserves raw PSF geometry. Trackpad pinch, smart-zoom, and scroll zoom act directly on the canvas under the pointer, including background windows.
 - **5-Mode Z-Projection (++p++)**: Project any `.ims` or multi-Z TIFF stack using **Max (MIP)**, **Mean**, **Sum**, **StdDev**, or **Depth Color**.
-- **Undo / Redo (++cmd+z++ / ++shift+cmd+z++)**: Tracks ROI edits and display actions.
+- **Undo / Redo (++cmd+z++ / ++shift+cmd+z++)**: Tracks 50 steps across ROIs, masks, spots, alignment, and display adjustments from both the main darkroom and floating tool windows.
 - **Multi-Window & Synchronize All Windows (++cmd+n++ / ++shift+cmd+y++)**: Open independent darkroom windows side-by-side and lock pan, zoom, and Z-slice across all open windows.

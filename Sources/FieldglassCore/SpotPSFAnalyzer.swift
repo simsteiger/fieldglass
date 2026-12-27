@@ -10,6 +10,7 @@ public struct SpotPSFFit: Sendable, Equatable {
     public static let sigmaToFWHM: Double = 2.3548200450309493 // 2 * sqrt(2 * ln 2)
 
     public let spotID: Int
+    public let layerID: String?
     public let channelLabel: String
     public let wavelengthNm: Int?
     public let halfRadiusPx: Int
@@ -132,13 +133,39 @@ public struct SpotPSFEnsembleSummary: Sendable, Equatable {
 }
 
 public enum SpotPSFAnalyzer {
+    /// Resolves the loaded image channel matching `spot` by wavelength or exact channel label.
+    /// Returns `nil` when no loaded channel matches (NEVER silently falls back to `channels.first`).
+    public static func matchingChannel(for spot: SpotiflowSpot, in channels: [LoadedChannel]) -> LoadedChannel? {
+        channels.first(where: { SpotiflowReader.spotMatchesChannel(spot, channel: $0) })
+    }
+
+    /// Fits a rotated 2D elliptical Gaussian PSF to a single spot by resolving its matching channel in `channels`.
+    /// Returns `nil` cleanly when the spot's channel does not match any loaded channel (never falls back to `channels.first`).
+    public static func fitSpot(
+        in channels: [LoadedChannel],
+        spot: SpotiflowSpot,
+        physicalSizeXUm: Double? = nil,
+        halfRadiusPx: Int = 7,
+        layerID: String? = nil
+    ) -> SpotPSFFit? {
+        guard let ch = matchingChannel(for: spot, in: channels) else { return nil }
+        return fitSpot(
+            plane: ch.plane,
+            spot: spot,
+            physicalSizeXUm: physicalSizeXUm,
+            halfRadiusPx: halfRadiusPx,
+            layerID: layerID
+        )
+    }
+
     /// Fits a rotated 2D elliptical Gaussian PSF to a single spot on a raw 16-bit channel plane.
     /// Executes in < 0.1 ms per spot with zero external dependencies.
     public static func fitSpot(
         plane: TIFFPlane,
         spot: SpotiflowSpot,
         physicalSizeXUm: Double? = nil,
-        halfRadiusPx: Int = 7
+        halfRadiusPx: Int = 7,
+        layerID: String? = nil
     ) -> SpotPSFFit? {
         fitPatch(
             plane: plane,
@@ -148,7 +175,8 @@ public enum SpotPSFAnalyzer {
             seedX: spot.xPx,
             seedY: spot.yPx,
             physicalSizeXUm: physicalSizeXUm,
-            halfRadiusPx: halfRadiusPx
+            halfRadiusPx: halfRadiusPx,
+            layerID: layerID
         )
     }
 
@@ -161,7 +189,8 @@ public enum SpotPSFAnalyzer {
         seedX: Double,
         seedY: Double,
         physicalSizeXUm: Double? = nil,
-        halfRadiusPx: Int = 7
+        halfRadiusPx: Int = 7,
+        layerID: String? = nil
     ) -> SpotPSFFit? {
         let w = plane.width
         let h = plane.height
@@ -434,6 +463,7 @@ public enum SpotPSFAnalyzer {
         let calUm = (physicalSizeXUm ?? 0) > 0 ? physicalSizeXUm : nil
         return SpotPSFFit(
             spotID: spotID,
+            layerID: layerID,
             channelLabel: channelLabel,
             wavelengthNm: wavelengthNm,
             halfRadiusPx: r,
@@ -500,7 +530,7 @@ public enum SpotPSFAnalyzer {
         for label in order {
             guard let chSpots = grouped[label], !chSpots.isEmpty else { continue }
             guard let firstSpot = chSpots.first,
-                  let ch = channels.first(where: { SpotiflowReader.spotMatchesChannel(firstSpot, channel: $0) }) ?? channels.first else {
+                  let ch = matchingChannel(for: firstSpot, in: channels) else {
                 continue
             }
 

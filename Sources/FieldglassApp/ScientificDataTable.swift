@@ -272,6 +272,11 @@ enum ScientificDataTableExporter {
 
 // MARK: - Unified Virtualized Sortable Table View
 
+private struct ScientificTableScrollRequest: Equatable {
+    let rowID: String
+    let token: Int
+}
+
 struct ScientificDataTable<RowContextMenu: View>: View {
     let columns: [ScientificTableColumn]
     let rows: [ScientificTableRow]
@@ -286,6 +291,9 @@ struct ScientificDataTable<RowContextMenu: View>: View {
     var preSorted: Bool
     var totalRowCount: Int?
     let rowContextMenu: (ScientificTableRow) -> RowContextMenu
+
+    @FocusState private var isTableFocused: Bool
+    @ViewState private var keyboardScrollRequest: ScientificTableScrollRequest? = nil
 
     init(
         columns: [ScientificTableColumn],
@@ -394,6 +402,7 @@ struct ScientificDataTable<RowContextMenu: View>: View {
         }
         .background(Darkroom.canvas)
         .focusable()
+        .focused($isTableFocused)
         .focusEffectDisabled()
         .onKeyPress { press in
             handleKeyPress(press, displayRows: displayRows)
@@ -412,6 +421,10 @@ struct ScientificDataTable<RowContextMenu: View>: View {
                 nextRow = displayRows[0]
             }
             onSelectRow?(nextRow)
+            keyboardScrollRequest = ScientificTableScrollRequest(
+                rowID: nextRow.id,
+                token: (keyboardScrollRequest?.token ?? 0) &+ 1
+            )
             return .handled
         case .upArrow:
             guard onSelectRow != nil else { return .ignored }
@@ -422,6 +435,10 @@ struct ScientificDataTable<RowContextMenu: View>: View {
                 prevRow = displayRows[displayRows.count - 1]
             }
             onSelectRow?(prevRow)
+            keyboardScrollRequest = ScientificTableScrollRequest(
+                rowID: prevRow.id,
+                token: (keyboardScrollRequest?.token ?? 0) &+ 1
+            )
             return .handled
         case .return:
             guard let onDoubleClickRow,
@@ -470,42 +487,57 @@ struct ScientificDataTable<RowContextMenu: View>: View {
                 .padding(20)
                 .frame(width: width, alignment: .leading)
             } else {
-                ScrollView(.vertical, showsIndicators: true) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(displayRows.enumerated()), id: \.element.id) { idx, row in
-                            ScientificTableRowView(
-                                columns: columns,
-                                row: row,
-                                index: idx,
-                                width: width,
-                                rowHeight: rowHeight,
-                                isSelected: selectedRowID == row.id,
-                                onSelectRow: onSelectRow,
-                                onDoubleClickRow: onDoubleClickRow
-                            )
-                            .contextMenu {
-                                rowContextMenu(row)
+                let rowSelectHandler: ((ScientificTableRow) -> Void)? = onSelectRow.map { handler in
+                    { selected in
+                        isTableFocused = true
+                        handler(selected)
+                    }
+                }
+                ScrollViewReader { scrollProxy in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(displayRows.enumerated()), id: \.element.id) { idx, row in
+                                ScientificTableRowView(
+                                    columns: columns,
+                                    row: row,
+                                    index: idx,
+                                    width: width,
+                                    rowHeight: rowHeight,
+                                    isSelected: selectedRowID == row.id,
+                                    onSelectRow: rowSelectHandler,
+                                    onDoubleClickRow: onDoubleClickRow
+                                )
+                                .contextMenu {
+                                    rowContextMenu(row)
+                                }
+                                .id(row.id)
+                            }
+                            if truncatedCount > 0 {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "line.3.horizontal.decrease.circle")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(Darkroom.amber)
+                                    Text("Showing first \(displayRows.count.formatted()) of \(totalCount.formatted()) rows — filter or export for the complete table.")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(Darkroom.secondary)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Darkroom.sidebar.opacity(0.65))
                             }
                         }
-                        if truncatedCount > 0 {
-                            HStack(spacing: 6) {
-                                Image(systemName: "line.3.horizontal.decrease.circle")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(Darkroom.amber)
-                                Text("Showing first \(displayRows.count.formatted()) of \(totalCount.formatted()) rows — filter or export for the complete table.")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(Darkroom.secondary)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(Darkroom.sidebar.opacity(0.65))
+                        .frame(width: width, alignment: .leading)
+                    }
+                    .frame(width: width)
+                    .frame(maxHeight: .infinity)
+                    .onChange(of: keyboardScrollRequest) { _, req in
+                        guard let req else { return }
+                        withAnimation(.easeOut(duration: 0.1)) {
+                            scrollProxy.scrollTo(req.rowID, anchor: nil)
                         }
                     }
-                    .frame(width: width, alignment: .leading)
                 }
-                .frame(width: width)
-                .frame(maxHeight: .infinity)
             }
         }
         .frame(width: width, alignment: .topLeading)
@@ -615,7 +647,7 @@ private struct ScientificTableRowView: View {
             return (index % 2 == 1) ? Color.white.opacity(0.02) : Color.clear
         }()
 
-        HStack(spacing: 8) {
+        let rowBase = HStack(spacing: 8) {
             ForEach(columns) { col in
                 cellView(content: row.cell(for: col.id), column: col)
             }
@@ -637,12 +669,23 @@ private struct ScientificTableRowView: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .onTapGesture(count: 2) {
-            onSelectRow?(row)
-            onDoubleClickRow?(row)
-        }
-        .onTapGesture(count: 1) {
-            onSelectRow?(row)
+
+        if let onDoubleClickRow {
+            rowBase
+                .onTapGesture(count: 2) {
+                    onSelectRow?(row)
+                    onDoubleClickRow(row)
+                }
+                .onTapGesture(count: 1) {
+                    onSelectRow?(row)
+                }
+        } else if let onSelectRow {
+            rowBase
+                .onTapGesture {
+                    onSelectRow(row)
+                }
+        } else {
+            rowBase
         }
     }
 
@@ -698,6 +741,7 @@ private struct ScientificTableRowView: View {
                 Spacer(minLength: 0)
             }
         }
+        .padding(.horizontal, 3)
         .modifier(ScientificColumnWidthModifier(width: column.width, alignment: column.alignment.swiftUIAlignment))
 
         if let helpText = content.help, !helpText.isEmpty {
@@ -755,11 +799,180 @@ private struct ScientificColumnWidthModifier: ViewModifier {
     }
 }
 
-// MARK: - SummaryTableResult -> Unified Sortable ScientificDataTable Adapter
+// MARK: - SummaryTableResult -> Partition-Safe Sorter & Unified Table Adapter
+
+enum ScientificSummaryTableSorter {
+    private struct PartitionedEntry {
+        let datasetKey: String
+        let measureKey: String
+        let row: SummaryRow
+    }
+
+    private struct PartitionKey: Hashable {
+        let dataset: String
+        let measure: String
+    }
+
+    /// Returns a copy of `result` with rows sorted using the exact partition-safe `(dataset, measure)`
+    /// rules rendered by `ScientificSummaryTableView`, so exported TSV/CSV/Markdown match on-screen order.
+    static func sortedResult(_ result: SummaryTableResult, by sortSpec: ScientificSortSpec?) -> SummaryTableResult {
+        guard let spec = sortSpec,
+              let colIdx = result.columns.firstIndex(where: { $0.id == spec.columnID }),
+              result.rows.count > 1 else {
+            return result
+        }
+
+        let cols = result.columns
+        let hasDatasetCol = (cols.first?.id == "dataset")
+        let measureColIdx = cols.firstIndex(where: { $0.id == "measure" })
+
+        let entries: [PartitionedEntry] = result.rows.map { row in
+            let datasetKey = hasDatasetCol ? (row.cells.first ?? "") : ""
+            let measureKey: String = {
+                if let mIdx = measureColIdx, mIdx < row.cells.count, !row.cells[mIdx].isEmpty {
+                    return row.cells[mIdx]
+                }
+                return row.metricLabel
+            }()
+            return PartitionedEntry(datasetKey: datasetKey, measureKey: measureKey, row: row)
+        }
+
+        let sortedRows: [SummaryRow]
+        if spec.columnID == "dataset" && hasDatasetCol {
+            var datasetOrder: [String] = []
+            var byDataset: [String: [SummaryRow]] = [:]
+            for entry in entries {
+                if byDataset[entry.datasetKey] == nil { datasetOrder.append(entry.datasetKey) }
+                byDataset[entry.datasetKey, default: []].append(entry.row)
+            }
+            let sortedDatasets = Array(datasetOrder.enumerated()).sorted { lhs, rhs in
+                let cmp = lhs.element.localizedStandardCompare(rhs.element)
+                if cmp != .orderedSame {
+                    return spec.direction == .ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
+            sortedRows = sortedDatasets.flatMap { byDataset[$0] ?? [] }
+        } else if spec.columnID == "measure" {
+            var datasetOrder: [String] = []
+            var byDataset: [String: [PartitionedEntry]] = [:]
+            for entry in entries {
+                if byDataset[entry.datasetKey] == nil { datasetOrder.append(entry.datasetKey) }
+                byDataset[entry.datasetKey, default: []].append(entry)
+            }
+            var out: [SummaryRow] = []
+            out.reserveCapacity(entries.count)
+            for ds in datasetOrder {
+                let dsEntries = byDataset[ds] ?? []
+                var measureOrder: [String] = []
+                var byMeasure: [String: [SummaryRow]] = [:]
+                for e in dsEntries {
+                    if byMeasure[e.measureKey] == nil { measureOrder.append(e.measureKey) }
+                    byMeasure[e.measureKey, default: []].append(e.row)
+                }
+                let sortedMeasures = Array(measureOrder.enumerated()).sorted { lhs, rhs in
+                    let cmp = lhs.element.localizedStandardCompare(rhs.element)
+                    if cmp != .orderedSame {
+                        return spec.direction == .ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                    }
+                    return lhs.offset < rhs.offset
+                }.map(\.element)
+                for m in sortedMeasures {
+                    out.append(contentsOf: byMeasure[m] ?? [])
+                }
+            }
+            sortedRows = out
+        } else {
+            var partitionOrder: [PartitionKey] = []
+            var partitions: [PartitionKey: [SummaryRow]] = [:]
+            for entry in entries {
+                let key = PartitionKey(dataset: entry.datasetKey, measure: entry.measureKey)
+                if partitions[key] == nil { partitionOrder.append(key) }
+                partitions[key, default: []].append(entry.row)
+            }
+            var out: [SummaryRow] = []
+            out.reserveCapacity(entries.count)
+            for key in partitionOrder {
+                guard let groupRows = partitions[key] else { continue }
+                let sortedGroup = Array(groupRows.enumerated()).sorted { lhsPair, rhsPair in
+                    let lText = result.displayCell(for: lhsPair.element, at: colIdx, placeholder: "—")
+                    let rText = result.displayCell(for: rhsPair.element, at: colIdx, placeholder: "—")
+                    let lNum: Double? = (lText == "—") ? nil : (colIdx < lhsPair.element.sortValues.count ? lhsPair.element.sortValues[colIdx].flatMap { $0.isFinite ? $0 : nil } : nil)
+                    let rNum: Double? = (rText == "—") ? nil : (colIdx < rhsPair.element.sortValues.count ? rhsPair.element.sortValues[colIdx].flatMap { $0.isFinite ? $0 : nil } : nil)
+
+                    if lNum != nil || rNum != nil {
+                        switch (lNum, rNum) {
+                        case let (a?, b?):
+                            if a != b {
+                                return spec.direction == .ascending ? (a < b) : (a > b)
+                            }
+                            return lhsPair.offset < rhsPair.offset
+                        case (_?, nil):
+                            return true
+                        case (nil, _?):
+                            return false
+                        case (nil, nil):
+                            break
+                        }
+                    }
+
+                    let cmp = lText.localizedStandardCompare(rText)
+                    if cmp != .orderedSame {
+                        return spec.direction == .ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                    }
+                    return lhsPair.offset < rhsPair.offset
+                }.map(\.element)
+                out.append(contentsOf: sortedGroup)
+            }
+            sortedRows = out
+        }
+
+        return SummaryTableResult(
+            title: result.title,
+            subtitle: result.subtitle,
+            columns: result.columns,
+            rows: sortedRows,
+            notes: result.notes,
+            effectiveGrouping: result.effectiveGrouping
+        )
+    }
+}
 
 struct ScientificSummaryTableView: View {
     let result: SummaryTableResult
-    @ViewState private var sortSpec: ScientificSortSpec?
+    private let sortSpecBinding: Binding<ScientificSortSpec?>?
+    var showHeaderBar: Bool = true
+    @ViewState private var internalSortSpec: ScientificSortSpec?
+    @ViewState private var showNotesPopover = false
+
+    init(
+        result: SummaryTableResult,
+        sortSpec sortSpecBinding: Binding<ScientificSortSpec?>? = nil,
+        showHeaderBar: Bool = true
+    ) {
+        self.result = result
+        self.sortSpecBinding = sortSpecBinding
+        self.showHeaderBar = showHeaderBar
+    }
+
+    private var effectiveSortSpecBinding: Binding<ScientificSortSpec?> {
+        sortSpecBinding ?? $internalSortSpec
+    }
+
+    private var currentSortSpec: ScientificSortSpec? {
+        sortSpecBinding?.wrappedValue ?? internalSortSpec
+    }
+
+    private var columnIDs: [String] {
+        result.columns.map(\.id)
+    }
+
+    private var activeSortSpec: ScientificSortSpec? {
+        guard let spec = currentSortSpec, result.columns.contains(where: { $0.id == spec.columnID }) else {
+            return nil
+        }
+        return spec
+    }
 
     private var columns: [ScientificTableColumn] {
         result.columns.enumerated().map { idx, col in
@@ -786,18 +999,23 @@ struct ScientificSummaryTableView: View {
         }
     }
 
-    private var rows: [ScientificTableRow] {
-        let cols = result.columns
-        return result.rows.map { row in
+    private var partitionSortedRows: [ScientificTableRow] {
+        let sorted = ScientificSummaryTableSorter.sortedResult(result, by: activeSortSpec)
+        let cols = sorted.columns
+        return sorted.rows.map { row in
             var map: [String: ScientificCellContent] = [:]
+            map.reserveCapacity(cols.count)
             for (idx, col) in cols.enumerated() {
-                let text = idx < row.cells.count ? row.cells[idx] : "—"
-                let num = idx < row.sortValues.count ? row.sortValues[idx] : nil
+                let text = sorted.displayCell(for: row, at: idx, placeholder: "—")
+                let isPlaceholder = (text == "—")
+                let num: Double? = isPlaceholder ? nil : (idx < row.sortValues.count ? row.sortValues[idx] : nil)
                 map[col.id] = ScientificCellContent(
                     text,
-                    textColor: col.isNumeric ? Darkroom.text : (idx == 0 ? Darkroom.text : Darkroom.secondary),
-                    isMonospaced: col.isNumeric,
-                    isBold: idx == 0,
+                    textColor: isPlaceholder
+                        ? Darkroom.tertiary
+                        : (col.isNumeric ? Darkroom.text : (idx == 0 ? Darkroom.text : Darkroom.secondary)),
+                    isMonospaced: col.isNumeric || isPlaceholder,
+                    isBold: idx == 0 && !isPlaceholder,
                     sortNumber: num
                 )
             }
@@ -807,20 +1025,71 @@ struct ScientificSummaryTableView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !result.subtitle.isEmpty || !result.notes.isEmpty {
+            if showHeaderBar && (!result.subtitle.isEmpty || !result.notes.isEmpty) {
                 HStack(spacing: 8) {
                     Text(result.subtitle)
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(Darkroom.secondary)
                         .lineLimit(1)
-                    if let note = result.notes.first {
-                        Text("·  \(note)")
+                    if let firstNote = result.notes.first {
+                        Text("·  \(firstNote)")
                             .font(.system(size: 10.5))
                             .foregroundStyle(Darkroom.tertiary)
                             .lineLimit(1)
                             .truncationMode(.tail)
+                            .help(result.notes.joined(separator: "\n"))
                     }
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 4)
+                    if result.notes.count > 1 {
+                        Button {
+                            showNotesPopover.toggle()
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "info.circle")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("+\(result.notes.count - 1) note\(result.notes.count - 1 == 1 ? "" : "s")")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundStyle(Darkroom.secondary)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.07), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Darkroom.hairline, lineWidth: 0.7))
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help("View all \(result.notes.count) summary notes")
+                        .popover(isPresented: $showNotesPopover, arrowEdge: .bottom) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("SUMMARY NOTES (\(result.notes.count))")
+                                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                                    .tracking(0.5)
+                                    .foregroundStyle(Darkroom.secondary)
+                                Divider().overlay(Darkroom.hairline)
+                                ScrollView {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        ForEach(Array(result.notes.enumerated()), id: \.offset) { idx, note in
+                                            HStack(alignment: .top, spacing: 6) {
+                                                Text("\(idx + 1).")
+                                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                                    .foregroundStyle(Darkroom.tertiary)
+                                                    .frame(width: 18, alignment: .trailing)
+                                                Text(verbatim: note)
+                                                    .font(.system(size: 11))
+                                                    .foregroundStyle(Darkroom.text)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                        }
+                                    }
+                                }
+                                .frame(maxHeight: 240)
+                            }
+                            .padding(12)
+                            .frame(width: 360)
+                            .background(Darkroom.sidebar)
+                            .preferredColorScheme(.dark)
+                        }
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
@@ -830,11 +1099,15 @@ struct ScientificSummaryTableView: View {
 
             ScientificDataTable(
                 columns: columns,
-                rows: rows,
-                sortSpec: $sortSpec,
+                rows: partitionSortedRows,
+                sortSpec: effectiveSortSpecBinding,
                 emptyTitle: "No summary statistics yet",
-                emptySubtitle: "Select metrics or broaden filters to summarize this dataset."
+                emptySubtitle: "Select metrics or broaden filters to summarize this dataset.",
+                preSorted: true
             )
+        }
+        .onChange(of: columnIDs) { _, _ in
+            effectiveSortSpecBinding.wrappedValue = nil
         }
     }
 }
@@ -846,15 +1119,40 @@ struct ScientificSummaryBar: View {
     @Binding var config: SummaryConfig
     let availableGroupings: [SummaryGrouping]
     var availableChannels: [String] = []
+    var effectiveGrouping: SummaryGrouping? = nil
     var showCategoryToggles: Bool = true
+    var showModeToggle: Bool = true
+    var showHighlightPills: Bool = true
     @Binding var showSummaryTable: Bool
+    var summarySortSpec: ScientificSortSpec? = nil
+    var hideDuplicateTSVCSV: Bool = false
+    var exportButtonPrefix: String = ""
     var suggestedCSVFilename: String = "custom_summary.csv"
     var exportDirectoryURL: URL? = nil
     var onFeedback: ((String) -> Void)? = nil
 
     @ViewState private var showConfigPopover = false
+    @ViewState private var showSummaryExportPopover = false
     @ViewState private var newPresetName = ""
     @ViewState private var presetsRevision = 0
+
+    private static let preferredHeadlineColumnIDs: [String] = [
+        "metric_Mean",
+        "metric_Median",
+        SummaryColumn.scalarValueColumnID,
+        "metric_N",
+        "metric_Sum",
+    ]
+
+    private static let dispersionOnlyColumnIDs: Set<String> = [
+        "metric_SD",
+        "metric_SEM",
+        "metric_IQR",
+        "metric_CV_pct",
+        "metric_Max",
+        "metric_P10",
+        "metric_P90",
+    ]
 
     private var activePresetLabel: String {
         if let name = config.presetName, !name.isEmpty {
@@ -863,19 +1161,186 @@ struct ScientificSummaryBar: View {
         return "Custom"
     }
 
+    private var displayedGrouping: SummaryGrouping {
+        if let effectiveGrouping { return effectiveGrouping }
+        if !summary.columns.isEmpty || !summary.notes.isEmpty {
+            return summary.effectiveGrouping
+        }
+        if availableGroupings.contains(config.grouping) {
+            return config.grouping
+        }
+        return availableGroupings.first ?? summary.effectiveGrouping
+    }
+
+    private func primaryHeadlineCell(for row: SummaryRow) -> (title: String, value: String)? {
+        let cols = summary.columns
+        // 1. Prefer central tendency / scalar value / sample count in strict order.
+        for colID in Self.preferredHeadlineColumnIDs {
+            guard let idx = cols.firstIndex(where: { $0.id == colID }) else { continue }
+            let val = row.displayValue(at: idx, placeholder: "")
+            if !val.isEmpty && val != "—" {
+                return (cols[idx].title, val)
+            }
+        }
+        // 2. Fallback to the first non-dispersion numeric column (NEVER grab SD/SEM/IQR/CV%/Max/P10/P90).
+        for (idx, col) in cols.enumerated() where col.isNumeric && !Self.dispersionOnlyColumnIDs.contains(col.id) {
+            let val = row.displayValue(at: idx, placeholder: "")
+            if !val.isEmpty && val != "—" {
+                return (col.title, val)
+            }
+        }
+        return nil
+    }
+
     private var highlightPills: [(label: String, value: String)] {
         guard !summary.rows.isEmpty else { return [] }
-        let metricColIdx = summary.columns.firstIndex(where: { $0.isNumeric })
-        guard let mIdx = metricColIdx else { return [] }
-        let valueColIdx = min(summary.columns.count - 1, mIdx + (summary.columns.count > mIdx + 1 ? 1 : 0))
-        let colTitle = summary.columns[valueColIdx].title
-        return summary.rows.prefix(3).compactMap { row in
-            guard valueColIdx < row.cells.count else { return nil }
-            let val = row.cells[valueColIdx]
-            guard !val.isEmpty, val != "—" else { return nil }
-            let label = row.groupLabel.isEmpty ? row.metricLabel : "\(row.groupLabel) · \(row.metricLabel)"
-            return (label, "\(colTitle): \(val)")
+        let hasDatasetCol = (summary.columns.first?.id == "dataset")
+        let uniqueDatasets: Set<String> = hasDatasetCol
+            ? Set(summary.rows.compactMap { row -> String? in
+                guard let ds = row.cells.first, !ds.isEmpty else { return nil }
+                return ds
+            })
+            : []
+        let spansMultipleDatasets = hasDatasetCol && uniqueDatasets.count > 1
+
+        func compactGroup(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let range = trimmed.range(of: "·") {
+                let after = trimmed[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !after.isEmpty { return after }
+            }
+            return trimmed
         }
+
+        func makePill(for row: SummaryRow) -> (label: String, value: String)? {
+            guard let headline = primaryHeadlineCell(for: row) else { return nil }
+            let datasetName = hasDatasetCol ? (row.cells.first ?? "") : ""
+            let groupClean = row.groupLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isGenericGroup = groupClean.isEmpty
+                || groupClean == "All"
+                || groupClean.hasPrefix("All ")
+                || groupClean == "Overall"
+                || groupClean == "Particles"
+            let shortGroup = compactGroup(groupClean)
+            let label: String
+            if spansMultipleDatasets && !datasetName.isEmpty {
+                label = isGenericGroup
+                    ? "\(datasetName) · \(row.metricLabel)"
+                    : "\(datasetName) · \(shortGroup) · \(row.metricLabel)"
+            } else {
+                label = isGenericGroup ? row.metricLabel : "\(shortGroup) · \(row.metricLabel)"
+            }
+            return (label, "\(headline.title) \(headline.value)")
+        }
+
+        if spansMultipleDatasets {
+            // Show one headline pill per dataset first (up to 4), then top up to 3 if needed.
+            var pills: [(label: String, value: String)] = []
+            var seenDatasets = Set<String>()
+            var usedIDs = Set<String>()
+            for row in summary.rows {
+                guard pills.count < 4 else { break }
+                let ds = row.cells.first ?? ""
+                guard !ds.isEmpty, !seenDatasets.contains(ds), let pill = makePill(for: row) else { continue }
+                seenDatasets.insert(ds)
+                usedIDs.insert(row.id)
+                pills.append(pill)
+            }
+            if pills.count < 3 {
+                for row in summary.rows where !usedIDs.contains(row.id) {
+                    guard pills.count < 3 else { break }
+                    if let pill = makePill(for: row) {
+                        usedIDs.insert(row.id)
+                        pills.append(pill)
+                    }
+                }
+            }
+            return pills
+        }
+
+        var pills: [(label: String, value: String)] = []
+        for row in summary.rows {
+            guard pills.count < 3 else { break }
+            if let pill = makePill(for: row) {
+                pills.append(pill)
+            }
+        }
+        return pills
+    }
+
+    private static func compactMetricLabel(_ label: String) -> String {
+        guard let open = label.range(of: " ("),
+              let close = label.range(of: ")", range: open.upperBound..<label.endIndex) else {
+            return label
+        }
+        var stripped = label
+        stripped.removeSubrange(open.lowerBound..<close.upperBound)
+        let cleaned = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? label : cleaned
+    }
+
+    @ViewBuilder
+    private func summarizeButtonLabel(subtitle: String?) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "function")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(Darkroom.secondary)
+                .fixedSize()
+            Text("Summarize")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Darkroom.text)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            if let subtitle, !subtitle.isEmpty {
+                Text(verbatim: subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundStyle(Darkroom.tertiary)
+                .fixedSize()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            showConfigPopover ? Color.white.opacity(0.15) : Darkroom.card,
+            in: RoundedRectangle(cornerRadius: 6)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(showConfigPopover ? Color.white.opacity(0.36) : Darkroom.hairline, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func highlightPillBody(label: String, value: String, extraCount: Int, allowTruncate: Bool) -> some View {
+        HStack(spacing: 5) {
+            Text(verbatim: label)
+                .font(.system(size: 10))
+                .foregroundStyle(Darkroom.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: !allowTruncate, vertical: false)
+            Text(verbatim: value)
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(Darkroom.text)
+                .lineLimit(1)
+                .fixedSize()
+            if extraCount > 0 {
+                Text(verbatim: "+\(extraCount)")
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(Color.white.opacity(0.04), in: Capsule())
+        .overlay(Capsule().strokeBorder(Darkroom.hairline.opacity(0.65), lineWidth: 0.7))
     }
 
     var body: some View {
@@ -883,134 +1348,122 @@ struct ScientificSummaryBar: View {
             Button {
                 showConfigPopover.toggle()
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "function")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .fixedSize()
-                    Text("Summarize")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Darkroom.text)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .layoutPriority(1)
-                    Text("· \(activePresetLabel) · \(config.grouping.rawValue)")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Darkroom.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(Darkroom.tertiary)
-                        .fixedSize()
+                ViewThatFits(in: .horizontal) {
+                    summarizeButtonLabel(subtitle: "· \(activePresetLabel) · \(displayedGrouping.rawValue)")
+                    summarizeButtonLabel(subtitle: "· \(activePresetLabel)")
+                    summarizeButtonLabel(subtitle: nil)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Darkroom.card, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Darkroom.hairline, lineWidth: 1))
             }
             .buttonStyle(.plain)
+            .layoutPriority(0)
+            .help("Summarize · \(activePresetLabel) · \(displayedGrouping.rawValue)")
             .popover(isPresented: $showConfigPopover, arrowEdge: .bottom) {
                 summaryPopoverContent
             }
 
-            if !highlightPills.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(Array(highlightPills.enumerated()), id: \.offset) { _, item in
-                            HStack(spacing: 4) {
-                                Text(item.label)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(Darkroom.tertiary)
-                                    .lineLimit(1)
-                                Text(item.value)
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(Darkroom.text)
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.white.opacity(0.04), in: Capsule())
-                            .fixedSize()
-                        }
+            if config.selectedChannelLabels != nil {
+                Button {
+                    var next = config
+                    next.selectedChannelLabels = nil
+                    config = next
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 9.5))
+                        Text("Clear channel filter")
+                            .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
                     }
-                    .padding(.trailing, 18)
+                    .foregroundStyle(Darkroom.amber)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(Darkroom.amber.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Darkroom.amber.opacity(0.35), lineWidth: 0.8))
                 }
-                .clipped()
-                .overlay(alignment: .trailing) {
-                    LinearGradient(
-                        colors: [.clear, Darkroom.sidebar.opacity(0.95)],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(width: 20)
-                    .allowsHitTesting(false)
-                }
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-            } else {
-                Spacer(minLength: 0)
+                .buttonStyle(.plain)
+                .fixedSize()
+                .layoutPriority(2)
+                .help("Clear active summary channel filter to include all channels")
             }
 
+            if showHighlightPills, let headline = highlightPills.first {
+                let extraCount = max(0, highlightPills.count - 1)
+                let shortLabel = Self.compactMetricLabel(headline.label)
+                let tooltipBody = highlightPills.map { "\($0.label): \($0.value)" }.joined(separator: "\n")
+                let fullHelp = showModeToggle
+                    ? "\(tooltipBody)\n\nClick Summary Table for full breakdown."
+                    : tooltipBody
+                ViewThatFits(in: .horizontal) {
+                    highlightPillBody(label: headline.label, value: headline.value, extraCount: extraCount, allowTruncate: false)
+                    highlightPillBody(label: shortLabel, value: headline.value, extraCount: extraCount, allowTruncate: false)
+                    highlightPillBody(label: shortLabel, value: headline.value, extraCount: extraCount, allowTruncate: true)
+                }
+                .layoutPriority(1)
+                .help(fullHelp)
+            }
+
+            Spacer(minLength: 0)
+
+            if showModeToggle {
+                Button {
+                    showSummaryTable.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: showSummaryTable ? "list.bullet.rectangle" : "tablecells.badge.ellipsis")
+                            .font(.system(size: 10.5))
+                        Text(showSummaryTable ? "Detail Table" : "Summary Table")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: showSummaryTable))
+                .fixedSize()
+                .layoutPriority(3)
+                .help("Toggle between individual rows and the custom summary table")
+            }
+
+            let sortedExportSummary = ScientificSummaryTableSorter.sortedResult(summary, by: summarySortSpec)
+
             Button {
-                showSummaryTable.toggle()
+                showSummaryExportPopover.toggle()
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: showSummaryTable ? "list.bullet.rectangle" : "tablecells.badge.ellipsis")
-                        .font(.system(size: 10.5))
-                    Text(showSummaryTable ? "Detail Table" : "Summary Table")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .lineLimit(1)
+                    Text("Summary")
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
                 }
-                .foregroundStyle(showSummaryTable ? Color.black : Darkroom.text)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    showSummaryTable ? Color.accentColor : Darkroom.card,
-                    in: RoundedRectangle(cornerRadius: 6)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(showSummaryTable ? Color.accentColor : Darkroom.hairline, lineWidth: 1)
-                )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: showSummaryExportPopover))
             .fixedSize()
-            .help("Toggle between individual rows and the custom summary table")
-
-            Button {
-                ScientificDataTableExporter.copyToPasteboard(summary.formatTSV())
-                onFeedback?("Copied summary TSV (\(summary.rows.count) rows)")
-            } label: {
-                Text("TSV")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Darkroom.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .background(Darkroom.card, in: RoundedRectangle(cornerRadius: 5))
+            .layoutPriority(3)
+            .disabled(sortedExportSummary.rows.isEmpty)
+            .help("Copy or save custom summary table (TSV, Markdown, CSV)")
+            .popover(isPresented: $showSummaryExportPopover, arrowEdge: .bottom) {
+                summaryExportPopoverContent(sortedExportSummary: sortedExportSummary)
             }
-            .buttonStyle(.plain)
-            .disabled(summary.rows.isEmpty)
-            .help("Copy custom summary as TSV")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Darkroom.sidebar.opacity(0.92))
+    }
 
-            Button {
-                ScientificDataTableExporter.copyToPasteboard(summary.formatMarkdown())
-                onFeedback?("Copied summary Markdown (\(summary.rows.count) rows)")
-            } label: {
-                Text("MD")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Darkroom.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .background(Darkroom.card, in: RoundedRectangle(cornerRadius: 5))
+    private func summaryExportPopoverContent(sortedExportSummary: SummaryTableResult) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            summaryExportMenuRow(title: "Copy Summary TSV", symbol: "doc.on.clipboard") {
+                showSummaryExportPopover = false
+                ScientificDataTableExporter.copyToPasteboard(sortedExportSummary.formatTSV())
+                onFeedback?("Copied summary TSV (\(sortedExportSummary.rows.count) rows)")
             }
-            .buttonStyle(.plain)
-            .disabled(summary.rows.isEmpty)
-            .help("Copy custom summary as Markdown table")
-
-            Button {
+            summaryExportMenuRow(title: "Copy Markdown", symbol: "doc.text") {
+                showSummaryExportPopover = false
+                ScientificDataTableExporter.copyToPasteboard(sortedExportSummary.formatMarkdown())
+                onFeedback?("Copied summary Markdown (\(sortedExportSummary.rows.count) rows)")
+            }
+            Divider().overlay(Darkroom.hairline).padding(.vertical, 2)
+            summaryExportMenuRow(title: "Save Summary CSV…", symbol: "tablecells") {
+                showSummaryExportPopover = false
                 ScientificDataTableExporter.presentSavePanel(
-                    text: summary.formatCSV(),
+                    text: sortedExportSummary.formatCSV(),
                     suggestedFilename: suggestedCSVFilename,
                     title: "Export Custom Summary CSV",
                     contentType: .commaSeparatedText,
@@ -1022,21 +1475,31 @@ struct ScientificSummaryBar: View {
                         onFeedback?("Export failed: \(err)")
                     }
                 )
-            } label: {
-                Text("CSV")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Darkroom.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .background(Darkroom.card, in: RoundedRectangle(cornerRadius: 5))
             }
-            .buttonStyle(.plain)
-            .disabled(summary.rows.isEmpty)
-            .help("Export custom summary as CSV")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Darkroom.sidebar.opacity(0.92))
+        .padding(8)
+        .frame(width: 196)
+        .background(Darkroom.card)
+        .preferredColorScheme(.dark)
+    }
+
+    private func summaryExportMenuRow(title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Darkroom.secondary)
+                    .frame(width: 16)
+                Text(verbatim: title)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Darkroom.text)
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var summaryPopoverContent: some View {
@@ -1053,15 +1516,27 @@ struct ScientificSummaryBar: View {
                         let isSelected = config.presetName == preset.name
                         HStack(spacing: 4) {
                             Button {
-                                var next = preset.config
-                                if !availableGroupings.contains(next.grouping), let first = availableGroupings.first {
-                                    next.grouping = first
+                                if preset.isBuiltIn {
+                                    // Built-in presets apply ONLY their stat/metric set — preserving the user's
+                                    // chosen grouping, channel subset filter, and category toggles.
+                                    var next = config
+                                    next.metrics = preset.config.effectiveMetrics
+                                    next.presetName = preset.name
+                                    config = next
+                                } else {
+                                    var next = preset.config
+                                    next.selectedChannelLabels = config.selectedChannelLabels
+                                    if !availableGroupings.contains(next.grouping) {
+                                        next.grouping = availableGroupings.contains(config.grouping)
+                                            ? config.grouping
+                                            : (availableGroupings.first ?? .overall)
+                                    }
+                                    config = next
                                 }
-                                config = next
                             } label: {
                                 Text(preset.name)
                                     .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                                    .foregroundStyle(isSelected ? Color.black : Darkroom.text)
+                                    .foregroundStyle(isSelected ? Darkroom.text : Darkroom.secondary)
                                     .lineLimit(1)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
@@ -1070,11 +1545,16 @@ struct ScientificSummaryBar: View {
                             if !preset.isBuiltIn {
                                 Button {
                                     SummaryPresetStore.deleteCustomPreset(id: preset.id)
+                                    if config.presetName == preset.name {
+                                        var next = config
+                                        next.presetName = nil
+                                        config = next
+                                    }
                                     presetsRevision &+= 1
                                 } label: {
                                     Image(systemName: "xmark")
                                         .font(.system(size: 8.5, weight: .bold))
-                                        .foregroundStyle(isSelected ? Color.black.opacity(0.7) : Darkroom.tertiary)
+                                        .foregroundStyle(Darkroom.tertiary)
                                 }
                                 .buttonStyle(.plain)
                                 .help("Delete custom preset")
@@ -1083,12 +1563,12 @@ struct ScientificSummaryBar: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(
-                            isSelected ? Color.accentColor : Darkroom.card,
+                            isSelected ? Color.white.opacity(0.15) : Darkroom.card,
                             in: RoundedRectangle(cornerRadius: 6)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 6)
-                                .stroke(isSelected ? Color.accentColor : Darkroom.hairline, lineWidth: 1)
+                                .stroke(isSelected ? Color.white.opacity(0.36) : Darkroom.hairline, lineWidth: 1)
                         )
                     }
                 }
@@ -1102,7 +1582,7 @@ struct ScientificSummaryBar: View {
                         .foregroundStyle(Darkroom.tertiary)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 6)], alignment: .leading, spacing: 6) {
                         ForEach(availableGroupings) { grp in
-                            let selected = config.grouping == grp
+                            let selected = displayedGrouping == grp
                             Button {
                                 var next = config
                                 next.grouping = grp
@@ -1111,10 +1591,14 @@ struct ScientificSummaryBar: View {
                             } label: {
                                 Text(grp.rawValue)
                                     .font(.system(size: 11, weight: selected ? .semibold : .regular))
-                                    .foregroundStyle(selected ? Color.black : Darkroom.text)
+                                    .foregroundStyle(selected ? Darkroom.text : Darkroom.secondary)
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 4)
-                                    .background(selected ? Color.accentColor : Darkroom.card, in: RoundedRectangle(cornerRadius: 6))
+                                    .background(selected ? Color.white.opacity(0.15) : Darkroom.card, in: RoundedRectangle(cornerRadius: 6))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(selected ? Color.white.opacity(0.36) : Darkroom.hairline, lineWidth: 1)
+                                    )
                             }
                             .buttonStyle(.plain)
                         }
@@ -1146,10 +1630,14 @@ struct ScientificSummaryBar: View {
                         } label: {
                             Text(metric.shortLabel)
                                 .font(.system(size: 11, weight: selected ? .semibold : .regular, design: .monospaced))
-                                .foregroundStyle(selected ? Color.black : Darkroom.text)
+                                .foregroundStyle(selected ? Darkroom.text : Darkroom.secondary)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 4)
-                                .background(selected ? Color.accentColor : Darkroom.card, in: RoundedRectangle(cornerRadius: 5))
+                                .background(selected ? Color.white.opacity(0.15) : Darkroom.card, in: RoundedRectangle(cornerRadius: 5))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .stroke(selected ? Color.white.opacity(0.36) : Darkroom.hairline, lineWidth: 1)
+                                )
                         }
                         .buttonStyle(.plain)
                     }
@@ -1177,8 +1665,8 @@ struct ScientificSummaryBar: View {
                 .foregroundStyle(Darkroom.text)
             }
 
-            // Channel subset filter
-            if availableChannels.count > 1 {
+            // Channel subset filter — ALWAYS show Clear button when a channel filter is active, even on 1-channel images
+            if availableChannels.count > 1 || config.selectedChannelLabels != nil {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         Text("CHANNELS")
@@ -1186,42 +1674,48 @@ struct ScientificSummaryBar: View {
                             .foregroundStyle(Darkroom.tertiary)
                         Spacer()
                         if config.selectedChannelLabels != nil {
-                            Button("All") {
+                            Button("Clear channel filter") {
                                 var c = config
                                 c.selectedChannelLabels = nil
-                                c.presetName = nil
                                 config = c
                             }
                             .buttonStyle(.plain)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.amber)
                         }
                     }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 5)], alignment: .leading, spacing: 5) {
-                        ForEach(availableChannels, id: \.self) { label in
-                            let on = config.includesChannel(label)
-                            Button {
-                                var c = config
-                                var set = c.selectedChannelLabels ?? Set(availableChannels)
-                                if set.contains(label) {
-                                    if set.count > 1 { set.remove(label) }
-                                } else {
-                                    set.insert(label)
+                    if availableChannels.count > 1 {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 5)], alignment: .leading, spacing: 5) {
+                            ForEach(availableChannels, id: \.self) { label in
+                                let on = config.includesChannel(label)
+                                Button {
+                                    var c = config
+                                    var set = c.selectedChannelLabels ?? Set(availableChannels)
+                                    if set.contains(label) {
+                                        if set.count > 1 { set.remove(label) }
+                                    } else {
+                                        set.insert(label)
+                                    }
+                                    c.selectedChannelLabels = (set.count == availableChannels.count) ? nil : set
+                                    c.presetName = nil
+                                    config = c
+                                } label: {
+                                    Text(label)
+                                        .font(.system(size: 10.5, weight: on ? .semibold : .regular))
+                                        .foregroundStyle(on ? Darkroom.text : Darkroom.tertiary)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 3)
+                                        .background(on ? Color.white.opacity(0.11) : Darkroom.card.opacity(0.6), in: RoundedRectangle(cornerRadius: 5))
                                 }
-                                c.selectedChannelLabels = (set.count == availableChannels.count) ? nil : set
-                                c.presetName = nil
-                                config = c
-                            } label: {
-                                Text(label)
-                                    .font(.system(size: 10.5, weight: on ? .semibold : .regular))
-                                    .foregroundStyle(on ? Darkroom.text : Darkroom.tertiary)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 3)
-                                    .background(on ? Color.white.opacity(0.11) : Darkroom.card.opacity(0.6), in: RoundedRectangle(cornerRadius: 5))
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
+                    } else if let stale = config.selectedChannelLabels {
+                        Text("Active filter (\(stale.sorted().joined(separator: ", "))) restricts this single-channel view.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -1234,8 +1728,11 @@ struct ScientificSummaryBar: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11))
                 Button("Save Preset") {
+                    let liveSelectedChannels = config.selectedChannelLabels
                     let saved = SummaryPresetStore.saveCustomPreset(name: newPresetName, config: config)
-                    config = saved.config
+                    var next = saved.config
+                    next.selectedChannelLabels = liveSelectedChannels
+                    config = next
                     newPresetName = ""
                     presetsRevision &+= 1
                     onFeedback?("Saved preset '\(saved.name)'")

@@ -12,15 +12,25 @@ import FieldglassCore
 enum LUTGradientCache {
     @MainActor private static var customStops: [String: [Color]] = [:]
 
+    private static func contentKey(for lut: FijiLUT) -> String {
+        var h: UInt64 = 0xcbf29ce484222325
+        for b in lut.rgba256 {
+            h ^= UInt64(b)
+            h &*= 0x100000001b3
+        }
+        return "\(lut.id)#\(String(h, radix: 16))"
+    }
+
     @MainActor
     static func colors(for lut: ChannelLUT, tint: Color, customLUT: FijiLUT?) -> [Color] {
         if let customLUT {
-            if let hit = customStops[customLUT.id] { return hit }
+            let key = contentKey(for: customLUT)
+            if let hit = customStops[key] { return hit }
             let stops: [Color] = (0..<16).map { i in
                 let c = customLUT.sample(Float(i) / 15.0)
                 return Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))
             }
-            customStops[customLUT.id] = stops
+            customStops[key] = stops
             return stops
         }
         switch lut {
@@ -251,13 +261,14 @@ private struct ColorLUTPopover: View {
     }
 
     private func applyFirstMatch() {
+        guard !trimmedQuery.isEmpty else { return }
         if category != .all, let fiji = filteredFijiLUTs.first {
             onPickFijiLUT(fiji)
             return
         }
-        if let t = filteredTints.first, !trimmedQuery.isEmpty {
+        if let t = filteredTints.first {
             onPickTint(t)
-        } else if let s = filteredScientificLUTs.first, !trimmedQuery.isEmpty {
+        } else if let s = filteredScientificLUTs.first {
             onPickLUT(s)
         } else if let fiji = filteredFijiLUTs.first {
             onPickFijiLUT(fiji)

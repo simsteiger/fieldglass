@@ -52,7 +52,7 @@ Inspect `dips process` results per tile (`F0..F8`) or across the stitched mosaic
   - **PSF Size** tab: rotated 2D elliptical Gaussian fits (`FWHM` in px/nm, `σ`, ellipticity, `R²`, SNR, flux), `X / Y` and `Radial` `I(r)` fit curves, 24-bin population FWHM histogram with median & IQR, subpixel-aligned ensemble mean PSF, per-channel table, and TSV/CSV export.
   - Cross-channel colocalization (`Overlap`) and multi-run A↔B comparison.
 
-![Spotiflow Subpixel Spot Investigator](../assets/spotiflow-investigator.png)
+![Spot PSF and Overlap Visualizer showing 8x PSF Loupe, 2D Gaussian FWHM fit, population distribution, and per-channel summary](../assets/spots-psf-size.png)
 
 ---
 

@@ -61,7 +61,19 @@ enum QuickViewHotKeyPreset: String, CaseIterable {
 
     static var stored: QuickViewHotKeyPreset {
         get { UserDefaults.standard.string(forKey: defaultsKey).flatMap(QuickViewHotKeyPreset.init(rawValue:)) ?? .off }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey) }
+        set {
+            let old = stored
+            UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey)
+            if old != newValue {
+                if Thread.isMainThread {
+                    NotificationCenter.default.post(name: .fieldglassHotKeyDidChange, object: nil)
+                } else {
+                    DispatchQueue.main.async {
+                        NotificationCenter.default.post(name: .fieldglassHotKeyDidChange, object: nil)
+                    }
+                }
+            }
+        }
     }
 
     var title: String {

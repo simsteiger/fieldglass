@@ -486,9 +486,8 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                 let masksDir = tempDir.appendingPathComponent("masks", isDirectory: true)
                 try fm.createDirectory(at: masksDir, withIntermediateDirectories: true)
                 for (idx, layer) in maskLayers.enumerated() {
-                    let safe = layer.name
-                        .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
-                    let fname = String(format: "%02d_%@_mask.tif", idx + 1, safe.isEmpty ? "layer" : safe)
+                    let safe = FilenameSlugifier.slug(from: layer.name, fallback: "layer")
+                    let fname = String(format: "%02d_%@_mask.tif", idx + 1, safe)
                     let rel = "masks/\(fname)"
                     let dest = tempDir.appendingPathComponent(rel)
 
@@ -554,10 +553,8 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                 let spotsDir = tempDir.appendingPathComponent("spots", isDirectory: true)
                 try fm.createDirectory(at: spotsDir, withIntermediateDirectories: true)
                 for (idx, entry) in spotRuns.enumerated() {
-                    let safe = entry.displayName
-                        .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
-                        .trimmingCharacters(in: CharacterSet(charactersIn: "._-"))
-                    let fname = String(format: "%02d_%@_spots.csv", idx + 1, safe.isEmpty ? "spots" : safe)
+                    let safe = FilenameSlugifier.slug(from: entry.displayName, fallback: "spots")
+                    let fname = String(format: "%02d_%@_spots.csv", idx + 1, safe)
                     let rel = "spots/\(fname)"
                     let dest = tempDir.appendingPathComponent(rel)
                     try SpotiflowReader.exportFilteredCSV(spots: entry.run.dataset.spots, to: dest)
@@ -669,13 +666,20 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                     }
                     return nil
                 }()
-                guard let mURL = candidateURL else { continue }
+                let displayRef = rec.relativePath ?? rec.externalPath ?? rec.name
+                guard let mURL = candidateURL else {
+                    let filename = URL(fileURLWithPath: displayRef).lastPathComponent
+                    warnings.append("Missing mask layer “\(rec.name)” (\(filename)).")
+                    continue
+                }
                 if let plane = (try? TIFFReader.readMaskUInt32(url: mURL))
                     ?? (try? MaskReader.read(url: mURL)) {
                     maskPlanes.append((record: rec, plane: plane))
                     if let lid = rec.layerID {
                         maskPlanes32ByID[lid] = plane
                     }
+                } else {
+                    warnings.append("Unreadable mask layer “\(rec.name)” (\(mURL.lastPathComponent)).")
                 }
             }
         }

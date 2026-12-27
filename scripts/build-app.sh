@@ -151,14 +151,32 @@ cat > "${APP}/Contents/Info.plist" <<EOF
 			<key>NSMenuItem</key><dict><key>default</key><string>QuickView in Fieldglass</string></dict>
 			<key>NSMessage</key><string>quickViewService</string>
 			<key>NSPortName</key><string>Fieldglass</string>
-			<key>NSSendFileTypes</key><array><string>public.tiff</string><string>com.bitplane.imaris</string><string>public.folder</string></array>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.image</string>
+				<string>public.tiff</string>
+				<string>com.bitplane.imaris</string>
+				<string>org.openmicroscopy.ome-zarr</string>
+				<string>de.simonsteiger.fieldglass.spatial</string>
+				<string>de.simonsteiger.fieldglass.project</string>
+				<string>public.data</string>
+				<string>public.folder</string>
+			</array>
 			<key>NSRequiredContext</key><dict/>
 		</dict>
 		<dict>
 			<key>NSMenuItem</key><dict><key>default</key><string>Open in Fiji (via Fieldglass)</string></dict>
 			<key>NSMessage</key><string>openInFijiService</string>
 			<key>NSPortName</key><string>Fieldglass</string>
-			<key>NSSendFileTypes</key><array><string>public.tiff</string><string>com.bitplane.imaris</string><string>public.folder</string></array>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.image</string>
+				<string>public.tiff</string>
+				<string>com.bitplane.imaris</string>
+				<string>org.openmicroscopy.ome-zarr</string>
+				<string>public.data</string>
+				<string>public.folder</string>
+			</array>
 			<key>NSRequiredContext</key><dict/>
 		</dict>
 	</array>
@@ -231,6 +249,7 @@ cat > "${APP}/Contents/Info.plist" <<EOF
 				<string>jpeg</string>
 				<string>webp</string>
 				<string>heic</string>
+				<string>heif</string>
 				<string>bmp</string>
 				<string>jp2</string>
 			</array>
@@ -246,7 +265,9 @@ cat > "${APP}/Contents/Info.plist" <<EOF
 				<string>public.jpeg</string>
 				<string>org.webmproject.webp</string>
 				<string>public.heic</string>
+				<string>public.heif</string>
 				<string>com.microsoft.bmp</string>
+				<string>public.jpeg-2000</string>
 			</array>
 		</dict>
 		<dict>
@@ -258,6 +279,9 @@ cat > "${APP}/Contents/Info.plist" <<EOF
 				<string>nd2</string>
 				<string>lif</string>
 				<string>lsm</string>
+				<string>oib</string>
+				<string>oif</string>
+				<string>vsi</string>
 				<string>roi</string>
 				<string>lut</string>
 			</array>
@@ -406,28 +430,32 @@ verify_app "${APP}"
 echo "Fieldglass.app ready at ${APP}"
 
 # Recheck both the executable and full arguments before every signal, including
-# escalation. Never target command-line exports or similarly named processes.
+# escalation. Never target command-line exports, active MCP stdio servers, or similarly named processes.
 gui_pid() {
   local executable args
   executable="$(ps -ww -p "$1" -o comm= 2>/dev/null)" || return 1
   [[ "${executable}" == "${DEST}/Contents/MacOS/Fieldglass" ||
      "${executable}" == "${APP}/Contents/MacOS/Fieldglass" ]] || return 1
   args="$(ps -ww -p "$1" -o command= 2>/dev/null)" || return 1
-  [[ "${args}" != *--export* ]]
+  [[ "${args}" != *--export* && "${args}" != *--mcp* ]]
 }
 
 stop_gui() {
-  local pid executable args tick alive exports=0
+  local pid executable args tick alive headless=0
   local -a pids=()
   while read -r pid executable; do
     [[ "${executable}" == "${DEST}/Contents/MacOS/Fieldglass" ||
        "${executable}" == "${APP}/Contents/MacOS/Fieldglass" ]] || continue
     args="$(ps -ww -p "${pid}" -o command= 2>/dev/null)" || continue
-    if [[ "${args}" == *--export* ]]; then exports=1; else pids+=("${pid}"); fi
+    if [[ "${args}" == *--export* || "${args}" == *--mcp* ]]; then
+      headless=1
+    else
+      pids+=("${pid}")
+    fi
   done < <(ps -axww -o pid=,comm=)
   (( ${#pids[@]} > 0 )) || return 0
-  # Bundle-ID Apple events cannot distinguish an exporter from a GUI process.
-  if (( exports == 0 )); then
+  # Bundle-ID Apple events cannot distinguish a headless exporter/MCP server from a GUI process.
+  if (( headless == 0 )); then
     osascript -e 'with timeout of 2 seconds' -e 'tell application id "de.simonsteiger.fieldglass" to quit' -e 'end timeout' || true
   fi
   for pid in "${pids[@]}"; do

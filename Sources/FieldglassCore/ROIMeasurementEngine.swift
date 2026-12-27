@@ -550,7 +550,7 @@ public enum ROIMeasurementEngine {
         let includeCells = results.contains { $0.cellCount != nil }
         let includeSpots = results.contains { $0.spotCount != nil || $0.channels.contains { $0.spotCount != nil } }
         var headerCols = [
-            "ROI", "Type", "Channel", "Pixels", "Area_um2", "Perim_px", "Perim_um",
+            "ROI", "Type", "Flagged", "Channel", "Pixels", "Area_um2", "Perim_px", "Perim_um",
             "Centroid_X", "Centroid_Y", "Mean", "StdDev", "Median", "Min", "Max", "IntDen", "RawIntDen",
         ]
         if includeCells { headerCols.append("Mask_Cells") }
@@ -566,6 +566,7 @@ public enum ROIMeasurementEngine {
                 var cols = [
                     escape(r.roiName),
                     escape(r.roiType.displayName),
+                    r.isFlagged ? "1" : "0",
                     escape(ch.channelLabel),
                     String(r.pixelCount),
                     areaStr,

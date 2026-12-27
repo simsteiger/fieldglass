@@ -315,15 +315,19 @@ private struct InspectorTabBar: View {
                             .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
                         if tab == .layers && model.hasOverlayLayers {
                             Circle()
-                                .fill(isSelected ? Color.black.opacity(0.45) : Darkroom.secondary.opacity(0.75))
+                                .fill(isSelected ? WorkbenchPalette.emerald : Darkroom.secondary.opacity(0.75))
                                 .frame(width: 5, height: 5)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .foregroundStyle(isSelected ? Color.black.opacity(0.88) : Darkroom.secondary)
+                    .foregroundStyle(isSelected ? Color.white.opacity(0.96) : Darkroom.secondary)
                     .background(
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(isSelected ? Color.white.opacity(0.88) : Color.clear)
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl - 1)
+                            .fill(isSelected ? Color.white.opacity(0.15) : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl - 1)
+                            .strokeBorder(isSelected ? Color.white.opacity(0.32) : Color.clear)
                     )
                     .contentShape(Rectangle())
                 }
@@ -332,7 +336,8 @@ private struct InspectorTabBar: View {
         }
         .padding(2.5)
         .frame(height: 28)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.28)))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard - 1).fill(Color.black.opacity(0.28)))
+        .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard - 1).strokeBorder(Darkroom.hairline))
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(Darkroom.sidebar)
@@ -439,25 +444,45 @@ private struct DatasetHeaderStrip: View {
     let bundle: ChannelBundle
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            // Filename + image info
-            HStack(spacing: 6) {
-                Text(model.spatialBundle?.manifest.studyName ?? bundle.title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Darkroom.text)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(model.spatialBundle?.bundleURL.path ?? bundle.sourceDirectory.path)
-                Spacer(minLength: 4)
-                DIPSInfoButton(model: model, bundle: bundle, info: bundle.dipsInfo)
-            }
+        let showScrubber = model.folderTIFFs.count > 1
+        let hideDuplicateTitle = showScrubber && model.spatialBundle == nil
 
-            // Clean monospaced metadata readout
-            Text(verbatim: AppModel.metadataLine(for: bundle))
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(Darkroom.secondary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 7) {
+            if hideDuplicateTitle {
+                // Scrubber serves as the single non-duplicated filename header; dimensions + (i) sit cleanly below
+                FolderImageScrubberStrip(model: model, prominentHeader: true)
+
+                HStack(alignment: .center, spacing: 6) {
+                    Text(verbatim: AppModel.metadataLine(for: bundle))
+                        .font(.system(size: 11, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Darkroom.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    DIPSInfoButton(model: model, bundle: bundle, info: bundle.dipsInfo)
+                }
+            } else {
+                // Single file or spatial bundle study header + image info
+                HStack(spacing: 6) {
+                    Text(model.spatialBundle?.manifest.studyName ?? bundle.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(model.spatialBundle?.bundleURL.path ?? bundle.sourceDirectory.path)
+                    Spacer(minLength: 4)
+                    DIPSInfoButton(model: model, bundle: bundle, info: bundle.dipsInfo)
+                }
+
+                // Clean monospaced metadata readout
+                Text(verbatim: AppModel.metadataLine(for: bundle))
+                    .font(.system(size: 11, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(Darkroom.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             // Quiet Simple | Advanced segmented switcher
             HStack(spacing: 2) {
@@ -466,10 +491,11 @@ private struct DatasetHeaderStrip: View {
             }
             .padding(2)
             .frame(height: 26)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.28)))
+            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Color.black.opacity(0.28)))
+            .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(Darkroom.hairline))
             .help("Simple or Advanced workspace mode (⌥⌘E)")
 
-            if model.folderTIFFs.count > 1 {
+            if showScrubber && !hideDuplicateTitle {
                 FolderImageScrubberStrip(model: model)
             }
 
@@ -519,8 +545,9 @@ private struct DatasetHeaderStrip: View {
                     .font(.system(size: 11.5, weight: active ? .semibold : .medium))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .foregroundStyle(active ? Color.black.opacity(0.88) : Darkroom.secondary)
-            .background(RoundedRectangle(cornerRadius: 4.5).fill(active ? Color.white.opacity(0.86) : Color.clear))
+            .foregroundStyle(active ? Color.white.opacity(0.96) : Darkroom.secondary)
+            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge).fill(active ? Color.white.opacity(0.15) : Color.clear))
+            .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge).strokeBorder(active ? Color.white.opacity(0.32) : Color.clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -529,6 +556,7 @@ private struct DatasetHeaderStrip: View {
 
 private struct FolderImageScrubberStrip: View {
     let model: AppModel
+    var prominentHeader: Bool = false
     @ViewState private var showPicker = false
     @ViewState private var filterText = ""
     @FocusState private var isSearchFocused: Bool
@@ -563,14 +591,14 @@ private struct FolderImageScrubberStrip: View {
                     Text(verbatim: "\(currentIndex + 1)/\(model.folderTIFFs.count)")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundStyle(Darkroom.text)
+                        .foregroundStyle(Darkroom.secondary)
                         .fixedSize()
                     Text("·")
                         .font(.system(size: 10.5))
                         .foregroundStyle(Darkroom.tertiary)
                     Text(verbatim: activeFilename)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Darkroom.secondary)
+                        .font(.system(size: prominentHeader ? 12 : 11, weight: prominentHeader ? .semibold : .medium))
+                        .foregroundStyle(prominentHeader ? Darkroom.text : Darkroom.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -580,8 +608,9 @@ private struct FolderImageScrubberStrip: View {
                 }
                 .padding(.horizontal, 7)
                 .padding(.vertical, 4.5)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(showPicker ? 0.11 : 0.05)))
-                .contentShape(RoundedRectangle(cornerRadius: 6))
+                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Color.white.opacity(showPicker ? 0.12 : 0.05)))
+                .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(showPicker ? Color.white.opacity(0.28) : Darkroom.hairline))
+                .contentShape(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl))
             }
             .buttonStyle(.plain)
             .help(model.isCustomBrowseQueue
@@ -676,22 +705,23 @@ private struct FolderImageScrubberStrip: View {
                                         Text(verbatim: "\(item.offset + 1)")
                                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                             .monospacedDigit()
-                                            .foregroundStyle(isCurrent ? Color.black.opacity(0.70) : Darkroom.tertiary)
+                                            .foregroundStyle(isCurrent ? Darkroom.secondary : Darkroom.tertiary)
                                             .frame(width: 26, alignment: .trailing)
                                         Text(verbatim: item.element.lastPathComponent)
                                             .font(.system(size: 11.5, weight: isCurrent ? .semibold : .regular))
-                                            .foregroundStyle(isCurrent ? Color.black.opacity(0.88) : Darkroom.text)
+                                            .foregroundStyle(isCurrent ? Color.white.opacity(0.96) : Darkroom.text)
                                             .lineLimit(1)
                                             .truncationMode(.middle)
                                         Spacer(minLength: 4)
                                         if isCurrent {
                                             Image(systemName: "checkmark")
                                                 .font(.system(size: 10.5, weight: .bold))
-                                                .foregroundStyle(Color.black.opacity(0.85))
+                                                .foregroundStyle(WorkbenchPalette.emerald)
                                         }
                                     }
                                     .padding(.horizontal, 7).padding(.vertical, 5)
-                                    .background(RoundedRectangle(cornerRadius: 5).fill(isCurrent ? Color.white.opacity(0.88) : Color.clear))
+                                    .background(RoundedRectangle(cornerRadius: 5).fill(isCurrent ? Color.white.opacity(0.14) : Color.clear))
+                                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(isCurrent ? Color.white.opacity(0.28) : Color.clear))
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
@@ -884,6 +914,8 @@ private struct MasksLayerSection: View {
                         Image(systemName: isVisible ? "eye" : "eye.slash")
                             .font(.system(size: 10.5))
                             .foregroundStyle(isVisible ? Darkroom.secondary : Darkroom.tertiary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(isVisible ? "Hide \(layer.name)" : "Show \(layer.name)")
@@ -914,12 +946,15 @@ private struct MasksLayerSection: View {
         .padding(.horizontal, 7).padding(.vertical, 4.5)
         .background(RoundedRectangle(cornerRadius: 5).fill(isActive ? Color.white.opacity(0.08) : Color.black.opacity(0.16)))
         .contentShape(RoundedRectangle(cornerRadius: 5))
-        .onTapGesture {
+        .onTapGesture(count: 2) {
             model.selectMaskLayer(layer.id)
             model.openMaskManager()
             model.extractActiveMaskStats()
         }
-        .help("\(layer.name) (\(layer.source.rawValue)) — click to inspect in Masks Manager")
+        .onTapGesture {
+            model.selectMaskLayer(layer.id)
+        }
+        .help("\(layer.name) (\(layer.source.rawValue)) — click to select, double-click to inspect in Masks Manager")
     }
 
     private func sidebarImplicitMaskRow(title: String, count: Int, color: Color) -> some View {
@@ -943,12 +978,15 @@ private struct MasksLayerSection: View {
         .padding(.horizontal, 7).padding(.vertical, 4.5)
         .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
         .contentShape(RoundedRectangle(cornerRadius: 5))
-        .onTapGesture {
+        .onTapGesture(count: 2) {
             model.syncMaskLayersFromBundle()
             model.openMaskManager()
             model.extractActiveMaskStats()
         }
-        .help("Click to inspect \(title) in Masks Manager")
+        .onTapGesture {
+            model.syncMaskLayersFromBundle()
+        }
+        .help("Click to select \(title), double-click to inspect in Masks Manager")
     }
 }
 
@@ -1015,7 +1053,9 @@ private struct ROIsLayerSection: View {
                 Spacer(minLength: 4)
                 if count > 0 {
                     Button(model.showManagedROIs ? "On" : "Off") {
+                        model.recordUndo(model.showManagedROIs ? "Hide ROIs" : "Show ROIs")
                         model.showManagedROIs.toggle()
+                        model.bumpDisplayRevision()
                         model.requestRedraw()
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showManagedROIs))
@@ -1121,113 +1161,141 @@ private struct ToolsTabModule: View {
                 }
             }
 
-            // Primary Tools & Quantification grid
-            VStack(alignment: .leading, spacing: 8) {
+            // Primary Tools & Quantification (1-column full-width list — zero truncation at 280 pt!)
+            VStack(alignment: .leading, spacing: 6) {
                 Text("Tools")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
+                    .padding(.horizontal, 2)
 
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
-                    if !bundle.isStandardRGB {
-                        Button {
-                            model.openRunner()
-                        } label: {
-                            Label("DIPS Runner…", systemImage: "play.rectangle")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Open DIPS Pipeline Runner (⇧⌘D)")
-                    }
-
-                    Button {
+                VStack(spacing: 0) {
+                    SidebarToolRow(
+                        title: "Cellpose / SAM",
+                        symbol: "brain.head.profile",
+                        shortcut: "⌥⌘C",
+                        isActive: false,
+                        helpText: "Run Cellpose / SAM segmentation (⌥⌘C)"
+                    ) {
                         model.openCellposeForActiveRegion(restrictToROI: model.activeRegionContext != nil)
-                    } label: {
-                        Label("Cellpose / SAM…", systemImage: "brain.head.profile")
-                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Run Cellpose / SAM (⌥⌘C)")
 
                     if !bundle.isStandardRGB {
-                        Button {
+                        Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                        SidebarToolRow(
+                            title: "Spots & RS-FISH",
+                            symbol: "sparkles",
+                            shortcut: "⇧⌘O",
+                            isActive: model.showSpotManager,
+                            helpText: "Open unified Spots & RS-FISH workspace — DoG + RS, Fiji RS-FISH, layers, PSF & Overlap (⇧⌘O)"
+                        ) {
                             model.openSpotManager(tab: .layers)
-                        } label: {
-                            Label("Spots & RS-FISH…", systemImage: "sparkles")
-                                .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
-                        .help("Open unified Spots & RS-FISH workspace — DoG + RS, Fiji RS-FISH, layers, PSF & Overlap (⇧⌘O)")
                     }
 
-                    Button {
+                    Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                    SidebarToolRow(
+                        title: "Threshold & Colocalization",
+                        symbol: "waveform.path.ecg",
+                        shortcut: "⇧⌘T",
+                        isActive: model.showAnalysisStudio || model.thresholdEnabled,
+                        helpText: "Threshold and 2D Colocalization (⇧⌘T)"
+                    ) {
                         model.toggleAnalysisStudio()
-                    } label: {
-                        Label("Threshold & Coloc…", systemImage: "waveform.path.ecg")
-                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showAnalysisStudio || model.thresholdEnabled))
-                    .help("Threshold and 2D Colocalization (⇧⌘T)")
 
-                    Button {
-                        model.previewBlackBorderTrim()
-                    } label: {
-                        Label("Trim Borders", systemImage: "crop.rotate")
-                            .frame(maxWidth: .infinity)
+                    if !bundle.isStandardRGB {
+                        Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                        SidebarToolRow(
+                            title: "DIPS Pipeline Runner",
+                            symbol: "play.rectangle",
+                            shortcut: "⇧⌘D",
+                            isActive: model.openWorkbenchWindows.contains(.runner),
+                            helpText: "Open DIPS Pipeline Runner (⇧⌘D)"
+                        ) {
+                            model.openRunner()
+                        }
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Detect and trim black stitched outer borders until every row and column has complete signal")
+
+                    Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                    SidebarToolRow(
+                        title: "Trim Black Borders",
+                        symbol: "crop.rotate",
+                        shortcut: nil,
+                        isActive: false,
+                        helpText: "Detect and trim black stitched outer borders until every row and column has complete signal"
+                    ) {
+                        model.previewBlackBorderTrim()
+                    }
 
                     if model.canOpenZOrtho {
-                        Button {
+                        Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                        SidebarToolRow(
+                            title: "3D Orthogonal Z-View",
+                            symbol: "cube",
+                            shortcut: "⌥⌘Z",
+                            isActive: model.openWorkbenchWindows.contains(.zOrtho),
+                            helpText: "3D Orthogonal XY/XZ/YZ Z-View (⌥⌘Z)"
+                        ) {
                             model.openZOrthoForSelectedCell()
-                        } label: {
-                            Label("3D Z-View…", systemImage: "cube")
-                                .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.openWorkbenchWindows.contains(.zOrtho)))
-                        .help("3D Orthogonal XY/XZ/YZ Z-View (⌥⌘Z)")
                     }
 
                     if !bundle.isStandardRGB {
                         if model.canInspectProcessCorrection {
-                            Button { model.openProcessInspector() } label: {
-                                Label("Process QC…", systemImage: "wand.and.rays")
-                                    .frame(maxWidth: .infinity)
+                            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                            SidebarToolRow(
+                                title: "Process QC (FFC & CA)",
+                                symbol: "wand.and.rays",
+                                shortcut: "⌥⌘P",
+                                isActive: model.showProcessInspector,
+                                helpText: "Inspect Flat-Field & Chromatic Aberration corrections (⌥⌘P)"
+                            ) {
+                                model.openProcessInspector()
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showProcessInspector))
-                            .help("Inspect Flat-Field & Chromatic Aberration corrections (⌥⌘P)")
                         }
 
                         if bundle.stitchOverlay != nil {
-                            Button { model.openStitchInspector() } label: {
-                                Label("Stitch QC…", systemImage: "point.3.connected.trianglepath.dotted")
-                                    .frame(maxWidth: .infinity)
+                            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                            SidebarToolRow(
+                                title: "Stitch Graph & Pre-Stitch",
+                                symbol: "point.3.connected.trianglepath.dotted",
+                                shortcut: "⌥⌘S",
+                                isActive: model.showStitchInspector,
+                                helpText: "Open Stitch Graph & Pre-Stitch Inspector (⌥⌘S)"
+                            ) {
+                                model.openStitchInspector()
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showStitchInspector))
-                            .help("Open Stitch Graph & Pre-Stitch Inspector (⌥⌘S)")
 
-                            Button { model.toggleSeams() } label: {
-                                Label("Seams", systemImage: "square.grid.3x3")
-                                    .frame(maxWidth: .infinity)
+                            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                            SidebarToolRow(
+                                title: "Stitch Seams Overlay",
+                                symbol: "square.grid.3x3",
+                                shortcut: "S",
+                                isActive: model.showStitchSeams,
+                                helpText: "Toggle stitching seam overlap corridors (S)"
+                            ) {
+                                model.toggleSeams()
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showStitchSeams))
-                            .help("Toggle stitching seam overlap corridors (S)")
                         }
 
                         if model.canOpenIMSTileGrid {
-                            Button { model.openIMSTileGrid() } label: {
-                                Label("Raw .ims Grid…", systemImage: "square.grid.3x3.topleft.filled")
-                                    .frame(maxWidth: .infinity)
+                            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                            SidebarToolRow(
+                                title: "Raw .ims Tile Grid",
+                                symbol: "square.grid.3x3.topleft.filled",
+                                shortcut: "⌥⌘I",
+                                isActive: model.showIMSTileGrid,
+                                helpText: "Open Raw .ims Tile Grid Inspector (⌥⌘I)"
+                            ) {
+                                model.openIMSTileGrid()
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showIMSTileGrid))
-                            .help("Open Raw .ims Tile Grid Inspector (⌥⌘I)")
                         }
                     }
                 }
+                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card.opacity(0.88)))
+                .clipShape(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard))
+                .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).strokeBorder(Darkroom.hairline))
             }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card.opacity(0.88)))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
 
             // Stage Compare & Raw Blink row (when non-spatial compare is available)
             let showCompare = model.spatialBundle == nil && (model.canCompare || model.compareMode != .off)
@@ -1425,7 +1493,7 @@ private struct SpotiflowSidebarModule: View {
                     Label("Spots…", systemImage: "sparkles")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true, active: model.showSpotManager && model.activeSpotsTab == .layers))
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager && model.activeSpotsTab == .layers))
                 .help("Open Spots — Layers, Detection & Table (⇧⌘O)")
 
                 Button { model.openSpotiflowInvestigator() } label: {
@@ -1841,6 +1909,94 @@ private struct SpatialPartnerSidebarModule: View {
     }
 }
 
+private struct SidebarToolRow: View {
+    let title: String
+    let symbol: String
+    let shortcut: String?
+    let isActive: Bool
+    let helpText: String
+    let action: () -> Void
+
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isActive ? WorkbenchPalette.emerald : Darkroom.secondary)
+                    .frame(width: 16, alignment: .center)
+                Text(verbatim: title)
+                    .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                    .foregroundStyle(isActive ? Color.white.opacity(0.96) : Darkroom.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 6)
+                if isActive {
+                    Circle()
+                        .fill(WorkbenchPalette.emerald)
+                        .frame(width: 5, height: 5)
+                }
+                if let shortcut {
+                    Text(verbatim: shortcut)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7.5)
+            .background(
+                Color.white.opacity(isActive ? 0.10 : (isHovered ? 0.055 : 0.0))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(helpText)
+    }
+}
+
+private struct ContrastStripButtonStyle: ButtonStyle {
+    var active: Bool = false
+    var iconOnly: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        ContrastStripButtonBody(configuration: configuration, active: active, iconOnly: iconOnly)
+    }
+}
+
+private struct ContrastStripButtonBody: View {
+    let configuration: ButtonStyle.Configuration
+    let active: Bool
+    let iconOnly: Bool
+
+    @Environment(\.isEnabled) private var isEnabled
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        let fillOpacity: Double = active
+            ? (configuration.isPressed ? 0.22 : (isHovered && isEnabled ? 0.19 : 0.15))
+            : (configuration.isPressed ? 0.14 : (isHovered && isEnabled ? 0.10 : 0.05))
+        let borderOpacity: Double = active
+            ? (isHovered && isEnabled ? 0.44 : 0.36)
+            : (isHovered && isEnabled ? 0.20 : 0.11)
+
+        configuration.label
+            .font(.system(size: 11, weight: active ? .semibold : .medium))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, iconOnly ? 5.5 : 6.5)
+            .padding(.vertical, 4)
+            .foregroundStyle(active ? Color.white.opacity(0.96) : Darkroom.text)
+            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Color.white.opacity(fillOpacity)))
+            .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(Color.white.opacity(borderOpacity)))
+            .opacity(isEnabled ? 1.0 : 0.36)
+            .contentShape(Rectangle())
+            .onHover { isHovered = $0 }
+    }
+}
+
 // MARK: - 3. Sticky Channels Header + Global Contrast Bar
 
 private struct ChannelsStickyHeader: View {
@@ -1849,6 +2005,7 @@ private struct ChannelsStickyHeader: View {
     @Binding var showFilterField: Bool
     @Binding var channelFilter: String
     @ViewState private var showPalettePopover = false
+    @ViewState private var showDensityPopover = false
 
     private struct PalettePresetOption: Identifiable {
         let id: String
@@ -2011,60 +2168,103 @@ private struct ChannelsStickyHeader: View {
                     .help("Filter channels by name")
                 }
                 if bundle.channels.count > 1 {
-                    HStack(spacing: 2) {
-                        Button { model.setCompactChannelCards(nil) } label: {
-                            Image(systemName: "rectangle.topthird.inset.filled").font(.system(size: 10.5))
+                    let densityIcon: String = {
+                        switch densityOverride {
+                        case nil: return "rectangle.topthird.inset.filled"
+                        case false?: return "rectangle.grid.1x2"
+                        case true?: return "list.bullet"
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: densityOverride == nil))
-                        .help("Auto focus: expand selected channel, keep others compact")
-                        Button { model.setCompactChannelCards(false) } label: {
-                            Image(systemName: "rectangle.grid.1x2").font(.system(size: 10.5))
+                    }()
+                    let densityHelp: String = {
+                        switch densityOverride {
+                        case nil: return "Channel card density: Auto Focus (click to change · ⌥⌘L)"
+                        case false?: return "Channel card density: Always Detailed (click to change · ⌥⌘L)"
+                        case true?: return "Channel card density: Always Compact (click to change · ⌥⌘L)"
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: densityOverride == false))
-                        .help("Always detailed: expand every channel card")
-                        Button { model.setCompactChannelCards(true) } label: {
-                            Image(systemName: "list.bullet").font(.system(size: 10.5))
+                    }()
+                    Button {
+                        showDensityPopover.toggle()
+                    } label: {
+                        Image(systemName: densityIcon).font(.system(size: 10.5))
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: showDensityPopover))
+                    .help(densityHelp)
+                    .popover(isPresented: $showDensityPopover, arrowEdge: .leading) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Channel Card Density")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Darkroom.text)
+                            densityOptionRow(
+                                title: "Auto (Focus Active)",
+                                detail: "Expand selected channel, keep others compact",
+                                symbol: "rectangle.topthird.inset.filled",
+                                selected: densityOverride == nil
+                            ) {
+                                model.setCompactChannelCards(nil)
+                                showDensityPopover = false
+                            }
+                            densityOptionRow(
+                                title: "Always Detailed",
+                                detail: "Expand every channel card",
+                                symbol: "rectangle.grid.1x2",
+                                selected: densityOverride == false
+                            ) {
+                                model.setCompactChannelCards(false)
+                                showDensityPopover = false
+                            }
+                            densityOptionRow(
+                                title: "Always Compact",
+                                detail: "Collapse all channel rows (⌥⌘L)",
+                                symbol: "list.bullet",
+                                selected: densityOverride == true
+                            ) {
+                                model.setCompactChannelCards(true)
+                                showDensityPopover = false
+                            }
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: densityOverride == true))
-                        .help("Always compact: collapse all channel rows (⌥⌘L)")
+                        .padding(11)
+                        .frame(width: 248)
+                        .background(Darkroom.card)
                     }
                 }
             }
 
-            HStack(spacing: isNarrow ? 3 : 4) {
+            HStack(spacing: 3) {
                 if bundle.isStandardRGB {
                     Button("Linear 0–65535") { model.resetLinearAll() }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .buttonStyle(ContrastStripButtonStyle())
                 } else {
                     Button("1–99%") { model.autoWindowAll() }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isAutoWindowAll))
+                        .buttonStyle(ContrastStripButtonStyle(active: model.isAutoWindowAll))
                         .help("Auto 1–99% across all channels (A)")
                     Button("Smart") { model.smartBrightnessAll() }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.smartAutoLevelAll > 0))
+                        .buttonStyle(ContrastStripButtonStyle(active: model.smartAutoLevelAll > 0))
                         .help("Toggle Smart Brightness on/off (⇧A)")
                     Button("Full") { model.toggleFullWindowAll() }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isFullWindowAll))
+                        .buttonStyle(ContrastStripButtonStyle(active: model.isFullWindowAll))
                         .help("Toggle Full data range on/off (⇧F)")
                     Button { model.toggleContrastLock() } label: {
                         Image(systemName: model.isContrastLocked ? "lock.fill" : "lock.open")
+                            .font(.system(size: 10.5))
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isContrastLocked))
+                    .buttonStyle(ContrastStripButtonStyle(active: model.isContrastLocked, iconOnly: true))
                     .help(model.isContrastLocked ? "Contrast locked across FOVs (⌘K)" : "Lock B/W, γ & LUT across FOVs (⌘K)")
                 }
                 Spacer(minLength: 2)
                 Button { model.toggleClipOverlay() } label: {
-                    if isNarrow {
+                    HStack(spacing: 3) {
                         Image(systemName: "exclamationmark.square")
-                    } else {
-                        Label("Clip", systemImage: "exclamationmark.square")
+                            .font(.system(size: 10))
+                        Text("Clip")
                     }
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showClipOverlay))
+                .buttonStyle(ContrastStripButtonStyle(active: model.showClipOverlay))
                 .help("HiLo clipping & 65535 saturation overlay (C)")
                 Button { model.resetDisplayAll() } label: {
                     Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 10.5))
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .buttonStyle(ContrastStripButtonStyle(iconOnly: true))
                 .help("Reset all channels to visible, 1–99%, γ 1.00, Tint LUT")
             }
         }
@@ -2072,6 +2272,42 @@ private struct ChannelsStickyHeader: View {
         .padding(.vertical, 8)
         .background(Darkroom.sidebar.opacity(0.98))
         .overlay(alignment: .bottom) { Rectangle().fill(Darkroom.hairline).frame(height: 1) }
+    }
+
+    private func densityOptionRow(
+        title: String,
+        detail: String,
+        symbol: String,
+        selected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(selected ? WorkbenchPalette.emerald : Darkroom.secondary)
+                    .frame(width: 16)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: title)
+                        .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(Darkroom.text)
+                    Text(verbatim: detail)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(WorkbenchPalette.emerald)
+                }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(selected ? Color.white.opacity(0.10) : Color.white.opacity(0.035)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -2116,7 +2352,7 @@ private struct LabelMaskCard: View {
                     Label("Masks Manager…", systemImage: "circle.hexagongrid")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true, active: model.showMaskManager))
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showMaskManager))
                 .help("Open Masks Manager (⇧⌘M)")
 
                 Button { model.toggleROIManager() } label: {
@@ -2352,7 +2588,23 @@ private struct ChannelCard: View {
     @ViewState private var didCancelWindowEdit = false
     @ViewState private var blackText = ""
     @ViewState private var whiteText = ""
+    @ViewState private var showChannelPresetsPopover = false
     @FocusState private var focusedField: WindowField?
+
+    private var activePresetChipLabel: String {
+        if model.smartAutoLevel(channel: index) > 0 { return "Smart" }
+        if model.isPresetActive(.log, channel: index) { return "Log γ" }
+        if model.isPresetActive(.full, channel: index) { return "Full" }
+        if model.isPresetActive(.p1to99, channel: index) { return "1–99%" }
+        return useFullAxis ? "16-bit" : "Range"
+    }
+
+    private var hasModifiedPresetOrAxis: Bool {
+        model.smartAutoLevel(channel: index) > 0
+            || model.isPresetActive(.log, channel: index)
+            || model.isPresetActive(.full, channel: index)
+            || useFullAxis
+    }
 
     var body: some View {
         let compactLUTChip = model.sidebarWidth < 330
@@ -2468,47 +2720,34 @@ private struct ChannelCard: View {
                 Text(String(format: "%.2f", d.gamma))
                     .font(.system(size: 11, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(Darkroom.secondary)
+                    .foregroundStyle(abs(d.gamma - 1.0) > 0.01 ? Darkroom.amber : Darkroom.secondary)
                     .frame(width: 32, alignment: .trailing)
                     .onTapGesture(count: 2) {
                         model.recordUndo("Reset Ch \(index + 1) Gamma")
                         model.setGamma(index, 1.0)
                     }
                     .help("Double-click to reset γ to 1.00")
-                Button("Log") { model.applyPreset(.log, channel: index) }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isPresetActive(.log, channel: index)))
-                    .help("Toggle log-like γ 0.45 ↔ 1.00")
-            }
 
-            HStack(spacing: 4) {
-                Button("1–99%") { model.applyPreset(.p1to99, channel: index) }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isPresetActive(.p1to99, channel: index)))
-                    .help("Auto 1–99% contrast window on \(channel.label)")
-                Button("Smart") { model.smartBrightness(channel: index) }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.smartAutoLevel(channel: index) > 0))
-                    .help("Toggle background-suppressing Smart Brightness on \(channel.label)")
-                Button("Full") { model.applyPreset(.full, channel: index) }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isPresetActive(.full, channel: index)))
-                    .help("Full data dynamic range on \(channel.label)")
-                if model.bundle?.isStandardRGB == true {
-                    Button("Linear") { model.resetLinear(index) }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                }
-                Spacer(minLength: 4)
                 Button {
-                    model.toggleFullAxis(channel)
+                    showChannelPresetsPopover.toggle()
                 } label: {
-                    Text(useFullAxis ? "16-bit" : "Data")
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    HStack(spacing: 3) {
+                        Text(verbatim: activePresetChipLabel)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 7.5, weight: .bold))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: useFullAxis))
-                .help(useFullAxis
-                      ? "Histogram axis: full 0–65,535. Click for data-adaptive axis."
-                      : "Histogram axis: data-adaptive (\(Fmt.grouped(channel.stats.adaptiveDomainMin))–\(Fmt.grouped(channel.stats.adaptiveDomainMax))). Click for full 16-bit axis.")
+                .buttonStyle(ContrastStripButtonStyle(active: showChannelPresetsPopover || hasModifiedPresetOrAxis))
+                .help("Channel contrast presets (1–99%, Smart, Full, Log γ) & histogram axis")
+                .popover(isPresented: $showChannelPresetsPopover, arrowEdge: .leading) {
+                    channelPresetsPopover
+                }
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
         .overlay(alignment: .leading) {
             RoundedRectangle(cornerRadius: 2)
@@ -2564,6 +2803,117 @@ private struct ChannelCard: View {
         isEditingWindow = false
         focusedField = nil
         model.window?.makeFirstResponder(model.canvas)
+    }
+
+    private var channelPresetsPopover: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(verbatim: "\(channel.label) Contrast")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Darkroom.text)
+
+            channelPresetRow(
+                title: "1–99% Auto",
+                detail: "Standard percentile stretch",
+                active: model.isPresetActive(.p1to99, channel: index)
+            ) {
+                model.applyPreset(.p1to99, channel: index)
+                showChannelPresetsPopover = false
+            }
+
+            channelPresetRow(
+                title: "Smart Brightness",
+                detail: "Suppresses background haze",
+                active: model.smartAutoLevel(channel: index) > 0
+            ) {
+                model.smartBrightness(channel: index)
+                showChannelPresetsPopover = false
+            }
+
+            channelPresetRow(
+                title: "Full Data Range",
+                detail: "Min to max observed intensity",
+                active: model.isPresetActive(.full, channel: index)
+            ) {
+                model.applyPreset(.full, channel: index)
+                showChannelPresetsPopover = false
+            }
+
+            if model.bundle?.isStandardRGB == true {
+                channelPresetRow(
+                    title: "Linear 0–65,535",
+                    detail: "Identity RGB transfer",
+                    active: false
+                ) {
+                    model.resetLinear(index)
+                    showChannelPresetsPopover = false
+                }
+            }
+
+            channelPresetRow(
+                title: "Log γ (0.45 ↔ 1.00)",
+                detail: "Lift dim cytoplasmic signal",
+                active: model.isPresetActive(.log, channel: index)
+            ) {
+                model.applyPreset(.log, channel: index)
+                showChannelPresetsPopover = false
+            }
+
+            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                .padding(.vertical, 2)
+
+            Text("Histogram Axis")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(Darkroom.secondary)
+
+            HStack(spacing: 4) {
+                Button("Data") {
+                    if useFullAxis { model.toggleFullAxis(channel) }
+                    showChannelPresetsPopover = false
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: !useFullAxis, fill: true))
+                .help("Data-adaptive range (\(Fmt.grouped(channel.stats.adaptiveDomainMin))–\(Fmt.grouped(channel.stats.adaptiveDomainMax)))")
+
+                Button("Full 16-bit") {
+                    if !useFullAxis { model.toggleFullAxis(channel) }
+                    showChannelPresetsPopover = false
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: useFullAxis, fill: true))
+                .help("Full 0–65,535 uint16 axis")
+            }
+        }
+        .padding(11)
+        .frame(width: 224)
+        .background(Darkroom.card)
+    }
+
+    private func channelPresetRow(
+        title: String,
+        detail: String,
+        active: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: title)
+                        .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                        .foregroundStyle(Darkroom.text)
+                    Text(verbatim: detail)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Darkroom.tertiary)
+                }
+                Spacer(minLength: 4)
+                if active {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(WorkbenchPalette.emerald)
+                }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(active ? Color.white.opacity(0.10) : Color.white.opacity(0.035)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var windowEditor: some View {
@@ -2622,23 +2972,34 @@ private struct ClipPill: View {
 
 private struct SidebarFooterBar: View {
     let model: AppModel
+    @ViewState private var showSavePopover = false
 
     var body: some View {
-        HStack(spacing: 8) {
+        let compactShortcuts = model.sidebarWidth < 296
+        let iconOnlySettings = model.sidebarWidth < 252
+        HStack(spacing: compactShortcuts ? 7 : 8) {
             Button {
                 model.openShortcuts()
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "keyboard").font(.system(size: 11))
-                    Text("Shortcuts").font(.system(size: 11, weight: .medium))
-                    Text("?").font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    if !compactShortcuts {
+                        Text("Shortcuts")
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    Text("?")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 4.5).padding(.vertical, 0.5)
                         .background(RoundedRectangle(cornerRadius: 3).fill(Color.white.opacity(0.08)))
                 }
                 .foregroundStyle(Darkroom.secondary)
             }
             .buttonStyle(.plain)
-            .help("Open Keyboard Shortcuts & Gestures viewer (? or ⌘/)")
+            .help("Keyboard Shortcuts (?)")
 
             Spacer(minLength: 4)
 
@@ -2652,29 +3013,69 @@ private struct SidebarFooterBar: View {
             }
 
             Button {
-                model.presentSaveDatasetPanel()
+                showSavePopover.toggle()
             } label: {
-                Image(systemName: "square.and.arrow.down").font(.system(size: 11.5))
-                    .foregroundStyle(Darkroom.secondary)
+                HStack(spacing: 3.5) {
+                    Image(systemName: "square.and.arrow.down").font(.system(size: 11))
+                    Text("Save")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Image(systemName: "chevron.up").font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(Darkroom.tertiary)
+                }
+                .foregroundStyle(showSavePopover ? Darkroom.text : Darkroom.secondary)
             }
             .buttonStyle(.plain)
-            .help("Save Image / Dataset… (⌘S)")
+            .help("Save Image / Dataset (⌘S) or Save Project (⌃⌘S)")
+            .popover(isPresented: $showSavePopover, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Button {
+                        showSavePopover = false
+                        model.presentSaveDatasetPanel()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Label("Save Image / Dataset…", systemImage: "square.and.arrow.down")
+                            Spacer(minLength: 8)
+                            Text("⌘S")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(Darkroom.tertiary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
 
-            Button {
-                model.presentSaveProjectPanel()
-            } label: {
-                Image(systemName: "tray.and.arrow.down").font(.system(size: 11.5))
-                    .foregroundStyle(Darkroom.secondary)
+                    Button {
+                        showSavePopover = false
+                        model.presentSaveProjectPanel()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Label("Save Project…", systemImage: "folder.badge.gearshape")
+                            Spacer(minLength: 8)
+                            Text("⌃⌘S")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(Darkroom.tertiary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                }
+                .padding(8)
+                .frame(width: 220)
+                .background(Darkroom.card)
             }
-            .buttonStyle(.plain)
-            .help("Save Project… (⌃⌘S)")
 
             Button {
                 model.openPreferences()
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "gearshape").font(.system(size: 11))
-                    Text("Settings").font(.system(size: 11, weight: .medium))
+                    if !iconOnlySettings {
+                        Text("Settings")
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
                 .foregroundStyle(Darkroom.secondary)
             }

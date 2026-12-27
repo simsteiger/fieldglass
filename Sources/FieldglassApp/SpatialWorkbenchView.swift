@@ -20,6 +20,8 @@ struct SpatialWorkbenchView: View {
         VStack(spacing: 0) {
             headerBar
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
+            tabOrientationStrip
+            Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
             Group {
                 switch model.activeSpatialTab {
@@ -51,6 +53,37 @@ struct SpatialWorkbenchView: View {
         }
     }
 
+    private var activeTabOrientationHint: String {
+        switch model.activeSpatialTab {
+        case .registration:
+            return "Align cross-modality partner channels, refine BigWarp landmarks, and audit local registration error."
+        case .segmentation:
+            return "Compare Mask A vs. Mask B cell assignments, inspect fragile cells, and filter spatial transcripts by gene."
+        case .adjudication:
+            return "Review ambiguity-ranked priority ROIs and record append-only adjudication verdicts."
+        }
+    }
+
+    private var tabOrientationStrip: some View {
+        HStack(spacing: 8) {
+            Text(verbatim: model.activeSpatialTab.rawValue)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Darkroom.text)
+            Text("·")
+                .font(.system(size: 11))
+                .foregroundStyle(Darkroom.tertiary)
+            Text(verbatim: activeTabOrientationHint)
+                .font(.system(size: 11))
+                .foregroundStyle(Darkroom.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Darkroom.canvas)
+    }
+
     private var headerBar: some View {
         let isPinned = model.isSubwindowFloating(.spatialCompanion)
         return HStack(spacing: 8) {
@@ -80,18 +113,28 @@ struct SpatialWorkbenchView: View {
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
                 ForEach(SpatialWorkbenchTab.allCases) { tab in
+                    let isSelected = model.activeSpatialTab == tab
                     Button {
                         model.activeSpatialTab = tab
                     } label: {
                         Label(shortTabTitle(tab), systemImage: tab.systemImage)
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .foregroundStyle(isSelected ? Color.white.opacity(0.96) : Darkroom.secondary)
+                            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl - 1).fill(isSelected ? Color.white.opacity(0.15) : Color.clear))
+                            .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl - 1).strokeBorder(isSelected ? Color.white.opacity(0.32) : Color.clear))
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.activeSpatialTab == tab))
+                    .buttonStyle(.plain)
                     .help(tab.rawValue)
                 }
             }
+            .padding(2)
+            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard - 1).fill(Color.black.opacity(0.28)))
+            .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard - 1).strokeBorder(Darkroom.hairline))
 
             Divider().frame(height: 18).overlay(Darkroom.hairline)
 
@@ -115,7 +158,7 @@ struct SpatialWorkbenchView: View {
             Button("Done") {
                 model.closeSubwindow(.spatialCompanion)
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+            .buttonStyle(DarkroomButtonStyle(compact: true))
             .help("Close Spatial Imaging (Esc)")
         }
         .padding(.horizontal, 14)
@@ -142,7 +185,7 @@ struct SpatialWorkbenchView: View {
                         } label: {
                             Label("Compare with… ⌘D", systemImage: "doc.badge.plus")
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: model.spatialBundle == nil && model.compareSource != .externalPartner))
                         if model.compareSource == .externalPartner {
                             Button("Clear") {
                                 model.clearExternalPartnerCompare()
@@ -203,7 +246,7 @@ struct SpatialWorkbenchView: View {
                                     } label: {
                                         Image(systemName: ch.isVisible ? "eye.fill" : "eye.slash")
                                             .font(.system(size: 10.5))
-                                            .foregroundStyle(ch.isVisible ? Color.black.opacity(0.85) : Darkroom.tertiary)
+                                            .foregroundStyle(ch.isVisible ? Darkroom.text : Darkroom.tertiary)
                                     }
                                     .buttonStyle(DarkroomButtonStyle(compact: true, active: ch.isVisible))
 
@@ -342,7 +385,7 @@ struct SpatialWorkbenchView: View {
                                 } label: {
                                     Label("Save to Bundle", systemImage: "square.and.arrow.down")
                                 }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
                                 .disabled(model.spatialBundle == nil)
                             }
                         }
@@ -394,7 +437,7 @@ struct SpatialWorkbenchView: View {
                                     systemImage: "wand.and.stars"
                                 )
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: model.spatialBundle != nil))
                             .disabled(model.isRefittingRegistration || model.spatialBundle == nil)
                         }
 
@@ -427,29 +470,31 @@ struct SpatialWorkbenchView: View {
 
                             Spacer(minLength: 4)
 
-                            Button {
-                                model.openSpatialInDIPSStudio(subcommand: "audit")
-                            } label: {
-                                Label("Audit in DIPS Studio", systemImage: "checkmark.shield")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("Run `dips spatial audit` in DIPS Studio")
+                            if model.isDIPSStudioInstalled {
+                                Button {
+                                    model.openSpatialInDIPSStudio(subcommand: "audit")
+                                } label: {
+                                    Label("Audit in DIPS Studio", systemImage: "checkmark.shield")
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                                .help("Run `dips spatial audit` in DIPS Studio")
 
-                            Button {
-                                model.openSpatialInDIPSStudio(subcommand: "prioritize")
-                            } label: {
-                                Label("Prioritize", systemImage: "scope")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("Run `dips spatial prioritize` in DIPS Studio")
+                                Button {
+                                    model.openSpatialInDIPSStudio(subcommand: "prioritize")
+                                } label: {
+                                    Label("Prioritize", systemImage: "scope")
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                                .help("Run `dips spatial prioritize` in DIPS Studio")
 
-                            Button {
-                                model.openSpatialInDIPSStudio(subcommand: "export-view")
-                            } label: {
-                                Label("Export Bundle", systemImage: "rectangle.on.rectangle.angled")
+                                Button {
+                                    model.openSpatialInDIPSStudio(subcommand: "export-view")
+                                } label: {
+                                    Label("Export Bundle", systemImage: "rectangle.on.rectangle.angled")
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                                .help("Run `dips spatial export-view` in DIPS Studio")
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("Run `dips spatial export-view` in DIPS Studio")
                         }
                     }
 
@@ -583,7 +628,7 @@ struct SpatialWorkbenchView: View {
                                 Button("Fly") {
                                     model.flyToSpatialPoint(x: lm.fixedX, y: lm.fixedY, scale: 3.0)
                                 }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
                                 Button("Remove") {
                                     model.removeLandmark(id: lm.id)
                                     selectedBigWarpID = nil
@@ -756,7 +801,7 @@ struct SpatialWorkbenchView: View {
                                         Button("Fly to \(lm.id)") {
                                             model.flyToSpatialPoint(x: lm.xPx, y: lm.yPx, scale: 3.0)
                                         }
-                                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                                        .buttonStyle(DarkroomButtonStyle(compact: true))
                                     }
                                 }
                                 let valTableHeight = min(260, max(110, CGFloat(valRows.count) * 25 + 32))
@@ -906,11 +951,15 @@ struct SpatialWorkbenchView: View {
 
                         if let diff = model.spatialBundle?.maskDiff {
                             HStack(spacing: 8) {
-                                metricChip("Reassigned", "\(Fmt.grouped(diff.reassignedTranscripts)) (\(String(format: "%.1f%%", diff.reassignedFraction * 100)))", accent: Darkroom.amber)
-                                metricChip("1:1 Match", Fmt.grouped(diff.matched1to1), accent: WorkbenchPalette.emerald)
-                                metricChip("Splits", Fmt.grouped(diff.splitCount), accent: WorkbenchPalette.orange)
-                                metricChip("Merges", Fmt.grouped(diff.mergeCount), accent: WorkbenchPalette.red)
-                                metricChip("Mean S_mc", diff.meanStability.map { String(format: "%.3f", $0) } ?? "—", accent: Color(red: 0.14, green: 0.92, blue: 1.00))
+                                metricChip(
+                                    "Reassigned",
+                                    "\(Fmt.grouped(diff.reassignedTranscripts)) (\(String(format: "%.1f%%", diff.reassignedFraction * 100)))",
+                                    accent: diff.reassignedTranscripts > 0 ? Darkroom.amber : Darkroom.text
+                                )
+                                metricChip("1:1 Match", Fmt.grouped(diff.matched1to1), accent: Darkroom.text)
+                                metricChip("Splits", Fmt.grouped(diff.splitCount), accent: Darkroom.text)
+                                metricChip("Merges", Fmt.grouped(diff.mergeCount), accent: Darkroom.text)
+                                metricChip("Mean S_mc", diff.meanStability.map { String(format: "%.3f", $0) } ?? "—", accent: Darkroom.text)
                             }
                             .padding(.top, 4)
                         }
@@ -1091,7 +1140,7 @@ struct SpatialWorkbenchView: View {
                                     Button("Inspect on Canvas") {
                                         model.flyToSpatialPoint(x: c.xPx, y: c.yPx, cellID: c.cellId, scale: 3.5)
                                     }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                                    .buttonStyle(DarkroomButtonStyle(compact: true))
                                 }
                             }
                         }
@@ -1189,7 +1238,9 @@ struct SpatialWorkbenchView: View {
 
     private var adjudicationTab: some View {
         let rois = model.spatialBundle?.priorityROIs ?? []
-        let selectedROI = rois.first { $0.id == model.selectedPriorityROIID } ?? rois.first
+        let selectedROI = model.selectedPriorityROIID.flatMap { targetID in
+            rois.first { $0.id == targetID }
+        }
         let adjudications = model.spatialBundle?.adjudications ?? []
 
         return Group {
@@ -1248,25 +1299,27 @@ struct SpatialWorkbenchView: View {
                         Text("No priority_rois.json entries loaded. Run `dips spatial prioritize` and `dips spatial export-view` to generate a ranked acquisition queue.")
                             .font(.system(size: 11))
                             .foregroundStyle(Darkroom.tertiary)
-                        HStack(spacing: 6) {
-                            Button {
-                                model.openSpatialInDIPSStudio(subcommand: "prioritize")
-                            } label: {
-                                Label("Run Spatial Prioritize in DIPS Studio", systemImage: "scope")
+                        if model.isDIPSStudioInstalled {
+                            HStack(spacing: 6) {
+                                Button {
+                                    model.openSpatialInDIPSStudio(subcommand: "prioritize")
+                                } label: {
+                                    Label("Run Spatial Prioritize in DIPS Studio", systemImage: "scope")
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                                Button {
+                                    model.openSpatialInDIPSStudio(subcommand: "audit")
+                                } label: {
+                                    Label("Audit", systemImage: "checkmark.shield")
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                                Button {
+                                    model.openSpatialInDIPSStudio(subcommand: "export-view")
+                                } label: {
+                                    Label("Export Bundle", systemImage: "rectangle.on.rectangle.angled")
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                            Button {
-                                model.openSpatialInDIPSStudio(subcommand: "audit")
-                            } label: {
-                                Label("Audit", systemImage: "checkmark.shield")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            Button {
-                                model.openSpatialInDIPSStudio(subcommand: "export-view")
-                            } label: {
-                                Label("Export Bundle", systemImage: "rectangle.on.rectangle.angled")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
                         }
                     }
                     .padding(.vertical, 12)
@@ -1336,6 +1389,7 @@ struct SpatialWorkbenchView: View {
                         sortSpec: $priorityROISortSpec,
                         selectedRowID: selectedROI?.id,
                         onSelectRow: { row in
+                            model.clearSpatialCellSelection()
                             model.selectedPriorityROIID = row.id
                         },
                         onDoubleClickRow: { row in
@@ -1364,20 +1418,22 @@ struct SpatialWorkbenchView: View {
                             .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                         }
                         Spacer(minLength: 4)
-                        Button {
-                            model.openSpatialInDIPSStudio(subcommand: "prioritize")
-                        } label: {
-                            Label("Re-run Prioritize", systemImage: "arrow.up.forward.app")
+                        if model.isDIPSStudioInstalled {
+                            Button {
+                                model.openSpatialInDIPSStudio(subcommand: "prioritize")
+                            } label: {
+                                Label("Re-run Prioritize", systemImage: "arrow.up.forward.app")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .help("Open in DIPS Studio (`dips spatial prioritize`)")
+                            Button {
+                                model.openSpatialInDIPSStudio(subcommand: "export-view")
+                            } label: {
+                                Label("Export Bundle", systemImage: "rectangle.on.rectangle.angled")
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .help("Open in DIPS Studio (`dips spatial export-view`)")
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Open in DIPS Studio (`dips spatial prioritize`)")
-                        Button {
-                            model.openSpatialInDIPSStudio(subcommand: "export-view")
-                        } label: {
-                            Label("Export Bundle", systemImage: "rectangle.on.rectangle.angled")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Open in DIPS Studio (`dips spatial export-view`)")
                     }
                 }
             }
@@ -1399,8 +1455,35 @@ struct SpatialWorkbenchView: View {
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(Darkroom.secondary)
                         }
+                    } else if let forensics = model.selectedSpatialCellForensics {
+                        let cellTitle: String = {
+                            if forensics.cellA > 0 {
+                                return "Selected Canvas Cell #\(forensics.cellA)"
+                            }
+                            if forensics.cellB > 0 {
+                                return "Selected Canvas Cell B#\(forensics.cellB)"
+                            }
+                            return "Selected Canvas Location"
+                        }()
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: cellTitle)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Darkroom.text)
+                            Text(verbatim: String(format: "(%.1f, %.1f) px · %@", forensics.clickX, forensics.clickY, forensics.matchStatus))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(Darkroom.secondary)
+                        }
+                    } else if let cid = model.selectedCellID32, cid > 0 {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: "Selected Canvas Cell #\(cid)")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Darkroom.text)
+                            Text("Verdict logs cell ID without binding a priority ROI.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Darkroom.secondary)
+                        }
                     } else {
-                        Text("Record a verdict for the active canvas location or cell.")
+                        Text("Select a Priority ROI or click a cell on the canvas to target a verdict.")
                             .font(.system(size: 10.5))
                             .foregroundStyle(Darkroom.secondary)
                     }
@@ -1413,27 +1496,27 @@ struct SpatialWorkbenchView: View {
                         ForEach(SpatialAdjudicationVerdict.allCases, id: \.self) { verdict in
                             Button {
                                 let forensics = model.selectedSpatialCellForensics
-                                let center = selectedROI?.centerPx
+                                let targetROI = selectedROI
+                                let center = targetROI?.centerPx
                                 let cellIdA: UInt32? = {
                                     if let f = forensics { return f.cellA > 0 ? f.cellA : nil }
                                     return model.selectedCellID32.flatMap { $0 > 0 ? $0 : nil }
                                 }()
                                 let cellIdB: UInt32? = forensics.flatMap { $0.cellB > 0 ? $0.cellB : nil }
                                 model.recordSpatialAdjudication(
-                                    roiID: selectedROI?.id,
+                                    roiID: targetROI?.id,
                                     cellIdA: cellIdA,
                                     cellIdB: cellIdB,
-                                    xPx: center?.x ?? forensics?.clickX,
-                                    yPx: center?.y ?? forensics?.clickY,
+                                    xPx: targetROI != nil ? center?.x : forensics?.clickX,
+                                    yPx: targetROI != nil ? center?.y : forensics?.clickY,
                                     verdict: verdict,
                                     note: verdictNote
                                 )
                                 verdictNote = ""
                             } label: {
                                 Text(verbatim: verdict.label)
-                                    .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: verdict == .genuineCoexpression))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
                             .disabled(model.spatialBundle == nil)
                         }
                     }
@@ -1455,6 +1538,10 @@ struct SpatialWorkbenchView: View {
                                                 .foregroundStyle(WorkbenchPalette.emerald)
                                             if let rid = rec.roiId {
                                                 Text(verbatim: rid)
+                                                    .font(.system(size: 10, design: .monospaced))
+                                                    .foregroundStyle(Darkroom.text)
+                                            } else if let cid = rec.cellIdA {
+                                                Text(verbatim: "Cell #\(cid)")
                                                     .font(.system(size: 10, design: .monospaced))
                                                     .foregroundStyle(Darkroom.text)
                                             }
@@ -1531,11 +1618,12 @@ struct SpatialWorkbenchView: View {
                 .foregroundStyle(Darkroom.tertiary)
             Text(verbatim: value)
                 .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                .monospacedDigit()
                 .foregroundStyle(accent)
         }
-        .padding(.horizontal, 8).padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 6).fill(Darkroom.canvas.opacity(0.75)))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+        .padding(.horizontal, 9).padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Color.white.opacity(0.035)))
     }
 
     private func sectionCard<Content: View>(title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {

@@ -336,11 +336,13 @@ struct CellInspectorCard: View {
                 if let id16 {
                     CellIDPill(id: id16)
                 } else {
+                    let lbl16 = UInt16(truncatingIfNeeded: id32)
                     Text(verbatim: id32 == 0 ? "bg" : "Cell #\(id32)")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .foregroundStyle(id32 == 0 ? Darkroom.secondary : Color.black.opacity(0.85))
-                        .background(Capsule().fill(id32 == 0 ? Color.white.opacity(0.08) : LabelPalette.color(UInt16(truncatingIfNeeded: id32))))
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .foregroundStyle(id32 == 0 ? Darkroom.secondary : LabelPalette.pillTextColor(lbl16))
+                        .background(Capsule().fill(id32 == 0 ? Color.white.opacity(0.08) : LabelPalette.pillFillColor(lbl16)))
+                        .overlay(Capsule().strokeBorder(id32 == 0 ? Color.white.opacity(0.14) : LabelPalette.pillBorderColor(lbl16), lineWidth: 0.8))
                 }
                 if let profile = stats?.signalProfile {
                     Text(verbatim: profile)
@@ -475,8 +477,8 @@ struct CellInspectorCard: View {
                         .foregroundStyle(Darkroom.clipRed.opacity(0.9))
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
-                .disabled(id16 == nil)
-                .help(id16 == nil ? "Erase requires a 16-bit mask layer" : "Erase Cell #\(id32) from the active mask layer")
+                .disabled(id32 == 0)
+                .help("Erase Cell #\(id32) from the active mask layer")
 
                 Spacer(minLength: 2)
 
@@ -952,11 +954,26 @@ struct DIPSRunnerSheet: View {
     let model: AppModel
     @ViewState private var copied = false
 
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
     private var session: DIPSRunnerSession { model.runner }
 
     var body: some View {
         GeometryReader { geo in
-            let consoleHeight = max(84.0, min(176.0, floor(geo.size.height * 0.22)))
+            let maxConfigHeight = max(200.0, floor(geo.size.height * 0.56))
+            let configStack = VStack(alignment: .leading, spacing: 10) {
+                if session.kind == .spots {
+                    spotiflowBatchCard
+                } else if session.kind == .cellpose {
+                    cellposeAnyImageCard
+                } else {
+                    optionsCard
+                }
+                executableRow
+                commandPreview
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
             VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 8) {
                     header
@@ -966,33 +983,26 @@ struct DIPSRunnerSheet: View {
                 .padding(.top, 12)
                 .padding(.bottom, 10)
 
-                Divider().overlay(Darkroom.hairline)
+                Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if session.kind == .spots {
-                            spotiflowBatchCard
-                        } else if session.kind == .cellpose {
-                            cellposeAnyImageCard
-                        } else {
-                            optionsCard
-                        }
-                        executableRow
-                        commandPreview
+                ViewThatFits(in: .vertical) {
+                    configStack
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    ScrollView {
+                        configStack
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                    .frame(maxHeight: maxConfigHeight)
                 }
-                .frame(minHeight: 160, maxHeight: .infinity)
 
-                Divider().overlay(Darkroom.hairline)
+                Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
                 console
-                    .frame(height: consoleHeight)
+                    .frame(minHeight: 160, maxHeight: .infinity)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 10)
 
-                Divider().overlay(Darkroom.hairline)
+                Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
                 footer
                     .padding(.horizontal, 16)
@@ -1059,11 +1069,15 @@ struct DIPSRunnerSheet: View {
             if isDIPSCLIStage && model.isDIPSStudioInstalled {
                 Button {
                     let customDir: URL? = session.inputPath.trimmingCharacters(in: .whitespaces).isEmpty ? nil : session.inputURL
+                    var studioOpts = session.options
+                    if session.kind == .zproject {
+                        studioOpts.projection = session.zprojectMethod
+                    }
                     model.openInDIPSStudio(
                         stage: session.kind,
                         singleStageOnly: true,
                         customPath: customDir,
-                        options: session.options
+                        options: studioOpts
                     )
                 } label: {
                     Label("Open in DIPS Studio", systemImage: "arrow.up.forward.app")
@@ -1090,7 +1104,7 @@ struct DIPSRunnerSheet: View {
 
     private var stepPicker: some View {
         HStack(spacing: 8) {
-            Picker("Step", selection: Binding(get: { session.kind }, set: { model.openRunner($0) })) {
+            Picker("Step", selection: Binding(get: { session.kind }, set: { copied = false; model.openRunner($0) })) {
                 ForEach(DIPSCommandKind.allCases, id: \.self) { kind in
                     Text(verbatim: Self.shortTitle(kind)).tag(kind)
                 }
@@ -1119,7 +1133,9 @@ struct DIPSRunnerSheet: View {
         let resolvedROIs = model.resolveROIGeometries(for: session.cellposeConfig.roiScope)
         let cfgBinding = Binding(get: { session.cellposeConfig }, set: { session.cellposeConfig = $0 })
         let isCustomModel = !CellposeRunConfig.builtinModels.contains(session.cellposeConfig.modelNameOrPath)
-        let isFociPreset = session.cellposeConfig.modelNameOrPath == "cpsam" && session.cellposeConfig.intensityScaling == .log
+        let isFociPreset = session.cellposeConfig.modelNameOrPath == "cpsam"
+            && (session.cellposeConfig.layerName == "Foci"
+                || (session.cellposeConfig.diameterPx > 0 && session.cellposeConfig.diameterPx <= 15 && session.cellposeConfig.cellprobThreshold <= -0.5))
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -1138,9 +1154,9 @@ struct DIPSRunnerSheet: View {
             }
 
             HStack(spacing: 5) {
-                Text("Presets").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
+                Text("Presets").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
                 Button("CellposeSAM") { session.applyCellposePreset("cpsam", bundle: model.bundle) }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: session.cellposeConfig.modelNameOrPath == "cpsam" && !isFociPreset))
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: session.cellposeConfig.modelNameOrPath == "cpsam" && !isFociPreset))
                     .help("Cellpose v4 CellposeSAM foundation model (auto MPS/CUDA GPU)")
                 Button("Nuclei (DAPI)") { session.applyCellposePreset("nuclei", bundle: model.bundle) }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: session.cellposeConfig.modelNameOrPath == "nuclei"))
@@ -1149,7 +1165,7 @@ struct DIPSRunnerSheet: View {
                     .help("Cellpose v3 Cyto3 (Membrane + Nuclear channels)")
                 Button("Foci / Small") { session.applyCellposePreset("foci", bundle: model.bundle) }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: isFociPreset))
-                    .help("CellposeSAM with Log (log1p) intensity compression for bright foci / puncta (prevents saturated hotspots from hiding dimmer spots)")
+                    .help("CellposeSAM tuned for small foci / puncta: Diam = 10 px (upscales small features), Flow = 0.80, Cellprob = -1.0, Min = 5 px, Linear scaling")
                 Spacer(minLength: 4)
                 Button { chooseCustomCellposeModel() } label: {
                     Label("Custom Model…", systemImage: "folder.badge.plus")
@@ -1212,31 +1228,35 @@ struct DIPSRunnerSheet: View {
             HStack(spacing: 12) {
                 HStack(spacing: 4) {
                     Text("Diam (0=auto)").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                    TextField("0", value: cfgBinding.diameterPx, format: .number.precision(.fractionLength(0)))
+                    TextField("0", value: cfgBinding.diameterPx, format: .number.locale(Self.posixLocale).precision(.fractionLength(0)))
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 10.5, design: .monospaced))
+                        .monospacedDigit()
                         .frame(width: 52)
-                    Text("px").font(.system(size: 9.5)).foregroundStyle(Darkroom.tertiary)
+                    Text("px").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
                 }
                 HStack(spacing: 4) {
                     Text("Flow").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                    TextField("0.4", value: cfgBinding.flowThreshold, format: .number.precision(.fractionLength(2)))
+                    TextField("0.40", value: cfgBinding.flowThreshold, format: .number.locale(Self.posixLocale).precision(.fractionLength(2)))
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 10.5, design: .monospaced))
-                        .frame(width: 48)
+                        .monospacedDigit()
+                        .frame(width: 50)
                 }
                 HStack(spacing: 4) {
                     Text("Cellprob").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                    TextField("0.0", value: cfgBinding.cellprobThreshold, format: .number.precision(.fractionLength(1)))
+                    TextField("0.0", value: cfgBinding.cellprobThreshold, format: .number.locale(Self.posixLocale).precision(.fractionLength(1)))
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 10.5, design: .monospaced))
-                        .frame(width: 48)
+                        .monospacedDigit()
+                        .frame(width: 50)
                 }
                 HStack(spacing: 4) {
                     Text("Min px").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                    TextField("15", value: cfgBinding.minSizePx, format: .number)
+                    TextField("15", value: cfgBinding.minSizePx, format: .number.locale(Self.posixLocale))
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 10.5, design: .monospaced))
+                        .monospacedDigit()
                         .frame(width: 48)
                 }
                 HStack(spacing: 4) {
@@ -1304,12 +1324,14 @@ struct DIPSRunnerSheet: View {
 
             HStack(spacing: 6) {
                 Text("Mask").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
-                TextField("Output *_mask.tif path", text: Binding(
-                    get: { session.cellposeOutputMaskPath },
-                    set: { session.setCustomCellposeOutputMaskPath($0) }
-                ))
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 10.5, design: .monospaced))
+                MiddleTruncatingPathField(
+                    placeholder: "Output *_mask.tif path",
+                    text: Binding(
+                        get: { session.cellposeOutputMaskPath },
+                        set: { session.setCustomCellposeOutputMaskPath($0) }
+                    ),
+                    fontSize: 10.5
+                )
                 Button("Choose…") { chooseCellposeOutputMask() }.buttonStyle(DarkroomButtonStyle(compact: true))
                 Toggle("Auto-attach", isOn: Binding(
                     get: { session.autoAttachCellposeMask },
@@ -1408,7 +1430,7 @@ struct DIPSRunnerSheet: View {
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .help("Single general model on non-DAPI fluorescence channels")
                 Button("Compare 3 Models") { session.applyCompareModelsPreset(for: model.bundle) }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
                     .help("Queue general + hybiss + synth_complex into side-by-side named runs for instant F1/consensus comparison")
                 Button("Per-Channel") { session.applyPerChannelPreset(for: model.bundle) }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
@@ -1448,9 +1470,11 @@ struct DIPSRunnerSheet: View {
 
             HStack(spacing: 6) {
                 Text("Output").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
-                TextField("Path to _spots directory", text: Binding(get: { session.spotiflowOutputPath }, set: { session.spotiflowOutputPath = $0 }))
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 10.5, design: .monospaced))
+                MiddleTruncatingPathField(
+                    placeholder: "Path to _spots directory",
+                    text: Binding(get: { session.spotiflowOutputPath }, set: { session.spotiflowOutputPath = $0 }),
+                    fontSize: 10.5
+                )
                 Button("Choose…") { chooseSpotiflowOutput() }.buttonStyle(DarkroomButtonStyle(compact: true))
             }
         }
@@ -1543,11 +1567,12 @@ struct DIPSRunnerSheet: View {
                 }
             )
             HStack(spacing: 3) {
-                Text("p≥").font(.system(size: 9.5, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
-                TextField("0.3", value: probBinding, format: .number.precision(.fractionLength(2)))
+                Text("p≥").font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
+                TextField("0.30", value: probBinding, format: .number.locale(Self.posixLocale).precision(.fractionLength(2)))
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 10, design: .monospaced))
-                .frame(width: 44)
+                .monospacedDigit()
+                .frame(width: 46)
             }
 
             Toggle("HM", isOn: Binding(
@@ -1578,9 +1603,11 @@ struct DIPSRunnerSheet: View {
                 .foregroundStyle(Darkroom.secondary)
             HStack(spacing: 6) {
                 Text("Input").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
-                TextField("Folder or file", text: Binding(get: { session.inputPath }, set: { session.inputPath = $0 }))
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11, design: .monospaced))
+                MiddleTruncatingPathField(
+                    placeholder: "Folder or file",
+                    text: Binding(get: { session.inputPath }, set: { session.inputPath = $0 }),
+                    fontSize: 11
+                )
                 Button("Choose…") { chooseInput() }.buttonStyle(DarkroomButtonStyle(compact: true))
             }
             optionFields
@@ -1598,77 +1625,109 @@ struct DIPSRunnerSheet: View {
         switch session.kind {
         case .process:
             HStack(spacing: 12) {
-                field("projection", o.projection)
-                field("tiff format", o.tiffFormat)
+                field("Projection", o.projection, helpText: "CLI flag: --projection")
+                field("TIFF format", o.tiffFormat, helpText: "CLI flag: --tiff-format")
             }
-            HStack(spacing: 12) {
-                toggle("--skip-ffc", o.skipFFC)
-                toggle("--skip-ca", o.skipCA)
-                toggle("--store-raw", o.storeRaw)
+            HStack(spacing: 14) {
+                toggle("Skip flat-field (FFC)", o.skipFFC, helpText: "CLI flag: --skip-ffc")
+                toggle("Skip chromatic aberration (CA)", o.skipCA, helpText: "CLI flag: --skip-ca")
+                toggle("Save raw planes", o.storeRaw, helpText: "CLI flag: --store-raw")
             }
-            HStack(spacing: 12) {
-                toggle("--store-multichannel", o.storeMultichannel)
-                toggle("--force", o.force)
+            HStack(spacing: 14) {
+                toggle("Save multichannel TIFF", o.storeMultichannel, helpText: "CLI flag: --store-multichannel")
+                toggle("Overwrite existing", o.force, helpText: "CLI flag: --force")
             }
         case .denoise:
             HStack(spacing: 12) {
                 Stepper(value: o.denoiseEpochs, in: 1...200) {
-                    Text(verbatim: "--epochs \(session.options.denoiseEpochs)")
+                    Text(verbatim: "Epochs: \(session.options.denoiseEpochs)")
                         .font(.system(size: 11, design: .monospaced))
+                        .monospacedDigit()
                 }
                 .frame(width: 170)
-                field("mode", o.denoiseMode)
+                .help("CLI flag: --epochs")
+                field("Mode", o.denoiseMode, helpText: "CLI flag: --mode")
             }
         case .stitch:
             HStack(spacing: 12) {
-                field("--registration", o.stitchRegistration)
-                toggle("--gpu", o.stitchUseGPU)
-                toggle("diagnostics", o.stitchDiagnostics)
+                field("Registration", o.stitchRegistration, helpText: "CLI flag: --registration")
+                toggle("Use GPU", o.stitchUseGPU, helpText: "CLI flag: --gpu")
+                toggle("Diagnostics", o.stitchDiagnostics, helpText: "CLI flag: --diagnostics")
                 if session.supportsStitchBorderCrop {
-                    toggle("--crop-black-borders", o.stitchCropBlackBorders)
+                    toggle("Crop black borders", o.stitchCropBlackBorders, helpText: "CLI flag: --crop-black-borders")
                 }
             }
         case .segment:
             HStack(spacing: 12) {
-                field("--channel", o.segmentChannel)
-                field("--model", o.segmentModel)
-                toggle("--gpu", o.segmentUseGPU)
+                HStack(spacing: 4) {
+                    Text("Mode").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
+                    Picker("", selection: o.segmentMode) {
+                        Text("auto").tag("auto")
+                        Text("stitched").tag("stitched")
+                        Text("tiles").tag("tiles")
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 104)
+                }
+                .help("CLI flag: --mode")
+                field("Channel", o.segmentChannel, helpText: "CLI flag: --channel")
+                field("Model", o.segmentModel, helpText: "CLI flag: --model")
+                toggle("Use GPU", o.segmentUseGPU, helpText: "CLI flag: --gpu")
             }
         case .stats:
             HStack(spacing: 12) {
-                field("--background-mode", o.statsBackgroundMode)
+                field("Background", o.statsBackgroundMode, helpText: "CLI flag: --background-mode")
                 HStack(spacing: 4) {
-                    Text("--snr-threshold").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
-                    TextField("", value: o.statsSNRThreshold, format: .number)
+                    Text("SNR threshold").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
+                    TextField("3.0", value: o.statsSNRThreshold, format: .number.locale(Self.posixLocale).precision(.fractionLength(0...2)))
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11, design: .monospaced))
+                        .monospacedDigit()
                         .frame(width: 54)
                 }
-                toggle("visualize", o.statsVisualize)
+                .help("CLI flag: --snr-threshold")
+                toggle("Save QC plots", o.statsVisualize, helpText: "CLI flag: --visualize")
             }
         case .spots, .cellpose:
             EmptyView()
         case .zproject:
             HStack(spacing: 12) {
-                field("projection", o.projection)
+                HStack(spacing: 4) {
+                    Text("Method").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
+                    Picker("", selection: Binding(get: { session.zprojectMethod }, set: { session.zprojectMethod = $0 })) {
+                        ForEach(DIPSRunnerSession.zprojectMethods, id: \.self) { m in
+                            Text(verbatim: m).tag(m)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 128)
+                }
+                .help("CLI flag: --method")
+                Spacer()
             }
         }
     }
 
-    private func field(_ title: String, _ binding: Binding<String>) -> some View {
+    private func field(_ title: String, _ binding: Binding<String>, helpText: String? = nil) -> some View {
         HStack(spacing: 4) {
             Text(verbatim: title).font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
             TextField("", text: binding)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11, design: .monospaced))
         }
+        .help(helpText ?? title)
     }
 
-    private func toggle(_ title: String, _ binding: Binding<Bool>) -> some View {
+    private func toggle(_ title: String, _ binding: Binding<Bool>, helpText: String? = nil) -> some View {
         Toggle(isOn: binding) {
-            Text(verbatim: title).font(.system(size: 11, design: .monospaced))
+            Text(verbatim: title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Darkroom.text)
         }
         .toggleStyle(.checkbox)
+        .help(helpText ?? title)
     }
 
     private var executableRow: some View {
@@ -1751,6 +1810,9 @@ struct DIPSRunnerSheet: View {
         .frame(minHeight: 36, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.35)))
         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
+        .onChange(of: previewText) { _, _ in
+            if copied { copied = false }
+        }
     }
 
     private var console: some View {
@@ -1792,6 +1854,16 @@ struct DIPSRunnerSheet: View {
                     Text("Output belongs to previous image")
                         .font(.system(size: 10))
                         .foregroundStyle(Darkroom.amber)
+                } else if session.kind == .cellpose && session.lastCellposeObjectCount == 0 {
+                    HStack(spacing: 5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.amber)
+                        Text("0 objects segmented — try Diam 8–15 px, Flow 0.8, Cellprob -1.0, or Linear/Display scaling")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.amber)
+                            .lineLimit(2)
+                    }
                 } else if session.kind == .cellpose && session.lastCellposeDidAutoAttach {
                     Button {
                         model.showRunnerSheet = false
@@ -1849,7 +1921,7 @@ struct DIPSRunnerSheet: View {
                         currentT: model.bundle?.stackDimensions?.currentT
                     )
                 } label: { Label(runLabel, systemImage: "play.fill") }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true))
                     .disabled(runDisabled)
                     .help(runHelp)
                     .keyboardShortcut(.return, modifiers: .command)
@@ -1927,6 +1999,47 @@ struct DIPSRunnerSheet: View {
             model.loadSpotiflowFromDirectory(outDir)
             return
         }
+        if session.kind == .zproject {
+            let inputURL: URL? = {
+                if !session.inputPath.trimmingCharacters(in: .whitespaces).isEmpty {
+                    return session.inputURL
+                }
+                return model.bundle?.sourceURLs.first ?? model.bundle?.sourceDirectory
+            }()
+            if let inputURL {
+                let fm = FileManager.default
+                let trimmedMethod = session.zprojectMethod.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let method = DIPSRunnerSession.zprojectMethods.contains(trimmedMethod) ? trimmedMethod : "maximum"
+                var isDir: ObjCBool = false
+                fm.fileExists(atPath: inputURL.path, isDirectory: &isDir)
+                let outURL: URL = isDir.boolValue
+                    ? inputURL.deletingLastPathComponent().appendingPathComponent("\(inputURL.lastPathComponent)_\(method)", isDirectory: true)
+                    : inputURL.deletingLastPathComponent().appendingPathComponent("\(inputURL.deletingPathExtension().lastPathComponent)_\(method).tif")
+                if fm.fileExists(atPath: outURL.path) {
+                    if isDir.boolValue {
+                        let topTiffs = ((try? fm.contentsOfDirectory(at: outURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
+                            .filter { ["tif", "tiff"].contains($0.pathExtension.lowercased()) }
+                            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                        if !topTiffs.isEmpty {
+                            model.reload(urls: [outURL])
+                            return
+                        }
+                        if let enumerator = fm.enumerator(at: outURL, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+                            var found: [URL] = []
+                            for case let fileURL as URL in enumerator where ["tif", "tiff"].contains(fileURL.pathExtension.lowercased()) {
+                                found.append(fileURL)
+                            }
+                            if let first = found.sorted(by: { $0.path < $1.path }).first {
+                                model.reload(urls: [first])
+                                return
+                            }
+                        }
+                    }
+                    model.reload(urls: [outURL])
+                    return
+                }
+            }
+        }
         // For DIPS CLI steps (Process, Denoise, Stitch, Segment, Stats), re-inspect the experiment on disk
         // and advance straight to the newly produced stage output (especially when starting from raw .ims tiles!).
         let probeURL: URL? = {
@@ -1980,7 +2093,16 @@ struct DIPSRunnerSheet: View {
     private func chooseCellposeOutputMask() {
         let panel = NSSavePanel()
         panel.title = "Choose Output Cellpose Mask TIFF"
-        panel.nameFieldStringValue = URL(fileURLWithPath: session.cellposeOutputMaskPath).lastPathComponent
+        panel.allowedContentTypes = [.tiff]
+        let existingPath = session.cellposeOutputMaskPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !existingPath.isEmpty {
+            let existingURL = URL(fileURLWithPath: existingPath)
+            panel.directoryURL = existingURL.deletingLastPathComponent()
+            panel.nameFieldStringValue = existingURL.lastPathComponent
+        } else {
+            panel.directoryURL = model.bundle?.sourceDirectory
+            panel.nameFieldStringValue = "cellpose_mask.tif"
+        }
         if panel.runModal() == .OK, let url = panel.url {
             session.setCustomCellposeOutputMaskPath(url.path)
         }
@@ -2013,6 +2135,50 @@ struct DIPSRunnerSheet: View {
         panel.title = "Choose local Spotiflow model directory"
         if panel.runModal() == .OK, let url = panel.url {
             session.addSpotiflowRun(model: url.path, label: url.lastPathComponent, bundle: model.bundle)
+        }
+    }
+}
+
+/// Editable path field that displays crisp middle-truncation at rest (keeping the filename visible)
+/// and switches to a native scrollable `TextField` on click.
+private struct MiddleTruncatingPathField: View {
+    let placeholder: String
+    @Binding var text: String
+    var fontSize: CGFloat = 10.5
+
+    @ViewState private var isEditing = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        Group {
+            if isEditing {
+                TextField(placeholder, text: $text)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: fontSize, design: .monospaced))
+                    .focused($isFocused)
+                    .onAppear { isFocused = true }
+                    .onSubmit { isEditing = false }
+                    .onExitCommand { isEditing = false }
+                    .onChange(of: isFocused) { _, focused in
+                        if !focused { isEditing = false }
+                    }
+            } else {
+                Text(verbatim: text.isEmpty ? placeholder : text)
+                    .font(.system(size: fontSize, design: .monospaced))
+                    .foregroundStyle(text.isEmpty ? Darkroom.tertiary : Darkroom.text)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.white.opacity(0.14)))
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        isEditing = true
+                    }
+                    .help(text.isEmpty ? placeholder : "\(text)\nClick to edit path")
+            }
         }
     }
 }

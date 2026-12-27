@@ -102,7 +102,8 @@ extension AppModel {
 
     func resetSpatialState() {
         spatialLoadToken += 1
-        spatialMaskToken += 1
+        spatialMaskAToken += 1
+        spatialMaskBToken += 1
         spatialBundle = nil
         spatialGeneration += 1
         showSpatialPoints = false
@@ -194,8 +195,16 @@ extension AppModel {
                 self.compareSource = .externalPartner
                 self.arbitraryPartnerURL = url
                 self.arbitraryPartnerLabel = label ?? DIPSInspector.tiffStem(of: url)
+                self.showPartnerBlink = false
+                self.preSoloPartnerVisibility = nil
+                self.withImplicitUndoSuppressed {
+                    self.partnerNudge = .identity
+                }
                 self.initPartnerChannelStates(from: loaded, manifest: self.spatialBundle?.manifest)
                 self.compareMode = defaultMode
+                if self.isSimpleMode {
+                    self.setWorkspaceMode(.advanced, userInitiated: false)
+                }
                 self.compareGeneration += 1
                 if !self.managedROIs.isEmpty { self.measureManagedROIs() }
                 self.bumpDisplayRevision()
@@ -245,8 +254,8 @@ extension AppModel {
     /// float32 registration error map, priority ROIs, and optional primary + partner microscopy images.
     /// Defaults to darkroom-first open (`autoOpenWorkbench = false`, Split-Wipe active when partner exists,
     /// RNA transcript cloud off at overview zoom so the fluorescence canvas stays crisp and uncluttered).
-    func openSpatialBundle(at bundleURL: URL, autoOpenWorkbench: Bool = false) {
-        beginSpatialBundleLoading(title: bundleURL.lastPathComponent)
+    func openSpatialBundle(at bundleURL: URL, autoOpenWorkbench: Bool = false, isFolderStep: Bool = false) {
+        beginSpatialBundleLoading(title: bundleURL.lastPathComponent, preserveFolderStep: isFolderStep)
         spatialLoadToken += 1
         let token = spatialLoadToken
 
@@ -339,9 +348,16 @@ extension AppModel {
                 if error is CancellationError { return }
                 self.failSpatialBundleLoading("Could not open spatial bundle: \(error.localizedDescription)")
             case .success(let payload):
+                self.previousFolderIndexBeforeStep = nil
                 let savedProjectRestore = self.pendingProjectRestore
                 self.pendingProjectRestore = nil
                 self.installSpatialPrimaryBundle(payload.primary, windowTitle: payload.spatial.manifest.studyName)
+                if self.pendingOpenWithSeams {
+                    if payload.primary.stitchOverlay != nil {
+                        self.showStitchSeams = true
+                    }
+                    self.pendingOpenWithSeams = false
+                }
                 self.spatialBundle = payload.spatial
                 self.spatialMaskA = payload.spatial.maskA
                 self.spatialMaskB = payload.spatial.maskB
@@ -448,10 +464,52 @@ extension AppModel {
         guard let sb = spatialBundle else { return }
         guard id != spatialMaskAId else { return }
         spatialMaskAId = id
+        spatialMaskAToken += 1
         guard let id, let desc = sb.maskDescriptors.first(where: { $0.id == id }) else {
+            let oldURL = spatialMaskA?.url.standardizedFileURL
+            let staleIDs = Set(
+                maskLayers
+                    .filter { layer in
+                        (layer.name == "Spatial Mask A" && (layer.source == .spatial || layer.source == .dips))
+                            || (oldURL != nil && layer.url?.standardizedFileURL == oldURL)
+                    }
+                    .map(\.id)
+            )
+            let removedActive = activeMaskLayerID.map { staleIDs.contains($0) } ?? false
+            let removedBundleSource = bundleMaskSourceLayerID.map { staleIDs.contains($0) } ?? false
+            if !staleIDs.isEmpty {
+                maskLayers.removeAll { staleIDs.contains($0.id) }
+                for lid in staleIDs {
+                    maskPlanes32ByID.removeValue(forKey: lid)
+                    effectiveMask32Cache.removeValue(forKey: lid)
+                    dirtyMaskLayerIDs.remove(lid)
+                    customColoredMaskLayerIDs.remove(lid)
+                }
+            }
+            if let oldURL {
+                for (layerID, plane32) in maskPlanes32ByID where plane32.url.standardizedFileURL == oldURL {
+                    maskPlanes32ByID.removeValue(forKey: layerID)
+                    effectiveMask32Cache.removeValue(forKey: layerID)
+                }
+            }
+            effectiveMask32Cache.removeAll()
+            lastMaskStats = nil
+            lastMaskStatsFingerprint = nil
             spatialMaskA = nil
             showDualMaskOverlay = false
+            if removedActive || removedBundleSource || (maskLayers.isEmpty && bundle?.maskPlane != nil) {
+                if let next = maskLayers.first(where: \.isVisible) ?? maskLayers.first {
+                    selectMaskLayer(next.id)
+                } else {
+                    activeMaskLayerID = nil
+                    clearMaskPlane()
+                }
+            } else {
+                setSelectedCell(id32: nil)
+                rebindSpotCellIDsToActiveMask()
+            }
             spatialMaskGeneration += 1
+            bumpMaskLayerVersion()
             requestRedraw()
             return
         }
@@ -462,10 +520,18 @@ extension AppModel {
         guard let sb = spatialBundle else { return }
         guard id != spatialMaskBId else { return }
         spatialMaskBId = id
+        spatialMaskBToken += 1
         guard let id, let desc = sb.maskDescriptors.first(where: { $0.id == id }) else {
+            if let oldURL = spatialMaskB?.url.standardizedFileURL {
+                for (layerID, plane32) in maskPlanes32ByID where plane32.url.standardizedFileURL == oldURL {
+                    maskPlanes32ByID.removeValue(forKey: layerID)
+                    effectiveMask32Cache.removeValue(forKey: layerID)
+                }
+            }
             spatialMaskB = nil
             showDualMaskOverlay = false
             spatialMaskGeneration += 1
+            bumpMaskLayerVersion()
             requestRedraw()
             return
         }
@@ -473,22 +539,59 @@ extension AppModel {
     }
 
     private func loadSpatialMask(descriptor: SpatialMaskDescriptor, bundleURL: URL, fallbackW: Int, fallbackH: Int, isA: Bool) {
-        spatialMaskToken += 1
-        let token = spatialMaskToken
+        let token: Int
+        if isA {
+            spatialMaskAToken += 1
+            token = spatialMaskAToken
+        } else {
+            spatialMaskBToken += 1
+            token = spatialMaskBToken
+        }
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
                 Result { try SpatialCompanionLoader.loadMask(descriptor, bundleURL: bundleURL, fallbackWidth: fallbackW, fallbackHeight: fallbackH) }
             }.value
-            guard let self, token == self.spatialMaskToken else { return }
+            guard let self else { return }
+            let isCurrent = isA ? (token == self.spatialMaskAToken) : (token == self.spatialMaskBToken)
+            guard isCurrent else { return }
             switch result {
             case .success(let mask):
                 if isA {
                     self.spatialMaskA = mask
+                    self.lastMaskStats = nil
+                    self.lastMaskStatsFingerprint = nil
+                    if let idx = self.maskLayers.firstIndex(where: { $0.name == "Spatial Mask A" && ($0.source == .spatial || $0.source == .dips) }) {
+                        let layerID = self.maskLayers[idx].id
+                        let plane16 = mask.toUInt16TIFFPlane()
+                        self.maskLayers[idx].url = mask.url
+                        self.maskLayers[idx].plane = plane16
+                        self.maskLayers[idx].objectCount = mask.uniqueCellCount
+                        self.maskLayers[idx].excludedCellIDs = []
+                        self.maskLayers[idx].flaggedCellIDs = []
+                        self.dirtyMaskLayerIDs.remove(layerID)
+                        self.maskPlanes32ByID[layerID] = mask
+                        self.effectiveMask32Cache.removeValue(forKey: layerID)
+                        if self.activeMaskLayerID == layerID {
+                            self.attachMaskPlane(
+                                plane16,
+                                url: mask.url,
+                                cellCount: mask.uniqueCellCount,
+                                sourceLayerID: layerID,
+                                forceShowMasks: self.showMasks
+                            )
+                            self.rebindSpotCellIDsToActiveMask()
+                            if self.showMaskManager { self.extractActiveMaskStats() }
+                        }
+                    } else {
+                        self.effectiveMask32Cache.removeAll()
+                    }
+                    self.setSelectedCell(id32: nil)
                 } else {
                     self.spatialMaskB = mask
                     if self.spatialMaskA != nil { self.showDualMaskOverlay = true }
                 }
                 self.spatialMaskGeneration += 1
+                self.bumpMaskLayerVersion()
                 self.requestRedraw()
             case .failure(let error):
                 self.errorMessage = "Could not load mask “\(descriptor.label)”: \(error.localizedDescription)"
@@ -584,6 +687,7 @@ extension AppModel {
 
     func flyToPriorityROI(_ roi: SpatialPriorityROI) {
         if splitGrid { toggleSplitGrid() }
+        clearSpatialCellSelection()
         let r = roi.rectPx
         selectedPriorityROIID = roi.id
         if r.width >= Self.minROISizePx, r.height >= Self.minROISizePx {
@@ -836,7 +940,9 @@ extension AppModel {
     func setPartnerChannelVisible(_ index: Int, _ visible: Bool) {
         guard partnerChannelStates.indices.contains(index) else { return }
         recordUndo("Toggle Partner Ch \(index + 1)")
+        preSoloPartnerVisibility = nil
         partnerChannelStates[index].isVisible = visible
+        syncLockedRecipeIfNeeded()
         bumpDisplayRevision()
         requestRedraw()
     }
@@ -932,13 +1038,20 @@ extension AppModel {
     func soloPartnerChannel(_ index: Int) {
         guard partnerChannelStates.count > 1, partnerChannelStates.indices.contains(index) else { return }
         recordUndo("Solo Partner Ch \(index + 1)")
-        if isPartnerChannelSoloed(index), let prior = preSoloPartnerVisibility, prior.count == partnerChannelStates.count {
-            for i in partnerChannelStates.indices { partnerChannelStates[i].isVisible = prior[i] }
+        if isPartnerChannelSoloed(index) {
+            if let prior = preSoloPartnerVisibility, prior.count == partnerChannelStates.count {
+                for i in partnerChannelStates.indices { partnerChannelStates[i].isVisible = prior[i] }
+            } else {
+                for i in partnerChannelStates.indices { partnerChannelStates[i].isVisible = true }
+            }
             preSoloPartnerVisibility = nil
         } else {
-            preSoloPartnerVisibility = partnerChannelStates.map(\.isVisible)
+            if preSoloPartnerVisibility == nil {
+                preSoloPartnerVisibility = partnerChannelStates.map(\.isVisible)
+            }
             for i in partnerChannelStates.indices { partnerChannelStates[i].isVisible = (i == index) }
         }
+        syncLockedRecipeIfNeeded()
         bumpDisplayRevision()
         requestRedraw()
     }
@@ -1035,6 +1148,9 @@ extension AppModel {
             flashStatus("Exited landmark placement mode")
         } else {
             if splitGrid { toggleSplitGrid() }
+            if compareMode == .wipe {
+                setCompare(.anaglyph)
+            }
             exitAllInteractiveModes(keeping: "landmark")
             isPlacingLandmark = true
             showBigWarpLandmarks = true
@@ -1299,6 +1415,7 @@ extension AppModel {
             let exitCode: Int32
             let output: String
             let reloadedPartner: ChannelBundle?
+            let updatedManifest: SpatialManifest?
             let updatedRegistration: SpatialRegistrationReport?
             let reloadedErrorMap: SpatialErrorMap?
             let replaceError: String?
@@ -1319,7 +1436,7 @@ extension AppModel {
                 } catch {
                     return RefitResult(
                         exitCode: -1, output: "Launch failed: \(error.localizedDescription)",
-                        reloadedPartner: nil, updatedRegistration: nil, reloadedErrorMap: nil, replaceError: nil
+                        reloadedPartner: nil, updatedManifest: nil, updatedRegistration: nil, reloadedErrorMap: nil, replaceError: nil
                     )
                 }
                 let outData = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -1328,7 +1445,7 @@ extension AppModel {
                 guard proc.terminationStatus == 0 else {
                     return RefitResult(
                         exitCode: proc.terminationStatus, output: text,
-                        reloadedPartner: nil, updatedRegistration: nil, reloadedErrorMap: nil, replaceError: nil
+                        reloadedPartner: nil, updatedManifest: nil, updatedRegistration: nil, reloadedErrorMap: nil, replaceError: nil
                     )
                 }
 
@@ -1353,8 +1470,32 @@ extension AppModel {
                     }
                 }
 
+                // When the original partner was non-TIFF (e.g. `.ims`), update `manifest.json` (`partner_image`)
+                // so reloading the `.fgspatial` bundle points at the warped `images/partner.tif` instead of the un-warped `.ims`.
+                var updatedManifest: SpatialManifest? = nil
+                if isNonTIFFPartner && replaceErr == nil && fm.fileExists(atPath: targetWarpedPartnerURL.path) {
+                    let manifestURL = outDir.appendingPathComponent("manifest.json")
+                    if let mData = try? Data(contentsOf: manifestURL),
+                       var mObj = try? JSONSerialization.jsonObject(with: mData) as? [String: Any] {
+                        let stdOut = outDir.standardizedFileURL.path
+                        let stdTarget = targetWarpedPartnerURL.standardizedFileURL.path
+                        let prefix = stdOut.hasSuffix("/") ? stdOut : (stdOut + "/")
+                        let relPath = stdTarget.hasPrefix(prefix)
+                            ? String(stdTarget.dropFirst(prefix.count))
+                            : targetWarpedPartnerURL.path
+                        mObj["partner_image"] = relPath
+                        if let encoded = try? JSONSerialization.data(withJSONObject: mObj, options: [.prettyPrinted, .sortedKeys]) {
+                            try? encoded.write(to: manifestURL, options: .atomic)
+                            updatedManifest = try? JSONDecoder().decode(SpatialManifest.self, from: encoded)
+                        }
+                    }
+                }
+
                 ChannelLoader.invalidateCaches()
-                let reloadedPartner = try? SpatialCompanionLoader.loadPartnerChannels(at: targetWarpedPartnerURL, manifest: manifest)
+                let reloadedPartner = try? SpatialCompanionLoader.loadPartnerChannels(
+                    at: targetWarpedPartnerURL,
+                    manifest: updatedManifest ?? manifest
+                )
 
                 // Persist clean identity manual_nudge AND preserve prior `z_alignment` in registration.json.
                 try? SpatialCompanionLoader.saveManualNudge(.identity, toRegistrationURL: regURL)
@@ -1387,6 +1528,7 @@ extension AppModel {
                     exitCode: 0,
                     output: text,
                     reloadedPartner: reloadedPartner,
+                    updatedManifest: updatedManifest,
                     updatedRegistration: updatedReg,
                     reloadedErrorMap: freshMap,
                     replaceError: replaceErr
@@ -1436,7 +1578,7 @@ extension AppModel {
 
                 self.spatialBundle = SpatialBundle(
                     bundleURL: currentSB.bundleURL,
-                    manifest: currentSB.manifest,
+                    manifest: outcome.updatedManifest ?? currentSB.manifest,
                     primaryImageURL: currentSB.primaryImageURL,
                     partnerImageURL: targetWarpedPartnerURL,
                     registration: finalReg,

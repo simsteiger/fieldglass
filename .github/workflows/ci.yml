@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main, "feature/*" ]
+    branches: [ main ]
     paths-ignore:
       - "docs/**"
       - "README.md"
@@ -29,6 +29,7 @@ on:
       - "mkdocs.yml"
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/PULL_REQUEST_TEMPLATE.md"
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -40,9 +41,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
-      - name: Verify Swift toolchain
-        run: swift --version
+        with:
+          fetch-depth: 0
 
       - name: Run engineering & safety guardrails
         run: |
@@ -59,20 +59,63 @@ jobs:
             exit 1
           fi
 
-      - name: Build FieldglassCore and FieldglassApp (zero warnings check)
-        run: swift build -Xswiftc -warnings-as-errors
-
-      - name: Run Swift Testing suite
-        run: |
-          PLUGIN="/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib"
-          if [[ -f "${PLUGIN}" ]]; then
-            swift test -Xswiftc -warnings-as-errors -Xswiftc -load-plugin-library -Xswiftc "${PLUGIN}"
-          else
-            swift test -Xswiftc -warnings-as-errors
-          fi
-
       - name: Validate packaging scripts and Homebrew Cask syntax
         run: |
           bash -n scripts/build-app.sh
           bash -n scripts/package-dmg.sh
           ruby -c packaging/homebrew/fieldglass.rb
+
+      - name: Verify Swift toolchain and compute unified flags
+        id: swift
+        run: |
+          swift --version
+          SWIFT_VER="$(swift --version | head -n 1 | shasum -a 256 | cut -c1-12)"
+          echo "ver=${SWIFT_VER}" >> "$GITHUB_OUTPUT"
+
+          # On macOS 15 with Xcode 16+, Swift discovers libTestingMacros automatically.
+          # Only pass the CLT testing plugin path on Command-Line-Tools-only hosts so
+          # swift test and swift build share identical -Xswiftc flags and reuse FieldglassCore.
+          SWIFT_FLAGS="-Xswiftc -warnings-as-errors"
+          CLT_PLUGIN_DIR="/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing"
+          if ! xcrun --find xcodebuild >/dev/null 2>&1 && [[ -f "${CLT_PLUGIN_DIR}/libTestingMacros.dylib" ]]; then
+            SWIFT_FLAGS="${SWIFT_FLAGS} -Xswiftc -plugin-path -Xswiftc ${CLT_PLUGIN_DIR}"
+          fi
+          echo "flags=${SWIFT_FLAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Swift .build artifacts
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: swift-debug-${{ runner.os }}-${{ steps.swift.outputs.ver }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
+          restore-keys: |
+            swift-debug-${{ runner.os }}-${{ steps.swift.outputs.ver }}-
+
+      - name: Build FieldglassCore and run Swift Testing suite
+        run: |
+          read -r -a SWIFT_FLAGS <<< "${{ steps.swift.outputs.flags }}"
+          swift test "${SWIFT_FLAGS[@]}"
+
+      - name: Build FieldglassApp (path-aware zero-warnings check)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          SHOULD_BUILD_APP=1
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${BASE_REF}" ]]; then
+            if ! git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+              git fetch --no-tags --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" || true
+            fi
+            if CHANGED_FILES="$(git diff --name-only "origin/${BASE_REF}...HEAD" 2>/dev/null)" && [[ -n "${CHANGED_FILES}" ]]; then
+              if ! printf '%s\n' "${CHANGED_FILES}" | grep -qE '^(Package\.swift|Package\.resolved|\.github/workflows/ci\.yml|Sources/FieldglassApp/|Sources/FieldglassCore/)'; then
+                SHOULD_BUILD_APP=0
+              fi
+            fi
+          fi
+
+          if [[ "${SHOULD_BUILD_APP}" -eq 0 ]]; then
+            echo "Skipping FieldglassApp GUI compile: PR did not modify Package.swift, Package.resolved, .github/workflows/ci.yml, Sources/FieldglassApp/, or Sources/FieldglassCore/."
+            exit 0
+          fi
+
+          read -r -a SWIFT_FLAGS <<< "${{ steps.swift.outputs.flags }}"
+          swift build --product Fieldglass "${SWIFT_FLAGS[@]}"

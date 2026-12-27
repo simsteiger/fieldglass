@@ -22,12 +22,50 @@ public struct ZVolumeSource: Sendable {
     public let physicalSizeXUm: Double?
     public let physicalSizeYUm: Double?
     public let spacingZUm: Double?
-    /// Offset to subtract from current-image coordinates to get source-volume local coordinates
+    /// Offset to subtract from scaled full-resolution coordinates to get source-volume local coordinates
     /// (zero when viewing an `.ims` or single tile; `tile.solvedX / tile.solvedY` when mapping from a 2D stitch!).
     public let originOffsetX: Double
     public let originOffsetY: Double
+    /// Coordinate scale from current `ChannelBundle` pixels to full-resolution source-volume space
+    /// (`> 1` when `bundle` is an overview/downsampled view of a larger mosaic or stack).
+    public let coordinateScaleX: Double
+    public let coordinateScaleY: Double
     public let channelLabels: [String]
     public let channelWavelengths: [Int?]
+
+    public init(
+        backend: Backend,
+        sourceDescription: String,
+        fileURL: URL,
+        width: Int,
+        height: Int,
+        sizeZ: Int,
+        physicalSizeXUm: Double?,
+        physicalSizeYUm: Double?,
+        spacingZUm: Double?,
+        originOffsetX: Double,
+        originOffsetY: Double,
+        coordinateScaleX: Double = 1.0,
+        coordinateScaleY: Double = 1.0,
+        channelLabels: [String],
+        channelWavelengths: [Int?]
+    ) {
+        self.backend = backend
+        self.sourceDescription = sourceDescription
+        self.fileURL = fileURL
+        self.width = width
+        self.height = height
+        self.sizeZ = sizeZ
+        self.physicalSizeXUm = physicalSizeXUm
+        self.physicalSizeYUm = physicalSizeYUm
+        self.spacingZUm = spacingZUm
+        self.originOffsetX = originOffsetX
+        self.originOffsetY = originOffsetY
+        self.coordinateScaleX = coordinateScaleX.isFinite && coordinateScaleX > 0 ? coordinateScaleX : 1.0
+        self.coordinateScaleY = coordinateScaleY.isFinite && coordinateScaleY > 0 ? coordinateScaleY : 1.0
+        self.channelLabels = channelLabels
+        self.channelWavelengths = channelWavelengths
+    }
 
     /// Physical Z/XY anisotropy factor (e.g. `0.375 / 0.1206 = 3.11×`), clamped safely for crisp display.
     public var zAspectRatio: Double {
@@ -209,38 +247,80 @@ public enum ZOrthoExtractor {
         targetImagePoint: CGPoint?,
         targetRect: CGRect? = nil
     ) -> ZVolumeSource? {
+        let firstSourceURL = bundle.sourceURLs.first ?? bundle.channels.first?.plane.url
+        let isOMEZarr = bundle.fileFormat == "OME-Zarr"
+            || (firstSourceURL.map(OMEZarrReader.isOMEZarrDirectory) ?? false)
+        // OME-Zarr stores cannot be sliced through TIFFReader/IMSReader; guard cleanly.
+        guard !isOMEZarr else { return nil }
+
+        let downsample = max(1, bundle.overviewDownsampleFactor)
+        let fullMosaicW = Double(bundle.originalWidth ?? (bundle.width * downsample))
+        let fullMosaicH = Double(bundle.originalHeight ?? (bundle.height * downsample))
+        let overviewScaleX = downsample > 1 ? fullMosaicW / Double(max(1, bundle.width)) : 1.0
+        let overviewScaleY = downsample > 1 ? fullMosaicH / Double(max(1, bundle.height)) : 1.0
+
+        func nativePhysicalX(_ sourcePhysX: Double?, scaleX: Double) -> Double? {
+            if let s = sourcePhysX, s.isFinite, s > 0 { return s }
+            guard let bx = bundle.physicalSizeXUm, bx.isFinite, bx > 0 else { return nil }
+            return scaleX > 1.0 ? (bx / scaleX) : bx
+        }
+        func nativePhysicalY(_ sourcePhysY: Double?, scaleY: Double) -> Double? {
+            if let s = sourcePhysY, s.isFinite, s > 0 { return s }
+            guard let by = bundle.physicalSizeYUm, by.isFinite, by > 0 else { return nil }
+            return scaleY > 1.0 ? (by / scaleY) : by
+        }
+
         // Case 1: The currently open bundle is ALREADY a 3D Z-stack!
         if let dims = bundle.stackDimensions, dims.sizeZ > 1, let firstURL = bundle.sourceURLs.first {
-            if firstURL.pathExtension.lowercased() == "ims", let idx = try? IMSReader.inspectStack(url: firstURL), idx.sizeZ > 1 {
+            if firstURL.pathExtension.lowercased() == "ims",
+               let idx = try? IMSReader.inspectStack(url: firstURL), idx.sizeZ > 1 {
+                let sX = (downsample > 1 && idx.width != bundle.width)
+                    ? Double(idx.width) / Double(max(1, bundle.width))
+                    : 1.0
+                let sY = (downsample > 1 && idx.height != bundle.height)
+                    ? Double(idx.height) / Double(max(1, bundle.height))
+                    : 1.0
                 return ZVolumeSource(
                     backend: .ims(idx),
                     sourceDescription: "Open .ims (\(idx.sizeZ) Z)",
                     fileURL: firstURL,
                     width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
-                    physicalSizeXUm: idx.physicalSizeXUm ?? bundle.physicalSizeXUm,
-                    physicalSizeYUm: idx.physicalSizeYUm ?? bundle.physicalSizeYUm,
+                    physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: sX),
+                    physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: sY),
                     spacingZUm: idx.spacingZUm ?? dims.spacingZUm,
                     originOffsetX: 0, originOffsetY: 0,
+                    coordinateScaleX: sX, coordinateScaleY: sY,
                     channelLabels: idx.channels.enumerated().map { i, c in c.excitation.map { "\($0) nm" } ?? c.name ?? "Ch \(i + 1)" },
                     channelWavelengths: idx.channels.map(\.excitation)
                 )
             }
-            return ZVolumeSource(
-                backend: .tiffStack(bundle.sourceURLs, sizeC: bundle.channels.count, sizeZ: dims.sizeZ, width: bundle.width, height: bundle.height),
-                sourceDescription: "Open Z-Stack (\(dims.sizeZ) Z)",
-                fileURL: firstURL,
-                width: bundle.width, height: bundle.height, sizeZ: dims.sizeZ,
-                physicalSizeXUm: bundle.physicalSizeXUm,
-                physicalSizeYUm: bundle.physicalSizeYUm,
-                spacingZUm: dims.spacingZUm,
-                originOffsetX: 0, originOffsetY: 0,
-                channelLabels: bundle.channels.map(\.label),
-                channelWavelengths: bundle.channels.map(\.wavelengthNm)
-            )
+            // Guard non-TIFF or single-plane files cleanly by verifying TIFFReader stack geometry first.
+            if let idx = try? TIFFReader.inspectStack(url: firstURL),
+               idx.sizeZ > 1, idx.width > 0, idx.height > 0 {
+                let sX = (downsample > 1 && idx.width != bundle.width)
+                    ? Double(idx.width) / Double(max(1, bundle.width))
+                    : 1.0
+                let sY = (downsample > 1 && idx.height != bundle.height)
+                    ? Double(idx.height) / Double(max(1, bundle.height))
+                    : 1.0
+                return ZVolumeSource(
+                    backend: .tiffStack(bundle.sourceURLs, sizeC: bundle.channels.count, sizeZ: idx.sizeZ, width: idx.width, height: idx.height),
+                    sourceDescription: "Open Z-Stack (\(idx.sizeZ) Z)",
+                    fileURL: firstURL,
+                    width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
+                    physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: sX),
+                    physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: sY),
+                    spacingZUm: idx.spacingZUm ?? dims.spacingZUm,
+                    originOffsetX: 0, originOffsetY: 0,
+                    coordinateScaleX: sX, coordinateScaleY: sY,
+                    channelLabels: bundle.channels.map(\.label),
+                    channelWavelengths: bundle.channels.map(\.wavelengthNm)
+                )
+            }
+            return nil
         }
 
-        let firstURL = bundle.sourceURLs.first ?? bundle.channels.first?.plane.url
-        guard let firstURL else { return nil }
+        guard let firstURL = firstSourceURL else { return nil }
         let expRoot = bundle.dipsOverview?.experimentRoot ?? DIPSFiles.experimentRoot(containing: firstURL)
         let fm = FileManager.default
 
@@ -255,19 +335,28 @@ public enum ZOrthoExtractor {
                 for dir in stackStitchCandidates where DIPSFiles.isDirectory(dir) {
                     if let multi = DIPSFiles.imageTIFFs(dir).first(where: { $0.lastPathComponent.lowercased().contains("fused") || $0.lastPathComponent.lowercased().contains("multichannel") }),
                        let idx = try? TIFFReader.inspectStack(url: multi),
-                       idx.sizeZ > 1, idx.width == bundle.width, idx.height == bundle.height {
-                        return ZVolumeSource(
-                            backend: .tiffStack([multi], sizeC: idx.sizeC, sizeZ: idx.sizeZ, width: idx.width, height: idx.height),
-                            sourceDescription: "Stitched Z-Stack (\(idx.sizeZ) Z)",
-                            fileURL: multi,
-                            width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
-                            physicalSizeXUm: idx.physicalSizeXUm ?? bundle.physicalSizeXUm,
-                            physicalSizeYUm: idx.physicalSizeYUm ?? bundle.physicalSizeYUm,
-                            spacingZUm: idx.spacingZUm,
-                            originOffsetX: 0, originOffsetY: 0,
-                            channelLabels: bundle.channels.map(\.label),
-                            channelWavelengths: bundle.channels.map(\.wavelengthNm)
-                        )
+                       idx.sizeZ > 1 {
+                        let matchesBundle = (idx.width == bundle.width && idx.height == bundle.height)
+                        let matchesFullRes = downsample > 1
+                            && abs(Double(idx.width) - fullMosaicW) <= Double(downsample)
+                            && abs(Double(idx.height) - fullMosaicH) <= Double(downsample)
+                        if matchesBundle || matchesFullRes {
+                            let sX = matchesBundle ? 1.0 : Double(idx.width) / Double(max(1, bundle.width))
+                            let sY = matchesBundle ? 1.0 : Double(idx.height) / Double(max(1, bundle.height))
+                            return ZVolumeSource(
+                                backend: .tiffStack([multi], sizeC: idx.sizeC, sizeZ: idx.sizeZ, width: idx.width, height: idx.height),
+                                sourceDescription: "Stitched Z-Stack (\(idx.sizeZ) Z)",
+                                fileURL: multi,
+                                width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
+                                physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: sX),
+                                physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: sY),
+                                spacingZUm: idx.spacingZUm,
+                                originOffsetX: 0, originOffsetY: 0,
+                                coordinateScaleX: sX, coordinateScaleY: sY,
+                                channelLabels: bundle.channels.map(\.label),
+                                channelWavelengths: bundle.channels.map(\.wavelengthNm)
+                            )
+                        }
                     }
                 }
             }
@@ -279,18 +368,20 @@ public enum ZOrthoExtractor {
             if let tile, let expRoot {
                 if let imsURL = findIMSFile(fieldID: tile.id, in: expRoot, fm: fm),
                    let idx = try? IMSReader.inspectStack(url: imsURL), idx.sizeZ > 1 {
-                    let tileOriginX = tile.normX * Double(bundle.width)
-                    let tileOriginY = tile.normY * Double(bundle.height)
+                    let tileOriginX = tile.normX * fullMosaicW
+                    let tileOriginY = tile.normY * fullMosaicH
                     return ZVolumeSource(
                         backend: .ims(idx),
                         sourceDescription: "Original Tile F\(tile.id) · \(imsURL.lastPathComponent) (\(idx.sizeZ) Z)",
                         fileURL: imsURL,
                         width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
-                        physicalSizeXUm: idx.physicalSizeXUm ?? bundle.physicalSizeXUm,
-                        physicalSizeYUm: idx.physicalSizeYUm ?? bundle.physicalSizeYUm,
+                        physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: overviewScaleX),
+                        physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: overviewScaleY),
                         spacingZUm: idx.spacingZUm,
                         originOffsetX: tileOriginX,
                         originOffsetY: tileOriginY,
+                        coordinateScaleX: overviewScaleX,
+                        coordinateScaleY: overviewScaleY,
                         channelLabels: idx.channels.enumerated().map { i, c in c.excitation.map { "\($0) nm" } ?? c.name ?? "Ch \(i + 1)" },
                         channelWavelengths: idx.channels.map(\.excitation)
                     )
@@ -303,15 +394,22 @@ public enum ZOrthoExtractor {
             let fieldID = ProcessCorrectionAnalyzer.extractFieldID(from: firstURL.lastPathComponent)
             if let imsURL = findIMSFile(fieldID: fieldID, in: expRoot, fm: fm),
                let idx = try? IMSReader.inspectStack(url: imsURL), idx.sizeZ > 1 {
+                let sX = (downsample > 1 && idx.width != bundle.width)
+                    ? Double(idx.width) / Double(max(1, bundle.width))
+                    : 1.0
+                let sY = (downsample > 1 && idx.height != bundle.height)
+                    ? Double(idx.height) / Double(max(1, bundle.height))
+                    : 1.0
                 return ZVolumeSource(
                     backend: .ims(idx),
                     sourceDescription: "Original .ims · \(imsURL.lastPathComponent) (\(idx.sizeZ) Z)",
                     fileURL: imsURL,
                     width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
-                    physicalSizeXUm: idx.physicalSizeXUm ?? bundle.physicalSizeXUm,
-                    physicalSizeYUm: idx.physicalSizeYUm ?? bundle.physicalSizeYUm,
+                    physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: sX),
+                    physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: sY),
                     spacingZUm: idx.spacingZUm,
                     originOffsetX: 0, originOffsetY: 0,
+                    coordinateScaleX: sX, coordinateScaleY: sY,
                     channelLabels: idx.channels.enumerated().map { i, c in c.excitation.map { "\($0) nm" } ?? c.name ?? "Ch \(i + 1)" },
                     channelWavelengths: idx.channels.map(\.excitation)
                 )
@@ -321,15 +419,22 @@ public enum ZOrthoExtractor {
             if DIPSFiles.isDirectory(stackDir),
                let stackURL = findMatchingStackTIFF(fieldID: fieldID, in: stackDir),
                let idx = try? TIFFReader.inspectStack(url: stackURL), idx.sizeZ > 1 {
+                let sX = (downsample > 1 && idx.width != bundle.width)
+                    ? Double(idx.width) / Double(max(1, bundle.width))
+                    : 1.0
+                let sY = (downsample > 1 && idx.height != bundle.height)
+                    ? Double(idx.height) / Double(max(1, bundle.height))
+                    : 1.0
                 return ZVolumeSource(
                     backend: .tiffStack([stackURL], sizeC: idx.sizeC, sizeZ: idx.sizeZ, width: idx.width, height: idx.height),
                     sourceDescription: "DIPS _TIF_Stack · \(stackURL.lastPathComponent) (\(idx.sizeZ) Z)",
                     fileURL: stackURL,
                     width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
-                    physicalSizeXUm: idx.physicalSizeXUm ?? bundle.physicalSizeXUm,
-                    physicalSizeYUm: idx.physicalSizeYUm ?? bundle.physicalSizeYUm,
+                    physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: sX),
+                    physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: sY),
                     spacingZUm: idx.spacingZUm,
                     originOffsetX: 0, originOffsetY: 0,
+                    coordinateScaleX: sX, coordinateScaleY: sY,
                     channelLabels: bundle.channels.map(\.label),
                     channelWavelengths: bundle.channels.map(\.wavelengthNm)
                 )
@@ -339,8 +444,17 @@ public enum ZOrthoExtractor {
     }
 
     /// Fast check whether a bundle likely has a 3D Z source (open Z-stack, raw .ims, or DIPS _TIF_Stack).
+    /// Returns `false` cleanly for OME-Zarr stores and single-plane non-stack images.
     public static func likelyHasZSource(for bundle: ChannelBundle) -> Bool {
-        if let d = bundle.stackDimensions, d.sizeZ > 1 { return true }
+        let firstURL = bundle.sourceURLs.first ?? bundle.channels.first?.plane.url
+        if bundle.fileFormat == "OME-Zarr" || (firstURL.map(OMEZarrReader.isOMEZarrDirectory) ?? false) {
+            return false
+        }
+        if let d = bundle.stackDimensions, d.sizeZ > 1 {
+            guard let u = firstURL else { return false }
+            let ext = u.pathExtension.lowercased()
+            return ext == "ims" || ext == "tif" || ext == "tiff" || ext == "lsm" || ext == "stk"
+        }
         if let ov = bundle.dipsOverview {
             if ov.steps.contains(where: { $0.step == .rawIMS && $0.isPresent }) { return true }
             if DIPSFiles.isDirectory(ov.experimentRoot.appendingPathComponent("_TIF_Stack", isDirectory: true)) {
@@ -353,7 +467,7 @@ public enum ZOrthoExtractor {
     // MARK: - 2. Extract 3D Cell / ROI Orthogonal Volume
 
     /// Extracts a cropped 3D volume around `rectInBundle` (in current bundle coordinates) for all channels.
-    /// Regions larger than `512 × 512` are cleanly center-cropped around `rectInBundle`'s center (never top-left truncated!).
+    /// Accounts for `source.coordinateScaleX/Y` (overview downsample factor) and guards single-plane stacks cleanly.
     public static func extractCellVolume(
         bundle: ChannelBundle,
         source: ZVolumeSource,
@@ -362,11 +476,17 @@ public enum ZOrthoExtractor {
         highlightCellID: UInt16? = nil,
         spots: [SpotiflowSpot] = []
     ) throws -> CellZOrthoVolume {
-        // Map bundle rect into source-volume local pixel coordinates
-        let rawMinX = Int(floor(rectInBundle.minX - source.originOffsetX))
-        let rawMinY = Int(floor(rectInBundle.minY - source.originOffsetY))
-        let rawMaxX = Int(ceil(rectInBundle.maxX - source.originOffsetX))
-        let rawMaxY = Int(ceil(rectInBundle.maxY - source.originOffsetY))
+        guard source.sizeZ > 1 else {
+            throw FieldglassError.fileUnreadable(source.fileURL, "3D orthogonal extraction requires a multi-Z stack (found \(source.sizeZ) Z plane).")
+        }
+        let scaleX = source.coordinateScaleX
+        let scaleY = source.coordinateScaleY
+
+        // Map bundle rect (possibly overview-downsampled) into full-res source-volume local pixel coordinates
+        let rawMinX = Int(floor(Double(rectInBundle.minX) * scaleX - source.originOffsetX))
+        let rawMinY = Int(floor(Double(rectInBundle.minY) * scaleY - source.originOffsetY))
+        let rawMaxX = Int(ceil(Double(rectInBundle.maxX) * scaleX - source.originOffsetX))
+        let rawMaxY = Int(ceil(Double(rectInBundle.maxY) * scaleY - source.originOffsetY))
 
         var x0 = min(max(0, rawMinX), max(0, source.width - 1))
         var y0 = min(max(0, rawMinY), max(0, source.height - 1))
@@ -392,30 +512,30 @@ public enum ZOrthoExtractor {
         let rawVolumes = try readAllChannelsSubvolume(source: source, x: x0, y: y0, width: w, height: h, tIndex: tIndex)
         let channels = buildChannelVolumes(rawVolumes: rawVolumes, source: source, bundle: bundle)
 
-        // Optional local Cellpose mask crop
+        // Optional local Cellpose mask crop (inverse-mapped cleanly when bundle is overview-downsampled)
         var maskCrop: [UInt16]? = nil
         if let mask = bundle.maskPlane {
             var crop = [UInt16](repeating: 0, count: w * h)
-            let bx0 = Int(round(Double(x0) + source.originOffsetX))
-            let by0 = Int(round(Double(y0) + source.originOffsetY))
+            let invScaleX = 1.0 / max(1e-9, scaleX)
+            let invScaleY = 1.0 / max(1e-9, scaleY)
             for dy in 0..<h {
-                let my = by0 + dy
+                let my = Int(((Double(y0 + dy) + source.originOffsetY) * invScaleY).rounded(.down))
                 guard my >= 0, my < mask.height else { continue }
+                let mRow = my * mask.width
+                let cRow = dy * w
                 for dx in 0..<w {
-                    let mx = bx0 + dx
+                    let mx = Int(((Double(x0 + dx) + source.originOffsetX) * invScaleX).rounded(.down))
                     guard mx >= 0, mx < mask.width else { continue }
-                    crop[dy * w + dx] = mask.pixels[my * mask.width + mx]
+                    crop[cRow + dx] = mask.pixels[mRow + mx]
                 }
             }
             maskCrop = crop
         }
 
-        // Local Spotiflow spots inside crop
-        let bundleX0 = Double(x0) + source.originOffsetX
-        let bundleY0 = Double(y0) + source.originOffsetY
+        // Local Spotiflow spots inside crop (scaled from bundle overview coords to source crop coords)
         let localSpots: [(x: Double, y: Double, z: Double?, nm: Int?, channelLabel: String, prob: Double)] = spots.compactMap { s in
-            let lx = s.xPx - bundleX0
-            let ly = s.yPx - bundleY0
+            let lx = s.xPx * scaleX - source.originOffsetX - Double(x0)
+            let ly = s.yPx * scaleY - source.originOffsetY - Double(y0)
             guard lx >= 0, lx < Double(w), ly >= 0, ly < Double(h) else { return nil }
             return (lx, ly, s.zPx, s.wavelengthNm, s.channelLabel, s.probability)
         }
@@ -450,16 +570,23 @@ public enum ZOrthoExtractor {
         endInBundle: CGPoint,
         lineWidthPx: Int = 1
     ) throws -> LineZCrossSection {
-        let sx = Double(startInBundle.x) - source.originOffsetX
-        let sy = Double(startInBundle.y) - source.originOffsetY
-        let ex = Double(endInBundle.x) - source.originOffsetX
-        let ey = Double(endInBundle.y) - source.originOffsetY
+        guard source.sizeZ > 1 else {
+            throw FieldglassError.fileUnreadable(source.fileURL, "Line-Z extraction requires a multi-Z stack (found \(source.sizeZ) Z plane).")
+        }
+        let scaleX = source.coordinateScaleX
+        let scaleY = source.coordinateScaleY
+        let sx = Double(startInBundle.x) * scaleX - source.originOffsetX
+        let sy = Double(startInBundle.y) * scaleY - source.originOffsetY
+        let ex = Double(endInBundle.x) * scaleX - source.originOffsetX
+        let ey = Double(endInBundle.y) * scaleY - source.originOffsetY
 
         let dx = ex - sx
         let dy = ey - sy
         let dist = max(1.0, (dx * dx + dy * dy).squareRoot())
         let steps = max(2, min(1024, Int(dist.rounded()) + 1))
-        let lw = max(1, min(51, lineWidthPx))
+        let avgScale = 0.5 * (scaleX + scaleY)
+        let scaledLW = Int((Double(max(1, lineWidthPx)) * avgScale).rounded())
+        let lw = max(1, min(51, scaledLW))
         let halfW = Double(lw - 1) * 0.5
         // Unit perpendicular normal
         let nx = -dy / dist

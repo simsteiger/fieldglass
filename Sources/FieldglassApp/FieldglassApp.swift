@@ -28,6 +28,13 @@ enum FieldglassMain {
             }
             return
         }
+        if let auditIdx = args.firstIndex(of: "--capture-design-audit") {
+            let outPath = auditIdx + 1 < args.count ? args[auditIdx + 1] : "/tmp/fieldglass-design-audit"
+            MainActor.assumeIsolated {
+                GUISelfTest.captureDesignAudit(outputDirectory: HeadlessCLI.resolve(outPath))
+            }
+            return
+        }
         if let exitCode = HeadlessCLI.runIfRequested(arguments: args) {
             exit(exitCode)
         }
@@ -110,26 +117,42 @@ enum HeadlessCLI {
             case "--seams": showSeams = true
             case "--grid": exportGrid = true
             case "--diff":
-                if i + 1 < args.count {
-                    diffPartnerURL = resolve(args[i + 1])
-                    i += 1
+                guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else {
+                    printError("--diff requires a partner image path.\n\n\(usage)")
+                    return 2
                 }
+                diffPartnerURL = resolve(args[i + 1])
+                i += 1
             case "--diff-gain":
-                if i + 1 < args.count, let g = Float(args[i + 1]), g > 0 {
-                    diffGain = g
-                    i += 1
+                guard i + 1 < args.count else {
+                    printError("--diff-gain requires a positive number (e.g. --diff-gain 3.0).\n\n\(usage)")
+                    return 2
                 }
+                guard let g = Float(args[i + 1]), g.isFinite, g > 0 else {
+                    printError("invalid --diff-gain value '\(args[i + 1])' (must be > 0).\n\n\(usage)")
+                    return 2
+                }
+                diffGain = g
+                i += 1
             case "--recipe":
-                if i + 1 < args.count {
-                    recipeURL = resolve(args[i + 1])
-                    i += 1
+                guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else {
+                    printError("--recipe requires a .fieldglass.json path.\n\n\(usage)")
+                    return 2
                 }
+                recipeURL = resolve(args[i + 1])
+                i += 1
             case "--mip": computeMIP = true
             case "--z":
-                if i + 1 < args.count, let z1 = Int(args[i + 1]), z1 >= 1 {
-                    requestedZ = z1 - 1
-                    i += 1
+                guard i + 1 < args.count else {
+                    printError("--z requires a 1-based slice index (>= 1).\n\n\(usage)")
+                    return 2
                 }
+                guard let z1 = Int(args[i + 1]), z1 >= 1 else {
+                    printError("invalid --z slice index '\(args[i + 1])' (must be an integer >= 1).\n\n\(usage)")
+                    return 2
+                }
+                requestedZ = z1 - 1
+                i += 1
             default:
                 if a.hasPrefix("-") { continue }
                 inputs.append(resolve(a))
@@ -151,6 +174,17 @@ enum HeadlessCLI {
                 let partner = try ChannelLoader.load(urls: [partnerURL], zIndex: requestedZ, tIndex: 0, mip: computeMIP)
                 try HeadlessExporter.exportStageDifferencePNG(current: bundle, partner: partner, to: outputURL,
                                                               gain: diffGain, showScaleBar: showScaleBar)
+            } else if exportGrid && showSeams {
+                var cfg = ExportConfiguration()
+                cfg.format = .png
+                cfg.layout = .splitGrid
+                cfg.showRaw = showRaw
+                cfg.showClipOverlay = showClip
+                cfg.showMasks = showMasks
+                cfg.showScaleBar = showScaleBar
+                cfg.showStitchSeams = true
+                cfg.splitGridVisibleOnly = false
+                try HeadlessExporter.exportConfigured(bundle: bundle, config: cfg, to: outputURL)
             } else if exportGrid {
                 try HeadlessExporter.exportSplitGridPNG(bundle: bundle, to: outputURL, showRaw: showRaw,
                                                         showClipOverlay: showClip, showMasks: showMasks, showScaleBar: showScaleBar)
@@ -160,7 +194,9 @@ enum HeadlessCLI {
                                                showScaleBar: showScaleBar, showStitchSeams: showSeams)
             }
             printSummary(bundle: bundle, output: outputURL, showRaw: showRaw, showClip: showClip, showMasks: showMasks,
-                         showScaleBar: showScaleBar, elapsed: Date().timeIntervalSince(started))
+                         showScaleBar: showScaleBar, showSeams: showSeams, exportGrid: exportGrid,
+                         diffPartnerURL: diffPartnerURL, diffGain: diffGain,
+                         elapsed: Date().timeIntervalSince(started))
             return 0
         } catch {
             printError(error.localizedDescription)
@@ -180,7 +216,8 @@ enum HeadlessCLI {
     }
 
     private static func printSummary(bundle: ChannelBundle, output: URL, showRaw: Bool, showClip: Bool, showMasks: Bool,
-                                     showScaleBar: Bool, elapsed: TimeInterval) {
+                                     showScaleBar: Bool, showSeams: Bool, exportGrid: Bool,
+                                     diffPartnerURL: URL?, diffGain: Float, elapsed: TimeInterval) {
         var lines: [String] = []
         lines.append("Fieldglass headless export")
         lines.append("  source     : \(bundle.title)  (\(bundle.sourceDirectory.path))")
@@ -227,8 +264,15 @@ enum HeadlessCLI {
             lines.append(line)
         }
         lines.append("  clip warns : \(clipChannels) channel(s), \(clipPixels) saturated px")
-        let opts = [showRaw ? "raw" : nil, showClip ? "clip-overlay" : nil, showMasks ? "masks" : nil,
-                    showScaleBar && bundle.hasValidCalibration ? "scale-bar" : nil].compactMap { $0 }
+        let opts: [String] = [
+            showRaw ? "raw" : nil,
+            showClip ? "clip-overlay" : nil,
+            showMasks ? "masks" : nil,
+            showScaleBar && bundle.hasValidCalibration ? "scale-bar" : nil,
+            showSeams ? "seams" : nil,
+            exportGrid ? "grid" : nil,
+            diffPartnerURL.map { String(format: "diff(%@ ×%.1f)", $0.lastPathComponent, diffGain) },
+        ].compactMap { $0 }
         if !opts.isEmpty {
             lines.append("  options    : \(opts.joined(separator: " "))")
         }
@@ -260,11 +304,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var keyUpMonitor: Any?
     private var pointerZoomMonitor: Any?
     private weak var activeScrollCanvas: CompositorMTKView?
+    private weak var activeMagnifyCanvas: CompositorMTKView?
+    private weak var lastFocusedDarkroomModel: AppModel?
     private var openRecentMenu: NSMenu?
     private let initialURLs: [URL]
     private let quickViewURLs: [URL]
     private let startInBackground: Bool
     private let openWithSeams: Bool
+    var isRunningSelfTest: Bool = false
 
     init(initialURLs: [URL], quickViewURLs: [URL] = [], startInBackground: Bool = false, openWithSeams: Bool = false) {
         self.initialURLs = initialURLs
@@ -282,6 +329,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return match.model
         }
         return model
+    }
+
+    /// Active darkroom/QuickView model even when a global singleton window (Preferences / Shortcuts) is key.
+    static var activeWindowModel: AppModel? {
+        guard let app = shared else { return nil }
+        if app.quickView.isKeyPanel { return app.quickView.model }
+        if let key = NSApp.keyWindow {
+            if key === app.window { return app.model }
+            if let match = app.extraDarkroomWindows.first(where: { $0.window === key || $0.workbench.isWorkbenchWindow(key) }) {
+                return match.model
+            }
+        }
+        if let last = app.lastFocusedDarkroomModel {
+            if last === app.model || last === app.quickView.model
+                || app.extraDarkroomWindows.contains(where: { $0.model === last }) {
+                return last
+            }
+        }
+        return app.model
     }
 
     /// True while a text field (e.g. the numeric B/W entry) has keyboard focus: plain-letter menu
@@ -326,8 +392,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let screenPt = NSEvent.mouseLocation
             switch event.type {
             case .magnify:
-                guard let (_, canvas) = self.canvasUnderPointer(for: screenPt), canvas.hasModelBundle else { return event }
+                if event.phase == [] {
+                    self.activeMagnifyCanvas = nil
+                    guard let (_, canvas) = self.canvasUnderPointer(for: screenPt), canvas.hasModelBundle else { return event }
+                    canvas.handleMagnify(magnification: Double(event.magnification), screenPoint: screenPt)
+                    return nil
+                }
+                if event.phase == .began {
+                    if let (_, canvas) = self.canvasUnderPointer(for: screenPt), canvas.hasModelBundle {
+                        self.activeMagnifyCanvas = canvas
+                    } else {
+                        self.activeMagnifyCanvas = nil
+                        return event
+                    }
+                } else if self.activeMagnifyCanvas == nil {
+                    if let (_, canvas) = self.canvasUnderPointer(for: screenPt), canvas.hasModelBundle {
+                        self.activeMagnifyCanvas = canvas
+                    } else {
+                        return event
+                    }
+                }
+                guard let canvas = self.activeMagnifyCanvas, canvas.hasModelBundle else {
+                    self.activeMagnifyCanvas = nil
+                    return event
+                }
                 canvas.handleMagnify(magnification: Double(event.magnification), screenPoint: screenPt)
+                if event.phase == .ended || event.phase == .cancelled {
+                    self.activeMagnifyCanvas = nil
+                }
                 return nil
             case .smartMagnify:
                 guard let (_, canvas) = self.canvasUnderPointer(for: screenPt), canvas.hasModelBundle else { return event }
@@ -395,7 +487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         showMainWindow()
         if !initialURLs.isEmpty {
             if openWithSeams { model.pendingOpenWithSeams = true }
-            model.open(urls: initialURLs)
+            model.handleDroppedURLs(initialURLs)
         }
     }
 
@@ -429,11 +521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         Task { [weak self] in
             let files = await Task.detached(priority: .userInitiated) {
-                urls.flatMap { url -> [URL] in
-                    var isDir: ObjCBool = false
-                    FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-                    return isDir.boolValue ? ChannelLoader.listTIFFsInDirectory(of: url.appendingPathComponent("_")) : [url]
-                }
+                FijiBridge.stageFijiIncompatibleFiles(urls, expandDirectories: true)
             }.value
             FijiBridge.open(files) { [weak self] message, isError in
                 if isError { self?.showError(message) }
@@ -504,17 +592,203 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return false
     }
 
-    /// ⌘Q / Quit Fieldglass: ALWAYS terminates immediately even when workbench subwindows or QuickView are open.
+    /// ⌘Q / Quit Fieldglass: checks ALL darkroom windows (even when minimized/hidden) for unsaved cropouts,
+    /// unsaved dirty mask layers, and active running DIPS/Cellpose/Spotiflow jobs before terminating.
+    /// Defers destructive discard actions across multi-window prompts until EVERY window is confirmed!
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isRunningSelfTest
+            || CommandLine.arguments.contains("--gui-self-test")
+            || CommandLine.arguments.contains("--capture-design-audit") {
+            finalizeTerminationCleanup()
+            return .terminateNow
+        }
+
+        // Flush any pending auto-save sidecars first so auto-saved mask edits never cause false prompts.
+        model.flushPendingAutoSaveSidecarIfNeeded()
+        for extra in extraDarkroomWindows {
+            extra.model.flushPendingAutoSaveSidecarIfNeeded()
+        }
+
+        var guarded: [(window: NSWindow?, model: AppModel)] = []
+        if let win = window, (model.bundle != nil || model.runner.isRunning),
+           modelNeedsCloseOrQuitGuard(model) {
+            guarded.append((win, model))
+        }
+        for extra in extraDarkroomWindows
+            where (extra.model.bundle != nil || extra.model.runner.isRunning) && modelNeedsCloseOrQuitGuard(extra.model) {
+            guarded.append((extra.window, extra.model))
+        }
+        if quickView.model.runner.isRunning {
+            guarded.append((quickView.hudPanel, quickView.model))
+        }
+
+        if guarded.isEmpty {
+            finalizeTerminationCleanup()
+            return .terminateNow
+        }
+        Task { @MainActor [weak self] in
+            self?.promptUnsavedWorkBeforeQuit(remaining: guarded, pendingDiscards: [], pendingJobCancels: [])
+        }
+        return .terminateLater
+    }
+
+    private func modelNeedsCloseOrQuitGuard(_ m: AppModel) -> Bool {
+        let hasUnsavedCrop = m.isUnsavedCropWorkspace && m.bundle != nil
+        let hasDirtyMasks = !m.dirtyMaskLayerIDs.isEmpty && m.bundle != nil
+        let hasRunningJob = m.runner.isRunning
+        return hasUnsavedCrop || hasDirtyMasks || hasRunningJob
+    }
+
+    private func promptUnsavedWorkBeforeQuit(
+        remaining: [(window: NSWindow?, model: AppModel)],
+        pendingDiscards: [AppModel],
+        pendingJobCancels: [AppModel]
+    ) {
+        var queue = remaining
+        var discards = pendingDiscards
+        var jobCancels = pendingJobCancels
+
+        while !queue.isEmpty {
+            let next = queue.removeFirst()
+            let m = next.model
+            let hasUnsavedCrop = m.isUnsavedCropWorkspace && m.bundle != nil
+            let hasDirtyMasks = !m.dirtyMaskLayerIDs.isEmpty && m.bundle != nil
+            let hasRunningJob = m.runner.isRunning
+            guard hasUnsavedCrop || hasDirtyMasks || hasRunningJob else { continue }
+
+            if let win = next.window {
+                if win.isMiniaturized { win.deminiaturize(nil) }
+                win.makeKeyAndOrderFront(nil)
+            }
+            NSApp.activate()
+
+            let winTitle = next.window?.title ?? m.bundle?.title ?? "Fieldglass"
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+
+            if hasUnsavedCrop {
+                alert.messageText = "Save cropped dataset “\(winTitle)” before quitting?"
+                var details = "This cropped workspace has not been saved yet. Save it as a 16-bit TIFF, .fgproject, or split-channel folder, or discard it."
+                if hasRunningJob {
+                    details += " Quitting will also cancel the running \(m.runner.kind.rawValue) job."
+                }
+                alert.informativeText = details
+                alert.addButton(withTitle: "Save Dataset…")
+                alert.addButton(withTitle: hasRunningJob ? "Discard & Stop Job" : "Discard")
+                alert.addButton(withTitle: "Cancel")
+                let response = alert.runModal()
+                switch response {
+                case .alertFirstButtonReturn:
+                    let rest = queue
+                    let capturedDiscards = discards
+                    var capturedCancels = jobCancels
+                    if hasRunningJob { capturedCancels.append(m) }
+                    m.presentSaveDatasetPanel(
+                        onSaved: { [weak self] in
+                            self?.promptUnsavedWorkBeforeQuit(
+                                remaining: rest,
+                                pendingDiscards: capturedDiscards,
+                                pendingJobCancels: capturedCancels
+                            )
+                        },
+                        onDismissWithoutSaving: {
+                            NSApp.reply(toApplicationShouldTerminate: false)
+                        }
+                    )
+                    return
+                case .alertSecondButtonReturn:
+                    discards.append(m)
+                    if hasRunningJob { jobCancels.append(m) }
+                    continue
+                default:
+                    NSApp.reply(toApplicationShouldTerminate: false)
+                    return
+                }
+            } else if hasDirtyMasks {
+                let dirtyCount = m.dirtyMaskLayerIDs.count
+                alert.messageText = "Save \(dirtyCount) edited mask layer\(dirtyCount == 1 ? "" : "s") in “\(winTitle)” before quitting?"
+                var details = "Unsaved segmentation mask edits exist in this workspace. Save them before quitting, or discard your mask edits."
+                if hasRunningJob {
+                    details += " Quitting will also cancel the running \(m.runner.kind.rawValue) job."
+                }
+                alert.informativeText = details
+                alert.addButton(withTitle: "Save Dataset / Masks…")
+                alert.addButton(withTitle: hasRunningJob ? "Discard & Stop Job" : "Discard")
+                alert.addButton(withTitle: "Cancel")
+                let response = alert.runModal()
+                switch response {
+                case .alertFirstButtonReturn:
+                    let rest = queue
+                    let capturedDiscards = discards
+                    var capturedCancels = jobCancels
+                    if hasRunningJob { capturedCancels.append(m) }
+                    m.presentSaveDatasetPanel(
+                        onSaved: { [weak self] in
+                            self?.promptUnsavedWorkBeforeQuit(
+                                remaining: rest,
+                                pendingDiscards: capturedDiscards,
+                                pendingJobCancels: capturedCancels
+                            )
+                        },
+                        onDismissWithoutSaving: {
+                            NSApp.reply(toApplicationShouldTerminate: false)
+                        }
+                    )
+                    return
+                case .alertSecondButtonReturn:
+                    discards.append(m)
+                    if hasRunningJob { jobCancels.append(m) }
+                    continue
+                default:
+                    NSApp.reply(toApplicationShouldTerminate: false)
+                    return
+                }
+            } else {
+                alert.messageText = "Cancel running \(m.runner.kind.rawValue) job in “\(winTitle)” and quit?"
+                alert.informativeText = "A background processing job is still running. Quitting now will terminate the subprocess."
+                alert.addButton(withTitle: "Stop Job & Quit")
+                alert.addButton(withTitle: "Cancel")
+                let response = alert.runModal()
+                switch response {
+                case .alertFirstButtonReturn:
+                    jobCancels.append(m)
+                    continue
+                default:
+                    NSApp.reply(toApplicationShouldTerminate: false)
+                    return
+                }
+            }
+        }
+
+        // All windows confirmed: apply deferred destructive discard & job-cancel actions atomically before exiting.
+        for m in jobCancels {
+            m.runner.cancel()
+        }
+        for m in discards {
+            m.isUnsavedCropWorkspace = false
+            m.dirtyMaskLayerIDs.removeAll()
+            m.cleanupStagedCropCacheDirectory()
+        }
+        finalizeTerminationCleanup()
+        NSApp.reply(toApplicationShouldTerminate: true)
+    }
+
+    private func finalizeTerminationCleanup() {
         if let m = pointerZoomMonitor { NSEvent.removeMonitor(m); pointerZoomMonitor = nil }
         if let m = mainKeyMonitor { NSEvent.removeMonitor(m); mainKeyMonitor = nil }
         if let m = keyUpMonitor { NSEvent.removeMonitor(m); keyUpMonitor = nil }
+        model.flushPendingAutoSaveSidecarIfNeeded()
         workbenchWindows.closeAll()
+        model.cleanupStagedCropCacheDirectory()
+        model.runner.cleanupStagedTempTIFF()
         for extra in extraDarkroomWindows {
+            extra.model.flushPendingAutoSaveSidecarIfNeeded()
             extra.workbench.closeAll()
+            extra.model.cleanupStagedCropCacheDirectory()
+            extra.model.runner.cleanupStagedTempTIFF()
         }
+        quickView.model.runner.cleanupStagedTempTIFF()
         quickView.close()
-        return .terminateNow
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -540,6 +814,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationWillResignActive(_ notification: Notification) {
+        activeScrollCanvas = nil
+        activeMagnifyCanvas = nil
         clearAllSpacePanning()
     }
 
@@ -548,6 +824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func showMainWindow() {
         if window == nil { makeWindow() }
         guard let win = window else { return }
+        WindowSyncManager.shared.register(model)
         model.setCleanView(false) // controls must never be hidden when the window is (re)opened
         if win.isMiniaturized { win.deminiaturize(nil) }
         let screen = (NSScreen.main ?? win.screen)?.visibleFrame
@@ -602,37 +879,121 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     // MARK: NSWindowDelegate
 
+    func noteQuickViewFocused() {
+        lastFocusedDarkroomModel = quickView.model
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow else { return }
+        if win === window {
+            lastFocusedDarkroomModel = model
+        } else if let match = extraDarkroomWindows.first(where: { $0.window === win }) {
+            lastFocusedDarkroomModel = match.model
+        }
+    }
+
     func windowDidResignKey(_ notification: Notification) {
         clearAllSpacePanning()
     }
 
-    /// Prompts to save or discard unsaved cropped workspace windows before closing them,
-    /// so accidental ⌘W never silently destroys an unsaved cropout.
+    /// Prompts to save or discard unsaved cropped workspaces, edited mask layers, or running jobs
+    /// before closing a window, so accidental ⌘W never silently destroys unsaved work.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard let entry = extraDarkroomWindows.first(where: { $0.window === sender }),
-              entry.model.isUnsavedCropWorkspace,
-              entry.model.bundle != nil else {
+        if isRunningSelfTest || CommandLine.arguments.contains("--gui-self-test") {
             return true
         }
+        let targetModel: AppModel?
+        if sender === window {
+            targetModel = model
+        } else {
+            targetModel = extraDarkroomWindows.first(where: { $0.window === sender })?.model
+        }
+        guard let targetModel else { return true }
+        targetModel.flushPendingAutoSaveSidecarIfNeeded()
+
+        let hasUnsavedCrop = targetModel.isUnsavedCropWorkspace && targetModel.bundle != nil
+        let hasDirtyMasks = !targetModel.dirtyMaskLayerIDs.isEmpty && targetModel.bundle != nil
+        let hasRunningJob = targetModel.runner.isRunning
+        guard hasUnsavedCrop || hasDirtyMasks || hasRunningJob else {
+            return true
+        }
+
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Save cropped dataset before closing?"
-        alert.informativeText = "This cropped workspace has not been saved yet. Save it as a 16-bit TIFF or .fgproject, or discard it."
-        alert.addButton(withTitle: "Save Dataset…")
-        alert.addButton(withTitle: "Discard")
-        alert.addButton(withTitle: "Cancel")
         NSApp.activate()
-        let response = alert.runModal()
-        switch response {
-        case .alertFirstButtonReturn:
-            entry.model.presentSaveDatasetPanel(onSaved: { [weak sender] in
-                sender?.close()
-            })
-            return false
-        case .alertSecondButtonReturn:
-            return true
-        default:
-            return false
+
+        if hasUnsavedCrop {
+            alert.messageText = "Save cropped dataset before closing?"
+            var details = "This cropped workspace has not been saved yet. Save it as a 16-bit TIFF or .fgproject, or discard it."
+            if hasRunningJob {
+                details += " Closing will also cancel the running \(targetModel.runner.kind.rawValue) job."
+            }
+            alert.informativeText = details
+            alert.addButton(withTitle: "Save Dataset…")
+            alert.addButton(withTitle: hasRunningJob ? "Discard & Stop Job" : "Discard")
+            alert.addButton(withTitle: "Cancel")
+            let response = alert.runModal()
+            switch response {
+            case .alertFirstButtonReturn:
+                targetModel.presentSaveDatasetPanel(onSaved: { [weak sender, weak targetModel] in
+                    if targetModel?.runner.isRunning == true {
+                        targetModel?.runner.cancel()
+                    }
+                    targetModel?.dirtyMaskLayerIDs.removeAll()
+                    sender?.close()
+                })
+                return false
+            case .alertSecondButtonReturn:
+                targetModel.isUnsavedCropWorkspace = false
+                targetModel.dirtyMaskLayerIDs.removeAll()
+                targetModel.cleanupStagedCropCacheDirectory()
+                if hasRunningJob { targetModel.runner.cancel() }
+                return true
+            default:
+                return false
+            }
+        } else if hasDirtyMasks {
+            let dirtyCount = targetModel.dirtyMaskLayerIDs.count
+            alert.messageText = "Save \(dirtyCount) edited mask layer\(dirtyCount == 1 ? "" : "s") before closing?"
+            var details = "Unsaved segmentation mask edits exist in this workspace. Save them before closing, or discard your mask edits."
+            if hasRunningJob {
+                details += " Closing will also cancel the running \(targetModel.runner.kind.rawValue) job."
+            }
+            alert.informativeText = details
+            alert.addButton(withTitle: "Save Dataset / Masks…")
+            alert.addButton(withTitle: hasRunningJob ? "Discard & Stop Job" : "Discard")
+            alert.addButton(withTitle: "Cancel")
+            let response = alert.runModal()
+            switch response {
+            case .alertFirstButtonReturn:
+                targetModel.presentSaveDatasetPanel(onSaved: { [weak sender, weak targetModel] in
+                    if targetModel?.runner.isRunning == true {
+                        targetModel?.runner.cancel()
+                    }
+                    targetModel?.dirtyMaskLayerIDs.removeAll()
+                    sender?.close()
+                })
+                return false
+            case .alertSecondButtonReturn:
+                targetModel.dirtyMaskLayerIDs.removeAll()
+                if hasRunningJob { targetModel.runner.cancel() }
+                return true
+            default:
+                return false
+            }
+        } else {
+            alert.messageText = "Cancel running \(targetModel.runner.kind.rawValue) job and close?"
+            alert.informativeText = "A background processing job is still running. Closing this window will cancel it."
+            alert.addButton(withTitle: "Stop Job & Close")
+            alert.addButton(withTitle: "Cancel")
+            let response = alert.runModal()
+            switch response {
+            case .alertFirstButtonReturn:
+                targetModel.runner.cancel()
+                return true
+            default:
+                return false
+            }
         }
     }
 
@@ -644,6 +1005,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             workbenchWindows.closeDataBoundWindows(keepRunningRunner: true)
             model.cleanupStagedCropCacheDirectory()
             model.clear(purgeCaches: true)
+            WindowSyncManager.shared.unregister(model)
             return
         }
         if let idx = extraDarkroomWindows.firstIndex(where: { $0.window === closing }) {
@@ -657,6 +1019,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     private func openGlobalSingletonWorkbenchWindow(_ sheet: ActiveWorkbenchSheet, preferencesTab: PreferencesTab?) {
+        if quickView.isKeyPanel {
+            lastFocusedDarkroomModel = quickView.model
+        } else if let key = NSApp.keyWindow {
+            if key === window {
+                lastFocusedDarkroomModel = model
+            } else if let match = extraDarkroomWindows.first(where: { $0.window === key || $0.workbench.isWorkbenchWindow(key) }) {
+                lastFocusedDarkroomModel = match.model
+            }
+        }
         if let tab = preferencesTab {
             model.activePreferencesTab = tab
         }
@@ -896,7 +1267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             model.pendingSchemeDiffURL = diffURL
             model.pendingSchemeRecipeURL = recipeURL
             model.pendingSchemePanel = panelName
-            model.reload(urls: paths)
+            model.handleDroppedURLs(paths)
         case "quickview":
             quickView.show(urls: paths)
         case "open-stack":
@@ -905,7 +1276,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             model.pendingSchemeDiffURL = diffURL
             model.pendingSchemeRecipeURL = recipeURL
             model.pendingSchemePanel = panelName
-            if paths.count == 1 {
+            if paths.count == 1, paths[0].pathExtension.lowercased() == "fgproject" {
+                model.openProjectSession(from: paths[0])
+            } else if paths.count == 1 {
                 let first = paths[0]
                 Task { [weak self] in
                     let stack = await Task.detached(priority: .userInitiated) {
@@ -917,8 +1290,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 model.reload(urls: paths)
             }
         case "fiji":
-            FijiBridge.open(paths) { [weak self] message, isError in
-                if isError { self?.showError(message) }
+            Task { [weak self] in
+                let staged = await Task.detached(priority: .userInitiated) {
+                    FijiBridge.stageFijiIncompatibleFiles(paths, expandDirectories: true)
+                }.value
+                FijiBridge.open(staged) { [weak self] message, isError in
+                    if isError { self?.showError(message) }
+                }
             }
         default:
             showError("Unknown Fieldglass URL action “\(action)”. Use open, quickview, open-stack or fiji.")
@@ -976,11 +1354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case .items(let urls):
             Task { [weak self] in
                 let files = await Task.detached(priority: .userInitiated) {
-                    urls.flatMap { url -> [URL] in
-                        var isDir: ObjCBool = false
-                        FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-                        return isDir.boolValue ? ChannelLoader.listTIFFsInDirectory(of: url.appendingPathComponent("_")) : [url]
-                    }
+                    FijiBridge.stageFijiIncompatibleFiles(urls, expandDirectories: true)
                 }.value
                 FijiBridge.open(files) { [weak self] message, isError in
                     if isError { self?.showError(message) }
@@ -1399,14 +1773,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @objc private func menuInstallCLI() {
-        let exe = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/Fieldglass").path
-        let targetDir = FileManager.default.fileExists(atPath: "/opt/homebrew/bin") ? "/opt/homebrew/bin" : "/usr/local/bin"
+        let fm = FileManager.default
+        let appBinary = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/Fieldglass").path
+        let exe = fm.isExecutableFile(atPath: appBinary)
+            ? appBinary
+            : (Bundle.main.executableURL?.path ?? appBinary)
+        let targetDir = fm.fileExists(atPath: "/opt/homebrew/bin") ? "/opt/homebrew/bin" : "/usr/local/bin"
         let linkPath = "\(targetDir)/fieldglass"
         do {
-            if FileManager.default.fileExists(atPath: linkPath) {
-                try FileManager.default.removeItem(atPath: linkPath)
+            if (try? fm.attributesOfItem(atPath: linkPath)) != nil {
+                try fm.removeItem(atPath: linkPath)
             }
-            try FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: exe)
+            try fm.createSymbolicLink(atPath: linkPath, withDestinationPath: exe)
             let alert = NSAlert()
             alert.messageText = "Installed CLI tool at \(linkPath)"
             alert.informativeText = "You can now run `fieldglass image.ims`, `fieldglass --export out.png --grid --mip --scale-bar image.ims`, or `fieldglass --help` from Terminal."
@@ -1589,18 +1967,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     return nil
                 }
             }
-            // Delete / Forward Delete: pop last active ROI vertex, else delete selected managed ROI(s).
+            // Delete / Forward Delete: pop last active ROI vertex, else delete visible selected managed ROI(s).
             if mods.isEmpty, (event.keyCode == 51 || event.keyCode == 117) {
                 if ownerModel.popLastActiveROIVertex() {
                     return nil
                 }
-                if ownerModel.showManagedROIs, !ownerModel.effectiveSelectedROIIDs.isEmpty {
+                if ownerModel.showManagedROIs, !ownerModel.visibleSelectedROIIDs.isEmpty {
                     ownerModel.deleteSelectedManagedROI()
                     return nil
                 }
             }
-            // Arrow / Shift+Arrow: nudge selected ROI(s) by 1 px / 10 px.
-            if ownerModel.showManagedROIs, !ownerModel.effectiveSelectedROIIDs.isEmpty,
+            // Arrow / Shift+Arrow: nudge visible selected ROI(s) by 1 px / 10 px.
+            if ownerModel.showManagedROIs, !ownerModel.visibleSelectedROIIDs.isEmpty,
                (mods.isEmpty || mods == [.shift]) {
                 let step: Double = mods.contains(.shift) ? 10.0 : 1.0
                 switch event.keyCode {
@@ -1611,9 +1989,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 default: break
                 }
             }
-            // Plain ← / → folder & drop-queue browsing in BOTH Simple & Advanced Mode whenever no ROI/draw/landmark mode is active!
+            // Plain ← / → folder & drop-queue browsing in BOTH Simple & Advanced Mode whenever no visible ROI/draw/landmark mode is active!
             if mods.isEmpty, (event.keyCode == 123 || event.keyCode == 124),
-               ownerModel.effectiveSelectedROIIDs.isEmpty,
+               ownerModel.visibleSelectedROIIDs.isEmpty,
                ownerModel.roiDrawTool == .none,
                !ownerModel.isPlacingLandmark,
                ownerModel.folderTIFFs.count > 1 {
@@ -1670,7 +2048,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 1. Context-local shortcuts (checked before universal canvas shortcuts)
         switch kind {
         case .roiManager:
-            if ownerModel.showManagedROIs, !ownerModel.effectiveSelectedROIIDs.isEmpty {
+            if ownerModel.showManagedROIs, !ownerModel.visibleSelectedROIIDs.isEmpty {
                 let step: Double = mods.contains(.shift) ? 10.0 : 1.0
                 switch event.keyCode {
                 case 123: ownerModel.nudgeSelectedROIs(dx: -step, dy: 0); return true
@@ -2067,8 +2445,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(menuSpatialCompartments):
             return !inQuickView && hasBundle && !isLabelMask
         case #selector(menuToggleThreshold):
-            item.state = model.thresholdEnabled ? .on : .off
-            return !inQuickView && hasBundle && !isLabelMask
+            item.state = (model.thresholdEnabled && !model.isDepthColorProjectionActive) ? .on : .off
+            return !inQuickView && hasBundle && !isLabelMask && !model.isDepthColorProjectionActive
         case #selector(menuPixelMatrix):
             item.state = model.showPixelMatrix ? .on : .off
             return !inQuickView && hasBundle
@@ -2080,7 +2458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             if let raw = item.representedObject as? String {
                 item.state = (model.isMIP && model.zProjectionMode.rawValue == raw) ? .on : .off
             }
-            return hasBundle && model.bundle?.stackDimensions?.hasZ == true && !model.isMIPComputing
+            return hasBundle && model.supportsZProjectionModes && !model.isMIPComputing
         case #selector(menuFijiCrop):
             return !inQuickView && hasBundle && model.activeRegionContext != nil
         case #selector(menuFijiBigWarp):
@@ -2174,7 +2552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             item.title = model.showRaw ? "Show Corrected (Raw Blink)" : "Show Raw (Raw Blink)"
             return true
         case #selector(menuMasks):
-            let hasLoaded = model.bundle?.hasMaskOverlay == true || model.spatialMaskA != nil
+            let hasLoaded = model.bundle?.hasMaskOverlay == true || model.spatialMaskA != nil || !model.maskLayers.isEmpty
             let hasDeferred = !isLabelMask && model.bundle?.maskURL != nil
             item.state = model.showMasks && hasLoaded ? .on : .off
             return (hasLoaded || hasDeferred) && !model.isMaskLoading
@@ -2184,7 +2562,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return model.bundle?.stackDimensions?.hasT == true
         case #selector(menuMIP):
             item.state = model.isMIP ? .on : .off
-            return model.bundle?.stackDimensions?.hasZ == true && !model.isMIPComputing
+            return model.supportsZProjectionModes && !model.isMIPComputing
         case #selector(menuCine):
             item.state = model.isPlaying ? .on : .off
             item.title = model.isPlaying ? "Pause Z / T Playback" : "Play Z / T"

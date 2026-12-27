@@ -16,6 +16,7 @@ struct FieldglassUndoSnapshot: Sendable {
     let partnerNudge: SpatialManualNudge
     let bigWarpLandmarks: [BigWarpLandmark]
     let maskLayers: [SegmentationMaskLayer]
+    let maskPlanes32ByID: [UUID: MaskPlane]
     let activeMaskLayerID: UUID?
     let dirtyMaskLayerIDs: Set<UUID>
     let customColoredMaskLayerIDs: Set<UUID>
@@ -32,6 +33,8 @@ struct FieldglassUndoSnapshot: Sendable {
     let spotProbThreshold: Double
     let spotChannelThresholds: [String: Double]
     let hiddenSpotChannels: Set<String>
+    let spotSyncWithImageChannels: Bool
+    let analysisScope: AnalysisScope
     let showClipOverlay: Bool
     let showRaw: Bool
     let thresholdEnabled: Bool
@@ -63,6 +66,7 @@ extension AppModel {
             partnerNudge: partnerNudge,
             bigWarpLandmarks: bigWarpLandmarks,
             maskLayers: maskLayers,
+            maskPlanes32ByID: maskPlanes32ByID,
             activeMaskLayerID: activeMaskLayerID,
             dirtyMaskLayerIDs: dirtyMaskLayerIDs,
             customColoredMaskLayerIDs: customColoredMaskLayerIDs,
@@ -79,6 +83,8 @@ extension AppModel {
             spotProbThreshold: spotProbThreshold,
             spotChannelThresholds: spotChannelThresholds,
             hiddenSpotChannels: hiddenSpotChannels,
+            spotSyncWithImageChannels: spotSyncWithImageChannels,
+            analysisScope: analysisScope,
             showClipOverlay: showClipOverlay,
             showRaw: showRaw,
             thresholdEnabled: thresholdEnabled,
@@ -185,11 +191,17 @@ extension AppModel {
         roiMeasureDebounceTask = nil
 
         // ROIs & Crop Box
+        let prevROIs = managedROIs
+        let roisChanged = (prevROIs != snap.managedROIs)
         managedROIs = snap.managedROIs
-        selectedROIID = snap.selectedROIID
-        selectedROIIDs = snap.selectedROIIDs
+        let validROIIDs = Set(managedROIs.map(\.id))
+        selectedROIID = snap.selectedROIID.flatMap { validROIIDs.contains($0) ? $0 : nil }
+        var restoredSelIDs = snap.selectedROIIDs.intersection(validROIIDs)
+        if let sel = selectedROIID { restoredSelIDs.insert(sel) }
+        selectedROIIDs = restoredSelIDs
         showManagedROIs = snap.showManagedROIs
         spotROIRect = snap.spotROIRect
+        analysisScope = snap.analysisScope
 
         // BigWarp Landmarks & Partner Channels / Alignment
         bigWarpLandmarks = snap.bigWarpLandmarks
@@ -200,10 +212,23 @@ extension AppModel {
         }
         partnerNudge = snap.partnerNudge
 
-        // Segmentation Masks (Copy-on-Write value arrays — re-attach GPU mask plane only when mask layers changed)
+        // Segmentation Masks (Copy-on-Write value arrays — re-attach GPU mask plane when mask layers or 32-bit planes changed)
         let prevMaskLayers = maskLayers
         let prevActiveMaskID = activeMaskLayerID
-        let maskLayersChanged = prevMaskLayers != snap.maskLayers || prevActiveMaskID != snap.activeMaskLayerID
+        let maskPlanes32Changed: Bool = {
+            if maskPlanes32ByID.count != snap.maskPlanes32ByID.count { return true }
+            for (k, v) in maskPlanes32ByID {
+                guard let other = snap.maskPlanes32ByID[k],
+                      other.width == v.width, other.height == v.height,
+                      other.uniqueCellCount == v.uniqueCellCount,
+                      other.maxLabelID == v.maxLabelID,
+                      other.url == v.url else { return true }
+            }
+            return false
+        }()
+        let maskLayersChanged = prevMaskLayers != snap.maskLayers
+            || prevActiveMaskID != snap.activeMaskLayerID
+            || maskPlanes32Changed
         let maskVisualChanged = maskLayersChanged
             || dirtyMaskLayerIDs != snap.dirtyMaskLayerIDs
             || customColoredMaskLayerIDs != snap.customColoredMaskLayerIDs
@@ -212,6 +237,8 @@ extension AppModel {
             || maskRenderStyle != snap.maskRenderStyle
 
         maskLayers = snap.maskLayers
+        maskPlanes32ByID = snap.maskPlanes32ByID
+        effectiveMask32Cache.removeAll()
         activeMaskLayerID = snap.activeMaskLayerID
         dirtyMaskLayerIDs = snap.dirtyMaskLayerIDs
         customColoredMaskLayerIDs = snap.customColoredMaskLayerIDs
@@ -221,7 +248,8 @@ extension AppModel {
 
         if maskLayersChanged {
             if let active = activeMaskLayer {
-                let eff = active.effectivePlane()
+                let eff32 = effectiveMask32Plane(for: active)
+                let eff = eff32?.toUInt16TIFFPlane() ?? active.effectivePlane()
                 attachMaskPlane(
                     eff,
                     url: active.url,
@@ -230,28 +258,34 @@ extension AppModel {
                     forceShowMasks: snap.showMasks
                 )
                 showMasks = snap.showMasks
-                if let sel = selectedCellID {
-                    let excluded = active.excludedCellIDs.contains(UInt32(sel))
-                    if excluded || !eff.pixels.contains(sel) {
-                        selectedCellID = nil
-                        if selectedCellID32 == UInt32(sel) { selectedCellID32 = nil }
+                if let sel32 = selectedCellID32 ?? selectedCellID.map(UInt32.init) {
+                    let excluded = active.excludedCellIDs.contains(sel32)
+                    let stillPresent: Bool = {
+                        if excluded { return false }
+                        if let eff32 {
+                            return eff32.labels.contains(sel32)
+                        }
+                        guard sel32 <= UInt32(UInt16.max) else { return false }
+                        return eff.pixels.contains(UInt16(sel32))
+                    }()
+                    if !stillPresent {
+                        setSelectedCell(id32: nil)
                     }
                 }
             } else if maskLayers.isEmpty, bundle?.isLabelMask != true {
                 if !prevMaskLayers.isEmpty || bundleMaskSourceLayerID != nil {
                     clearMaskPlane()
                 }
-                if selectedCellID != nil, bundle?.maskPlane == nil {
-                    selectedCellID = nil
+                if (selectedCellID != nil || selectedCellID32 != nil), bundle?.maskPlane == nil && spatialMaskA == nil {
+                    setSelectedCell(id32: nil)
                 }
             }
-            bumpMaskLayerVersion()
+            rebindSpotCellIDsToActiveMask()
             lastMaskStats = nil
+            lastMaskStatsFingerprint = nil
             if showMaskManager && activeMaskLayer != nil {
                 extractActiveMaskStats()
             }
-        } else if maskVisualChanged {
-            bumpMaskLayerVersion()
         }
 
         // Spot Layers, Thresholds & Channel Filters
@@ -263,6 +297,7 @@ extension AppModel {
             || spotProbThreshold != snap.spotProbThreshold
             || spotChannelThresholds != snap.spotChannelThresholds
             || hiddenSpotChannels != snap.hiddenSpotChannels
+            || spotSyncWithImageChannels != snap.spotSyncWithImageChannels
         showSpotiflowOverlay = snap.showSpotiflowOverlay
         activeSpotiflowRunID = snap.activeSpotiflowRunID
         hiddenSpotLayerIDs = snap.hiddenSpotLayerIDs
@@ -273,6 +308,7 @@ extension AppModel {
         spotProbThreshold = snap.spotProbThreshold
         spotChannelThresholds = snap.spotChannelThresholds
         hiddenSpotChannels = snap.hiddenSpotChannels
+        spotSyncWithImageChannels = snap.spotSyncWithImageChannels
         if let cmpID = compareSpotiflowRunID, !allSpotiflowRuns.contains(where: { $0.id == cmpID }) {
             compareSpotiflowRunID = nil
             spotCompareFilter = .all
@@ -285,6 +321,13 @@ extension AppModel {
         thresholdLower = snap.thresholdLower
         thresholdUpper = snap.thresholdUpper
         activeAutoThresholdMethod = snap.thresholdMethod
+
+        // Clear stale analysis results and bump request/revision tokens cleanly on every Undo/Redo.
+        lastParticleSummary = nil
+        lastParticlePopulationMeanIntensity = nil
+        lastColocalization = nil
+        particleRequestToken &+= 1
+        colocRequestToken &+= 1
 
         // Ruler, Clip/Raw Toggles & Channel Display Settings
         restoreUndoState(
@@ -303,10 +346,17 @@ extension AppModel {
                 extractActiveMaskStats()
             }
         }
-        if (maskLayersChanged || spotsChanged), (cachedCompartmentAnalysis != nil || openWorkbenchWindows.contains(.exportStudio)) {
-            refreshCompartmentAnalysis()
+        let shouldRefreshCompartments = (maskLayersChanged || spotsChanged || roisChanged)
+            && (cachedCompartmentAnalysis != nil || openWorkbenchWindows.contains(.exportStudio))
+        if maskLayersChanged || maskVisualChanged {
+            bumpMaskLayerVersion()
+        } else {
+            bumpMaskLayerVersion()
         }
         bumpROIGeometryRevision()
+        if shouldRefreshCompartments {
+            refreshCompartmentAnalysis()
+        }
         if !managedROIs.isEmpty {
             measureManagedROIs()
         } else {

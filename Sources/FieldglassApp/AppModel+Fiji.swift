@@ -17,7 +17,10 @@ extension AppModel {
     // MARK: Native Fiji .lut Selection & Installation
 
     func refreshInstalledFijiLUTs() {
+        LUTGradientCache.invalidate()
         installedFijiLUTs = FijiLUTLibrary.reloadInstalledLUTs()
+        bumpDisplayRevision()
+        requestRedraw()
     }
 
     func setCustomLUT(_ channelIndex: Int, lut: FijiLUT?) {
@@ -33,6 +36,8 @@ extension AppModel {
             }
         }
         syncLockedRecipeIfNeeded()
+        bumpDisplayRevision()
+        requestRedraw()
         if let lut {
             flashStatus("Ch \(channelIndex + 1) LUT: \(lut.name) (Fiji .lut)")
         }
@@ -48,8 +53,11 @@ extension AppModel {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let installed = try FijiLUTLibrary.installUserLUT(from: url)
+            LUTGradientCache.invalidate()
             installedFijiLUTs = FijiLUTLibrary.installedLUTs()
             setPartnerCustomLUT(channelIndex, lut: installed)
+            bumpDisplayRevision()
+            requestRedraw()
             flashStatus("Partner Ch \(channelIndex + 1) LUT: \(installed.name) (Fiji .lut)")
         } catch {
             errorMessage = error.localizedDescription
@@ -59,6 +67,7 @@ extension AppModel {
     func installAndApplyFijiLUT(from url: URL, channelIndex: Int = 0) {
         do {
             let installed = try FijiLUTLibrary.installUserLUT(from: url)
+            LUTGradientCache.invalidate()
             installedFijiLUTs = FijiLUTLibrary.installedLUTs()
             if bundle != nil {
                 setCustomLUT(channelIndex, lut: installed)
@@ -145,9 +154,10 @@ extension AppModel {
             flashStatus("Nothing loaded to send to Fiji")
             return
         }
-        // Formats Fiji cannot open natively (.npy, .nrrd, .heic, .webp) are staged as lossless 16-bit ImageJ TIFFs!
-        let fijiIncompatibleExts: Set<String> = ["npy", "nrrd", "heic", "webp"]
-        if urls.contains(where: { fijiIncompatibleExts.contains($0.pathExtension.lowercased()) }) {
+        // Formats Fiji cannot open natively (.npy, .nrrd, .heic, .heif, .webp, .zarr) are staged as lossless 16-bit ImageJ TIFFs!
+        var wasStagedToSingleTIFF = false
+        let fijiIncompatibleExts: Set<String> = ["npy", "nrrd", "heic", "heif", "webp", "zarr"]
+        if urls.contains(where: { fijiIncompatibleExts.contains($0.pathExtension.lowercased()) || OMEZarrReader.isOMEZarrDirectory($0) }) {
             let handoffDir = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Caches/Fieldglass/FijiHandoff", isDirectory: true)
             try? FileManager.default.createDirectory(at: handoffDir, withIntermediateDirectories: true)
@@ -159,13 +169,16 @@ extension AppModel {
             cfg.format = .rawTIFF16
             if (try? HeadlessExporter.exportConfigured(bundle: b, config: cfg, to: staged)) != nil {
                 urls = [staged]
+                wasStagedToSingleTIFF = true
             }
         }
 
-        // For single multi-channel files (.tif, .ome.tif, .ims), ALWAYS pass ALL channels (1...N) so Fiji
-        // configures every channel's true LUT & B/W range and uses Stack.setActiveChannels(...) for visibility/solo!
-        // Only filter to the single soloed channel when the bundle comes from separate per-channel files.
-        let isSingleMultiChannelFile = urls.count == 1 && b.channels.count > 1
+        // For true single multi-channel files (.tif, .ome.tif, .ims) or staged single TIFFs, pass ALL channels (1...N)
+        // so Fiji configures every channel's LUT & B/W range and uses Stack.setActiveChannels(...) for visibility/solo.
+        // For multi-file per-channel bundles, `activeFileURLs` collapses to the soloed channel's file (`urls.count == 1`),
+        // so detect multi-file bundles from `distinctSourceURLs` rather than `urls.count`!
+        let distinctSourceURLs = Set(b.channels.map { $0.plane.url.standardizedFileURL })
+        let isSingleMultiChannelFile = wasStagedToSingleTIFF || (distinctSourceURLs.count == 1 && b.channels.count > 1)
         let soloIdx = b.channels.indices.first(where: { isSoloed($0) })
         let activeChannels = isSingleMultiChannelFile ? b.channels : (soloIdx.map { [b.channels[$0]] } ?? b.channels)
         let specs = activeChannels.map { ch -> FijiOpenRequest.ChannelSpec in
@@ -247,7 +260,21 @@ extension AppModel {
             let dir = fm.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Caches/Fieldglass/BigWarp", isDirectory: true)
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            return dir.appendingPathComponent("bigwarp_landmarks.csv")
+            // Key the cache CSV per (fixed, moving) image pair so unrelated datasets never collide.
+            let pairKey = "\(fixedURL.standardizedFileURL.path)|\(movingURL.standardizedFileURL.path)"
+            var hash: UInt64 = 0xcbf29ce484222325
+            for byte in pairKey.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 0x100000001b3
+            }
+            let fixedSlug = fixedURL.deletingPathExtension().lastPathComponent
+                .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "_", options: .regularExpression)
+                .prefix(32)
+            let movingSlug = movingURL.deletingPathExtension().lastPathComponent
+                .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "_", options: .regularExpression)
+                .prefix(32)
+            let hashHex = String(format: "%016llx", hash)
+            return dir.appendingPathComponent("bigwarp_\(fixedSlug)__\(movingSlug)_\(hashHex).csv")
         }()
         if !bigWarpLandmarks.isEmpty || !fm.fileExists(atPath: csvURL.path) {
             do {
@@ -320,7 +347,12 @@ extension AppModel {
             fijiRoundTripNotice = nil
         case .reload:
             fijiRoundTripNotice = nil
-            reload(urls: [notice.fileURL])
+            if loadedFileURLs.count > 1,
+               loadedFileURLs.contains(where: { $0.standardizedFileURL == notice.fileURL.standardizedFileURL }) {
+                reload(urls: loadedFileURLs)
+            } else {
+                reload(urls: [notice.fileURL])
+            }
         case .wipe:
             fijiRoundTripNotice = nil
             loadExternalPartnerImage(url: notice.fileURL, label: "Fiji: \(notice.label)", defaultMode: .wipe)

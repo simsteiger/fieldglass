@@ -136,7 +136,7 @@ extension AppModel {
                 hiddenSpotLayerIDs.insert(runID)
             }
         }
-        invalidateSpotCaches()
+        invalidateSpotCaches(clearSpatialIndices: false)
         scheduleReactiveSpotStatsSync()
         requestRedraw()
     }
@@ -190,6 +190,8 @@ extension AppModel {
                 selectedSpotRunID = nil
                 hoveredSpotID = nil
                 clearSpotColocHighlight()
+                spotCompartmentHighlightIDs = []
+                spotCompartmentHighlightRunID = nil
             } else if activeSpotiflowRunID == runID || activeSpotiflowRunID == nil {
                 activeSpotiflowRunID = remaining.first?.id
                 if compareSpotiflowRunID == activeSpotiflowRunID {
@@ -200,6 +202,8 @@ extension AppModel {
                 selectedSpotRunID = nil
                 hoveredSpotID = nil
                 clearSpotColocHighlight()
+                spotCompartmentHighlightIDs = []
+                spotCompartmentHighlightRunID = nil
             } else if selectedSpotRunID == runID {
                 selectedSpotID = nil
                 selectedSpotRunID = nil
@@ -346,6 +350,8 @@ extension AppModel {
                     self.selectedSpotRunID = nil
                     self.hoveredSpotID = nil
                     self.clearSpotColocHighlight()
+                    self.spotCompartmentHighlightIDs = []
+                    self.spotCompartmentHighlightRunID = nil
                 }
                 let unhidden = self.autoUnhideHiddenSpotChannels(for: ds)
                 self.spotSpatialIndexCache = nil
@@ -437,10 +443,11 @@ extension AppModel {
                 s.id, s.xPx, s.yPx, zStr, s.channelLabel, nmStr, s.probability, peakStr, cellStr
             ))
         }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(lines.joined(separator: "\n") + "\n", forType: .string)
-        flashStatus("Copied \(Fmt.grouped(spots.count)) spots (TSV) from “\(spotLayerDisplayName(run))”")
+        ClipboardAndSaveHelper.copyText(
+            lines.joined(separator: "\n") + "\n",
+            status: "Copied \(Fmt.grouped(spots.count)) spots (TSV) from “\(spotLayerDisplayName(run))”",
+            model: self
+        )
     }
 
     func zoomToSpot(_ spot: SpotiflowSpot, runID: String? = nil) {
@@ -476,48 +483,129 @@ extension AppModel {
     }
 
     /// Recomputes `cellID` and per-cell / in-cell counts on all loaded spot runs against the current active mask plane.
+    /// Runs synchronously for small datasets (`<= 5,000` spots) and off `@MainActor` for large spot clouds to prevent UI hitches.
     func rebindSpotCellIDsToActiveMask() {
-        let hasBundleRuns = !(bundle?.spotiflowRuns.isEmpty ?? true)
-        let hasCustomRuns = !customSpotiflowRuns.isEmpty
-        guard hasBundleRuns || hasCustomRuns else { return }
+        spotMaskRebindTask?.cancel()
+        spotMaskRebindTask = nil
+        spotMaskRebindToken &+= 1
 
-        let maskPlane: TIFFPlane? = activeMaskLayer?.effectivePlane()
-            ?? (bundle?.isLabelMask == true ? bundle?.channels.first?.plane : bundle?.maskPlane)
+        let existingBundleRuns = bundle?.spotiflowRuns ?? []
+        let existingCustomRuns = customSpotiflowRuns
+        guard !existingBundleRuns.isEmpty || !existingCustomRuns.isEmpty else { return }
 
-        if let existingBundleRuns = bundle?.spotiflowRuns, !existingBundleRuns.isEmpty {
-            let reboundBundleRuns = existingBundleRuns.map { run in
-                SpotiflowRun(
-                    id: run.id,
-                    name: run.name,
-                    modelName: run.modelName,
-                    directory: run.directory,
-                    dataset: Self.rebindDataset(run.dataset, to: maskPlane)
-                )
+        let totalSpots = existingBundleRuns.reduce(0) { $0 + $1.dataset.spots.count }
+            + existingCustomRuns.reduce(0) { $0 + $1.dataset.spots.count }
+
+        if totalSpots <= 5_000 {
+            let maskPlane: TIFFPlane? = activeMaskLayer?.effectivePlane()
+                ?? (bundle?.isLabelMask == true ? bundle?.channels.first?.plane : bundle?.maskPlane)
+
+            if !existingBundleRuns.isEmpty {
+                let reboundBundleRuns = existingBundleRuns.map { run in
+                    SpotiflowRun(
+                        id: run.id,
+                        name: run.name,
+                        modelName: run.modelName,
+                        directory: run.directory,
+                        dataset: Self.rebindDataset(run.dataset, to: maskPlane)
+                    )
+                }
+                replaceBundleSpotiflowRuns(reboundBundleRuns)
             }
-            replaceBundleSpotiflowRuns(reboundBundleRuns)
+
+            if !existingCustomRuns.isEmpty {
+                let reboundCustomRuns = existingCustomRuns.map { run in
+                    SpotiflowRun(
+                        id: run.id,
+                        name: run.name,
+                        modelName: run.modelName,
+                        directory: run.directory,
+                        dataset: Self.rebindDataset(run.dataset, to: maskPlane)
+                    )
+                }
+                withImplicitUndoSuppressed {
+                    customSpotiflowRuns = reboundCustomRuns
+                }
+            }
+
+            spotSpatialIndexCache = nil
+            spotCellCountsCache = nil
+            spotFilterCache = nil
+            invalidateSpotCaches()
+            scheduleReactiveSpotStatsSync()
+            requestRedraw()
+            return
         }
 
-        if !customSpotiflowRuns.isEmpty {
-            let reboundCustomRuns = customSpotiflowRuns.map { run in
-                SpotiflowRun(
-                    id: run.id,
-                    name: run.name,
-                    modelName: run.modelName,
-                    directory: run.directory,
-                    dataset: Self.rebindDataset(run.dataset, to: maskPlane)
-                )
-            }
-            withImplicitUndoSuppressed {
-                customSpotiflowRuns = reboundCustomRuns
+        let snapLoadToken = loadToken
+        let myToken = spotMaskRebindToken
+        let snapActiveLayer = activeMaskLayer
+        let snapFallbackMask: TIFFPlane? = (bundle?.isLabelMask == true ? bundle?.channels.first?.plane : bundle?.maskPlane)
+        let snapBundleRuns = existingBundleRuns
+        let snapCustomRuns = existingCustomRuns
+
+        spotMaskRebindTask = Task { [weak self] in
+            let (reboundBundleRuns, reboundCustomRuns) = await Task.detached(priority: .userInitiated) { () -> ([SpotiflowRun], [SpotiflowRun]) in
+                let resolvedMask = snapActiveLayer?.effectivePlane() ?? snapFallbackMask
+                let bRuns = snapBundleRuns.map { run in
+                    SpotiflowRun(
+                        id: run.id,
+                        name: run.name,
+                        modelName: run.modelName,
+                        directory: run.directory,
+                        dataset: Self.rebindDataset(run.dataset, to: resolvedMask)
+                    )
+                }
+                let cRuns = snapCustomRuns.map { run in
+                    SpotiflowRun(
+                        id: run.id,
+                        name: run.name,
+                        modelName: run.modelName,
+                        directory: run.directory,
+                        dataset: Self.rebindDataset(run.dataset, to: resolvedMask)
+                    )
+                }
+                return (bRuns, cRuns)
+            }.value
+
+            await MainActor.run {
+                guard let self, !Task.isCancelled,
+                      self.loadToken == snapLoadToken,
+                      self.spotMaskRebindToken == myToken else { return }
+                self.spotMaskRebindTask = nil
+
+                if !reboundBundleRuns.isEmpty, let curBundleRuns = self.bundle?.spotiflowRuns, !curBundleRuns.isEmpty {
+                    let byID = Dictionary(reboundBundleRuns.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+                    let merged = curBundleRuns.map { cur in
+                        if let updated = byID[cur.id], updated.dataset.totalCount == cur.dataset.totalCount {
+                            return updated
+                        }
+                        return cur
+                    }
+                    self.replaceBundleSpotiflowRuns(merged)
+                }
+
+                if !reboundCustomRuns.isEmpty, !self.customSpotiflowRuns.isEmpty {
+                    let byID = Dictionary(reboundCustomRuns.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+                    let merged = self.customSpotiflowRuns.map { cur in
+                        if let updated = byID[cur.id], updated.dataset.totalCount == cur.dataset.totalCount {
+                            return updated
+                        }
+                        return cur
+                    }
+                    self.withImplicitUndoSuppressed {
+                        self.customSpotiflowRuns = merged
+                    }
+                }
+
+                self.spotSpatialIndexCache = nil
+                self.spotCellCountsCache = nil
+                self.spotFilterCache = nil
+                self.invalidateSpotCaches()
+                self.scheduleReactiveSpotStatsSync()
+                self.requestRedraw()
             }
         }
-
-        spotSpatialIndexCache = nil
-        spotCellCountsCache = nil
-        spotFilterCache = nil
-        invalidateSpotCaches()
-        scheduleReactiveSpotStatsSync()
-        requestRedraw()
     }
 
     private nonisolated static func rebindDataset(_ ds: SpotiflowDataset, to maskPlane: TIFFPlane?) -> SpotiflowDataset {
@@ -534,10 +622,14 @@ extension AppModel {
         for sp in ds.spots {
             let newCellID: UInt16?
             if let mask = maskPlane, maskW > 0, maskH > 0 {
-                let ix = min(max(Int(sp.xPx.rounded()), 0), maskW - 1)
-                let iy = min(max(Int(sp.yPx.rounded()), 0), maskH - 1)
-                let raw = mask.sample(x: ix, y: iy)
-                newCellID = (raw ?? 0) > 0 ? raw : nil
+                let ix = Int(sp.xPx.rounded(.down))
+                let iy = Int(sp.yPx.rounded(.down))
+                if ix >= 0, ix < maskW, iy >= 0, iy < maskH,
+                   let raw = mask.sample(x: ix, y: iy), raw > 0 {
+                    newCellID = raw
+                } else {
+                    newCellID = nil
+                }
             } else {
                 newCellID = nil
             }
@@ -645,13 +737,17 @@ extension AppModel {
                 }
             }
 
-            let ix = min(max(Int(nx.rounded()), 0), max(0, width - 1))
-            let iy = min(max(Int(ny.rounded()), 0), max(0, height - 1))
+            let ix = Int(nx.rounded(.down))
+            let iy = Int(ny.rounded(.down))
 
             let cellID: UInt16?
             if let mask = maskPlane, mask.width > 0, mask.height > 0 {
-                let raw = mask.sample(x: min(ix, mask.width - 1), y: min(iy, mask.height - 1))
-                cellID = (raw ?? 0) > 0 ? raw : nil
+                if ix >= 0, ix < mask.width, iy >= 0, iy < mask.height,
+                   let raw = mask.sample(x: ix, y: iy), raw > 0 {
+                    cellID = raw
+                } else {
+                    cellID = nil
+                }
             } else {
                 cellID = sp.cellID
             }
@@ -660,7 +756,9 @@ extension AppModel {
             let peak: UInt16? = {
                 if let ch = matchedChannel {
                     let plane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
-                    return sampleLocalPeak3x3(plane: plane, cx: ix, cy: iy)
+                    let clampedX = min(max(ix, 0), max(0, width - 1))
+                    let clampedY = min(max(iy, 0), max(0, height - 1))
+                    return sampleLocalPeak3x3(plane: plane, cx: clampedX, cy: clampedY)
                 }
                 return sp.peakIntensity
             }()
@@ -994,6 +1092,8 @@ extension AppModel {
                 self.selectedSpotRunID = nil
                 self.hoveredSpotID = nil
                 self.clearSpotColocHighlight()
+                self.spotCompartmentHighlightIDs = []
+                self.spotCompartmentHighlightRunID = nil
             }
             let unhidden = self.autoUnhideHiddenSpotChannels(for: loaded)
             self.spotSpatialIndexCache = nil
@@ -1186,6 +1286,8 @@ extension AppModel {
                 self.selectedSpotRunID = nil
                 self.hoveredSpotID = nil
                 self.clearSpotColocHighlight()
+                self.spotCompartmentHighlightIDs = []
+                self.spotCompartmentHighlightRunID = nil
                 self.spotSpatialIndexCache = nil
                 self.invalidateSpotCaches()
                 self.showSpotiflowOverlay = true

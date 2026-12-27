@@ -109,12 +109,17 @@ public final class DIPSRunningProcess: @unchecked Sendable {
         startedDrain = true
         lock.unlock()
         let handle = pipe.fileHandleForReading
+        var lineBuffer = DIPSRunner.StreamLineBuffer()
         while true {
             let data = handle.availableData
             if data.isEmpty { break }
-            if let chunk = String(data: data, encoding: .utf8), !chunk.isEmpty {
-                onOutput(chunk)
+            let lines = lineBuffer.append(data)
+            if !lines.isEmpty {
+                onOutput(lines.map { $0 + "\n" }.joined())
             }
+        }
+        if let tail = lineBuffer.finish(), !tail.isEmpty {
+            onOutput(tail)
         }
         outputDrained.signal()
     }
@@ -122,6 +127,51 @@ public final class DIPSRunningProcess: @unchecked Sendable {
 
 /// Safe, transparent DIPS CLI discovery, argument builder, and streaming runner.
 public enum DIPSRunner {
+    /// Byte-buffered UTF-8 stream line splitter that preserves multi-byte characters split across pipe reads.
+    /// Splits on `0x0A` (`\n`), strips trailing `0x0D` (`\r`), and decodes each line via lossy `String(decoding:as:UTF8.self)`.
+    public struct StreamLineBuffer: Sendable {
+        private var buffer = Data()
+
+        public init() {}
+
+        /// Appends raw bytes from a pipe read and returns all complete decoded lines (without trailing `\r` or `\n`).
+        public mutating func append(_ chunk: Data) -> [String] {
+            guard !chunk.isEmpty else { return [] }
+            buffer.append(chunk)
+            var lines: [String] = []
+            var searchStart = buffer.startIndex
+            while let nlIdx = buffer[searchStart...].firstIndex(of: 0x0A) {
+                var lineEnd = nlIdx
+                if lineEnd > searchStart && buffer[buffer.index(before: lineEnd)] == 0x0D {
+                    lineEnd = buffer.index(before: lineEnd)
+                }
+                let lineData = buffer[searchStart..<lineEnd]
+                lines.append(String(decoding: lineData, as: UTF8.self))
+                searchStart = buffer.index(after: nlIdx)
+            }
+            if searchStart > buffer.startIndex {
+                if searchStart == buffer.endIndex {
+                    buffer.removeAll(keepingCapacity: true)
+                } else {
+                    buffer = Data(buffer[searchStart...])
+                }
+            }
+            return lines
+        }
+
+        /// Flushes any remaining partial line at EOF (stripping a single trailing `\r` if present).
+        public mutating func finish() -> String? {
+            guard !buffer.isEmpty else { return nil }
+            var lineEnd = buffer.endIndex
+            if lineEnd > buffer.startIndex && buffer[buffer.index(before: lineEnd)] == 0x0D {
+                lineEnd = buffer.index(before: lineEnd)
+            }
+            let text = String(decoding: buffer[buffer.startIndex..<lineEnd], as: UTF8.self)
+            buffer.removeAll(keepingCapacity: false)
+            return text
+        }
+    }
+
     public static func findExecutable(overridePath: String? = nil) -> URL? {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
@@ -307,7 +357,8 @@ public enum DIPSRunner {
                 args.append("--crop-black-borders")
             }
             return args
-        case .segment:
+        case .segment, .cellpose:
+            // DIPS CLI exposes segmentation via `dips segment` (standalone GUI Cellpose runs via CellposeRunner).
             var args = [
                 "segment", inputURL.path, "--mode", options.segmentMode,
                 "--channel", options.segmentChannel
@@ -329,8 +380,6 @@ public enum DIPSRunner {
             ]
             if options.statsVisualize { args.append("--visualize") }
             return args
-        case .cellpose:
-            return ["cellpose", inputURL.path]
         case .spots:
             return ["spots", inputURL.path]
         case .zproject:
@@ -398,6 +447,7 @@ public enum DIPSRunner {
         var comps = URLComponents()
         comps.scheme = "dipsstudio"
         comps.host = "open"
+        // Preserve exact file or directory paths (including single `.tif` stacks for `.zproject`).
         var items = [
             URLQueryItem(name: "path", value: path.standardizedFileURL.path),
             URLQueryItem(name: "source", value: "fieldglass")
@@ -415,10 +465,10 @@ public enum DIPSRunner {
             case .process: return "process"
             case .denoise: return "denoise"
             case .stitch: return "stitch"
-            case .segment: return "segment"
+            case .segment, .cellpose: return "segment"
             case .stats: return "stats"
+            case .spots: return "spots"
             case .zproject: return "zproject"
-            case .cellpose, .spots: return nil
             }
         }()
         if let stageKey = resolvedStageKey {
@@ -427,38 +477,57 @@ public enum DIPSRunner {
                 items.append(URLQueryItem(name: "mode", value: "single"))
             }
         }
+        let effectiveStage: DIPSCommandKind? = stage ?? resolvedStageKey.flatMap { key in
+            switch key {
+            case "process": return .process
+            case "denoise": return .denoise
+            case "stitch": return .stitch
+            case "segment": return .segment
+            case "stats": return .stats
+            case "spots": return .spots
+            case "zproject": return .zproject
+            default: return nil
+            }
+        }
         var mergedParams: [String: String] = [:]
         if let options {
-            switch stage {
+            switch effectiveStage {
             case .process?:
                 if !options.projection.isEmpty { mergedParams["projection"] = options.projection }
                 if !options.tiffFormat.isEmpty { mergedParams["tiff_format"] = options.tiffFormat }
-                if options.skipFFC { mergedParams["skip_ffc"] = "true" }
-                if options.skipCA { mergedParams["skip_ca"] = "true" }
-                if options.storeRaw { mergedParams["store_raw"] = "true" }
+                mergedParams["skip_ffc"] = options.skipFFC ? "true" : "false"
+                mergedParams["skip_ca"] = options.skipCA ? "true" : "false"
+                mergedParams["store_raw"] = options.storeRaw ? "true" : "false"
                 mergedParams["store_multichannel"] = options.storeMultichannel ? "true" : "false"
-                if options.force { mergedParams["force"] = "true" }
+                mergedParams["force"] = options.force ? "true" : "false"
             case .denoise?:
                 mergedParams["epochs"] = "\(max(1, options.denoiseEpochs))"
-                if !options.denoiseMode.isEmpty { mergedParams["mode"] = options.denoiseMode }
+                let dMode = options.denoiseMode.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !dMode.isEmpty { mergedParams["mode"] = dMode }
             case .stitch?:
                 if options.stitchCropBlackBorders {
                     items.append(URLQueryItem(name: "crop_black_borders", value: "1"))
                 }
+                mergedParams["crop_black_borders"] = options.stitchCropBlackBorders ? "true" : "false"
                 if !options.stitchRegistration.isEmpty {
                     items.append(URLQueryItem(name: "registration", value: options.stitchRegistration))
                 }
-                if options.stitchUseGPU { mergedParams["gpu"] = "true" }
-                if options.stitchDiagnostics {
-                    mergedParams["diagnostics"] = "true"
-                    mergedParams["qc"] = "true"
+                mergedParams["gpu"] = options.stitchUseGPU ? "true" : "false"
+                mergedParams["diagnostics"] = options.stitchDiagnostics ? "true" : "false"
+                mergedParams["qc"] = options.stitchDiagnostics ? "true" : "false"
+            case .segment?, .cellpose?:
+                // Use DIPSStudio's `param.<key>` convention so segment `--mode` never collides with top-level `mode=single`.
+                let modelTrimmed = options.segmentModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                let legacyModelChoices: Set<String> = ["nuclei", "cyto", "cyto2"]
+                if legacyModelChoices.contains(modelTrimmed.lowercased()) {
+                    items.append(URLQueryItem(name: "model", value: modelTrimmed.lowercased()))
+                } else if !modelTrimmed.isEmpty {
+                    mergedParams["pretrained_model"] = modelTrimmed
                 }
-            case .segment?:
-                if !options.segmentModel.isEmpty {
-                    items.append(URLQueryItem(name: "model", value: options.segmentModel))
-                }
-                if !options.segmentMode.isEmpty { mergedParams["mode"] = options.segmentMode }
-                if !options.segmentChannel.isEmpty { mergedParams["channel"] = options.segmentChannel }
+                let segMode = options.segmentMode.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !segMode.isEmpty { mergedParams["mode"] = segMode }
+                let segChannel = options.segmentChannel.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !segChannel.isEmpty { mergedParams["channel"] = segChannel }
                 mergedParams["gpu"] = options.segmentUseGPU ? "true" : "false"
             case .stats?:
                 if !options.statsBackgroundMode.isEmpty {
@@ -469,11 +538,11 @@ public enum DIPSRunner {
                     locale: Locale(identifier: "en_US_POSIX"),
                     options.statsSNRThreshold
                 )
-                if options.statsVisualize { mergedParams["visualize"] = "true" }
+                mergedParams["visualize"] = options.statsVisualize ? "true" : "false"
             case .zproject?:
                 let method = options.projection == "stack" ? "maximum" : options.projection
                 if !method.isEmpty { mergedParams["method"] = method }
-            case .cellpose?, .spots?, nil:
+            case .spots?, nil:
                 break
             }
         }

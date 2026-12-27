@@ -25,10 +25,15 @@ struct AnalysisToolsView: View {
     @ViewState private var lowerText: String = "500"
     @ViewState private var upperText: String = "65535"
     @ViewState private var particleSortSpec: ScientificSortSpec? = ScientificSortSpec(columnID: "area", direction: .descending)
+    @ViewState private var summarySortSpec: ScientificSortSpec? = nil
     @ViewState private var showParticleSummaryTable: Bool = false
     @ViewState private var selectedParticleID: Int? = nil
     @ViewState private var isCountingParticles: Bool = false
+    @ViewState private var activeParticleRunToken: Int = 0
     @ViewState private var liveCountTask: Task<Void, Never>? = nil
+    @ViewState private var lastCountedParticleSignature: String = ""
+    @ViewState private var rawThresholdStatsCache: (key: String, stats: ChannelStats)? = nil
+    @ViewState private var rawStatsTask: Task<Void, Never>? = nil
 
     // 2D Colocalization controls
     @ViewState private var colocChannelA: Int = 0
@@ -39,6 +44,7 @@ struct AnalysisToolsView: View {
     @ViewState private var manualThreshAText: String = ""
     @ViewState private var manualThreshBText: String = ""
     @ViewState private var isComputingColoc: Bool = false
+    @ViewState private var activeColocRunToken: Int = 0
     @ViewState private var suppressColocChangeTriggers: Bool = false
 
     // Chrome popovers
@@ -70,6 +76,67 @@ struct AnalysisToolsView: View {
         return "\(b.width) × \(b.height) px · \(b.channels.count) ch"
     }
 
+    private var currentParticleInputSignature: String {
+        let scopeTag: String = {
+            switch model.analysisScope {
+            case .fullImage:
+                return "full"
+            case .quickCrop:
+                let r = model.spotROIRect.map { "\(Int($0.minX)),\(Int($0.minY)),\(Int($0.width)),\(Int($0.height))" } ?? "none"
+                return "crop:\(r)"
+            case .roi(let id):
+                return "roi:\(id.uuidString):\(model.roiGeometryRevision)"
+            }
+        }()
+        return "\(model.imagePixelGeneration)|\(model.showRaw ? 1 : 0)|\(model.thresholdChannelIndex)|\(model.thresholdLower)|\(model.thresholdUpper)|\(minParticleAreaPx)|\(effectiveMaxAreaPx)|\(excludeEdgeParticles ? 1 : 0)|\(scopeTag)"
+    }
+
+    private var isParticleCountStale: Bool {
+        !liveAutoCount
+            && !isCountingParticles
+            && model.lastParticleSummary != nil
+            && !lastCountedParticleSignature.isEmpty
+            && lastCountedParticleSignature != currentParticleInputSignature
+    }
+
+    private func activeThresholdStats(for activeCh: LoadedChannel?) -> ChannelStats? {
+        guard let ch = activeCh else { return nil }
+        guard model.showRaw, let rawPlane = ch.rawPlane else { return ch.stats }
+        let key = "\(model.imagePixelGeneration):\(ch.index):raw"
+        if let cached = rawThresholdStatsCache, cached.key == key {
+            return cached.stats
+        }
+        if rawPlane.pixels.count <= 2_000_000 {
+            return HistogramMath.computeStats(pixels: rawPlane.pixels)
+        }
+        return ch.stats
+    }
+
+    private func refreshRawThresholdStatsIfNeeded() {
+        rawStatsTask?.cancel()
+        rawStatsTask = nil
+        guard model.showRaw,
+              let b = model.bundle,
+              !b.channels.isEmpty else {
+            return
+        }
+        let safeIdx = b.channels.indices.contains(model.thresholdChannelIndex) ? model.thresholdChannelIndex : 0
+        let ch = b.channels[safeIdx]
+        guard let rawPlane = ch.rawPlane else { return }
+        let key = "\(model.imagePixelGeneration):\(ch.index):raw"
+        if rawThresholdStatsCache?.key == key { return }
+        let pixels = rawPlane.pixels
+        rawStatsTask = Task {
+            let computed = await Task.detached(priority: .userInitiated) {
+                HistogramMath.computeStats(pixels: pixels)
+            }.value
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                rawThresholdStatsCache = (key: key, stats: computed)
+            }
+        }
+    }
+
     var body: some View {
         attachSecondaryObservers(attachPrimaryObservers(rootContent))
     }
@@ -99,15 +166,23 @@ struct AnalysisToolsView: View {
         .onAppear {
             syncThresholdTextFields()
             initializeSmartDefaults()
+            refreshRawThresholdStatsIfNeeded()
+            if model.lastParticleSummary != nil && lastCountedParticleSignature.isEmpty {
+                lastCountedParticleSignature = currentParticleInputSignature
+            }
             if model.analysisStudioTab == .colocalization {
                 recomputeColocalization()
-            } else if liveAutoCount && model.lastParticleSummary == nil && activeScopePixelCount <= Self.liveCountPixelLimit {
+            } else if liveAutoCount && model.lastParticleSummary == nil && activeScopePixelCount <= Self.liveCountPixelLimit && !model.isDepthColorProjectionActive {
                 scheduleLiveParticleCount(immediate: true)
             }
         }
         .onDisappear {
             liveCountTask?.cancel()
             liveCountTask = nil
+            rawStatsTask?.cancel()
+            rawStatsTask = nil
+            isCountingParticles = false
+            isComputingColoc = false
         }
     }
 
@@ -137,8 +212,9 @@ struct AnalysisToolsView: View {
                 refreshAfterDataChange()
             }
             .onChange(of: model.imagePixelGeneration) { _, _ in
-                invalidateThresholdCache()
+                invalidateThresholdCache(clearSummaryWhenManual: true)
                 reconcileChannelIndices()
+                refreshRawThresholdStatsIfNeeded()
                 if activeScopePixelCount > Self.liveCountPixelLimit {
                     liveAutoCount = false
                 }
@@ -157,6 +233,7 @@ struct AnalysisToolsView: View {
                 refreshAfterDataChange()
             }
             .onChange(of: model.showRaw) { _, _ in
+                refreshRawThresholdStatsIfNeeded()
                 refreshAfterDataChange()
             }
             .onChange(of: model.compareGeneration) { _, _ in
@@ -167,6 +244,7 @@ struct AnalysisToolsView: View {
             }
             .onChange(of: model.thresholdChannelIndex) { _, _ in
                 invalidateThresholdCache()
+                refreshRawThresholdStatsIfNeeded()
                 if model.analysisStudioTab == .threshold {
                     scheduleLiveParticleCount(immediate: true)
                 }
@@ -223,11 +301,12 @@ struct AnalysisToolsView: View {
         syncThresholdTextFields()
     }
 
-    private func invalidateThresholdCache() {
+    private func invalidateThresholdCache(clearSummaryWhenManual: Bool = false) {
         model.thresholdPrefixCache = nil
         selectedParticleID = nil
-        if !liveAutoCount {
+        if clearSummaryWhenManual && !liveAutoCount {
             model.lastParticleSummary = nil
+            lastCountedParticleSignature = ""
         }
         model.activeAutoThresholdMethod = nil
     }
@@ -300,7 +379,7 @@ struct AnalysisToolsView: View {
 
     private func scheduleLiveParticleCount(immediate: Bool) {
         liveCountTask?.cancel()
-        guard liveAutoCount, model.bundle != nil else { return }
+        guard liveAutoCount, model.bundle != nil, !model.isDepthColorProjectionActive else { return }
         let minPx = max(1, minParticleAreaPx)
         let maxPx = effectiveMaxAreaPx
         let excl = excludeEdgeParticles
@@ -309,28 +388,75 @@ struct AnalysisToolsView: View {
                 try? await Task.sleep(for: .milliseconds(140))
             }
             guard !Task.isCancelled else { return }
+            let runSignature = currentParticleInputSignature
+            activeParticleRunToken &+= 1
+            let myToken = activeParticleRunToken
             isCountingParticles = true
             model.runParticleAnalysisAsync(
                 minAreaPx: minPx,
                 maxAreaPx: maxPx,
                 excludeEdges: excl,
                 silent: true
-            ) {
+            ) { wasSuperseded in
+                guard activeParticleRunToken == myToken else { return }
                 isCountingParticles = false
+                if !wasSuperseded {
+                    lastCountedParticleSignature = runSignature
+                }
             }
         }
     }
 
     private func runManualParticleCount() {
+        guard !model.isDepthColorProjectionActive else { return }
         liveCountTask?.cancel()
+        let runSignature = currentParticleInputSignature
+        activeParticleRunToken &+= 1
+        let myToken = activeParticleRunToken
         isCountingParticles = true
         model.runParticleAnalysisAsync(
             minAreaPx: max(1, minParticleAreaPx),
             maxAreaPx: effectiveMaxAreaPx,
             excludeEdges: excludeEdgeParticles,
             silent: false
-        ) {
+        ) { wasSuperseded in
+            guard activeParticleRunToken == myToken else { return }
             isCountingParticles = false
+            if !wasSuperseded {
+                lastCountedParticleSignature = runSignature
+            }
+        }
+    }
+
+    private func addCurrentParticlesToROIManager() {
+        guard !model.isDepthColorProjectionActive else { return }
+        let needsRecompute = isParticleCountStale
+            || model.lastParticleSummary == nil
+            || (!lastCountedParticleSignature.isEmpty && lastCountedParticleSignature != currentParticleInputSignature)
+        if needsRecompute {
+            liveCountTask?.cancel()
+            let runSignature = currentParticleInputSignature
+            activeParticleRunToken &+= 1
+            let myToken = activeParticleRunToken
+            isCountingParticles = true
+            model.runParticleAnalysisAsync(
+                minAreaPx: max(1, minParticleAreaPx),
+                maxAreaPx: effectiveMaxAreaPx,
+                excludeEdges: excludeEdgeParticles,
+                silent: true
+            ) { wasSuperseded in
+                guard activeParticleRunToken == myToken else { return }
+                isCountingParticles = false
+                guard !wasSuperseded else { return }
+                lastCountedParticleSignature = runSignature
+                if let summary = model.lastParticleSummary, !summary.particles.isEmpty {
+                    model.addDetectedParticlesToROIManager()
+                } else {
+                    model.flashStatus("0 objects match current threshold & size filters")
+                }
+            }
+        } else {
+            model.addDetectedParticlesToROIManager()
         }
     }
 
@@ -373,6 +499,8 @@ struct AnalysisToolsView: View {
             manualB = nil
         }
 
+        activeColocRunToken &+= 1
+        let myToken = activeColocRunToken
         isComputingColoc = true
         model.runColocalizationAsync(
             channelA: safeA,
@@ -381,8 +509,10 @@ struct AnalysisToolsView: View {
             roiID: nil,
             manualThresholdA: manualA,
             manualThresholdB: manualB
-        ) { res in
+        ) { res, wasSuperseded in
+            guard activeColocRunToken == myToken else { return }
             isComputingColoc = false
+            guard !wasSuperseded else { return }
             if let res, !colocManualThresholds {
                 manualThreshAText = "\(res.thresholdA)"
                 manualThreshBText = "\(res.thresholdB)"
@@ -474,7 +604,7 @@ struct AnalysisToolsView: View {
             Button("Done") {
                 model.closeSubwindow(.analysisStudio)
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+            .buttonStyle(DarkroomButtonStyle(compact: true))
             .keyboardShortcut(.cancelAction)
             .help("Close Analysis (Esc)")
         }
@@ -634,6 +764,7 @@ struct AnalysisToolsView: View {
         let safeIdx = channels.indices.contains(model.thresholdChannelIndex) ? model.thresholdChannelIndex : 0
         let activeCh = channels.indices.contains(safeIdx) ? channels[safeIdx] : nil
         let cov = model.liveThresholdCoverage()
+        let depthBlocked = model.isDepthColorProjectionActive
 
         return HStack(spacing: 0) {
             ScrollView {
@@ -647,6 +778,8 @@ struct AnalysisToolsView: View {
                 }
                 .padding(14)
             }
+            .disabled(depthBlocked)
+            .opacity(depthBlocked ? 0.55 : 1.0)
             .frame(width: 380)
             .clipped()
 
@@ -670,7 +803,7 @@ struct AnalysisToolsView: View {
                     Label(model.thresholdEnabled ? "Overlay On" : "Show Overlay",
                           systemImage: model.thresholdEnabled ? "eye.fill" : "eye")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: !model.thresholdEnabled, active: model.thresholdEnabled))
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.thresholdEnabled))
 
                 Picker("", selection: Binding(
                     get: { model.thresholdChannelIndex },
@@ -721,11 +854,7 @@ struct AnalysisToolsView: View {
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: model.thresholdOverlayMode == code))
                 }
-                Spacer(minLength: 4)
-                Text(verbatim: "\(Int((model.thresholdOpacity * 100).rounded()))%")
-                    .font(Darkroom.mono)
-                    .foregroundStyle(Darkroom.secondary)
-                    .monospacedDigit()
+                Spacer(minLength: 0)
             }
 
             HStack(spacing: 8) {
@@ -738,6 +867,11 @@ struct AnalysisToolsView: View {
                     set: { model.thresholdOpacity = Float($0); model.requestRedraw() }
                 ), in: 0.1...0.95)
                 .controlSize(.mini)
+                Text(verbatim: "\(Int((model.thresholdOpacity * 100).rounded()))%")
+                    .font(Darkroom.mono)
+                    .foregroundStyle(Darkroom.secondary)
+                    .monospacedDigit()
+                    .frame(width: 36, alignment: .trailing)
             }
         }
         .padding(11)
@@ -746,15 +880,29 @@ struct AnalysisToolsView: View {
     }
 
     private func thresholdRangeCard(activeCh: LoadedChannel?, cov: (foreground: Int, total: Int, percent: Double)) -> some View {
-        let domainMin = min(Double(model.thresholdLower), Double(activeCh?.stats.minValue ?? 0), 0.0)
+        let displayStats = activeThresholdStats(for: activeCh)
+        let showingRawHistogram = model.showRaw && activeCh?.rawPlane != nil
+        let domainMin = min(Double(model.thresholdLower), Double(displayStats?.minValue ?? 0), 0.0)
         let domainMax = max(
             Double(model.thresholdUpper),
-            Double(max(Int(activeCh?.stats.maxValue ?? 65535), Int(activeCh?.stats.adaptiveDomainMax ?? 1000) + 1))
+            Double(max(Int(displayStats?.maxValue ?? 65535), Int(displayStats?.adaptiveDomainMax ?? 1000) + 1))
         )
+        let smartAdaptiveMax: Double = {
+            if let stats = displayStats {
+                return Double(max(Int(stats.adaptiveDomainMax), Int(stats.minValue) + 1))
+            }
+            return 65535.0
+        }()
+        let lowerDomainMax: Double = {
+            if model.thresholdUpper == UInt16.max {
+                return max(Double(model.thresholdLower), smartAdaptiveMax, domainMin + 1)
+            }
+            return max(Double(model.thresholdLower), Double(model.thresholdUpper), smartAdaptiveMax, domainMin + 1)
+        }()
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
-                Text("Threshold (16-bit)")
+                Text(showingRawHistogram ? "Threshold (16-bit · Raw)" : "Threshold (16-bit)")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
                 Spacer()
@@ -778,7 +926,7 @@ struct AnalysisToolsView: View {
                 }
             }
 
-            if let stats = activeCh?.stats {
+            if let stats = displayStats {
                 ThresholdHistogramView(
                     stats: stats,
                     lower: model.thresholdLower,
@@ -812,7 +960,7 @@ struct AnalysisToolsView: View {
                         let lo = UInt16(clamping: Int($0.rounded()))
                         model.setManualThreshold(lower: lo, upper: max(lo, model.thresholdUpper))
                     }
-                ), in: domainMin...max(domainMin + 1, domainMax))
+                ), in: domainMin...max(domainMin + 1, lowerDomainMax))
                 .controlSize(.mini)
                 TextField("0", text: $lowerText, onCommit: commitLowerField)
                     .textFieldStyle(.roundedBorder)
@@ -864,7 +1012,25 @@ struct AnalysisToolsView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
                 Spacer()
-                if isCountingParticles {
+                if isParticleCountStale {
+                    Button {
+                        runManualParticleCount()
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("Stale — click Count")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(Darkroom.amber)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(Darkroom.amber.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Darkroom.amber.opacity(0.35), lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                } else if isCountingParticles {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.7)
@@ -929,7 +1095,7 @@ struct AnalysisToolsView: View {
                 } label: {
                     Label("Count", systemImage: "sparkle.magnifyingglass")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: !liveAutoCount))
+                .buttonStyle(DarkroomButtonStyle(compact: true))
             }
         }
         .padding(11)
@@ -948,9 +1114,8 @@ struct AnalysisToolsView: View {
                     )
                 } label: {
                     Label("Create Mask Layer", systemImage: "hexagon.fill")
-                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true, fill: true))
                 .help("Convert these filtered objects into a segmentation mask layer")
 
                 Button {
@@ -962,23 +1127,53 @@ struct AnalysisToolsView: View {
                 } label: {
                     Label("Save Mask…", systemImage: "square.and.arrow.down")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
                 .help("Save filtered objects as a 16-bit label TIFF")
             }
 
             Button {
-                model.addDetectedParticlesToROIManager()
+                addCurrentParticlesToROIManager()
             } label: {
-                Label("Add \(min(200, count)) Objects to ROI Manager", systemImage: "plus.rectangle.on.rectangle")
-                    .frame(maxWidth: .infinity)
+                Label(
+                    isParticleCountStale
+                        ? "Recount & Add Objects to ROI Manager"
+                        : "Add \(min(200, count)) Objects to ROI Manager",
+                    systemImage: "plus.rectangle.on.rectangle"
+                )
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+            .disabled(model.isDepthColorProjectionActive)
         }
     }
 
     private static func estimatedCircularity(for p: DetectedParticle) -> Double {
         let major = max(1.0, Double(max(p.bounds.width, p.bounds.height)))
         return min(1.0, max(0.0, (4.0 * Double(p.pixelCount)) / (Double.pi * major * major)))
+    }
+
+    private func formatSortedParticlesTable(
+        _ particles: [DetectedParticle],
+        delimiter: String
+    ) -> String {
+        let header = ["ID", "Area_px", "Area_um2", "Mean", "Max", "Circularity", "Centroid_X", "Centroid_Y"]
+        var lines = [header.joined(separator: delimiter)]
+        lines.reserveCapacity(particles.count + 1)
+        for p in particles {
+            let areaUm2Str = p.areaUm2.map { String(format: "%.4f", $0) } ?? ""
+            let circ = Self.estimatedCircularity(for: p)
+            let cols: [String] = [
+                "\(p.id)",
+                "\(p.pixelCount)",
+                areaUm2Str,
+                String(format: "%.2f", p.meanIntensity),
+                "\(p.maxIntensity)",
+                String(format: "%.4f", circ),
+                String(format: "%.2f", p.centroid.x),
+                String(format: "%.2f", p.centroid.y),
+            ]
+            lines.append(cols.joined(separator: delimiter))
+        }
+        return lines.joined(separator: "\n") + "\n"
     }
 
     private func buildParticleTableModel(
@@ -1094,8 +1289,18 @@ struct AnalysisToolsView: View {
 
         let tableModel = summary.map { buildParticleTableModel(from: $0) }
         let sortedRows = tableModel.map { ScientificDataTableSorter.sort($0.rows, by: particleSortSpec) } ?? []
-        let summaryResult = summary.map { SummaryTableEngine.summarizeParticles($0.particles, config: model.sharedSummaryConfig) }
+        let sortedParticles: [DetectedParticle] = tableModel.map { tm in
+            sortedRows.compactMap { tm.particleByRowID[$0.id] }
+        } ?? []
+        let summaryResult = summary.map {
+            SummaryTableEngine.summarizeParticles(
+                $0.particles,
+                totalParticleCount: $0.particleCount,
+                config: model.sharedSummaryConfig
+            )
+        }
         let stem = model.bundle?.title.replacingOccurrences(of: " ", with: "_") ?? "fieldglass"
+        let showingSummary = showParticleSummaryTable && (summaryResult != nil) && !sortedRows.isEmpty
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -1107,42 +1312,78 @@ struct AnalysisToolsView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(Darkroom.tertiary)
                 }
+                if isParticleCountStale {
+                    Button {
+                        runManualParticleCount()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 9.5))
+                            Text("Stale — click Count")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Darkroom.amber)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Darkroom.amber.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Darkroom.amber.opacity(0.35), lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .disabled(model.isDepthColorProjectionActive)
+                    .help("Threshold bounds, channel, scope, or size filters changed since the last count — click to recount")
+                }
                 Spacer()
-                if let tm = tableModel, !sortedRows.isEmpty {
-                    Button("Copy TSV") {
-                        let tsv = ScientificDataTableExporter.format(columns: tm.columns, rows: sortedRows, delimiter: "\t")
-                        ScientificDataTableExporter.copyToPasteboard(tsv)
-                        model.flashStatus("Copied \(Fmt.grouped(sortedRows.count)) objects (TSV)")
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Copy all detected objects in current sort order as tab-separated values")
-
-                    Button("CSV…") {
-                        let csv = ScientificDataTableExporter.format(columns: tm.columns, rows: sortedRows, delimiter: ",")
-                        ScientificDataTableExporter.presentSavePanel(
-                            text: csv,
-                            suggestedFilename: "\(stem)_objects.csv",
-                            title: "Export Threshold Objects (CSV)",
-                            contentType: .commaSeparatedText,
-                            directoryURL: model.bundle?.sourceDirectory,
-                            onSaved: { url in
-                                model.flashStatus("Exported \(Fmt.grouped(sortedRows.count)) objects to \(url.lastPathComponent)")
-                            },
-                            onError: { err in
-                                model.errorMessage = "Failed to export CSV: \(err)"
-                            }
-                        )
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Save all detected objects in current sort order as CSV")
+                if tableModel != nil, !sortedRows.isEmpty {
+                    TableExportToolbarButtons(
+                        showSummary: showingSummary,
+                        isDisabled: showingSummary ? (summaryResult?.rows.isEmpty ?? true) : sortedParticles.isEmpty,
+                        copyHelp: showingSummary
+                            ? "Copy the displayed particle summary table as tab-separated values"
+                            : "Copy all detected objects numerically in current sort order as tab-separated values",
+                        csvHelp: showingSummary
+                            ? "Save the displayed particle summary table as CSV"
+                            : "Save all detected objects numerically in current sort order as CSV",
+                        prominentCopy: false,
+                        onCopyTSV: {
+                            ClipboardAndSaveHelper.exportSummaryOrDetailTSV(
+                                showSummary: showingSummary,
+                                summary: summaryResult,
+                                summarySortSpec: summarySortSpec,
+                                detailTSV: { formatSortedParticlesTable(sortedParticles, delimiter: "\t") },
+                                summaryStatus: summaryResult.map { "Copied particle summary TSV (\($0.rows.count) rows)" },
+                                detailStatus: "Copied \(Fmt.grouped(sortedParticles.count)) objects (TSV)",
+                                model: model
+                            )
+                        },
+                        onExportCSV: {
+                            ClipboardAndSaveHelper.exportSummaryOrDetailCSV(
+                                showSummary: showingSummary,
+                                summary: summaryResult,
+                                summarySortSpec: summarySortSpec,
+                                detailCSV: { formatSortedParticlesTable(sortedParticles, delimiter: ",") },
+                                summaryFilename: "\(stem)_particles_summary.csv",
+                                detailFilename: "\(stem)_objects.csv",
+                                summaryTitle: "Export Particle Summary (CSV)",
+                                detailTitle: "Export Threshold Objects (CSV)",
+                                summarySuccessStatus: { url, count in
+                                    "Exported particle summary (\(count) rows) to \(url.lastPathComponent)"
+                                },
+                                detailSuccessStatus: { url in
+                                    "Exported \(Fmt.grouped(sortedParticles.count)) objects to \(url.lastPathComponent)"
+                                },
+                                model: model
+                            )
+                        }
+                    )
                 }
             }
 
             HStack(spacing: 8) {
-                metricCard("Area", value: String(format: "%.2f%%", cov.percent), accent: Color(red: 0.22, green: 0.86, blue: 0.98))
-                metricCard("Objects", value: summary.map { Fmt.grouped($0.particleCount) } ?? "—", accent: WorkbenchPalette.emerald)
-                metricCard("Mean Area", value: meanAreaStr, accent: Darkroom.text)
-                metricCard("Mean Int.", value: meanIntensityStr, accent: Darkroom.amber)
+                tonalMetricWell("Area", value: String(format: "%.2f%%", cov.percent))
+                tonalMetricWell("Objects", value: summary.map { Fmt.grouped($0.particleCount) } ?? "—")
+                tonalMetricWell("Mean Area", value: meanAreaStr)
+                tonalMetricWell("Mean Int.", value: meanIntensityStr)
             }
 
             if let s = summary, let tm = tableModel {
@@ -1166,8 +1407,12 @@ struct AnalysisToolsView: View {
                                     set: { model.sharedSummaryConfig = $0 }
                                 ),
                                 availableGroupings: [.overall],
+                                effectiveGrouping: summaryResult.effectiveGrouping,
                                 showCategoryToggles: true,
+                                showHighlightPills: false,
                                 showSummaryTable: $showParticleSummaryTable,
+                                summarySortSpec: summarySortSpec,
+                                hideDuplicateTSVCSV: showParticleSummaryTable,
                                 suggestedCSVFilename: "\(stem)_particles_summary.csv",
                                 exportDirectoryURL: model.bundle?.sourceDirectory,
                                 onFeedback: { model.flashStatus($0) }
@@ -1176,12 +1421,12 @@ struct AnalysisToolsView: View {
                         }
 
                         if showParticleSummaryTable, let summaryResult {
-                            ScientificSummaryTableView(result: summaryResult)
+                            ScientificSummaryTableView(result: summaryResult, sortSpec: $summarySortSpec)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             ScientificDataTable(
                                 columns: tm.columns,
-                                rows: tm.rows,
+                                rows: sortedRows,
                                 sortSpec: $particleSortSpec,
                                 selectedRowID: selectedParticleID.map { "\($0)" },
                                 onSelectRow: { row in
@@ -1197,7 +1442,8 @@ struct AnalysisToolsView: View {
                                         model.focus(onImage: p.centroid, atScale: max(model.scale, 8.0))
                                     }
                                 },
-                                emptyTitle: "No objects match the current threshold and size filters."
+                                emptyTitle: "No objects match the current threshold and size filters.",
+                                preSorted: true
                             )
                         }
                     }
@@ -1238,6 +1484,7 @@ struct AnalysisToolsView: View {
     private var colocalizationPane: some View {
         let channels = model.bundle?.channels ?? []
         let partnerChannels = model.compareBundle?.channels ?? []
+        let depthBlocked = model.isDepthColorProjectionActive
 
         return Group {
             if channels.count < 2 && partnerChannels.isEmpty {
@@ -1265,6 +1512,8 @@ struct AnalysisToolsView: View {
             } else {
                 HStack(spacing: 0) {
                     colocControlsColumn(channels: channels, partnerChannels: partnerChannels)
+                        .disabled(depthBlocked)
+                        .opacity(depthBlocked ? 0.55 : 1.0)
                         .clipped()
                     Divider().overlay(Darkroom.hairline)
                     colocPlotColumn(channels: channels, partnerChannels: partnerChannels)
@@ -1465,30 +1714,26 @@ struct AnalysisToolsView: View {
                 // Metrics
                 if let r = model.lastColocalization {
                     let interp = colocalizationInterpretation(r)
-                    HStack(spacing: 6) {
+                    HStack(spacing: 7) {
                         Circle().fill(interp.color).frame(width: 7, height: 7)
                         Text(verbatim: interp.text)
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(interp.color)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                        Spacer(minLength: 4)
-                        Button("Copy TSV") { copyColocalizationTSV(r) }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                        Button("CSV…") { exportColocalizationCSV(r) }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .foregroundStyle(Darkroom.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 7).fill(interp.color.opacity(0.10)))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(interp.color.opacity(0.32)))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(interp.color.opacity(0.28)))
 
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                        metricCard("Pearson r", value: String(format: "%.3f", r.pearsonR), accent: WorkbenchPalette.emerald)
-                        metricCard("Pearson (>Thr)", value: String(format: "%.3f", r.pearsonAboveThreshold), accent: Color(red: 0.22, green: 0.86, blue: 0.98))
-                        metricCard("Manders M1 (A in B)", value: String(format: "%.3f", r.mandersM1), accent: Darkroom.amber)
-                        metricCard("Manders M2 (B in A)", value: String(format: "%.3f", r.mandersM2), accent: Color(red: 0.96, green: 0.45, blue: 0.78))
-                        metricCard("Li's ICQ", value: String(format: "%+.3f", r.liICQ), accent: Color(red: 0.66, green: 0.58, blue: 1.0))
-                        metricCard("A+B+ Overlap", value: String(format: "%.1f%%", r.doublePositivePercent), accent: Darkroom.text)
+                        tonalMetricWell("Pearson r", value: String(format: "%.3f", r.pearsonR))
+                        tonalMetricWell("Pearson (>Thr)", value: String(format: "%.3f", r.pearsonAboveThreshold))
+                        tonalMetricWell("Manders M1 (A in B)", value: String(format: "%.3f", r.mandersM1), dotColor: channelDotColor(for: chA))
+                        tonalMetricWell("Manders M2 (B in A)", value: String(format: "%.3f", r.mandersM2), dotColor: channelDotColor(for: chB))
+                        tonalMetricWell("Li's ICQ", value: String(format: "%+.3f", r.liICQ))
+                        tonalMetricWell("A+B+ Overlap", value: String(format: "%.1f%%", r.doublePositivePercent))
                             .help(String(format: "Double-positive pixels: %.2f%% of total · %.1f%% Jaccard IoU among above-threshold pixels",
                                          r.doublePositivePercent, r.jaccardOverlapPercent))
                     }
@@ -1524,7 +1769,7 @@ struct AnalysisToolsView: View {
         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
         .fixedSize()
 
-        let showPlotReady = !isComputingColoc && (model.lastColocalization != nil)
+        let showPlotReady = !model.isDepthColorProjectionActive && !isComputingColoc && (model.lastColocalization != nil)
 
         return VStack(alignment: .leading, spacing: 9) {
             ViewThatFits(in: .horizontal) {
@@ -1555,9 +1800,44 @@ struct AnalysisToolsView: View {
                         legend
                     }
                 }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text("2D Cytofluorogram")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.text)
+                            .fixedSize()
+                        Spacer(minLength: 4)
+                        if showPlotReady {
+                            legend
+                        }
+                    }
+                    if showPlotReady {
+                        colocPlotExportButtons
+                    }
+                }
             }
 
-            if isComputingColoc {
+            if model.isDepthColorProjectionActive {
+                VStack(spacing: 10) {
+                    Image(systemName: "square.stack.3d.down.right")
+                        .font(.system(size: 24, weight: .light))
+                        .foregroundStyle(Darkroom.amber)
+                    Text("Switch Z-projection out of Depth Color to compute 2D colocalization")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Darkroom.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                    Button("Switch to Max (MIP)") {
+                        model.setZProjectionMode(.max)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.65)))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Darkroom.hairline))
+            } else if isComputingColoc {
                 VStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("Computing 2D cytofluorogram…")
@@ -1612,18 +1892,15 @@ struct AnalysisToolsView: View {
             r.thresholdA, r.thresholdB, r.doublePositivePercent, r.jaccardOverlapPercent,
             r.regressionSlope, r.regressionIntercept
         )
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(header + "\n" + row + "\n", forType: .string)
-        model.flashStatus("Copied colocalization metrics (TSV)")
+        ClipboardAndSaveHelper.copyText(
+            header + "\n" + row + "\n",
+            status: "Copied colocalization metrics (TSV)",
+            model: model
+        )
     }
 
     private func exportColocalizationCSV(_ r: ColocalizationResult) {
-        let panel = NSSavePanel()
-        panel.title = "Export 2D Colocalization (CSV)"
-        panel.allowedContentTypes = [.commaSeparatedText]
-        let stem = model.bundle?.title.replacingOccurrences(of: " ", with: "_") ?? "fieldglass"
-        panel.nameFieldStringValue = "\(stem)_colocalization.csv"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let stem = FilenameSlugifier.slug(from: model.bundle?.title ?? "fieldglass", fallback: "fieldglass")
         let header = "Scope,ChA,ChB,Pixels,Pearson_r,Pearson_thr,Manders_M1,Manders_M2,Li_ICQ,Costes_tA,Costes_tB,Overlap_Pct,Jaccard_IoU_Pct,Slope,Intercept"
         let row = [
             csvEscape(model.analysisScopeDisplayLabel),
@@ -1642,13 +1919,14 @@ struct AnalysisToolsView: View {
             String(format: "%.4f", r.regressionSlope),
             String(format: "%.2f", r.regressionIntercept),
         ].joined(separator: ",")
-        let csv = header + "\n" + row + "\n"
-        do {
-            try csv.write(to: url, atomically: true, encoding: .utf8)
-            model.flashStatus("Exported colocalization metrics to \(url.lastPathComponent)")
-        } catch {
-            model.errorMessage = "Failed to export CSV: \(error.localizedDescription)"
-        }
+        ClipboardAndSaveHelper.presentTextSavePanel(
+            title: "Export 2D Colocalization (CSV)",
+            defaultFilename: "\(stem)_colocalization.csv",
+            allowedContentTypes: [.commaSeparatedText],
+            content: header + "\n" + row + "\n",
+            successStatus: { url in "Exported colocalization metrics to \(url.lastPathComponent)" },
+            model: model
+        )
     }
 
     private func copyCytofluorogramPNG(_ r: ColocalizationResult) {
@@ -1656,10 +1934,12 @@ struct AnalysisToolsView: View {
             model.errorMessage = "Could not render cytofluorogram PNG."
             return
         }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setData(png, forType: .png)
-        model.flashStatus("Copied cytofluorogram PNG to clipboard")
+        ClipboardAndSaveHelper.copyData(
+            png,
+            type: .png,
+            status: "Copied cytofluorogram PNG to clipboard",
+            model: model
+        )
     }
 
     private func exportCytofluorogramPNG(_ r: ColocalizationResult) {
@@ -1684,7 +1964,17 @@ struct AnalysisToolsView: View {
     @ViewBuilder
     private var colocPlotExportButtons: some View {
         if let r = model.lastColocalization {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
+                TableExportToolbarButtons(
+                    showSummary: false,
+                    isDisabled: false,
+                    copyHelp: "Copy 2D colocalization metrics as TSV",
+                    csvHelp: "Export 2D colocalization metrics as CSV",
+                    prominentCopy: false,
+                    onCopyTSV: { copyColocalizationTSV(r) },
+                    onExportCSV: { exportColocalizationCSV(r) }
+                )
+
                 Button {
                     copyCytofluorogramPNG(r)
                 } label: {
@@ -1706,15 +1996,22 @@ struct AnalysisToolsView: View {
         }
     }
 
-    private func metricCard(_ title: String, value: String, accent: Color) -> some View {
+    private func tonalMetricWell(_ title: String, value: String, dotColor: Color? = nil) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(verbatim: title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Darkroom.secondary)
-                .lineLimit(1)
+            HStack(spacing: 5) {
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 6, height: 6)
+                }
+                Text(verbatim: title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Darkroom.secondary)
+                    .lineLimit(1)
+            }
             Text(verbatim: value)
                 .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                .foregroundStyle(accent)
+                .foregroundStyle(Darkroom.text)
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
@@ -1722,8 +2019,7 @@ struct AnalysisToolsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.035)))
     }
 }
 
@@ -1806,7 +2102,11 @@ private struct ThresholdHistogramView: View {
                         let x = min(max(0, val.location.x), w)
                         let rawVal = UInt16(clamping: Int((domLo + Double(x / w) * (domHi - domLo)).rounded()))
                         if draggingLower == nil {
-                            draggingLower = abs(x - xLo) <= abs(x - xHi)
+                            let distLo = abs(x - xLo)
+                            let distHi = abs(x - xHi)
+                            let grabUpper = (distHi < 14 && distHi <= distLo)
+                                || (upper < UInt16.max && distHi < distLo)
+                            draggingLower = !grabUpper
                         }
                         if draggingLower == true {
                             onDragRange(min(rawVal, upper), upper)

@@ -722,13 +722,15 @@ enum CompositorShader {
                 color = mix(color, goldB, clamp(0.92 * k, 0.0, 1.0));
             }
         } else if (maskMode == 3u) {
-            // Live multi-layer / custom-tinted mask composite (premultiplied RGBA8, matches Export Studio WYSIWYG).
+            // Live multi-layer / custom-tinted mask composite (premultiplied RGBA8 baked at k=1.0,
+            // scaled on GPU by maskOpacity / 0.85 for zero-rebuild 120 FPS opacity scrubbing).
             uint mw = multiMaskTex.get_width();
             uint mh = multiMaskTex.get_height();
             if (mw > 0u && mh > 0u) {
                 uint2 mpx = uint2(min(floor(img * float2(float(mw), float(mh)) / float2(max(1.0, W), max(1.0, H))),
                                       float2(float(mw - 1u), float(mh - 1u))));
-                float4 ov = multiMaskTex.read(mpx);
+                float k = clamp(maskOpacity / 0.85, 0.0, 1.0);
+                float4 ov = multiMaskTex.read(mpx) * k;
                 color = clamp(ov.rgb + color * (1.0 - ov.a), 0.0, 1.0);
             }
         } else {
@@ -985,10 +987,14 @@ struct PointCloudUniform {
 /// What the uploaded 2D mask texture currently holds (Z/T scrubbing never re-uploads an unchanged mask).
 private struct MaskIdentity: Equatable {
     let url: URL?
+    let sourceLayerID: UUID?
+    let activeLayerID: UUID?
+    let maskLayerVersion: Int
     let width: Int
     let height: Int
     let cellCount: Int
     let isLabelMask: Bool
+    let isDualOverlay: Bool
     let spatialGen: Int
 }
 
@@ -1032,6 +1038,8 @@ final class MetalCompositor {
     /// Optional premultiplied RGBA8 composite of multiple visible / custom-tinted mask layers.
     private var multiMaskTexture: MTLTexture?
     private var multiMaskKey: MultiMaskKey?
+    /// Reusable scratch buffer for zero-allocation UInt16 -> UInt32 mask texture upload.
+    private var maskUploadScratchU32: [UInt32] = []
     private var maskIdentity: MaskIdentity?
     private var uploadedSpatialMaskGen = -1
     /// Optional spatially resolved Registration Error Heatmap (`.r32Float` µm).
@@ -1087,10 +1095,10 @@ final class MetalCompositor {
 
     private struct MultiMaskKey: Equatable {
         let textureGeneration: Int
+        let maskLayerVersion: Int
         let width: Int
         let height: Int
         let style: Int
-        let opacityStep: Int
         let layers: [MultiMaskLayerKey]
     }
 
@@ -1222,6 +1230,7 @@ final class MetalCompositor {
         maskBTexture = nil
         multiMaskTexture = nil
         multiMaskKey = nil
+        maskUploadScratchU32.removeAll(keepingCapacity: false)
         thresholdROIMaskTexture = nil
         thresholdROIMaskKey = nil
         thresholdROIMaskBounds = .zero
@@ -1314,10 +1323,37 @@ final class MetalCompositor {
         return tex
     }
 
-    /// Promotes a legacy 16-bit `TIFFPlane` label mask to `.r32Uint` so the shader uses one unified 32-bit mask path.
+    /// Promotes a legacy 16-bit `TIFFPlane` label mask directly into an `.r32Uint` texture via a reusable scratch buffer
+    /// (zero unique-label rescan and zero per-upload 32 MB allocation).
     private func uploadMaskFromUInt16(_ plane: TIFFPlane, reusing existing: MTLTexture?) -> MTLTexture? {
-        let promoted = MaskPlane(from: plane)
-        return uploadMaskUInt32(promoted, reusing: existing)
+        let w = plane.width
+        let h = plane.height
+        let count = w * h
+        guard w > 0, h > 0, plane.pixels.count >= count else { return nil }
+        var tex = existing
+        if let t = tex, t.width != w || t.height != h || t.pixelFormat != .r32Uint {
+            tex = nil
+        }
+        if tex == nil {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Uint, width: w, height: h, mipmapped: false)
+            td.usage = .shaderRead
+            td.storageMode = device.hasUnifiedMemory ? .shared : .managed
+            tex = device.makeTexture(descriptor: td)
+        }
+        guard let tex else { return nil }
+        if maskUploadScratchU32.count < count {
+            maskUploadScratchU32 = [UInt32](repeating: 0, count: count)
+        }
+        plane.pixels.withUnsafeBufferPointer { srcBuf in
+            maskUploadScratchU32.withUnsafeMutableBufferPointer { dstBuf in
+                guard let src = srcBuf.baseAddress, let dst = dstBuf.baseAddress else { return }
+                for i in 0..<count {
+                    dst[i] = UInt32(src[i])
+                }
+                tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: dst, bytesPerRow: w * 4)
+            }
+        }
+        return tex
     }
 
     /// Uploads a float32 `SpatialErrorMap` (`registration_error_um.f32bin`) into an `.r32Float` texture.
@@ -1389,31 +1425,6 @@ final class MetalCompositor {
                 next.append(tex)
             }
             correctedTextures = next
-
-            let identity: MaskIdentity?
-            let maskPlane: TIFFPlane?
-            if model.spatialMaskA != nil {
-                maskPlane = nil
-                identity = nil
-            } else if bundle.isLabelMask, let first = bundle.channels.first {
-                maskPlane = first.plane
-                identity = nil // standalone label mask changes with Z/T: always re-upload
-            } else if let mask = bundle.maskPlane, mask.width == bundle.width, mask.height == bundle.height {
-                maskPlane = mask
-                identity = MaskIdentity(url: bundle.maskURL, width: mask.width, height: mask.height,
-                                        cellCount: bundle.maskCellCount, isLabelMask: false, spatialGen: model.spatialMaskGeneration)
-            } else {
-                maskPlane = nil
-                identity = nil
-            }
-            if let maskPlane {
-                if identity == nil || identity != maskIdentity || maskTexture == nil {
-                    maskTexture = uploadMaskFromUInt16(maskPlane, reusing: maskTexture)
-                }
-            } else if model.spatialMaskA == nil {
-                maskTexture = nil
-            }
-            maskIdentity = identity
             uploadedGeneration = model.textureGeneration
             rawUploadedGeneration = -1
             if !model.showRaw { rawTextures = [] } // raw planes upload lazily; never hold a stale bundle's raws
@@ -1425,21 +1436,87 @@ final class MetalCompositor {
             mipModeIsMax = peak
         }
 
-        // Spatial companion 32-bit dual masks (Mask A & Mask B).
-        if uploadedSpatialMaskGen != model.spatialMaskGeneration {
-            if let mA = model.spatialMaskA, mA.width == bundle.width, mA.height == bundle.height {
+        // Primary label mask texture sync: respects active mask layer (Cellpose, Threshold, Clean, Merged,
+        // Imported, or Spatial Mask A) so `spatialMaskA != nil` NEVER locks out other mask layers, and
+        // `url == nil` layers with identical cell counts ALWAYS re-upload on layer switch / mutation.
+        if model.showDualMaskOverlay,
+           let mA = model.spatialMaskA,
+           mA.width == bundle.width, mA.height == bundle.height {
+            let id = MaskIdentity(
+                url: mA.url,
+                sourceLayerID: nil,
+                activeLayerID: model.activeMaskLayerID,
+                maskLayerVersion: model.maskLayerVersionToken,
+                width: mA.width,
+                height: mA.height,
+                cellCount: mA.uniqueCellCount,
+                isLabelMask: false,
+                isDualOverlay: true,
+                spatialGen: model.spatialMaskGeneration
+            )
+            if maskIdentity != id || maskTexture == nil {
                 maskTexture = uploadMaskUInt32(mA, reusing: maskTexture)
-                maskIdentity = MaskIdentity(url: mA.url, width: mA.width, height: mA.height,
-                                            cellCount: mA.uniqueCellCount, isLabelMask: false, spatialGen: model.spatialMaskGeneration)
-            } else if model.spatialMaskA == nil, let fallbackMask = bundle.maskPlane,
-                      fallbackMask.width == bundle.width, fallbackMask.height == bundle.height {
-                maskTexture = uploadMaskFromUInt16(fallbackMask, reusing: maskTexture)
-                maskIdentity = MaskIdentity(url: bundle.maskURL, width: fallbackMask.width, height: fallbackMask.height,
-                                            cellCount: bundle.maskCellCount, isLabelMask: false, spatialGen: model.spatialMaskGeneration)
-            } else if !bundle.isLabelMask {
-                maskTexture = nil
-                maskIdentity = nil
+                maskIdentity = id
             }
+        } else if let m32 = model.activeMask32Plane(for: bundle),
+                  m32.width == bundle.width, m32.height == bundle.height {
+            let id = MaskIdentity(
+                url: m32.url,
+                sourceLayerID: model.bundleMaskSourceLayerID,
+                activeLayerID: model.activeMaskLayerID,
+                maskLayerVersion: model.maskLayerVersionToken,
+                width: m32.width,
+                height: m32.height,
+                cellCount: m32.uniqueCellCount,
+                isLabelMask: false,
+                isDualOverlay: false,
+                spatialGen: model.spatialMaskGeneration
+            )
+            if maskIdentity != id || maskTexture == nil {
+                maskTexture = uploadMaskUInt32(m32, reusing: maskTexture)
+                maskIdentity = id
+            }
+        } else if bundle.isLabelMask, let first = bundle.channels.first {
+            let id = MaskIdentity(
+                url: first.plane.url,
+                sourceLayerID: model.bundleMaskSourceLayerID,
+                activeLayerID: model.activeMaskLayerID,
+                maskLayerVersion: model.maskLayerVersionToken,
+                width: first.plane.width,
+                height: first.plane.height,
+                cellCount: bundle.maskCellCount,
+                isLabelMask: true,
+                isDualOverlay: false,
+                spatialGen: model.textureGeneration
+            )
+            if maskIdentity != id || maskTexture == nil {
+                maskTexture = uploadMaskFromUInt16(first.plane, reusing: maskTexture)
+                maskIdentity = id
+            }
+        } else if let mask = bundle.maskPlane, mask.width == bundle.width, mask.height == bundle.height {
+            let id = MaskIdentity(
+                url: bundle.maskURL,
+                sourceLayerID: model.bundleMaskSourceLayerID,
+                activeLayerID: model.activeMaskLayerID,
+                maskLayerVersion: model.maskLayerVersionToken,
+                width: mask.width,
+                height: mask.height,
+                cellCount: bundle.maskCellCount,
+                isLabelMask: false,
+                isDualOverlay: false,
+                spatialGen: model.spatialMaskGeneration
+            )
+            if maskIdentity != id || maskTexture == nil {
+                maskTexture = uploadMaskFromUInt16(mask, reusing: maskTexture)
+                maskIdentity = id
+            }
+        } else if maskTexture != nil || maskIdentity != nil {
+            maskTexture = nil
+            maskIdentity = nil
+        }
+
+        // Spatial companion 32-bit Mask B texture for Dual-Mask Bleed-Through overlay.
+        if uploadedSpatialMaskGen != model.spatialMaskGeneration {
             if let mB = model.spatialMaskB, mB.width == bundle.width, mB.height == bundle.height {
                 maskBTexture = uploadMaskUInt32(mB, reusing: maskBTexture)
             } else {
@@ -1547,7 +1624,8 @@ final class MetalCompositor {
     }
 
     /// Bakes a cached premultiplied RGBA8 texture compositing every visible mask layer in its chosen `colorARGB`
-    /// at `maskOpacity` and `maskRenderStyle` so live multi-layer canvas matches Export Studio WYSIWYG.
+    /// at reference opacity (`k = 1.0`) and `maskRenderStyle`; live `maskOpacity` multiplies in `fg_fragment`
+    /// so scrubbing mask opacity runs at 120 FPS with zero CPU rebuilds.
     private func syncMultiMaskTexture(_ model: AppModel, _ bundle: ChannelBundle) {
         guard model.usesMultiLayerMaskComposite else {
             if multiMaskTexture != nil || multiMaskKey != nil {
@@ -1559,10 +1637,10 @@ final class MetalCompositor {
         let layers = model.visibleMaskLayersForLiveComposite
         let key = MultiMaskKey(
             textureGeneration: model.textureGeneration,
+            maskLayerVersion: model.maskLayerVersionToken,
             width: bundle.width,
             height: bundle.height,
             style: model.maskRenderStyle,
-            opacityStep: Int((model.maskOpacity * 100.0).rounded()),
             layers: layers.map {
                 MultiMaskLayerKey(
                     id: $0.id,
@@ -1582,80 +1660,211 @@ final class MetalCompositor {
         let dstW = max(1, Int((Double(srcW) * scaleDown).rounded()))
         let dstH = max(1, Int((Double(srcH) * scaleDown).rounded()))
         let is1to1 = (dstW == srcW && dstH == srcH)
-
-        var rgba = [UInt8](repeating: 0, count: dstW * dstH * 4)
-        let k = min(1.0, max(0.0, model.maskOpacity / 0.85))
+        let dstCount = dstW * dstH
         let style = model.maskRenderStyle
+        let outlinesOnly = (style == 1)
 
-        var premulR = [Float](repeating: 0, count: dstW * dstH)
-        var premulG = [Float](repeating: 0, count: dstW * dstH)
-        var premulB = [Float](repeating: 0, count: dstW * dstH)
-        var alphaBuf = [Float](repeating: 0, count: dstW * dstH)
+        var rgba = [UInt8](repeating: 0, count: dstCount * 4)
 
-        for layer in layers {
-            let pixels = layer.effectivePlane().pixels
-            guard pixels.count >= srcW * srcH else { continue }
+        if layers.count == 1 {
+            // Fast direct-to-RGBA8 path for a single custom-tinted layer (skips 131 MB Float scratch allocation).
+            let layer = layers[0]
+            let eff32 = model.effectiveMask32Plane(for: layer)
             let tr = Float((layer.colorARGB >> 16) & 0xFF) / 255.0
             let tg = Float((layer.colorARGB >> 8) & 0xFF) / 255.0
             let tb = Float(layer.colorARGB & 0xFF) / 255.0
+            let edgeR: Float = (style == 2) ? (tr * 0.75 + 0.25) : tr
+            let edgeG: Float = (style == 2) ? (tg * 0.75 + 0.25) : tg
+            let edgeB: Float = (style == 2) ? (tb * 0.75 + 0.25) : tb
+            let edgeA: Float = (style == 1) ? 0.92 : (style == 2 ? 0.95 : 0.90)
+            let fillA: Float = (style == 1) ? 0.0 : (style == 2 ? 0.50 : 0.14)
 
-            for dy in 0..<dstH {
-                let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
-                let srcRow = sy * srcW
-                let dstRow = dy * dstW
-                for dx in 0..<dstW {
-                    let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
-                    let idx = srcRow + sx
-                    let id = pixels[idx]
-                    guard id > 0 else { continue }
+            let eR8 = UInt8(min(255, max(0, Int(edgeR * edgeA * 255.0 + 0.5))))
+            let eG8 = UInt8(min(255, max(0, Int(edgeG * edgeA * 255.0 + 0.5))))
+            let eB8 = UInt8(min(255, max(0, Int(edgeB * edgeA * 255.0 + 0.5))))
+            let eA8 = UInt8(min(255, max(0, Int(edgeA * 255.0 + 0.5))))
+            let fR8 = UInt8(min(255, max(0, Int(tr * fillA * 255.0 + 0.5))))
+            let fG8 = UInt8(min(255, max(0, Int(tg * fillA * 255.0 + 0.5))))
+            let fB8 = UInt8(min(255, max(0, Int(tb * fillA * 255.0 + 0.5))))
+            let fA8 = UInt8(min(255, max(0, Int(fillA * 255.0 + 0.5))))
 
-                    let isEdge: Bool = (sx == 0 || pixels[idx - 1] != id)
-                        || (sx + 1 >= srcW || pixels[idx + 1] != id)
-                        || (sy == 0 || pixels[idx - srcW] != id)
-                        || (sy + 1 >= srcH || pixels[idx + srcW] != id)
-
-                    let r: Float
-                    let g: Float
-                    let b: Float
-                    let a: Float
-                    switch style {
-                    case 1: // Outlines only
-                        guard isEdge else { continue }
-                        r = tr; g = tg; b = tb
-                        a = min(1.0, 0.92 * k)
-                    case 2: // Solid translucent fill + brightened edge
-                        if isEdge {
-                            r = tr * 0.75 + 0.25
-                            g = tg * 0.75 + 0.25
-                            b = tb * 0.75 + 0.25
-                            a = min(1.0, 0.95 * k)
-                        } else {
-                            r = tr; g = tg; b = tb
-                            a = min(1.0, 0.50 * k)
+            if let eff32, eff32.labels.count >= srcW * srcH {
+                eff32.labels.withUnsafeBufferPointer { srcBuf in
+                    rgba.withUnsafeMutableBufferPointer { dstBuf in
+                        guard let labels = srcBuf.baseAddress, let out = dstBuf.baseAddress else { return }
+                        for dy in 0..<dstH {
+                            let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
+                            let srcRow = sy * srcW
+                            let dstRow = dy * dstW
+                            for dx in 0..<dstW {
+                                let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
+                                let idx = srcRow + sx
+                                let id = labels[idx]
+                                guard id > 0 else { continue }
+                                let isEdge = (sx == 0 || labels[idx - 1] != id)
+                                    || (sx + 1 >= srcW || labels[idx + 1] != id)
+                                    || (sy == 0 || labels[idx - srcW] != id)
+                                    || (sy + 1 >= srcH || labels[idx + srcW] != id)
+                                if outlinesOnly && !isEdge { continue }
+                                let o = (dstRow + dx) * 4
+                                if isEdge {
+                                    out[o + 0] = eR8; out[o + 1] = eG8; out[o + 2] = eB8; out[o + 3] = eA8
+                                } else {
+                                    out[o + 0] = fR8; out[o + 1] = fG8; out[o + 2] = fB8; out[o + 3] = fA8
+                                }
+                            }
                         }
-                    default: // Outline + subtle 0.14 interior fill
-                        r = tr; g = tg; b = tb
-                        a = min(1.0, (isEdge ? 0.90 : 0.14) * k)
                     }
-
-                    let di = dstRow + dx
-                    let invA = 1.0 - a
-                    premulR[di] = r * a + premulR[di] * invA
-                    premulG[di] = g * a + premulG[di] * invA
-                    premulB[di] = b * a + premulB[di] * invA
-                    alphaBuf[di] = a + alphaBuf[di] * invA
+                }
+            } else {
+                let pixels = layer.excludedCellIDs.isEmpty ? layer.plane.pixels : layer.effectivePlane().pixels
+                if pixels.count >= srcW * srcH {
+                    pixels.withUnsafeBufferPointer { srcBuf in
+                        rgba.withUnsafeMutableBufferPointer { dstBuf in
+                            guard let px = srcBuf.baseAddress, let out = dstBuf.baseAddress else { return }
+                            for dy in 0..<dstH {
+                                let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
+                                let srcRow = sy * srcW
+                                let dstRow = dy * dstW
+                                for dx in 0..<dstW {
+                                    let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
+                                    let idx = srcRow + sx
+                                    let id = px[idx]
+                                    guard id > 0 else { continue }
+                                    let isEdge = (sx == 0 || px[idx - 1] != id)
+                                        || (sx + 1 >= srcW || px[idx + 1] != id)
+                                        || (sy == 0 || px[idx - srcW] != id)
+                                        || (sy + 1 >= srcH || px[idx + srcW] != id)
+                                    if outlinesOnly && !isEdge { continue }
+                                    let o = (dstRow + dx) * 4
+                                    if isEdge {
+                                        out[o + 0] = eR8; out[o + 1] = eG8; out[o + 2] = eB8; out[o + 3] = eA8
+                                    } else {
+                                        out[o + 0] = fR8; out[o + 1] = fG8; out[o + 2] = fB8; out[o + 3] = fA8
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        }
+        } else {
+            var premulR = [Float](repeating: 0, count: dstCount)
+            var premulG = [Float](repeating: 0, count: dstCount)
+            var premulB = [Float](repeating: 0, count: dstCount)
+            var alphaBuf = [Float](repeating: 0, count: dstCount)
 
-        for i in 0..<(dstW * dstH) {
-            let a = alphaBuf[i]
-            guard a > 0 else { continue }
-            let o = i * 4
-            rgba[o + 0] = UInt8(min(255, max(0, Int((premulR[i] * 255.0 + 0.5)))))
-            rgba[o + 1] = UInt8(min(255, max(0, Int((premulG[i] * 255.0 + 0.5)))))
-            rgba[o + 2] = UInt8(min(255, max(0, Int((premulB[i] * 255.0 + 0.5)))))
-            rgba[o + 3] = UInt8(min(255, max(0, Int((a * 255.0 + 0.5)))))
+            premulR.withUnsafeMutableBufferPointer { rBuf in
+                premulG.withUnsafeMutableBufferPointer { gBuf in
+                    premulB.withUnsafeMutableBufferPointer { bBuf in
+                        alphaBuf.withUnsafeMutableBufferPointer { aBuf in
+                            guard let pR = rBuf.baseAddress, let pG = gBuf.baseAddress,
+                                  let pB = bBuf.baseAddress, let pA = aBuf.baseAddress else { return }
+
+                            for layer in layers {
+                                let eff32 = model.effectiveMask32Plane(for: layer)
+                                let tr = Float((layer.colorARGB >> 16) & 0xFF) / 255.0
+                                let tg = Float((layer.colorARGB >> 8) & 0xFF) / 255.0
+                                let tb = Float(layer.colorARGB & 0xFF) / 255.0
+                                let edgeR: Float = (style == 2) ? (tr * 0.75 + 0.25) : tr
+                                let edgeG: Float = (style == 2) ? (tg * 0.75 + 0.25) : tg
+                                let edgeB: Float = (style == 2) ? (tb * 0.75 + 0.25) : tb
+                                let edgeA: Float = (style == 1) ? 0.92 : (style == 2 ? 0.95 : 0.90)
+                                let fillA: Float = (style == 1) ? 0.0 : (style == 2 ? 0.50 : 0.14)
+                                let edgePR = edgeR * edgeA
+                                let edgePG = edgeG * edgeA
+                                let edgePB = edgeB * edgeA
+                                let edgeInvA = 1.0 - edgeA
+                                let fillPR = tr * fillA
+                                let fillPG = tg * fillA
+                                let fillPB = tb * fillA
+                                let fillInvA = 1.0 - fillA
+
+                                if let eff32, eff32.labels.count >= srcW * srcH {
+                                    eff32.labels.withUnsafeBufferPointer { srcBuf in
+                                        guard let labels = srcBuf.baseAddress else { return }
+                                        for dy in 0..<dstH {
+                                            let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
+                                            let srcRow = sy * srcW
+                                            let dstRow = dy * dstW
+                                            for dx in 0..<dstW {
+                                                let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
+                                                let idx = srcRow + sx
+                                                let id = labels[idx]
+                                                guard id > 0 else { continue }
+                                                let isEdge = (sx == 0 || labels[idx - 1] != id)
+                                                    || (sx + 1 >= srcW || labels[idx + 1] != id)
+                                                    || (sy == 0 || labels[idx - srcW] != id)
+                                                    || (sy + 1 >= srcH || labels[idx + srcW] != id)
+                                                if outlinesOnly && !isEdge { continue }
+                                                let di = dstRow + dx
+                                                if isEdge {
+                                                    pR[di] = edgePR + pR[di] * edgeInvA
+                                                    pG[di] = edgePG + pG[di] * edgeInvA
+                                                    pB[di] = edgePB + pB[di] * edgeInvA
+                                                    pA[di] = edgeA + pA[di] * edgeInvA
+                                                } else {
+                                                    pR[di] = fillPR + pR[di] * fillInvA
+                                                    pG[di] = fillPG + pG[di] * fillInvA
+                                                    pB[di] = fillPB + pB[di] * fillInvA
+                                                    pA[di] = fillA + pA[di] * fillInvA
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let pixels = layer.excludedCellIDs.isEmpty ? layer.plane.pixels : layer.effectivePlane().pixels
+                                    guard pixels.count >= srcW * srcH else { continue }
+                                    pixels.withUnsafeBufferPointer { srcBuf in
+                                        guard let px = srcBuf.baseAddress else { return }
+                                        for dy in 0..<dstH {
+                                            let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
+                                            let srcRow = sy * srcW
+                                            let dstRow = dy * dstW
+                                            for dx in 0..<dstW {
+                                                let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
+                                                let idx = srcRow + sx
+                                                let id = px[idx]
+                                                guard id > 0 else { continue }
+                                                let isEdge = (sx == 0 || px[idx - 1] != id)
+                                                    || (sx + 1 >= srcW || px[idx + 1] != id)
+                                                    || (sy == 0 || px[idx - srcW] != id)
+                                                    || (sy + 1 >= srcH || px[idx + srcW] != id)
+                                                if outlinesOnly && !isEdge { continue }
+                                                let di = dstRow + dx
+                                                if isEdge {
+                                                    pR[di] = edgePR + pR[di] * edgeInvA
+                                                    pG[di] = edgePG + pG[di] * edgeInvA
+                                                    pB[di] = edgePB + pB[di] * edgeInvA
+                                                    pA[di] = edgeA + pA[di] * edgeInvA
+                                                } else {
+                                                    pR[di] = fillPR + pR[di] * fillInvA
+                                                    pG[di] = fillPG + pG[di] * fillInvA
+                                                    pB[di] = fillPB + pB[di] * fillInvA
+                                                    pA[di] = fillA + pA[di] * fillInvA
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            rgba.withUnsafeMutableBufferPointer { dstBuf in
+                                guard let out = dstBuf.baseAddress else { return }
+                                for i in 0..<dstCount {
+                                    let a = pA[i]
+                                    guard a > 0 else { continue }
+                                    let o = i * 4
+                                    out[o + 0] = UInt8(min(255, max(0, Int(pR[i] * 255.0 + 0.5))))
+                                    out[o + 1] = UInt8(min(255, max(0, Int(pG[i] * 255.0 + 0.5))))
+                                    out[o + 2] = UInt8(min(255, max(0, Int(pB[i] * 255.0 + 0.5))))
+                                    out[o + 3] = UInt8(min(255, max(0, Int(a * 255.0 + 0.5))))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         var tex = multiMaskTexture
@@ -1685,8 +1894,8 @@ final class MetalCompositor {
         model: AppModel,
         bundle: ChannelBundle
     ) -> (shapeType: UInt32, bounds: SIMD4<Float>, maskTexture: MTLTexture) {
-        guard model.thresholdEnabled, let roi = model.resolvedAnalysisROI else {
-            if !model.thresholdEnabled {
+        guard model.thresholdEnabled, !model.isDepthColorProjectionActive, let roi = model.resolvedAnalysisROI else {
+            if !model.thresholdEnabled || model.isDepthColorProjectionActive {
                 thresholdROIMaskTexture = nil
                 thresholdROIMaskKey = nil
                 thresholdROIMaskBounds = .zero
@@ -1889,6 +2098,16 @@ final class MetalCompositor {
         )
     }
 
+    /// Content-sensitive cache key so re-importing a modified `.lut` with the same name/path always refreshes GPU LUT rows.
+    private static func lutSignature(for lut: FijiLUT) -> String {
+        var h: UInt64 = 0xcbf29ce484222325
+        for b in lut.rgba256 {
+            h ^= UInt64(b)
+            h &*= 0x100000001b3
+        }
+        return "\(lut.id)#\(String(h, radix: 16))"
+    }
+
     private func encodeScene(into enc: MTLRenderCommandEncoder, model: AppModel, bundle: ChannelBundle, targetW: Int, targetH: Int) {
         let channels = Array(bundle.channels.prefix(AppModel.maxChannels))
         var params = [ChannelUniform](repeating: ChannelUniform(), count: AppModel.maxChannels)
@@ -1902,7 +2121,7 @@ final class MetalCompositor {
             let visible = d.isVisible && tex != nil
             let customLUT = FijiLUTLibrary.lookup(name: d.customLUTName, path: d.customLUTPath)
             if let customLUT {
-                nextLUTSig[i] = customLUT.id
+                nextLUTSig[i] = Self.lutSignature(for: customLUT)
                 resolvedLUTs[i] = customLUT
             }
             params[i] = ChannelUniform(
@@ -1944,7 +2163,7 @@ final class MetalCompositor {
             let hasTex = i < partnerTextures.count && partnerTextures[i] != nil
             let customLUT = FijiLUTLibrary.lookup(name: st.customLUTName, path: st.customLUTPath)
             if let customLUT {
-                nextLUTSig[AppModel.maxChannels + i] = customLUT.id
+                nextLUTSig[AppModel.maxChannels + i] = Self.lutSignature(for: customLUT)
                 resolvedLUTs[AppModel.maxChannels + i] = customLUT
             }
             partnerParams[i] = ChannelUniform(
@@ -1976,8 +2195,9 @@ final class MetalCompositor {
 
         let thROI = resolveThresholdROI(model: model, bundle: bundle)
         enc.setFragmentTexture(thROI.maskTexture, index: 2 * AppModel.maxChannels + 5)
+        let threshActive = model.thresholdEnabled && !model.isDepthColorProjectionActive
         var threshU = ThresholdOverlayUniform(
-            enabled: model.thresholdEnabled ? 1 : 0,
+            enabled: threshActive ? 1 : 0,
             channelIndex: UInt32(max(0, min(channels.count - 1, model.thresholdChannelIndex))),
             mode: UInt32(max(0, min(2, model.thresholdOverlayMode))),
             opacity: model.thresholdOpacity,
@@ -2283,11 +2503,11 @@ final class CompositorMTKView: MTKView {
                 resizeCursor(for: corner).set()
                 return
             }
-            if model.showManagedROIs && !model.managedROIs.isEmpty && model.hitTestManagedROI(atDevice: dp) != nil {
+            if model.showManagedROIs && !model.managedROIs.isEmpty && model.hoveredROIID != nil {
                 NSCursor.openHand.set()
                 return
             }
-            if model.hitTestSpot(atDevice: dp) != nil || model.hitTestSeamPill(atDevice: dp) != nil {
+            if model.hoveredSpotID != nil || model.hitTestSeamPill(atDevice: dp) != nil {
                 NSCursor.pointingHand.set()
                 return
             }
@@ -2407,18 +2627,18 @@ final class CompositorMTKView: MTKView {
         lastMouseDevicePoint = dp
         if isDraggingRulerEndpoint {
             model?.dragRulerEndpoint(toDevice: dp, snapAngle: event.modifierFlags.contains(.shift))
-            model?.updateCursor(device: dp)
+            model?.updateCursor(device: dp, skipHitTest: true)
             NSCursor.closedHand.set()
             return
         }
         if isResizingManagedROI {
             model?.resizeManagedROI(toDevice: dp, constrainSquare: event.modifierFlags.contains(.shift))
-            model?.updateCursor(device: dp)
+            model?.updateCursor(device: dp, skipHitTest: true)
             return
         }
         if isMovingManagedROI {
             model?.dragManagedROI(toDevice: dp)
-            model?.updateCursor(device: dp)
+            model?.updateCursor(device: dp, skipHitTest: true)
             if model?.draggingROIDidMutate == true {
                 NSCursor.closedHand.set()
             }
@@ -2427,19 +2647,19 @@ final class CompositorMTKView: MTKView {
         if isDrawingManagedROI {
             guard let model, model.roiDrawTool != .none else { isDrawingManagedROI = false; return }
             model.roiToolMouseDragged(atDevice: dp, constrainSquare: event.modifierFlags.contains(.shift))
-            model.updateCursor(device: dp)
+            model.updateCursor(device: dp, skipHitTest: true)
             return
         }
         if isDrawingSpotROI {
             guard model?.spotROIMode == true else { isDrawingSpotROI = false; return }
             model?.spotROIDrag(device: dp)
-            model?.updateCursor(device: dp)
+            model?.updateCursor(device: dp, skipHitTest: true)
             return
         }
         if isMeasuring {
             guard model?.rulerMode == true else { isMeasuring = false; return }
             model?.rulerDrag(device: dp, snapAngle: event.modifierFlags.contains(.shift))
-            model?.updateCursor(device: dp)
+            model?.updateCursor(device: dp, skipHitTest: true)
             return
         }
         let p = convert(event.locationInWindow, from: nil)
@@ -2453,7 +2673,7 @@ final class CompositorMTKView: MTKView {
         let s = backingScale
         model?.pan(deviceDelta: CGPoint(x: (p.x - last.x) * s, y: -(p.y - last.y) * s))
         lastDragPoint = p
-        model?.updateCursor(device: dp)
+        model?.updateCursor(device: dp, skipHitTest: true)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -2462,18 +2682,21 @@ final class CompositorMTKView: MTKView {
         if isDraggingRulerEndpoint {
             isDraggingRulerEndpoint = false
             model?.endDraggingRulerEndpoint()
+            model?.updateCursor(device: dp)
             updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
             return
         }
         if isResizingManagedROI {
             isResizingManagedROI = false
             model?.endResizingManagedROI()
+            model?.updateCursor(device: dp)
             updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
             return
         }
         if isMovingManagedROI {
             isMovingManagedROI = false
             model?.endDraggingManagedROI()
+            model?.updateCursor(device: dp)
             updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
             return
         }
@@ -2482,6 +2705,7 @@ final class CompositorMTKView: MTKView {
             if let model, model.roiDrawTool != .none {
                 model.roiToolMouseUp(atDevice: dp, constrainSquare: event.modifierFlags.contains(.shift))
             }
+            model?.updateCursor(device: dp)
             updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
             return
         }
@@ -2490,6 +2714,7 @@ final class CompositorMTKView: MTKView {
             if model?.spotROIMode == true {
                 model?.spotROIEnd(device: dp)
             }
+            model?.updateCursor(device: dp)
             updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
             return
         }
@@ -2498,6 +2723,7 @@ final class CompositorMTKView: MTKView {
             if model?.rulerMode == true {
                 model?.rulerReleaseUp(device: dp, snapAngle: event.modifierFlags.contains(.shift))
             }
+            model?.updateCursor(device: dp)
             updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
             return
         }
@@ -2505,6 +2731,7 @@ final class CompositorMTKView: MTKView {
         let wasPanning = isPanning
         if isPanning {
             isPanning = false
+            model?.updateCursor(device: dp)
             updateCanvasCursor(device: dp, modifiers: event.modifierFlags)
         }
         if !wasPanning, let click = pendingClickDevice, let model {
@@ -2537,7 +2764,7 @@ final class CompositorMTKView: MTKView {
         let dp = devicePoint(screenPoint: screenPoint)
         lastMouseDevicePoint = dp
         model?.zoom(by: exp(magnification), anchor: dp)
-        model?.updateCursor(device: dp)
+        model?.updateCursor(device: dp, skipHitTest: true)
     }
 
     func handleSmartMagnify(screenPoint: NSPoint) {
@@ -2564,7 +2791,7 @@ final class CompositorMTKView: MTKView {
             let dy = Double(event.scrollingDeltaY)
             guard dy != 0 else { return }
             model.zoom(by: exp(dy * 0.12), anchor: dp)
-            model.updateCursor(device: dp)
+            model.updateCursor(device: dp, skipHitTest: true)
             return
         }
 
@@ -2577,13 +2804,13 @@ final class CompositorMTKView: MTKView {
             let dy = Double(event.scrollingDeltaY)
             if dy != 0 {
                 model.zoom(by: exp(dy * 0.01), anchor: dp)
-                model.updateCursor(device: dp)
+                model.updateCursor(device: dp, skipHitTest: true)
             }
         } else {
             // Trackpad two-finger scroll: pan, content follows fingers.
             let s = backingScale
             model.pan(deviceDelta: CGPoint(x: event.scrollingDeltaX * s, y: event.scrollingDeltaY * s))
-            model.updateCursor(device: dp)
+            model.updateCursor(device: dp, skipHitTest: true)
         }
         if event.phase == .cancelled || event.momentumPhase == .ended || event.momentumPhase == .cancelled {
             lockedScrollMode = nil
@@ -2594,7 +2821,7 @@ final class CompositorMTKView: MTKView {
         let dp = devicePoint(event)
         lastMouseDevicePoint = dp
         model?.zoom(by: exp(Double(event.magnification)), anchor: dp)
-        model?.updateCursor(device: dp)
+        model?.updateCursor(device: dp, skipHitTest: true)
     }
 
     override func smartMagnify(with event: NSEvent) {
@@ -2639,13 +2866,13 @@ final class CompositorMTKView: MTKView {
         }
         if event.keyCode == 51 || event.keyCode == 117 {
             if model?.popLastActiveROIVertex() == true { return }
-            if let model, model.showManagedROIs, !model.effectiveSelectedROIIDs.isEmpty {
+            if let model, model.showManagedROIs, !model.visibleSelectedROIIDs.isEmpty {
                 model.deleteSelectedManagedROI()
                 return
             }
         }
         // Arrow-key ROI precision nudge (1 px; Shift+Arrow = 10 px) ONLY when ROIs are visible & selected!
-        if let model, model.showManagedROIs, !model.effectiveSelectedROIIDs.isEmpty {
+        if let model, model.showManagedROIs, !model.visibleSelectedROIIDs.isEmpty {
             let step: Double = event.modifierFlags.contains(.shift) ? 10.0 : 1.0
             switch event.keyCode {
             case 123: model.nudgeSelectedROIs(dx: -step, dy: 0); return // Left
@@ -2655,8 +2882,9 @@ final class CompositorMTKView: MTKView {
             default: break
             }
         }
-        // Plain ← / → folder browsing in Simple Mode when no ROI is selected!
+        // Plain ← / → folder browsing in Simple Mode when no ROI is selected and not mid-drawing!
         if let model, model.isSimpleMode, model.effectiveSelectedROIIDs.isEmpty,
+           model.roiDrawTool == .none, !model.isPlacingLandmark,
            model.folderTIFFs.count > 1, !event.modifierFlags.contains(.shift) {
             switch event.keyCode {
             case 123: model.stepFolder(by: -1); return

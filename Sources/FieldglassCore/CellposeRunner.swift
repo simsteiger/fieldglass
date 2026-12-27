@@ -172,16 +172,9 @@ public enum CellposeRunner {
     }
 
     private static func sanitizedMaskTag(layerName: String, modelName: String) -> String {
-        func sanitize(_ raw: String) -> String {
-            raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "_", options: .regularExpression)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "._- "))
-        }
-        let fromLayer = sanitize(layerName)
-        if !fromLayer.isEmpty { return fromLayer }
-        let fromModel = sanitize(URL(fileURLWithPath: modelName).lastPathComponent)
-        if !fromModel.isEmpty { return fromModel }
-        return "cellpose"
+        let modelComponent = URL(fileURLWithPath: modelName).lastPathComponent
+        let modelFallback = FilenameSlugifier.slug(from: modelComponent, fallback: "cellpose")
+        return FilenameSlugifier.slug(from: layerName, fallback: modelFallback)
     }
 
     private static func nextNonCollidingMaskURL(in outDir: URL, stem: String, tag: String) -> URL {
@@ -615,8 +608,9 @@ def main():
 
     def scale_plane(arr, ch_info):
         if intensity_scaling == "log":
-            p1 = float(np.percentile(arr, 1)) if arr.size else 0.0
-            return np.log1p(np.maximum(0.0, arr - p1)).astype(np.float32)
+            nz = arr[arr > 0]
+            p1 = float(np.percentile(nz, 1)) if nz.size else 0.0
+            return np.where(arr > 0, np.log1p(np.maximum(0.0, arr - p1)), 0.0).astype(np.float32)
         if intensity_scaling == "display":
             bp = ch_info.get("displayBlack")
             wp = ch_info.get("displayWhite")
@@ -697,7 +691,15 @@ def main():
         p1, p50, p99, mx = [float(v) for v in np.percentile(raw_plane, [1, 50, 99, 100])]
         cp_str = f"peak cellprob={peak_cp:.2f} (thr={cp_thr:.2f})" if peak_cp is not None else f"thr={cp_thr:.2f}"
         skewed = (p99 - p50) > 6.0 * max(1.0, p50 - p1) and mx > p50 * 8.0
-        if intensity_scaling == "linear" and skewed:
+        if diam <= 0:
+            print(
+                f"[Fieldglass Cellpose]   Hint: 0 objects ({cp_str}; p1={p1:.0f}, p50={p50:.0f}, p99={p99:.0f}). "
+                f"With Diam=auto, CellposeSAM runs at ~30 px cell scale; for small foci (6–15 px), "
+                f"set Diam = 8–15 px (upscales the crop), Flow = 0.80, Cellprob = -1.0, and Scaling = Linear or Display (B/W/γ), "
+                f"or use Spots (⇧⌘O) / GPU Threshold (⇧⌘T).",
+                flush=True,
+            )
+        elif intensity_scaling == "linear" and skewed:
             print(
                 f"[Fieldglass Cellpose]   Hint: 0 objects ({cp_str}; skewed signal p50={p50:.0f}, p99={p99:.0f}, max={mx:.0f}). "
                 f"Bright hotspots compress dimmer foci under Linear 1–99% scaling — try Scaling = Log (log1p), Display (B/W/γ), or the Foci / Small preset (or pick DAPI for nuclei).",

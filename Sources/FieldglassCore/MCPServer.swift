@@ -187,10 +187,10 @@ public enum FieldglassMCPServer {
                         "clip": ["type": "boolean", "description": "Burn 3-state HiLo + 65535 clipping diagnostic."],
                         "crop": [
                             "type": "object",
-                            "description": "Optional pixel crop box {x, y, width, height}.",
+                            "description": "Optional pixel crop box {x, y, width, height} (integer or floating-point pixel coordinates).",
                             "properties": [
-                                "x": ["type": "integer"], "y": ["type": "integer"],
-                                "width": ["type": "integer"], "height": ["type": "integer"],
+                                "x": ["type": "number"], "y": ["type": "number"],
+                                "width": ["type": "number"], "height": ["type": "number"],
                             ],
                         ],
                         "recipe_path": ["type": "string", "description": "Optional .fieldglass.json Display Recipe path."],
@@ -267,11 +267,11 @@ public enum FieldglassMCPServer {
             ],
             [
                 "name": "inspect_spotiflow",
-                "description": "Inspect Spotiflow subpixel detections (_spots/*_spots.csv) associated with an image or explicit CSV path: spot counts per channel, passing threshold counts, probability quantiles, and top cells.",
+                "description": "Inspect Spotiflow subpixel detections (_spots/*_spots.csv) associated with an image, _spots directory, or explicit CSV path: spot counts per channel, passing threshold counts, probability quantiles, and top cells.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "path": ["type": "string", "description": "Absolute path to image or DIPS folder."],
+                        "path": ["type": "string", "description": "Absolute path to image, DIPS folder, _spots directory, or explicit spot .csv file."],
                         "threshold": ["type": "number", "description": "Probability threshold (default 0.5)."],
                     ],
                     "required": ["path"],
@@ -526,13 +526,33 @@ public enum FieldglassMCPServer {
         let masks = (args["masks"] as? Bool) ?? false
         let seams = (args["seams"] as? Bool) ?? false
         let clip = (args["clip"] as? Bool) ?? false
-        let diffGain = Float((args["diff_gain"] as? Double) ?? 3.0)
+        let diffGain = Float((args["diff_gain"] as? Double) ?? (args["diff_gain"] as? Int).map(Double.init) ?? 3.0)
         let returnImage = (args["return_image"] as? Bool) ?? true
 
         var bundle = try ChannelLoader.load(urls: [url], zIndex: z, tIndex: 0, mip: mip)
         if let recPath = args["recipe_path"] as? String, !recPath.isEmpty {
             let recipe = try DisplayRecipe.load(from: URL(fileURLWithPath: (recPath as NSString).expandingTildeInPath))
             bundle = recipe.applied(to: bundle)
+        }
+
+        let cropRect: ExportCropRect?
+        if let rawCrop = args["crop"], !(rawCrop is NSNull) {
+            guard let cropDict = rawCrop as? [String: Any],
+                  let parsed = parseRectDict(cropDict),
+                  isBoundedFinite(parsed.origin.x),
+                  isBoundedFinite(parsed.origin.y),
+                  isBoundedFinite(parsed.size.width),
+                  isBoundedFinite(parsed.size.height) else {
+                return errorResult("Invalid crop rectangle: expected {x, y, width, height} with finite bounded coordinates and positive width and height.")
+            }
+            cropRect = ExportCropRect(
+                x: Int(parsed.origin.x.rounded()),
+                y: Int(parsed.origin.y.rounded()),
+                width: max(1, Int(parsed.size.width.rounded())),
+                height: max(1, Int(parsed.size.height.rounded()))
+            ).clamped(toWidth: bundle.width, height: bundle.height)
+        } else {
+            cropRect = nil
         }
 
         let outURL: URL
@@ -543,29 +563,77 @@ public enum FieldglassMCPServer {
                 .appendingPathComponent("fieldglass-mcp-\(UUID().uuidString.prefix(8)).png")
         }
 
+        var warnings: [String] = []
+        let isCropped = cropRect.map { !$0.coversFullImage(width: bundle.width, height: bundle.height) } ?? false
+
         if mode == "residual" {
             let partnerURL = try resolvePath(args, key: "partner_path")
             let partner = try ChannelLoader.load(urls: [partnerURL], zIndex: z, tIndex: 0, mip: mip)
-            try HeadlessExporter.exportStageDifferencePNG(
-                current: bundle, partner: partner, to: outURL, gain: diffGain, showScaleBar: scaleBar
-            )
-        } else if let cropDict = args["crop"] as? [String: Any],
-                  let cx = cropDict["x"] as? Int, let cy = cropDict["y"] as? Int,
-                  let cw = cropDict["width"] as? Int, let ch = cropDict["height"] as? Int {
+            guard bundle.width == partner.width, bundle.height == partner.height else {
+                throw FieldglassError.dimensionMismatch(
+                    expectedWidth: bundle.width, expectedHeight: bundle.height,
+                    actualWidth: partner.width, actualHeight: partner.height, fileName: partner.title
+                )
+            }
+            if seams {
+                warnings.append("Stitch seam overlay is not supported in residual mode and was omitted.")
+            }
+            if clip {
+                warnings.append("Clipping overlay is not supported in residual mode and was omitted.")
+            }
+            if let cropRect {
+                var cfg = ExportConfiguration()
+                cfg.layout = .stageDifference
+                cfg.format = .png
+                cfg.cropRect = cropRect
+                cfg.diffGain = diffGain
+                cfg.showScaleBar = scaleBar
+                cfg.showMasks = masks
+                cfg.maxOutputEdge = 2048
+                try HeadlessExporter.exportConfigured(bundle: bundle, partner: partner, config: cfg, to: outURL)
+            } else if masks {
+                var cfg = ExportConfiguration()
+                cfg.layout = .stageDifference
+                cfg.format = .png
+                cfg.diffGain = diffGain
+                cfg.showScaleBar = scaleBar
+                cfg.showMasks = true
+                cfg.maxOutputEdge = 2048
+                try HeadlessExporter.exportConfigured(bundle: bundle, partner: partner, config: cfg, to: outURL)
+            } else {
+                try HeadlessExporter.exportStageDifferencePNG(
+                    current: bundle, partner: partner, to: outURL, gain: diffGain, showScaleBar: scaleBar
+                )
+            }
+        } else if let cropRect {
+            if seams && isCropped {
+                warnings.append("Stitch seam overlay is only supported on uncropped renders and was omitted.")
+            }
             var cfg = ExportConfiguration()
             cfg.layout = mode == "grid" ? .splitGrid : .composite
             cfg.format = .png
-            cfg.cropRect = ExportCropRect(x: cx, y: cy, width: max(1, cw), height: max(1, ch))
+            cfg.cropRect = cropRect
             cfg.showScaleBar = scaleBar
             cfg.showMasks = masks
-            cfg.showStitchSeams = seams
+            cfg.showStitchSeams = seams && !isCropped
             cfg.showClipOverlay = clip
             cfg.maxOutputEdge = 2048
             try HeadlessExporter.exportConfigured(bundle: bundle, config: cfg, to: outURL)
         } else if mode == "grid" {
-            try HeadlessExporter.exportSplitGridPNG(
-                bundle: bundle, to: outURL, showClipOverlay: clip, showMasks: masks, showScaleBar: scaleBar
-            )
+            if seams {
+                var cfg = ExportConfiguration()
+                cfg.layout = .splitGrid
+                cfg.format = .png
+                cfg.showScaleBar = scaleBar
+                cfg.showMasks = masks
+                cfg.showStitchSeams = true
+                cfg.showClipOverlay = clip
+                try HeadlessExporter.exportConfigured(bundle: bundle, config: cfg, to: outURL)
+            } else {
+                try HeadlessExporter.exportSplitGridPNG(
+                    bundle: bundle, to: outURL, showClipOverlay: clip, showMasks: masks, showScaleBar: scaleBar
+                )
+            }
         } else {
             try HeadlessExporter.exportPNG(
                 bundle: bundle, to: outURL, showClipOverlay: clip, showMasks: masks,
@@ -573,15 +641,28 @@ public enum FieldglassMCPServer {
             )
         }
 
+        var metaPayload: [String: Any] = [
+            "output_png": outURL.path,
+            "mode": mode,
+            "source_width": bundle.width,
+            "source_height": bundle.height,
+            "channels": bundle.channels.map(\.label),
+        ]
+        if let cropRect {
+            metaPayload["crop"] = [
+                "x": cropRect.x,
+                "y": cropRect.y,
+                "width": cropRect.width,
+                "height": cropRect.height,
+            ]
+        }
+        if !warnings.isEmpty {
+            metaPayload["warnings"] = warnings
+        }
+
         var content: [[String: Any]] = [[
             "type": "text",
-            "text": prettyJSON([
-                "output_png": outURL.path,
-                "mode": mode,
-                "source_width": bundle.width,
-                "source_height": bundle.height,
-                "channels": bundle.channels.map(\.label),
-            ]),
+            "text": prettyJSON(metaPayload),
         ]]
 
         if returnImage, let b64 = downscaledPNGBase64(url: outURL, maxEdge: 1024) {
@@ -783,13 +864,10 @@ public enum FieldglassMCPServer {
         ]))
     }
 
-    private static func toolInspectSpotiflow(_ args: [String: Any]) throws -> [String: Any] {
-        let url = try resolvePath(args)
-        let bundle = try ChannelLoader.load(urls: [url])
-        guard let ds = bundle.spotiflow else {
-            return textResult(prettyJSON(["hasSpotiflow": false, "message": "No Spotiflow _spots CSV found for \(url.lastPathComponent)"]))
-        }
-        let thr = (args["threshold"] as? Double) ?? ds.defaultThreshold
+    private static func formatSpotiflowSummary(_ ds: SpotiflowDataset, runCount: Int, thresholdArg: Any?) -> [String: Any] {
+        let thr = (thresholdArg as? Double)
+            ?? (thresholdArg as? Int).map(Double.init)
+            ?? ds.defaultThreshold
         let passing = ds.spots.filter { $0.probability >= thr }
         var byCh: [String: Int] = [:]
         for sp in passing { byCh[sp.channelLabel, default: 0] += 1 }
@@ -811,8 +889,78 @@ public enum FieldglassMCPServer {
                 ]
             },
             "passingByChannel": byCh,
-            "runCount": bundle.spotiflowRuns.count,
+            "runCount": runCount,
         ]))
+    }
+
+    private static func directSpotCSVs(in directory: URL) -> [URL] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return entries.filter { item in
+            let name = item.lastPathComponent.lowercased()
+            guard name.hasSuffix(".csv"), !name.hasPrefix("._") else { return false }
+            guard (try? item.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return false }
+            guard !name.hasPrefix("summary_"),
+                  !name.contains("mask_stats"),
+                  !name.contains("combined_stats"),
+                  !name.contains("landmarks"),
+                  !name.contains("bigwarp") else { return false }
+            return true
+        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    private static func toolInspectSpotiflow(_ args: [String: Any]) throws -> [String: Any] {
+        let url = try resolvePath(args)
+        let unboundExtent = 1_000_000_000
+
+        // Explicit spot CSV path: load directly via SpotiflowReader without invoking ChannelLoader on the CSV.
+        if url.pathExtension.lowercased() == "csv" {
+            guard let ds = SpotiflowReader.load(
+                csvURLs: [url],
+                sourceDirectory: url.deletingLastPathComponent(),
+                channels: [],
+                maskPlane: nil,
+                width: unboundExtent,
+                height: unboundExtent
+            ) else {
+                return textResult(prettyJSON([
+                    "hasSpotiflow": false,
+                    "message": "No valid spot detections parsed from \(url.lastPathComponent)",
+                ]))
+            }
+            return formatSpotiflowSummary(ds, runCount: 1, thresholdArg: args["threshold"])
+        }
+
+        // Directory: try loading as an image/DIPS folder first; if no images or no discovered runs, inspect spot CSVs directly.
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            if let bundle = try? ChannelLoader.load(urls: [url]), let ds = bundle.spotiflow {
+                return formatSpotiflowSummary(ds, runCount: max(1, bundle.spotiflowRuns.count), thresholdArg: args["threshold"])
+            }
+            let csvs = directSpotCSVs(in: url)
+            if !csvs.isEmpty,
+               let ds = SpotiflowReader.load(
+                   csvURLs: csvs,
+                   sourceDirectory: url,
+                   channels: [],
+                   maskPlane: nil,
+                   width: unboundExtent,
+                   height: unboundExtent
+               ) {
+                return formatSpotiflowSummary(ds, runCount: 1, thresholdArg: args["threshold"])
+            }
+            return textResult(prettyJSON([
+                "hasSpotiflow": false,
+                "message": "No Spotiflow _spots CSV found in \(url.lastPathComponent)",
+            ]))
+        }
+
+        let bundle = try ChannelLoader.load(urls: [url])
+        guard let ds = bundle.spotiflow else {
+            return textResult(prettyJSON(["hasSpotiflow": false, "message": "No Spotiflow _spots CSV found for \(url.lastPathComponent)"]))
+        }
+        return formatSpotiflowSummary(ds, runCount: max(1, bundle.spotiflowRuns.count), thresholdArg: args["threshold"])
     }
 
     private static func toolInspectSpatialBundle(_ args: [String: Any]) throws -> [String: Any] {
@@ -871,6 +1019,18 @@ public enum FieldglassMCPServer {
               let verdictRaw = args["verdict"] as? String else {
             return errorResult("Missing required cell_id_a or verdict")
         }
+        guard cellA >= 0, let cellAU32 = UInt32(exactly: cellA) else {
+            return errorResult("Invalid cell_id_a: must be a non-negative 32-bit integer (got \(cellA)).")
+        }
+        let cellBU32: UInt32?
+        if let rawCellB = args["cell_id_b"], !(rawCellB is NSNull) {
+            guard let cellBInt = rawCellB as? Int, cellBInt >= 0, let parsedB = UInt32(exactly: cellBInt) else {
+                return errorResult("Invalid cell_id_b: must be a non-negative 32-bit integer (got \(rawCellB)).")
+            }
+            cellBU32 = parsedB
+        } else {
+            cellBU32 = nil
+        }
         let verdict: SpatialAdjudicationVerdict = switch verdictRaw.lowercased() {
         case "genuine": .genuineCoexpression
         case "overlap": .verticalOverlap
@@ -880,15 +1040,18 @@ public enum FieldglassMCPServer {
         default: .unresolved
         }
         let note = (args["note"] as? String) ?? "Recorded via Fieldglass MCP"
-        let cellB = (args["cell_id_b"] as? Int).map(UInt32.init)
         let rec = SpatialAdjudicationRecord(
-            cellIdA: UInt32(max(0, cellA)), cellIdB: cellB, verdict: verdict, note: note
+            cellIdA: cellAU32, cellIdB: cellBU32, verdict: verdict, note: note
         )
         try SpatialCompanionLoader.appendAdjudication(rec, to: sp.adjudicationsURL)
-        return textResult(prettyJSON([
+        var payload: [String: Any] = [
             "saved": true, "adjudicationsFile": sp.adjudicationsURL.path,
-            "cellIdA": cellA, "verdict": verdict.rawValue, "totalAdjudications": sp.adjudications.count + 1,
-        ]))
+            "cellIdA": Int(cellAU32), "verdict": verdict.rawValue, "totalAdjudications": sp.adjudications.count + 1,
+        ]
+        if let cellBU32 {
+            payload["cellIdB"] = Int(cellBU32)
+        }
+        return textResult(prettyJSON(payload))
     }
 
     private static func toolCreateImageJROIs(_ args: [String: Any]) throws -> [String: Any] {
@@ -904,60 +1067,118 @@ public enum FieldglassMCPServer {
         return textResult(prettyJSON(["saved": true, "path": dest.path, "count": rois.count]))
     }
 
+    internal static func quickViewDeepLinkURL(for url: URL) -> URL? {
+        var comps = URLComponents()
+        comps.scheme = "fieldglass"
+        comps.host = "quickview"
+        comps.queryItems = [URLQueryItem(name: "path", value: url.standardizedFileURL.path)]
+        return comps.url
+    }
+
     private static func toolOpenInFieldglass(_ args: [String: Any]) throws -> [String: Any] {
         let url = try resolvePath(args)
-        let quickView = (args["quickview"] as? Bool) ?? false
-        let appExe = "/Applications/Fieldglass.app/Contents/MacOS/Fieldglass"
-        let proc = Process()
-        if quickView && FileManager.default.isExecutableFile(atPath: appExe) {
-            proc.executableURL = URL(fileURLWithPath: appExe)
-            proc.arguments = ["--quickview", url.path]
-        } else {
+        let requestedQuickView = (args["quickview"] as? Bool) ?? false
+
+        func runOpen(arguments: [String]) -> Int32 {
+            let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            proc.arguments = ["-a", "Fieldglass", url.path]
+            proc.arguments = arguments
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                return proc.terminationStatus
+            } catch {
+                return -1
+            }
         }
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try proc.run()
-        return textResult(prettyJSON(["opened": true, "path": url.path, "quickview": quickView]))
+
+        if requestedQuickView {
+            if let qvURL = quickViewDeepLinkURL(for: url),
+               runOpen(arguments: [qvURL.absoluteString]) == 0 {
+                return textResult(prettyJSON([
+                    "opened": true,
+                    "path": url.path,
+                    "quickview": true,
+                    "url": qvURL.absoluteString,
+                ]))
+            }
+            let fallbackStatus = runOpen(arguments: ["-a", "Fieldglass", url.path])
+            guard fallbackStatus == 0 else {
+                return errorResult("Failed to open \(url.lastPathComponent) in Fieldglass (QuickView URL and main app launch both failed).")
+            }
+            return textResult(prettyJSON([
+                "opened": true,
+                "path": url.path,
+                "quickview": false,
+                "note": "QuickView URL launch unavailable; opened in main Fieldglass darkroom instead.",
+            ]))
+        }
+
+        let status = runOpen(arguments: ["-a", "Fieldglass", url.path])
+        guard status == 0 else {
+            return errorResult("Failed to open \(url.lastPathComponent) in Fieldglass (exit code \(status)).")
+        }
+        return textResult(prettyJSON(["opened": true, "path": url.path, "quickview": false]))
     }
 
     // MARK: - Helpers
 
+    private static let maxCoordinateMagnitude: Double = 1_000_000_000
+
+    private static func isBoundedFinite(_ v: Double) -> Bool {
+        v.isFinite && abs(v) <= maxCoordinateMagnitude
+    }
+
     private static func parseRectDict(_ d: [String: Any]) -> CGRect? {
         func num(_ k: String) -> Double? {
-            if let v = d[k] as? Double { return v }
-            if let v = d[k] as? Int { return Double(v) }
-            return nil
+            let value: Double?
+            if let v = d[k] as? Double { value = v }
+            else if let v = d[k] as? Int { value = Double(v) }
+            else { value = nil }
+            guard let v = value, isBoundedFinite(v) else { return nil }
+            return v
         }
         guard let x = num("x"), let y = num("y"), let w = num("width"), let h = num("height"), w > 0, h > 0 else { return nil }
         return CGRect(x: x, y: y, width: w, height: h)
     }
 
-    private static func parseInlineROIs(_ raw: [[String: Any]]) -> [ImageJROI] {
+    internal static func parseInlineROIs(_ raw: [[String: Any]]) -> [ImageJROI] {
         var out: [ImageJROI] = []
         for (i, d) in raw.enumerated() {
             let name = (d["name"] as? String) ?? String(format: "ROI-%03d", i + 1)
             let kind = ((d["type"] as? String) ?? "rect").lowercased()
+            let customColor = (d["color_hex"] as? String).flatMap(ColorHexParser.parseARGB)
             let pts: [CGPoint] = ((d["points"] as? [[Any]]) ?? []).compactMap { pair in
                 guard pair.count >= 2 else { return nil }
                 let x = (pair[0] as? Double) ?? (pair[0] as? Int).map(Double.init)
                 let y = (pair[1] as? Double) ?? (pair[1] as? Int).map(Double.init)
-                guard let x, let y else { return nil }
+                guard let x, let y, isBoundedFinite(x), isBoundedFinite(y) else { return nil }
                 return CGPoint(x: x, y: y)
             }
             let rect = (d["bounds"] as? [String: Any]).flatMap(parseRectDict) ?? parseRectDict(d)
             switch kind {
             case "oval":
-                if let r = rect { out.append(ImageJROI.oval(name: name, rect: r)) }
+                if let r = rect {
+                    out.append(ImageJROI.oval(name: name, rect: r, colorARGB: customColor ?? 0xFF38BDF8))
+                }
             case "polygon", "poly":
-                if pts.count >= 3 { out.append(ImageJROI.polygon(name: name, points: pts, closed: true)) }
+                if pts.count >= 3 {
+                    out.append(ImageJROI.polygon(name: name, points: pts, closed: true, colorARGB: customColor ?? 0xFFF472B6))
+                }
             case "line":
-                if pts.count >= 2 { out.append(ImageJROI.line(name: name, start: pts[0], end: pts[1])) }
+                if pts.count >= 2 {
+                    out.append(ImageJROI.line(name: name, start: pts[0], end: pts[1], colorARGB: customColor ?? 0xFFFACC15))
+                }
             case "point", "multipoint", "points":
-                if !pts.isEmpty { out.append(ImageJROI.multiPoint(name: name, points: pts)) }
+                if !pts.isEmpty {
+                    out.append(ImageJROI.multiPoint(name: name, points: pts, colorARGB: customColor ?? 0xFFFACC15))
+                }
             default:
-                if let r = rect { out.append(ImageJROI.rectangle(name: name, rect: r)) }
+                if let r = rect {
+                    out.append(ImageJROI.rectangle(name: name, rect: r, colorARGB: customColor ?? 0xFF34D399))
+                }
             }
         }
         return out

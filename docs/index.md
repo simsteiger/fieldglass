@@ -16,7 +16,7 @@ A fluorescence microscopy viewer for Apple silicon Macs. Inspect Z-stacks, compa
 
 <br><br>
 
-![Fieldglass split-channel view of a 31-slice Imaris Z-stack](assets/hero-split-grid.png)
+![Fieldglass 4-channel fluorescence split-channel view with live histograms and Metal GPU compositing](assets/hero-split-grid.png)
 
 </div>
 

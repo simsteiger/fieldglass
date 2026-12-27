@@ -81,15 +81,12 @@ struct StitchInspectorView: View {
                   let seam = ov.seams.first(where: { $0.id == newID }) else { return }
             selectSeam(seam, in: ov)
         }
-        .onChange(of: model.textureGeneration) { _, _ in
-            resolvedOverlay = nil
-            if let ov = model.bundle?.stitchOverlay {
-                let target = ov.seams.first(where: { $0.id == selectedSeamID })
-                    ?? ov.worstResidualSeam ?? ov.worstSeam ?? ov.seams.first
-                if let target {
-                    selectSeam(target, in: ov)
-                }
-            }
+        .onChange(of: model.loadToken) { _, _ in
+            guard !model.isLoading else { return }
+            reloadForActiveBundle()
+        }
+        .onChange(of: model.isLoading) { _, loading in
+            if !loading { reloadForActiveBundle() }
         }
     }
 
@@ -496,9 +493,10 @@ struct StitchInspectorView: View {
         let nomDy = (pair?.nominalStepY ?? seam.solvedStepY) - seam.solvedStepY
         let measDx = seam.measuredStepX - seam.solvedStepX
         let measDy = seam.measuredStepY - seam.solvedStepY
+        let deltaLimit = Self.computeDeltaLimit(nomDx: nomDx, nomDy: nomDy, measDx: measDx, measDy: measDy)
 
-        let isNominal = abs(deltaX - nomDx) < 0.25 && abs(deltaY - nomDy) < 0.25
-        let isMeasured = abs(deltaX - measDx) < 0.25 && abs(deltaY - measDy) < 0.25
+        let isNominal = abs(deltaX - nomDx) <= 0.26 && abs(deltaY - nomDy) <= 0.26
+        let isMeasured = abs(deltaX - measDx) <= 0.26 && abs(deltaY - measDy) <= 0.26
         let isSolved = abs(deltaX) < 0.25 && abs(deltaY) < 0.25
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -509,8 +507,8 @@ struct StitchInspectorView: View {
                     .foregroundStyle(Darkroom.secondary)
 
                 Button {
-                    deltaX = clampDelta(nomDx)
-                    deltaY = clampDelta(nomDy)
+                    deltaX = clampDelta(nomDx, limit: deltaLimit)
+                    deltaY = clampDelta(nomDy, limit: deltaLimit)
                     rerenderPreview()
                 } label: {
                     Text("Nominal")
@@ -520,8 +518,8 @@ struct StitchInspectorView: View {
                 .help("Set Tile B to its un-registered nominal microscope grid position")
 
                 Button {
-                    deltaX = clampDelta(measDx)
-                    deltaY = clampDelta(measDy)
+                    deltaX = clampDelta(measDx, limit: deltaLimit)
+                    deltaY = clampDelta(measDy, limit: deltaLimit)
                     rerenderPreview()
                 } label: {
                     Text("Pairwise")
@@ -561,6 +559,7 @@ struct StitchInspectorView: View {
                         get: { deltaX },
                         set: { deltaX = $0; rerenderPreview() }
                     ),
+                    limit: deltaLimit,
                     disabled: pair == nil
                 )
                 shiftSlider(
@@ -570,6 +569,7 @@ struct StitchInspectorView: View {
                         get: { deltaY },
                         set: { deltaY = $0; rerenderPreview() }
                     ),
+                    limit: deltaLimit,
                     disabled: pair == nil
                 )
             }
@@ -611,7 +611,7 @@ struct StitchInspectorView: View {
         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Darkroom.hairline))
     }
 
-    private func shiftSlider(axis: String, stepValue: Double, delta: Binding<Double>, disabled: Bool) -> some View {
+    private func shiftSlider(axis: String, stepValue: Double, delta: Binding<Double>, limit: Double, disabled: Bool) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
                 Text(verbatim: axis)
@@ -621,22 +621,38 @@ struct StitchInspectorView: View {
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(abs(delta.wrappedValue) < 0.05 ? WorkbenchPalette.emerald : WorkbenchPalette.amber)
                 Spacer(minLength: 0)
-                Button("−1") { delta.wrappedValue = clampDelta(delta.wrappedValue - 1) }
+                Button("−1") { delta.wrappedValue = clampDelta(delta.wrappedValue - 1, limit: limit) }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .disabled(disabled)
-                Button("+1") { delta.wrappedValue = clampDelta(delta.wrappedValue + 1) }
+                Button("+1") { delta.wrappedValue = clampDelta(delta.wrappedValue + 1, limit: limit) }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .disabled(disabled)
             }
-            Slider(value: delta, in: -45...45, step: 0.5)
+            Slider(value: delta, in: -limit...limit, step: 0.5)
                 .controlSize(.small)
                 .disabled(disabled)
         }
         .frame(maxWidth: .infinity)
     }
 
-    private func clampDelta(_ v: Double) -> Double {
-        min(45, max(-45, (v * 2).rounded() / 2))
+    private static func computeDeltaLimit(nomDx: Double, nomDy: Double, measDx: Double, measDy: Double) -> Double {
+        let peak = max(abs(nomDx), abs(nomDy), abs(measDx), abs(measDy))
+        return max(45.0, ceil(peak / 5.0) * 5.0 + 10.0)
+    }
+
+    private func clampDelta(_ v: Double, limit: Double) -> Double {
+        min(limit, max(-limit, (v * 2).rounded() / 2))
+    }
+
+    private func reloadForActiveBundle() {
+        resolvedOverlay = nil
+        if let ov = model.bundle?.stitchOverlay {
+            let target = ov.seams.first(where: { $0.id == selectedSeamID })
+                ?? ov.worstResidualSeam ?? ov.worstSeam ?? ov.seams.first
+            if let target {
+                selectSeam(target, in: ov)
+            }
+        }
     }
 
     // MARK: - Selection & Async Tile Loading

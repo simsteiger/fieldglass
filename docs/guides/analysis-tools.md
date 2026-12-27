@@ -18,7 +18,7 @@ Open via **Analyze › ROI Manager…** (++shift+cmd+r++).
   - **Export CSV…** to save the measurement table to disk.
   - **RoiSet.zip** / **Send to Fiji** (++shift+cmd+f++) for lossless binary ImageJ `.roi` / `RoiSet.zip` exchange.
 
-![Multi-ROI Manager showing Rect, Oval, and Polygon ROIs with raw 16-bit multi-channel Measure table](../assets/roi-manager-measure.png)
+![Multi-ROI Manager showing Polygon, Oval, and Rectangle ROIs with raw 16-bit multi-channel Measure table and custom Summary Bar](../assets/roi-manager-measure.png)
 
 ---
 
@@ -32,7 +32,7 @@ Open via **Analyze › Masks & Cellpose Manager…** (++shift+cmd+m++), or launc
 - **Cellpose 4.3 & v3 on Apple Silicon MPS / CUDA (++opt+cmd+c++)**: Supports Cellpose v4 / 4.3 foundation models (`cpsam`, `cpsam_v2`, `cpdino`) and v3 models (`cyto3`, `nuclei`, `cyto2`, `tissuenet_cp3`, `livecell_cp3`, or custom checkpoints) across the full image, active ROI, or batch of ROIs (with background context padding). Choose `Linear`, `Log (log1p)`, or `Display (B/W/γ)` intensity scaling (auto-Log for the `Foci / Small` preset) via the `~/.fieldglass/env` suite in **Settings (++cmd+comma++) → Python & GPU**.
 - **Non-Destructive `_masks/` Protection**: Pipeline-generated `_masks/` folders (such as DIPS outputs) are treated as read-only inputs. Masks created or saved from Fieldglass write to a sibling `_fieldglass_masks/` directory so original pipeline outputs are never overwritten.
 
-![Fieldglass Masks and Cellpose Manager showing multi-layer segmentation controls and per-object statistics](../assets/mask-manager.png)
+![Fieldglass Masks and Cellpose Manager showing multi-layer segmentation controls, Flag/Hide curation, per-object statistics, and Summary Bar](../assets/mask-manager.png)
 
 ---
 
@@ -40,15 +40,24 @@ Open via **Analyze › Masks & Cellpose Manager…** (++shift+cmd+m++), or launc
 
 Open **Analyze › Spots & RS-FISH…** (++shift+cmd+o++) for the **Layers & Table** tab, or **Analyze › Spot PSF & Overlap…** (++opt+cmd+o++) for the **PSF & Overlap** tab inside the unified **Spots** window.
 
-### Native Spot Calling & Calibrated / Interactive Fiji RS-FISH
+### Native Spot Calling, Compartments & Calibrated / Interactive Fiji RS-FISH
 - **Native ~50 ms 2D DoG + Radial Symmetry (`Find Spots`)**: Runs directly in Swift on raw 16-bit planes (channel-selectable, full image or ROI) with configurable Gaussian sigma (`σ`) and SNR threshold—no Python environment required.
 - **Calibrated & Interactive Fiji RS-FISH**: Launches Fiji's `RS-FISH` plugin with exact 16-bit image min/max (`compute_min/max`) and noise-calibrated DoG and spot-intensity thresholds derived from each channel's robust median and MAD noise floor, plus configurable support radius, max error, inlier ratio, background subtraction, and intensity method. Switch to **Interactive Sliders** in the RS-FISH settings popover to open Fiji's live DoG & RANSAC preview; clicking **OK** in Fiji automatically writes and imports the CSV back into Fieldglass as a new spot layer.
-- **Universal CSV Import & Multi-Layer Comparison**: Import external spot tables from **Spotiflow**, **RS-FISH**, **TrackMate**, **Big-FISH (`axis-0,axis-1`)**, and **AirLocalize**; compare any two runs (`A↔B`) with consensus F1 metrics; and export filtered detections as TSV or RS-FISH CSV.
+- **Universal CSV Import & Multi-Layer Comparison**: Import external spot tables from **Spotiflow**, **RS-FISH**, **TrackMate**, **Big-FISH (`axis-0,axis-1`)**, **AirLocalize**, and `chroma-suite` `_detect/` directories; filter by compartment (`Inside A`, `Cytoplasm A−B`, `Overlap A∩B`, `Rim`, `Interior`, `Outside`) or multi-color overlap status; compare any two runs (`A↔B`) with consensus F1 metrics; and export filtered detections or custom summaries as TSV, CSV, or Markdown.
+
+![Spots Layers and Table view showing multi-channel spot detections, compartment filtering, multi-color overlap tags, and Summary Bar](../assets/spotiflow-investigator.png)
 
 ### PSF & Spot Size Visualizer (`Spots › PSF & Overlap › PSF Size`)
 - **Subpixel 2D Elliptical Gaussian Fitting (`SpotPSFAnalyzer`)**: Runs damped Levenberg–Marquardt optimization directly on raw 16-bit pixels around each spot, reporting `FWHM` (in pixels and calibrated nanometers), isotropic `σ`, principal-axis ellipticity, goodness-of-fit `R²`, local annular SNR, and analytical integrated flux ($2\pi A \sigma_{\text{major}} \sigma_{\text{minor}}$).
-- **Interactive Spot Inspection**: Toggle the fitted 2D FWHM ellipse directly on the **`8× PSF Loupe`**, and switch between **`X / Y`** bilinear cross-sections with smooth Gaussian fits (annotated at half-maximum) and azimuthally averaged **`Radial` `I(r)`** decay curves.
+- **Interactive Spot & Cross-Channel Inspection**: Toggle the fitted 2D FWHM ellipse directly on the **`8× PSF Loupe`**, click any loaded wavelength channel (including 0-spot channels) to inspect cross-channel pixel intensity and local PSF fit at the selected spot's coordinates, and switch between **`X / Y`** bilinear cross-sections with smooth Gaussian fits and azimuthally averaged **`Radial` `I(r)`** decay curves.
 - **Population Distribution & Ensemble Mean PSF**: Computes a 24-bin population FWHM histogram with median and IQR shading across up to 200 high-probability spots per channel, renders a subpixel-aligned, background-subtracted **ensemble mean PSF** per channel, summarizes every channel in a clickable table, and exports per-channel PSF metrics via **Copy TSV** or **CSV…**.
+
+![Spot PSF and Size Visualizer showing 8x PSF Loupe with fitted 2D FWHM ellipse, X/Y Gaussian fit, population FWHM distribution, and aligned mean PSF](../assets/spots-psf-size.png)
+
+### Multi-Color (2/3/N-Color) Overlap Cluster Finder (`Spots › PSF & Overlap › Overlap`)
+- **Automatic Multi-Channel Cluster Discovery**: Groups spots across 2, 3, or N channels within a configurable radius (`1.5–6.0 px`), breaking down `2-Color`, `3-Color+`, and exact channel combinations with Complete Spatial Randomness (CSR) enrichment factors, `8× Cluster PSF` loupe inspection, and direct canvas highlighting.
+
+![Multi-color Spot Overlap Cluster Finder showing 2-color and 3-color clusters, CSR enrichment badges, and 8x Cluster PSF loupe](../assets/spots-multicolor-overlap.png)
 
 ---
 
@@ -68,9 +77,9 @@ Open via **Analyze › Analysis Studio (Threshold & Colocalization)…** (++shif
   - **Moments** — Tsai moment-preserving threshold
 - **8-Connected Particle Analysis**: Live debounced counting with editable 16-bit bounds, `Min Area` / `Max Area`, `Exclude Edges`, and `Active ROI only` scoping; reports **Particle Count**, **% Area**, and **Mean Size (µm²)**; zooms to any clicked particle; and saves directly as managed ROIs or a `.tif` mask layer.
 
-![Analysis Studio showing live GPU Thresholding with Otsu auto-threshold and 36 detected particles](../assets/analysis-studio-threshold.png)
+![Analysis Studio showing live GPU Thresholding with Otsu auto-threshold, 26 detected nuclei, sortable table, and Summary Bar](../assets/analysis-studio-threshold.png)
 
-![Live Metal GPU Cyan Outline threshold contours with ImageJ ROIs and 9x9 raw pixel matrix](../assets/gpu-threshold-contours.png)
+![Live Metal GPU Cyan Outline threshold contours with exact Moore-contour and ImageJ ROIs and 9x9 raw uint16 pixel matrix](../assets/gpu-threshold-contours.png)
 
 ---
 
@@ -88,7 +97,18 @@ Switch to the **2D Colocalization** tab inside Analysis Studio (++shift+cmd+t++)
 
 ---
 
-## 6. Time-Series Curves, Ruler, 9×9 Pixel Matrix & Black Stitch Borders
+## 6. Custom Summary Tables, Spatial Compartments & Export Studio (++cmd+e++)
+
+Every quantitative table in Fieldglass (ROIs, Masks, Spots, Analysis Studio, and Export Studio) shares a unified sortable table engine and **Custom Summary Bar**:
+
+- **Publication Presets & Stratified Aggregation**: Switch between `Compact`, `Publication`, `Non-Parametric`, `Full`, or saved custom presets with grouping by channel, ROI, curation flag, mask layer, layer × channel, or compartment—never pooling intensity statistics across distinct fluorescence channels or mask layers.
+- **Spatial Compartment Export (++cmd+e++)**: Combine any primary segmentation mask (`Mask A`) with an optional secondary mask (`Mask B`, e.g. cell bodies vs. nuclei) and selected ROIs to quantify objects and spots across `Inside A`, `Cytoplasm (A−B)`, `Overlap (A∩B)`, `Rim`, `Interior`, and `Outside`, exporting unified measurement bundles (`CSV`, `TSV`, `Markdown`) alongside calibrated figures.
+
+![Export Studio showing unified Custom Summary Table, Layer and ROI selectors, and Spatial Compartment setup](../assets/export-compartments-summary.png)
+
+---
+
+## 7. Time-Series Curves, Ruler, 9×9 Pixel Matrix & Black Stitch Borders
 
 - **5D Time-Series Photobleaching & Intensity Curves**: On multi-T hyperstacks, extract per-channel mean intensity and dark-frame-0-safe normalized `F/F₀` kinetics across time frames (full image or ROI) and copy/export TSV tables.
 - **Calibrated Ruler (++r++)**: Supports click-drag and click-two-points, displays calibrated `µm` distance, pixels, and angle, supports perpendicular averaging (`1–51 px`), renders a straightened **2D fluorescence strip** with **1D intensity curves**, exports Euclidean diagonal distances in calibrated `line_profile.csv` tables, and opens a physically scaled **Oblique Line-Z** cross-section (++opt+cmd+z++).

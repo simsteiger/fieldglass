@@ -46,7 +46,7 @@ final class FijiRoundTripWatcher {
     private struct Target {
         let url: URL
         let kind: FijiRoundTripNotice.Kind
-        let label: String
+        var label: String
         var lastMod: Date?
         var lastSize: Int64?
     }
@@ -79,10 +79,18 @@ final class FijiRoundTripWatcher {
 
     func watch(url: URL, kind: FijiRoundTripNotice.Kind, label: String) {
         let std = url.standardizedFileURL
-        if targets.contains(where: { $0.url == std && $0.kind == kind }) { return }
         let attrs = try? FileManager.default.attributesOfItem(atPath: std.path)
         let mod = attrs?[.modificationDate] as? Date
         let size = (attrs?[.size] as? NSNumber)?.int64Value
+        if let idx = targets.firstIndex(where: { $0.url == std && $0.kind == kind }) {
+            // Refresh baseline mtime/size on every re-send to Fiji so editing & re-saving after
+            // a second send reliably triggers a round-trip reload notice.
+            targets[idx].label = label
+            targets[idx].lastMod = mod
+            targets[idx].lastSize = size
+            ensureWatchingDirectory(std.deletingLastPathComponent())
+            return
+        }
         targets.append(Target(url: std, kind: kind, label: label, lastMod: mod, lastSize: size))
         ensureWatchingDirectory(std.deletingLastPathComponent())
     }

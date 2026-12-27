@@ -35,6 +35,8 @@ struct SpotManagerView: View {
     @FocusState private var renameFieldFocused: Bool
     @ViewState private var colorPickerRunID: String?
     @ViewState private var showExportPopover = false
+    @ViewState private var showDisplayPopover = false
+    @ViewState private var showFiltersPopover = false
     @ViewState private var spotFilterText = ""
     @ViewState private var quickChip: SpotQuickFilterChip = .all
     @ViewState private var tableSortSpec: ScientificSortSpec? = ScientificSortSpec(columnID: "prob", direction: .descending)
@@ -45,6 +47,7 @@ struct SpotManagerView: View {
     @ViewState private var rsInstalled: Bool = FijiRSFishLauncher.isRSFishInstalled()
     @ViewState private var rsStatus: String?
     @ViewState private var rsError: String?
+    @ViewState private var rsWatchLaunchToken: Int = 0
     @ViewState private var showRSFishSettings = false
     @ViewState private var rsInteractiveMode = false
     @ViewState private var rsCustomThresholdEnabled = false
@@ -80,6 +83,7 @@ struct SpotManagerView: View {
 
     // Custom Scientific Summarization (shared via model.sharedSummaryConfig)
     @ViewState private var showSummaryTable = false
+    @ViewState private var summarySortSpec: ScientificSortSpec? = nil
 
     private var tablePipelineTrigger: String {
         let runID = model.activeSpotiflowRun?.id ?? "none"
@@ -100,10 +104,9 @@ struct SpotManagerView: View {
             : model.spotChannelThresholds.keys.sorted().map { "\($0)=\(String(format: "%.2f", model.spotChannelThresholds[$0] ?? model.spotProbThreshold))" }.joined(separator: ";")
         let hiddenKey = model.hiddenSpotChannels.sorted().joined(separator: ",")
         let visMask = model.spotSyncWithImageChannels
-            ? "\(model.displayRevision):\(model.bundle?.channels.map { $0.display.isVisible ? "1" : "0" }.joined() ?? "")"
+            ? (model.bundle?.channels.map { $0.display.isVisible ? "1" : "0" }.joined() ?? "")
             : "indep"
-        let selKey = "\(model.selectedSpotID ?? -1)|\(model.selectedSpotRunID ?? "")"
-        return "\(model.textureGeneration)|\(runID)|\(total)|\(model.allSpotiflowRuns.count)|\(String(format: "%.3f", model.spotProbThreshold))|\(perChKey)|\(hiddenKey)|\(model.spotSyncWithImageChannels)|\(visMask)|\(model.spotCellFilter.rawValue)|\(quickChip.rawValue)|\(spotFilterText)|\(sortKey)|\(String(format: "%.2f", model.spotOverlapRadiusPx))|\(compKey)|\(compFilterKey)|\(sumKey)|\(colocKey)|\(evaluatePSFEnabled)|\(evaluatedPSFBySpotID.count)|\(psfEvalToken)|\(selKey)"
+        return "\(model.textureGeneration)|\(runID)|\(total)|\(model.allSpotiflowRuns.count)|\(String(format: "%.3f", model.spotProbThreshold))|\(perChKey)|\(hiddenKey)|\(model.spotSyncWithImageChannels)|\(visMask)|\(model.spotCellFilter.rawValue)|\(quickChip.rawValue)|\(spotFilterText)|\(sortKey)|\(String(format: "%.2f", model.spotOverlapRadiusPx))|\(compKey)|\(compFilterKey)|\(sumKey)|\(colocKey)|\(evaluatePSFEnabled)|\(evaluatedPSFBySpotID.count)|\(psfEvalToken)"
     }
 
     var body: some View {
@@ -121,7 +124,7 @@ struct SpotManagerView: View {
             } else {
                 HStack(spacing: 0) {
                     layersPane
-                        .frame(width: 318)
+                        .frame(width: 304)
                         .clipped()
                     Divider().overlay(Darkroom.hairline)
                     spotExplorerPane
@@ -158,7 +161,10 @@ struct SpotManagerView: View {
                 if evaluatePSFEnabled { refreshEvaluatedPSFIfNeeded(force: true) }
             }
             .onChange(of: model.allSpotiflowRuns.count) { oldCount, newCount in
-                if newCount > oldCount && rsStatus != nil {
+                if newCount > oldCount,
+                   rsStatus != nil,
+                   let newest = model.allSpotiflowRuns.last,
+                   newest.id.hasPrefix("rsfish-") {
                     rsStatus = nil
                 }
             }
@@ -249,11 +255,8 @@ struct SpotManagerView: View {
 
     private func fijiRSFishButtonLabel(selectedChIndices: Set<Int>) -> String {
         guard rsInstalled else { return "Fiji RS-FISH (Install)" }
-        if selectedChIndices.count == 1, let ch = resolvedFijiRSFishTargetChannel() {
+        if let ch = resolvedFijiRSFishTargetChannel() {
             return "Fiji RS-FISH (\(shortChannelTag(for: ch)))"
-        }
-        if selectedChIndices.count > 1 {
-            return "Fiji RS-FISH (\(selectedChIndices.count) ch)"
         }
         return "Fiji RS-FISH"
     }
@@ -406,11 +409,14 @@ struct SpotManagerView: View {
         }
 
         let params = buildFijiRSFishParams(for: calibrationPlane, interactiveOverride: interactiveOverride)
+        rsWatchLaunchToken &+= 1
+        let launchToken = rsWatchLaunchToken
         FijiRSFishLauncher.launch(
             imageURL: launchURL,
             outputCSVURL: outCSV,
             params: params
         ) { msg, isErr in
+            guard rsWatchLaunchToken == launchToken else { return }
             if isErr {
                 rsError = msg
                 rsStatus = nil
@@ -425,6 +431,7 @@ struct SpotManagerView: View {
                     scopeROIs: spotRunScope == .fullImage ? [] : scopeROIs,
                     preferredName: preferredName,
                     onStateChange: { status in
+                        guard rsWatchLaunchToken == launchToken else { return }
                         rsStatus = status
                     }
                 )
@@ -458,6 +465,15 @@ struct SpotManagerView: View {
         case .primaryInterior:
             return rec.primaryMaskID > 0 && (rec.distanceToPrimaryEdgePx ?? 0) > rimWidth
         }
+    }
+
+    nonisolated private static func shortSpotChannelDisplayName(_ label: String) -> String {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = trimmed.range(of: "·") {
+            let after = trimmed[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !after.isEmpty { return after }
+        }
+        return trimmed
     }
 
     nonisolated private static func compartmentDisplayBadge(_ compartment: String) -> (text: String, color: Color) {
@@ -556,8 +572,9 @@ struct SpotManagerView: View {
         let activeRunID = activeRun.id
         let allSpots = ds.spots
         let hiddenLabels = model.effectiveHiddenSpotChannelLabels(for: ds, ignoringImageSync: false)
-        let isCompartmentHighlight = model.spotColocOnlyOverlay && (model.spotColocPairLabels?.0.hasPrefix("Comp:") == true)
-        let colocOnly = model.spotColocOnlyOverlay && !isCompartmentHighlight
+        let isCompartmentHighlight = !model.spotCompartmentHighlightIDs.isEmpty
+            && (model.spotCompartmentHighlightRunID == nil || model.spotCompartmentHighlightRunID == activeRunID)
+        let colocOnly = model.spotColocOnlyOverlay
         let colocIDs = model.spotColocHighlightIDs
         let overrides = model.spotChannelThresholds
         let globalP = model.spotProbThreshold
@@ -574,23 +591,21 @@ struct SpotManagerView: View {
             : nil
 
         let b = model.bundle
+        let bundleW = b?.width ?? 0
+        let bundleH = b?.height ?? 0
         let areaPx2: Double? = b.map { Double($0.width * $0.height) }
-        let chOrder = b?.channels.map(\.label) ?? ds.channels.map(\.label)
+        let loadedChannelsSnapshot = b?.channels ?? []
+        let chOrder = loadedChannelsSnapshot.map(\.label)
         let umX = b?.physicalSizeXUm
         let umY = b?.physicalSizeYUm
-        let areaUm2: Double? = {
-            guard let b, let ux = b.physicalSizeXUm, ux > 0 else { return nil }
-            let uy = (b.physicalSizeYUm ?? ux) > 0 ? (b.physicalSizeYUm ?? ux) : ux
-            return Double(b.width) * ux * Double(b.height) * uy
-        }()
         let hasCalibration = (umX ?? 0) > 0
-        let hasMask = (b?.hasMaskOverlay == true) || !model.maskLayers.isEmpty
         let summaryConfig = model.sharedSummaryConfig
         let evalPSF = evaluatePSFEnabled
         let fitsSnapshot = evaluatedPSFBySpotID
-        let selectedSpotID: Int? = (model.selectedSpotRunID == nil || model.selectedSpotRunID == activeRunID)
-            ? model.selectedSpotID
-            : nil
+
+        // Expected active spot channels so 0-spot channels remain visible in the summary table
+        let visibleSpotChannels = ds.channels.map(\.label).filter { !hiddenLabels.contains($0) }
+        let expectedChannelLabels: [String] = visibleSpotChannels.isEmpty ? ds.channels.map(\.label) : visibleSpotChannels
 
         // Precompute immutable Sendable channel color map on MainActor (O(channels))
         let channelColors: [String: Color] = Dictionary(
@@ -602,6 +617,35 @@ struct SpotManagerView: View {
         let compAnalysis = model.cachedCompartmentAnalysis
         let activeCompRule = model.activeCompartmentFilter
         let hasCompartmentCol = (compAnalysis != nil)
+
+        // Spatial area snapshots for accurate scoped spot density denominators
+        let cachedFullMaskAreaPx: Int? = (model.maskStatsScope == .fullImage) ? model.lastMaskStats?.totalAreaPx : nil
+        let activeCellMaskPlane: TIFFPlane? = (cellFilter != .all)
+            ? (model.activeMaskLayer?.effectivePlane() ?? b?.maskPlane)
+            : nil
+        let planes32Snapshot = model.resolvedMaskPlanes32ByID()
+        let compPrimaryMaskLayer: SegmentationMaskLayer? = {
+            guard let comp = compAnalysis,
+                  let rule = activeCompRule,
+                  rule == .primaryRim || rule == .primaryInterior else { return nil }
+            if let pid = comp.config.primaryMaskLayerID,
+               let match = model.maskLayers.first(where: { $0.id == pid }) {
+                return match
+            }
+            if let name = comp.primaryMaskName,
+               let match = model.maskLayers.first(where: { $0.name == name }) {
+                return match
+            }
+            return model.activeMaskLayer ?? model.maskLayers.first
+        }()
+        let compPrimaryPlane16: TIFFPlane? = compPrimaryMaskLayer?.effectivePlane()
+        let compPrimaryPlane32: MaskPlane? = compPrimaryMaskLayer.flatMap { layer in
+            guard let p32 = planes32Snapshot[layer.id],
+                  p32.width == layer.plane.width,
+                  p32.height == layer.plane.height else { return nil }
+            return p32
+        }
+        let compPrimaryExcludedIDs: Set<UInt32> = compPrimaryMaskLayer?.excludedCellIDs ?? []
 
         tableComputeToken &+= 1
         let token = tableComputeToken
@@ -817,7 +861,6 @@ struct SpotManagerView: View {
                 for spot in slice {
                     let rowID = "\(spot.id)"
                     byID[rowID] = spot
-                    let isSel = (selectedSpotID == spot.id)
                     let chCol = channelColors[spot.channelLabel] ?? defaultSpotColor
                     let probCol: Color = spot.probability >= 0.85
                         ? WorkbenchPalette.emerald
@@ -833,32 +876,24 @@ struct SpotManagerView: View {
                                 sortNumber: Double(cid)
                             )
                         }
-                        if hasMask {
-                            return ScientificCellContent(
-                                "—",
-                                badge: ScientificCellBadge("Out", color: Darkroom.tertiary),
-                                textColor: Darkroom.tertiary,
-                                isMonospaced: true,
-                                sortNumber: nil
-                            )
-                        }
                         return ScientificCellContent("—", textColor: Darkroom.tertiary, isMonospaced: true)
                     }()
 
                     var cells: [String: ScientificCellContent] = [
                         "id": ScientificCellContent(
                             "#\(spot.id)",
-                            textColor: isSel ? WorkbenchPalette.gold : Darkroom.text,
+                            textColor: Darkroom.text,
                             isMonospaced: true,
-                            isBold: isSel,
+                            isBold: false,
                             sortNumber: Double(spot.id)
                         ),
                         "channel": ScientificCellContent(
-                            spot.channelLabel,
+                            Self.shortSpotChannelDisplayName(spot.channelLabel),
                             dotColor: chCol,
                             textColor: Darkroom.text,
-                            isMonospaced: true,
-                            sortText: spot.channelLabel
+                            isMonospaced: false,
+                            sortText: spot.channelLabel,
+                            help: spot.channelLabel
                         ),
                         "x": ScientificCellContent(
                             String(format: "%.2f", spot.xPx),
@@ -888,7 +923,7 @@ struct SpotManagerView: View {
                     ]
 
                     if hasCompartmentCol {
-                        if let rec = compBySpotID[spot.id] {
+                        if let rec = compBySpotID[spot.id], rec.primaryMaskID > 0, rec.compartment != "Outside" {
                             let badge = Self.compartmentDisplayBadge(rec.compartment)
                             cells["compartment"] = ScientificCellContent(
                                 "",
@@ -963,6 +998,17 @@ struct SpotManagerView: View {
                                 isMonospaced: true,
                                 sortNumber: fit.rSquared
                             )
+                        } else if SpotPSFAnalyzer.matchingChannel(for: spot, in: loadedChannelsSnapshot) == nil {
+                            cells["fwhm"] = ScientificCellContent(
+                                "Unmatched",
+                                textColor: WorkbenchPalette.amber,
+                                isMonospaced: false,
+                                help: "Channel unmatched — no loaded image channel matches '\(spot.channelLabel)'"
+                            )
+                            cells["snr"] = .dash
+                            cells["flux"] = .dash
+                            cells["ellip"] = .dash
+                            cells["r2"] = .dash
                         } else {
                             cells["fwhm"] = .dash
                             cells["snr"] = .dash
@@ -978,18 +1024,163 @@ struct SpotManagerView: View {
                 // 8. Prioritize top-500 spots by probability/peak for PSF cache fingerprint
                 let prioritized = Self.prioritizeTopPSFCandidates(from: sorted, limit: 500)
 
-                // 9. Off-main-thread SummaryTableEngine summarization
-                let psfs: [SpotPSFResult]? = evalPSF && !fitsSnapshot.isEmpty
-                    ? Array(fitsSnapshot.values)
-                    : nil
-                let summary = SummaryTableEngine.summarizeSpots(
+                // 9. Compute TRUE spatial area denominator matching the active filter
+                let (scopedAreaUm2, densityNote): (Double?, String?) = {
+                    guard let ux = umX, ux > 0, bundleW > 0, bundleH > 0 else {
+                        return (nil, nil)
+                    }
+                    let uy = (umY ?? ux) > 0 ? (umY ?? ux) : ux
+                    let pxAreaUm2 = ux * uy
+                    let fullImagePx = bundleW * bundleH
+                    let fullImageUm2 = Double(fullImagePx) * pxAreaUm2
+
+                    if !rawQ.isEmpty {
+                        return (nil, "Spot density omitted while free-text search filters a non-spatial subset.")
+                    }
+                    if colocOnly {
+                        return (nil, "Spot density omitted while overlap-only highlight filter is active.")
+                    }
+                    if chip == .multiColor {
+                        return (nil, "Spot density omitted for multi-color overlap subset.")
+                    }
+
+                    // Active Compartment spatial area
+                    if let rule = activeCompRule, rule != .all, let comp = compAnalysis {
+                        let roiScopePx: Int = {
+                            guard comp.config.restrictToROIs else { return fullImagePx }
+                            let visROIs = managedROIs.filter { roi in
+                                guard roi.isVisible else { return false }
+                                if let sel = comp.config.selectedROIIDs { return sel.contains(roi.id) }
+                                return true
+                            }
+                            guard !visROIs.isEmpty else { return fullImagePx }
+                            var unionMask = Set<Int>()
+                            for roi in visROIs {
+                                for idx in ROIMeasurementEngine.samplePixelIndices(for: roi, width: bundleW, height: bundleH) {
+                                    unionMask.insert(idx)
+                                }
+                            }
+                            return unionMask.count
+                        }()
+                        let totalPrimaryPx = comp.cells.reduce(0) { $0 + $1.areaPx }
+                        let totalOverlapPx = comp.cells.reduce(0) { $0 + $1.secondaryOverlapAreaPx }
+                        let compPx: Int = {
+                            switch rule {
+                            case .all:
+                                return roiScopePx
+                            case .insidePrimary:
+                                return totalPrimaryPx
+                            case .outsidePrimary:
+                                return max(0, roiScopePx - totalPrimaryPx)
+                            case .both:
+                                return totalOverlapPx
+                            case .cytoplasm:
+                                return max(0, totalPrimaryPx - totalOverlapPx)
+                            case .primaryRim, .primaryInterior:
+                                let distMap: [UInt8]
+                                if let p32 = compPrimaryPlane32 {
+                                    var filteredLabels = p32.labels
+                                    if !compPrimaryExcludedIDs.isEmpty {
+                                        for i in filteredLabels.indices where compPrimaryExcludedIDs.contains(filteredLabels[i]) {
+                                            filteredLabels[i] = 0
+                                        }
+                                    }
+                                    let eff32 = MaskPlane(url: p32.url, width: p32.width, height: p32.height, labels: filteredLabels, sourceFormat: p32.sourceFormat)
+                                    distMap = CompartmentAnalysisEngine.computeBoundaryDistanceMap(maskPlane32: eff32, rimWidthPx: rimWidth)
+                                } else if let p16 = compPrimaryPlane16 {
+                                    distMap = CompartmentAnalysisEngine.computeBoundaryDistanceMap(maskPlane: p16, rimWidthPx: rimWidth)
+                                } else {
+                                    return totalPrimaryPx
+                                }
+                                let rimU8 = UInt8(clamping: rimWidth)
+                                var roiPixels: Set<Int>? = nil
+                                if comp.config.restrictToROIs {
+                                    let visROIs = managedROIs.filter { roi in
+                                        guard roi.isVisible else { return false }
+                                        if let sel = comp.config.selectedROIIDs { return sel.contains(roi.id) }
+                                        return true
+                                    }
+                                    if !visROIs.isEmpty {
+                                        var set = Set<Int>()
+                                        for roi in visROIs {
+                                            for idx in ROIMeasurementEngine.samplePixelIndices(for: roi, width: bundleW, height: bundleH) {
+                                                set.insert(idx)
+                                            }
+                                        }
+                                        roiPixels = set
+                                    }
+                                }
+                                var count = 0
+                                if let roiPixels {
+                                    for idx in roiPixels where idx >= 0 && idx < distMap.count {
+                                        let d = distMap[idx]
+                                        guard d > 0 else { continue }
+                                        if rule == .primaryRim ? (d <= rimU8) : (d > rimU8) { count += 1 }
+                                    }
+                                } else {
+                                    for d in distMap where d > 0 {
+                                        if rule == .primaryRim ? (d <= rimU8) : (d > rimU8) { count += 1 }
+                                    }
+                                }
+                                return count
+                            }
+                        }()
+                        guard compPx > 0 else {
+                            return (nil, "Spot density omitted: \(rule.shortLabel) compartment area is 0 µm².")
+                        }
+                        let area = Double(compPx) * pxAreaUm2
+                        return (area, String(format: "Density denominator: %@ compartment area (%.1f µm²).", rule.shortLabel, area))
+                    }
+
+                    // Active Cell / Outside Cell spatial area
+                    if cellFilter == .inCell || cellFilter == .outsideCell {
+                        let cellPx: Int = {
+                            if let cached = cachedFullMaskAreaPx { return cached }
+                            guard let plane = activeCellMaskPlane else { return 0 }
+                            var nz = 0
+                            for v in plane.pixels where v != 0 { nz += 1 }
+                            return nz
+                        }()
+                        if cellFilter == .inCell {
+                            guard cellPx > 0 else {
+                                return (nil, "Spot density omitted: active cell mask area is 0 µm².")
+                            }
+                            let area = Double(cellPx) * pxAreaUm2
+                            return (area, String(format: "Density denominator: In Cells mask area (%.1f µm²).", area))
+                        } else {
+                            let outPx = max(0, fullImagePx - cellPx)
+                            guard outPx > 0 else {
+                                return (nil, "Spot density omitted: outside-cell area is 0 µm².")
+                            }
+                            let area = Double(outPx) * pxAreaUm2
+                            return (area, String(format: "Density denominator: Outside Cells area (%.1f µm²).", area))
+                        }
+                    }
+
+                    return (fullImageUm2, nil)
+                }()
+
+                // 10. Off-main-thread SummaryTableEngine summarization
+                let psfs: [SpotPSFResult]? = {
+                    guard evalPSF && !fitsSnapshot.isEmpty else { return nil }
+                    let sortedIDs = Set(sorted.map(\.id))
+                    let filteredFits = fitsSnapshot.filter { sortedIDs.contains($0.key) }.values
+                    return filteredFits.isEmpty ? nil : Array(filteredFits)
+                }()
+                let spotLayerIDs = Array(repeating: activeRunID, count: sorted.count)
+                var summary = SummaryTableEngine.summarizeSpots(
                     sorted,
                     physicalSizeXUm: umX,
                     physicalSizeYUm: umY,
-                    areaUm2: areaUm2,
+                    areaUm2: scopedAreaUm2,
                     psfResults: psfs,
-                    config: summaryConfig
+                    config: summaryConfig,
+                    expectedChannelLabels: expectedChannelLabels,
+                    spotLayerIDByIndex: spotLayerIDs
                 )
+                if let densityNote {
+                    summary.notes.append(densityNote)
+                }
 
                 return SpotTablePipelineOutput(
                     overlapKey: nextOverlapKey,
@@ -1017,12 +1208,12 @@ struct SpotManagerView: View {
                 cachedSpotSummary = output.summary
                 isComputingTable = false
 
-                // If compartment canvas highlight is active, keep highlighted IDs synced with active compartment filter
+                // If compartment canvas highlight is active, keep model.spotCompartmentHighlightIDs synced
+                // (NEVER overwrite model.spotColocHighlightIDs!).
                 if isCompartmentHighlight, let rule = model.activeCompartmentFilter, rule != .all {
                     let ids = Set(output.sortedSpots.map(\.id))
-                    if model.spotColocHighlightIDs != ids {
-                        model.spotColocHighlightIDs = ids
-                        model.spotColocPairLabels = ("Comp:\(rule.shortLabel)", "\(ids.count) spots")
+                    if model.spotCompartmentHighlightIDs != ids || model.spotCompartmentHighlightRunID != activeRunID {
+                        model.setSpotCompartmentHighlight(runID: activeRunID, spotIDs: ids)
                         model.invalidateSpotCaches()
                         model.requestRedraw()
                     }
@@ -1043,8 +1234,7 @@ struct SpotManagerView: View {
         }
         let subset = topPSFCandidatesCache
         let fingerprint = topPSFFingerprintCache
-        let sortKey = tableSortSpec.map { "\($0.columnID):\($0.direction.rawValue)" } ?? "none"
-        let key = "\(run.id)|\(model.imagePixelGeneration)|\(model.showRaw)|\(totalFilteredCount)|\(sortKey)|\(fingerprint)"
+        let key = "\(run.id)|\(model.imagePixelGeneration)|\(model.showRaw)|\(totalFilteredCount)|\(fingerprint)"
         if !force && key == evaluatedPSFCacheKey && !evaluatedPSFBySpotID.isEmpty { return }
 
         evaluatedPSFCacheKey = key
@@ -1055,6 +1245,7 @@ struct SpotManagerView: View {
             return
         }
 
+        let runID = run.id
         let useRaw = model.showRaw
         let effectiveChannels: [LoadedChannel] = b.channels.map { ch in
             let p = (useRaw ? ch.rawPlane : nil) ?? ch.plane
@@ -1071,20 +1262,26 @@ struct SpotManagerView: View {
         Task.detached(priority: .userInitiated) {
             var fits: [Int: SpotPSFFit] = [:]
             fits.reserveCapacity(subset.count)
+            var unmatchedCount = 0
             for sp in subset {
-                guard let ch = effectiveChannels.first(where: { SpotiflowReader.spotMatchesChannel(sp, channel: $0) }) ?? effectiveChannels.first else {
+                guard let ch = SpotPSFAnalyzer.matchingChannel(for: sp, in: effectiveChannels) else {
+                    unmatchedCount += 1
                     continue
                 }
-                if let fit = SpotPSFAnalyzer.fitSpot(plane: ch.plane, spot: sp, physicalSizeXUm: um, halfRadiusPx: 7) {
+                if let fit = SpotPSFAnalyzer.fitSpot(plane: ch.plane, spot: sp, physicalSizeXUm: um, halfRadiusPx: 7, layerID: runID) {
                     fits[sp.id] = fit
                 }
             }
             let orderedResults = subset.compactMap { fits[$0.id] }
+            let skippedUnmatched = unmatchedCount
             await MainActor.run {
                 guard token == psfEvalToken else { return }
                 evaluatedPSFBySpotID = fits
                 model.cachedInlineSpotPSFResults = orderedResults
                 isEvaluatingPSF = false
+                if skippedUnmatched > 0 {
+                    model.flashStatus("PSF fit skipped \(skippedUnmatched) spot\(skippedUnmatched == 1 ? "" : "s") with unmatched channel")
+                }
                 scheduleTablePipeline(immediate: true, forceOverlap: false)
             }
         }
@@ -1098,6 +1295,97 @@ struct SpotManagerView: View {
         guard let active = model.activeSpotiflowRun else { return [] }
         let scope = model.spotInvestigationScope
         return model.filteredSpots(in: active.dataset, ignoringImageSync: false).filter { scope.contains($0) }
+    }
+
+    private func formatVisibleSpotsTable(
+        spots: [SpotiflowSpot],
+        runID: String?,
+        hasMultiChannel: Bool,
+        hasCompartment: Bool,
+        delimiter: String
+    ) -> String {
+        func escape(_ raw: String) -> String {
+            if delimiter == "," {
+                if raw.contains(",") || raw.contains("\"") || raw.contains("\n") || raw.contains("\r") {
+                    return "\"\(raw.replacingOccurrences(of: "\"", with: "\"\""))\""
+                }
+                return raw
+            }
+            return raw
+                .replacingOccurrences(of: "\t", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+        }
+
+        var compBySpotID: [Int: CompartmentalizedSpotRecord] = [:]
+        if hasCompartment, let comp = model.cachedCompartmentAnalysis {
+            compBySpotID.reserveCapacity(comp.allAnnotatedSpots.count)
+            var matchedLayer = false
+            if let runID {
+                for rec in comp.allAnnotatedSpots where rec.spotLayerID == runID {
+                    compBySpotID[rec.spot.id] = rec
+                    matchedLayer = true
+                }
+            }
+            if !matchedLayer {
+                for rec in comp.allAnnotatedSpots where compBySpotID[rec.spot.id] == nil {
+                    compBySpotID[rec.spot.id] = rec
+                }
+            }
+        }
+        let clustersBySpot = hasMultiChannel ? (overlapResult?.clusterBySpotID ?? [:]) : [:]
+        let fitsBySpot = evaluatePSFEnabled ? evaluatedPSFBySpotID : [:]
+
+        var headers = ["ID", "Channel", "X_px", "Y_px", "Prob", "Peak", "Cell_ID"]
+        if hasCompartment { headers.append("Compartment") }
+        if hasMultiChannel {
+            headers.append("Overlap")
+            headers.append("Overlap_Combination")
+        }
+        if evaluatePSFEnabled {
+            headers.append(contentsOf: ["FWHM_nm", "FWHM_px", "SNR", "Flux", "Ellip", "R2"])
+        }
+
+        var lines: [String] = [headers.map(escape).joined(separator: delimiter)]
+        lines.reserveCapacity(spots.count + 1)
+
+        for sp in spots {
+            var cols: [String] = [
+                "\(sp.id)",
+                sp.channelLabel,
+                String(format: "%.4f", sp.xPx),
+                String(format: "%.4f", sp.yPx),
+                String(format: "%.5f", sp.probability),
+                sp.peakIntensity.map(String.init) ?? "",
+                sp.cellID.map(String.init) ?? "",
+            ]
+            if hasCompartment {
+                cols.append(compBySpotID[sp.id]?.compartment ?? "Outside")
+            }
+            if hasMultiChannel {
+                if let cluster = clustersBySpot[sp.id] {
+                    cols.append("\(cluster.colorCount)-color")
+                    cols.append(cluster.shortSignature)
+                } else {
+                    cols.append("")
+                    cols.append("")
+                }
+            }
+            if evaluatePSFEnabled {
+                if let fit = fitsBySpot[sp.id] {
+                    cols.append(fit.fwhmXYNm.map { String(format: "%.1f", $0) } ?? "")
+                    cols.append(String(format: "%.3f", fit.fwhmXYPx))
+                    cols.append(String(format: "%.2f", fit.snr))
+                    cols.append(String(format: "%.1f", fit.integratedFlux))
+                    cols.append(String(format: "%.3f", fit.ellipticity))
+                    cols.append(String(format: "%.4f", fit.rSquared))
+                } else {
+                    cols.append(contentsOf: ["", "", "", "", "", ""])
+                }
+            }
+            lines.append(cols.map(escape).joined(separator: delimiter))
+        }
+        return lines.joined(separator: "\n") + "\n"
     }
 
     private func exportFilteredRSFishCSV(for run: SpotiflowRun, spotsOverride: [SpotiflowSpot]? = nil) {
@@ -1249,7 +1537,7 @@ struct SpotManagerView: View {
             .help(isPinned ? "Pinned above canvas" : "Pin Spots above canvas")
 
             Button("Done") { model.closeSubwindow(.spotManager) }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .buttonStyle(DarkroomButtonStyle(compact: true))
                 .fixedSize()
                 .keyboardShortcut(.cancelAction)
                 .help("Close Spots (Esc)")
@@ -1267,7 +1555,24 @@ struct SpotManagerView: View {
 
                 Button {
                     showExportPopover = false
-                    model.copySpotLayerTSV(active.id, spotsOverride: activeSpots)
+                    if isInspectorTab {
+                        model.copySpotLayerTSV(active.id, spotsOverride: activeSpots)
+                    } else {
+                        let hasMultiCh = active.dataset.channels.count >= 2
+                        let hasComp = (model.cachedCompartmentAnalysis != nil)
+                        let tsv = formatVisibleSpotsTable(
+                            spots: activeSpots,
+                            runID: active.id,
+                            hasMultiChannel: hasMultiCh,
+                            hasCompartment: hasComp,
+                            delimiter: "\t"
+                        )
+                        ClipboardAndSaveHelper.copyText(
+                            tsv,
+                            status: "Copied \(Fmt.grouped(activeSpots.count)) spots (TSV) from “\(model.spotLayerDisplayName(active))”",
+                            model: model
+                        )
+                    }
                 } label: {
                     Label(
                         isInspectorTab ? "Copy Scoped TSV (\(countBadge))" : "Copy Filtered TSV (\(countBadge))",
@@ -1294,8 +1599,12 @@ struct SpotManagerView: View {
                 if !isInspectorTab, let summary = cachedSpotSummary {
                     Button {
                         showExportPopover = false
-                        ScientificDataTableExporter.copyToPasteboard(summary.formatTSV())
-                        model.flashStatus("Copied spot summary TSV (\(summary.rows.count) rows)")
+                        let ordered = ScientificSummaryTableSorter.sortedResult(summary, by: summarySortSpec)
+                        ClipboardAndSaveHelper.copyText(
+                            ordered.formatTSV(),
+                            status: "Copied spot summary TSV (\(ordered.rows.count) rows)",
+                            model: model
+                        )
                     } label: {
                         Label("Copy Custom Summary TSV", systemImage: "function")
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1329,64 +1638,53 @@ struct SpotManagerView: View {
         let scopeNeedsROI = (spotRunScope != .fullImage && scopeROIs.isEmpty)
         let rsLabel = fijiRSFishButtonLabel(selectedChIndices: selectedChIndices)
 
+        let posixOneDecimal = FloatingPointFormatStyle<Double>.number
+            .precision(.fractionLength(1))
+            .locale(Locale(identifier: "en_US_POSIX"))
+
         return VStack(spacing: 0) {
-            // Top Visualizer Controls
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 5) {
-                    Text(verbatim: "LAYERS (\(runs.count))")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .tracking(0.6)
-                        .foregroundStyle(Darkroom.secondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if model.hasRemovedDiscoveredSpotLayers {
-                        Button("Restore") {
-                            model.restoreDiscoveredSpotLayers()
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .fixedSize()
-                        .help("Restore auto-discovered disk spot layers hidden in this session")
+            // Top Visualizer Controls: Layers + Display popover + Overlay eye toggle
+            HStack(spacing: 5) {
+                Text(verbatim: "Layers (\(runs.count))")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Darkroom.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if model.hasRemovedDiscoveredSpotLayers {
+                    Button("Restore") {
+                        model.restoreDiscoveredSpotLayers()
                     }
-                    Button(model.showSpotiflowOverlay ? "Overlay On" : "Overlay Off") {
-                        model.toggleSpots()
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotiflowOverlay))
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
                     .fixedSize()
-                    .disabled(runs.isEmpty)
+                    .help("Restore auto-discovered disk spot layers hidden in this session")
+                }
+                Button {
+                    showDisplayPopover.toggle()
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 9.5))
+                        Text("Display")
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: showDisplayPopover))
+                .fixedSize()
+                .disabled(runs.isEmpty)
+                .help("Spot marker style and color mode")
+                .popover(isPresented: $showDisplayPopover, arrowEdge: .bottom) {
+                    spotDisplayPopoverContent(hasRuns: !runs.isEmpty)
                 }
 
-                HStack(spacing: 4) {
-                    Text("Style")
+                Button {
+                    model.toggleSpots()
+                } label: {
+                    Image(systemName: model.showSpotiflowOverlay ? "eye" : "eye.slash")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(Darkroom.tertiary)
-                        .frame(width: 34, alignment: .leading)
-                    ForEach([(0, "Rings"), (1, "Dots"), (2, "Cross")], id: \.0) { code, label in
-                        Button(label) {
-                            model.spotMarkerStyle = code
-                            if !model.showSpotiflowOverlay && !runs.isEmpty { model.toggleSpots() }
-                            model.requestRedraw()
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotMarkerStyle == code))
-                        .fixedSize()
-                    }
-                    Spacer(minLength: 0)
                 }
-
-                HStack(spacing: 4) {
-                    Text("Color")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Darkroom.tertiary)
-                        .frame(width: 34, alignment: .leading)
-                    ForEach(SpotColorMode.allCases, id: \.self) { mode in
-                        Button(mode.rawValue) {
-                            model.spotColorMode = mode
-                            model.requestRedraw()
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotColorMode == mode))
-                        .fixedSize()
-                    }
-                    Spacer(minLength: 0)
-                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotiflowOverlay))
+                .fixedSize()
+                .disabled(runs.isEmpty)
+                .help(model.showSpotiflowOverlay ? "Hide spot overlay on canvas (O)" : "Show spot overlay on canvas (O)")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -1394,17 +1692,17 @@ struct SpotManagerView: View {
 
             Divider().overlay(Darkroom.hairline)
 
-            // Find Spots (DoG + Radial Symmetry) with explicit channel selection & scope guard
-            VStack(alignment: .leading, spacing: 6) {
+            // Detect Spots (DoG + Radial Symmetry) with explicit channel selection & scope guard
+            VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
                     Image(systemName: "bolt.circle.fill")
-                        .font(.system(size: 10))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(WorkbenchPalette.amber)
-                    Text("FIND SPOTS (DoG + RS)")
-                        .font(.system(size: 9, weight: .bold, design: .rounded))
-                        .tracking(0.5)
+                    Text("Detect Spots")
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(Darkroom.secondary)
                         .lineLimit(1)
+                        .help("Native 2D DoG + Radial Symmetry subpixel spot detection")
                     Spacer(minLength: 4)
                     Picker("", selection: $spotRunScope) {
                         ForEach(ROIRunScope.allCases) { sc in
@@ -1472,43 +1770,43 @@ struct SpotManagerView: View {
                     }
                 }
 
-                HStack(spacing: 6) {
-                    HStack(spacing: 3) {
-                        Text("σ").font(.system(size: 9.5, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
-                        TextField("1.5", value: $instantSigma, format: .number.precision(.fractionLength(1)))
+                HStack(spacing: 8) {
+                    HStack(spacing: 4) {
+                        Text("σ").font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
+                        TextField("1.5", value: $instantSigma, format: posixOneDecimal)
                             .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 10, design: .monospaced))
-                            .frame(width: 40)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .frame(width: 48)
                     }
-                    HStack(spacing: 3) {
-                        Text("SNR").font(.system(size: 9.5, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
-                        TextField("5.0", value: $instantSNR, format: .number.precision(.fractionLength(1)))
+                    HStack(spacing: 4) {
+                        Text("SNR").font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
+                        TextField("5.0", value: $instantSNR, format: posixOneDecimal)
                             .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 10, design: .monospaced))
-                            .frame(width: 40)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .frame(width: 48)
                     }
-                    Spacer(minLength: 4)
-                    Button {
-                        runInstantDetect(scope: spotRunScope)
-                    } label: {
-                        HStack(spacing: 4) {
-                            if model.isRunningInstantSpots {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Image(systemName: "bolt.fill")
-                            }
-                            Text("Find Spots")
-                        }
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                    .fixedSize()
-                    .disabled(model.isRunningInstantSpots || model.bundle == nil || selectedChIndices.isEmpty || scopeNeedsROI)
-                    .help(selectedChIndices.isEmpty
-                          ? "Select at least one channel above"
-                          : (scopeNeedsROI
-                             ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
-                             : "Find subpixel spots with native 2D DoG + Radial Symmetry on selected channel(s)"))
+                    Spacer(minLength: 0)
                 }
+
+                Button {
+                    runInstantDetect(scope: spotRunScope)
+                } label: {
+                    HStack(spacing: 5) {
+                        if model.isRunningInstantSpots {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "bolt.fill")
+                        }
+                        Text("Find Spots")
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true, fill: true))
+                .disabled(model.isRunningInstantSpots || model.bundle == nil || selectedChIndices.isEmpty || scopeNeedsROI)
+                .help(selectedChIndices.isEmpty
+                      ? "Select at least one channel above"
+                      : (scopeNeedsROI
+                         ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
+                         : "Find subpixel spots with native 2D DoG + Radial Symmetry on selected channel(s)"))
 
                 HStack(spacing: 5) {
                     Button {
@@ -1682,31 +1980,6 @@ struct SpotManagerView: View {
                     .padding(8)
                 }
                 .frame(minHeight: 80, maxHeight: .infinity)
-
-                // Compact Active Layer Footer (switches directly to PSF & Overlap tab in this window!)
-                if let active = model.activeSpotiflowRun {
-                    Divider().overlay(Darkroom.hairline)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(verbatim: "ACTIVE: \(model.spotLayerDisplayName(active))")
-                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                            .tracking(0.3)
-                            .foregroundStyle(Darkroom.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .help(model.spotLayerDisplayName(active))
-                        Button {
-                            model.openSpotiflowInvestigator()
-                        } label: {
-                            Label("PSF & Overlap", systemImage: "scope")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true))
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                    .background(Darkroom.card.opacity(0.65))
-                }
             }
 
             Divider().overlay(Darkroom.hairline)
@@ -1720,6 +1993,49 @@ struct SpotManagerView: View {
                 .background(Darkroom.sidebar.opacity(0.5))
         }
         .background(Darkroom.sidebar.opacity(0.35))
+    }
+
+    private func spotDisplayPopoverContent(hasRuns: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Spot Display")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Darkroom.text)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Style")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.secondary)
+                HStack(spacing: 4) {
+                    ForEach([(0, "Rings"), (1, "Dots"), (2, "Cross")], id: \.0) { code, label in
+                        Button(label) {
+                            model.spotMarkerStyle = code
+                            if !model.showSpotiflowOverlay && hasRuns { model.toggleSpots() }
+                            model.requestRedraw()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotMarkerStyle == code, fill: true))
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Color")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.secondary)
+                HStack(spacing: 4) {
+                    ForEach(SpotColorMode.allCases, id: \.self) { mode in
+                        Button(mode.rawValue) {
+                            model.spotColorMode = mode
+                            model.requestRedraw()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotColorMode == mode, fill: true))
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 268)
+        .background(Darkroom.card)
+        .preferredColorScheme(.dark)
     }
 
     private func layerCard(_ run: SpotiflowRun, totalRunCount: Int) -> some View {
@@ -1890,7 +2206,7 @@ struct SpotManagerView: View {
     private func spotTableColumns(hasMultiChannel: Bool, hasCalibration: Bool, hasCompartment: Bool) -> [ScientificTableColumn] {
         var cols: [ScientificTableColumn] = [
             ScientificTableColumn(id: "id", title: "#ID", width: .fixed(60), alignment: .leading),
-            ScientificTableColumn(id: "channel", title: "Channel", width: .flexible(min: 108, ideal: 136, max: 180), alignment: .leading),
+            ScientificTableColumn(id: "channel", title: "Channel", width: .flexible(min: 96, ideal: 112, max: 160), alignment: .leading),
             ScientificTableColumn(id: "x", title: "X", width: .fixed(64), alignment: .trailing),
             ScientificTableColumn(id: "y", title: "Y", width: .fixed(64), alignment: .trailing),
             ScientificTableColumn(id: "prob", title: "Prob", width: .fixed(56), alignment: .trailing),
@@ -1931,84 +2247,182 @@ struct SpotManagerView: View {
         return cols
     }
 
-    private func compartmentFilterStrip(_ comp: CompartmentAnalysisResult) -> some View {
-        let hasSecondary = (comp.secondaryMaskName != nil)
+    private func spotFiltersPopoverContent(
+        ds: SpotiflowDataset?,
+        compAnalysis: CompartmentAnalysisResult?
+    ) -> some View {
+        let activeRun = model.activeSpotiflowRun
+        let hiddenLabels = ds.map { model.effectiveHiddenSpotChannelLabels(for: $0) } ?? []
         let activeRule = model.activeCompartmentFilter ?? .all
-        let isCompHighlighted = model.spotColocOnlyOverlay && (model.spotColocPairLabels?.0.hasPrefix("Comp:") == true)
-        let chips: [(rule: CompartmentRule, label: String, disabled: Bool)] = [
+        let isCompHighlighted = !model.spotCompartmentHighlightIDs.isEmpty
+            && (model.spotCompartmentHighlightRunID == nil || model.spotCompartmentHighlightRunID == activeRun?.id)
+        let hasSecondary = (compAnalysis?.secondaryMaskName != nil)
+        let activeRunMatchingSpots: [CompartmentalizedSpotRecord] = {
+            guard let comp = compAnalysis else { return [] }
+            guard let runID = activeRun?.id else { return comp.matchingSpots }
+            let exact = comp.matchingSpots.filter { $0.spotLayerID == runID }
+            if !exact.isEmpty { return exact }
+            let hasOtherLayers = comp.matchingSpots.contains { $0.spotLayerID != runID }
+            if hasOtherLayers { return [] }
+            let runSpotIDs = Set(activeRun?.dataset.spots.map(\.id) ?? [])
+            return comp.matchingSpots.filter { runSpotIDs.contains($0.spot.id) }
+        }()
+        let compChips: [(rule: CompartmentRule, label: String, disabled: Bool)] = [
             (.all, "All", false),
             (.insidePrimary, "Inside A", false),
             (.cytoplasm, "Cytoplasm A−B", !hasSecondary),
             (.both, "Overlap A∩B", !hasSecondary),
             (.primaryRim, "Rim", false),
+            (.primaryInterior, "Interior", false),
             (.outsidePrimary, "Outside", false),
         ]
+        let hasNonDefault = !hiddenLabels.isEmpty
+            || activeRule != .all
+            || isCompHighlighted
+            || model.spotColocOnlyOverlay
 
-        return HStack(spacing: 5) {
-            Text("COMPARTMENT")
-                .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                .tracking(0.6)
-                .foregroundStyle(Darkroom.tertiary)
-                .fixedSize()
+        return VStack(alignment: .leading, spacing: 12) {
+            if let ds {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("Channels")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.secondary)
+                        Spacer()
+                        if ds.channels.count > 1 {
+                            Button("All") { model.showAllSpotChannels() }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, active: !model.spotSyncWithImageChannels && model.hiddenSpotChannels.isEmpty))
+                        }
+                        Button {
+                            model.toggleSpotSyncWithImageChannels()
+                        } label: {
+                            Label("Sync", systemImage: "link")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotSyncWithImageChannels))
+                        .help("Sync visible spot channels with the image's visible/soloed channels")
+                    }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 3.5) {
-                    ForEach(chips, id: \.rule) { item in
-                        Button(item.label) {
-                            let nextFilter: CompartmentRule? = (item.rule == .all) ? nil : item.rule
-                            model.activeCompartmentFilter = nextFilter
-                            if isCompHighlighted && nextFilter == nil {
-                                model.clearSpotColocHighlight()
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 5)], alignment: .leading, spacing: 5) {
+                        ForEach(ds.channels) { ch in
+                            let hidden = hiddenLabels.contains(ch.label)
+                            let tint = model.spotChannelColor(wavelengthNm: ch.wavelengthNm, label: ch.label)
+                            Button {
+                                model.toggleSpotChannel(ch.id)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Circle().fill(tint).frame(width: 6, height: 6).opacity(hidden ? 0.25 : 1)
+                                    Text(verbatim: ch.label)
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer(minLength: 2)
+                                    Text(verbatim: Fmt.grouped(ch.totalSpots))
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(Darkroom.tertiary)
+                                }
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: !hidden, fill: true))
+                        }
+                    }
+                }
+            }
+
+            if compAnalysis != nil {
+                Divider().overlay(Darkroom.hairline)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Compartment")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.secondary)
+                        Spacer()
+                        Button {
+                            if isCompHighlighted {
+                                model.clearSpotCompartmentHighlight()
+                                model.invalidateSpotCaches()
+                                model.requestRedraw()
+                            } else {
+                                let matchingIDs: Set<Int>
+                                if activeRule == .all {
+                                    matchingIDs = Set(activeRunMatchingSpots.map(\.spot.id))
+                                } else {
+                                    matchingIDs = Set(sortedFilteredSpotsCache.map(\.id))
+                                }
+                                guard !matchingIDs.isEmpty else {
+                                    model.flashStatus("0 spots match the selected compartment")
+                                    return
+                                }
+                                model.setSpotCompartmentHighlight(runID: activeRun?.id, spotIDs: matchingIDs)
+                                model.showSpotiflowOverlay = true
                                 model.invalidateSpotCaches()
                                 model.requestRedraw()
                             }
+                        } label: {
+                            Label(isCompHighlighted ? "Highlight On" : "Highlight on Canvas", systemImage: "sparkles")
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: activeRule == item.rule))
-                        .disabled(item.disabled)
-                        .fixedSize()
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: isCompHighlighted))
+                        .disabled(!isCompHighlighted && totalFilteredCount == 0 && activeRunMatchingSpots.isEmpty)
                     }
-                }
-                .padding(.trailing, 8)
-            }
-            .clipped()
-            .frame(minWidth: 0, maxWidth: .infinity)
 
-            Button {
-                if isCompHighlighted {
-                    model.clearSpotColocHighlight()
-                    model.invalidateSpotCaches()
-                    model.requestRedraw()
-                } else {
-                    let matchingIDs: Set<Int>
-                    if activeRule == .all {
-                        matchingIDs = Set(comp.matchingSpots.map(\.spot.id))
-                    } else {
-                        matchingIDs = Set(sortedFilteredSpotsCache.map(\.id))
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)], spacing: 5) {
+                        ForEach(compChips, id: \.rule) { item in
+                            Button(item.label) {
+                                let nextFilter: CompartmentRule? = (item.rule == .all) ? nil : item.rule
+                                model.activeCompartmentFilter = nextFilter
+                                if isCompHighlighted && nextFilter == nil {
+                                    model.clearSpotCompartmentHighlight()
+                                    model.invalidateSpotCaches()
+                                    model.requestRedraw()
+                                }
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: activeRule == item.rule, fill: true))
+                            .disabled(item.disabled)
+                        }
                     }
-                    guard !matchingIDs.isEmpty else {
-                        model.flashStatus("0 spots match the selected compartment")
-                        return
-                    }
-                    model.spotColocHighlightIDs = matchingIDs
-                    model.spotColocPairLabels = ("Comp:\(activeRule.shortLabel)", "\(matchingIDs.count) spots")
-                    model.spotColocOnlyOverlay = true
-                    model.showSpotiflowOverlay = true
-                    model.invalidateSpotCaches()
-                    model.requestRedraw()
                 }
-            } label: {
-                Label(isCompHighlighted ? "Highlight On" : "Highlight on Canvas", systemImage: "sparkles")
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: isCompHighlighted))
-            .fixedSize()
-            .layoutPriority(1)
-            .disabled(!isCompHighlighted && totalFilteredCount == 0 && comp.matchingSpots.isEmpty)
-            .help(isCompHighlighted
-                  ? "Showing only spots in this compartment on canvas — click to show all spots"
-                  : "Highlight only spots matching this spatial compartment on the canvas")
+
+            if hasNonDefault {
+                Divider().overlay(Darkroom.hairline)
+                HStack {
+                    Spacer()
+                    Button("Reset Filters") {
+                        if model.spotSyncWithImageChannels && !hiddenLabels.isEmpty {
+                            model.toggleSpotSyncWithImageChannels()
+                        }
+                        model.showAllSpotChannels()
+                        model.activeCompartmentFilter = nil
+                        model.clearSpotCompartmentHighlight()
+                        model.clearSpotColocHighlight()
+                        model.invalidateSpotCaches()
+                        model.requestRedraw()
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                }
+            }
         }
-        .padding(.horizontal, 12).padding(.vertical, 5)
-        .background(Darkroom.sidebar.opacity(0.28))
+        .padding(12)
+        .frame(width: 316)
+        .background(Darkroom.card)
+        .preferredColorScheme(.dark)
+    }
+
+    private func spotActiveFilterToken(_ label: String, onClear: @escaping () -> Void) -> some View {
+        Button(action: onClear) {
+            HStack(spacing: 3.5) {
+                Text(verbatim: label)
+                    .font(.system(size: 10, weight: .medium))
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+            }
+            .foregroundStyle(Darkroom.text)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Color.white.opacity(0.11), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7))
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("Clear \(label) filter")
     }
 
     private var spotExplorerPane: some View {
@@ -2026,11 +2440,39 @@ struct SpotManagerView: View {
             rows: []
         )
 
+        let hiddenLabels = activeDS.map { model.effectiveHiddenSpotChannelLabels(for: $0) } ?? []
+        let activeCompRule = model.activeCompartmentFilter
+        let hasActiveCompRule = (compAnalysis != nil && activeCompRule != nil && activeCompRule != .all)
+        let isCompHighlighted = !model.spotCompartmentHighlightIDs.isEmpty
+            && (model.spotCompartmentHighlightRunID == nil || model.spotCompartmentHighlightRunID == activeRun?.id)
+        let activePopoverFilterCount: Int =
+            (!hiddenLabels.isEmpty ? 1 : 0)
+            + (hasActiveCompRule ? 1 : 0)
+            + (isCompHighlighted ? 1 : 0)
+            + (model.spotColocOnlyOverlay ? 1 : 0)
+
+        let filtersPopoverButton = Button {
+            showFiltersPopover.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "line.3.horizontal.decrease")
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(activePopoverFilterCount > 0 ? "Filters (\(activePopoverFilterCount))" : "Filters")
+            }
+        }
+        .buttonStyle(DarkroomButtonStyle(compact: true, active: showFiltersPopover || activePopoverFilterCount > 0))
+        .fixedSize()
+        .disabled(activeDS == nil && compAnalysis == nil)
+        .help("Filter spot channels, image sync, and spatial compartments")
+        .popover(isPresented: $showFiltersPopover, arrowEdge: .bottom) {
+            spotFiltersPopoverContent(ds: activeDS, compAnalysis: compAnalysis)
+        }
+
         return VStack(spacing: 0) {
-            // Row 1: Layer Title + Count Badge + Evaluate PSF + Copy TSV
+            // Row 1: Layer Title + Quiet Tabular Count + Evaluate PSF + TableExportToolbarButtons
             HStack(spacing: 6) {
                 Text(verbatim: activeRun.map { model.spotLayerDisplayName($0) } ?? "No Active Layer")
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -2043,10 +2485,9 @@ struct SpotManagerView: View {
 
                 if activeRun != nil {
                     Text(verbatim: "\(Fmt.grouped(totalFilteredCount))/\(Fmt.grouped(totalCount))")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .foregroundStyle(totalFilteredCount == 0 ? WorkbenchPalette.amber : WorkbenchPalette.emerald)
-                        .background(Capsule().fill((totalFilteredCount == 0 ? WorkbenchPalette.amber : WorkbenchPalette.emerald).opacity(0.14)))
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(totalFilteredCount == 0 ? WorkbenchPalette.amber : Darkroom.secondary)
                         .fixedSize()
                 }
 
@@ -2067,34 +2508,90 @@ struct SpotManagerView: View {
                 .disabled(activeRun == nil || totalFilteredCount == 0)
                 .help("Fit 2D elliptical Gaussian PSFs asynchronously on the top 500 prioritized filtered spots to reveal sortable FWHM, SNR, Flux, Ellipticity, and R² columns")
 
-                Button {
-                    if let id = activeRun?.id { model.copySpotLayerTSV(id, spotsOverride: sortedFilteredSpotsCache) }
-                } label: {
-                    Label("Copy TSV", systemImage: "doc.on.doc")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
-                .fixedSize()
-                .disabled(activeRun == nil || sortedFilteredSpotsCache.isEmpty)
-                .help(sortedFilteredSpotsCache.isEmpty
-                      ? "0 spots match current filters — adjust filters or channels to copy"
-                      : "Copy filtered & sorted spots as TSV (Excel / Prism / R)")
+                let showingSummary = showSummaryTable && totalFilteredCount > 0
+                let safeLayerSlug = FilenameSlugifier.slug(
+                    from: activeRun.map { model.spotLayerDisplayName($0) } ?? "spots",
+                    fallback: "spots"
+                )
+                let summaryFilename = "\(safeLayerSlug)_summary.csv"
+                let detailFilename = "\(safeLayerSlug)_spots.csv"
+                TableExportToolbarButtons(
+                    showSummary: showingSummary,
+                    isDisabled: showingSummary ? spotSummary.rows.isEmpty : (activeRun == nil || sortedFilteredSpotsCache.isEmpty),
+                    copyHelp: showingSummary
+                        ? "Copy the displayed spot summary table as TSV"
+                        : (sortedFilteredSpotsCache.isEmpty
+                           ? "0 spots match current filters — adjust filters or channels to copy"
+                           : "Copy visible spot table columns (including active Compartment, Overlap & PSF) as TSV"),
+                    csvHelp: showingSummary
+                        ? "Export the displayed spot summary table as CSV"
+                        : "Export visible spot table columns (including active Compartment, Overlap & PSF) as CSV",
+                    onCopyTSV: {
+                        let layerTitle = activeRun.map { model.spotLayerDisplayName($0) } ?? "spots"
+                        ClipboardAndSaveHelper.exportSummaryOrDetailTSV(
+                            showSummary: showingSummary,
+                            summary: spotSummary,
+                            summarySortSpec: summarySortSpec,
+                            detailTSV: {
+                                formatVisibleSpotsTable(
+                                    spots: sortedFilteredSpotsCache,
+                                    runID: activeRun?.id,
+                                    hasMultiChannel: hasMultiChannel,
+                                    hasCompartment: hasCompartment,
+                                    delimiter: "\t"
+                                )
+                            },
+                            summaryStatus: "Copied spot summary TSV (\(spotSummary.rows.count) rows)",
+                            detailStatus: "Copied \(Fmt.grouped(sortedFilteredSpotsCache.count)) spots (TSV) from “\(layerTitle)”",
+                            model: model
+                        )
+                    },
+                    onExportCSV: {
+                        ClipboardAndSaveHelper.exportSummaryOrDetailCSV(
+                            showSummary: showingSummary,
+                            summary: spotSummary,
+                            summarySortSpec: summarySortSpec,
+                            detailCSV: {
+                                formatVisibleSpotsTable(
+                                    spots: sortedFilteredSpotsCache,
+                                    runID: activeRun?.id,
+                                    hasMultiChannel: hasMultiChannel,
+                                    hasCompartment: hasCompartment,
+                                    delimiter: ","
+                                )
+                            },
+                            summaryFilename: summaryFilename,
+                            detailFilename: detailFilename,
+                            summaryTitle: "Export Spot Summary (CSV)",
+                            detailTitle: "Export Spot Table (CSV)",
+                            summarySuccessStatus: { url, count in
+                                "Exported spot summary (\(count) rows) to \(url.lastPathComponent)"
+                            },
+                            detailSuccessStatus: { url in
+                                "Exported \(Fmt.grouped(sortedFilteredSpotsCache.count)) spots to \(url.lastPathComponent)"
+                            },
+                            model: model
+                        )
+                    }
+                )
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(Darkroom.sidebar.opacity(0.6))
 
-            // Row 2: Adaptive Filter Bar (Prob slider + Quick Chips + Comprehensive Search)
+            // Row 2: Unified Filter Row (p slider + scope pills + Filters popover + Search)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 6) {
                     probSliderControl
                     quickChipsControl(hasMultiChannel: hasMultiChannel)
+                    filtersPopoverButton
                     Spacer(minLength: 2)
-                    searchFilterField.frame(minWidth: 140, maxWidth: 230)
+                    searchFilterField.frame(minWidth: 112, maxWidth: 210)
                 }
 
                 VStack(spacing: 5) {
                     HStack(spacing: 6) {
                         probSliderControl
-                        Spacer(minLength: 4)
+                        filtersPopoverButton
                         searchFilterField.frame(minWidth: 0, maxWidth: .infinity)
                     }
                     HStack(spacing: 4) {
@@ -2105,6 +2602,48 @@ struct SpotManagerView: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
             .background(Darkroom.sidebar.opacity(0.35))
+
+            // Removable active-filter token strip — shown ONLY when a popover filter is non-default!
+            if activePopoverFilterCount > 0 {
+                HStack(spacing: 5) {
+                    if let ds = activeDS, !hiddenLabels.isEmpty {
+                        let visibleCount = max(0, ds.channels.count - hiddenLabels.count)
+                        spotActiveFilterToken("\(visibleCount)/\(ds.channels.count) ch") {
+                            if model.spotSyncWithImageChannels {
+                                model.toggleSpotSyncWithImageChannels()
+                            }
+                            model.showAllSpotChannels()
+                        }
+                    }
+                    if hasActiveCompRule, let rule = activeCompRule {
+                        spotActiveFilterToken(rule.shortLabel) {
+                            model.activeCompartmentFilter = nil
+                            if isCompHighlighted {
+                                model.clearSpotCompartmentHighlight()
+                                model.invalidateSpotCaches()
+                                model.requestRedraw()
+                            }
+                        }
+                    }
+                    if isCompHighlighted {
+                        spotActiveFilterToken("Canvas Highlight") {
+                            model.clearSpotCompartmentHighlight()
+                            model.invalidateSpotCaches()
+                            model.requestRedraw()
+                        }
+                    }
+                    if model.spotColocOnlyOverlay {
+                        spotActiveFilterToken("Overlap Only") {
+                            model.clearSpotColocHighlight()
+                            model.invalidateSpotCaches()
+                            model.requestRedraw()
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 4)
+                .background(Darkroom.sidebar.opacity(0.26))
+            }
 
             if let cmp = model.activeSpotiflowComparison() {
                 HStack(spacing: 8) {
@@ -2133,60 +2672,13 @@ struct SpotManagerView: View {
                 .background(WorkbenchPalette.amber.opacity(0.10))
             }
 
-            // Channel visibility & Sync bar — ALWAYS shown when a spot layer is loaded (even 1-channel layers!)
-            if let ds = activeDS {
-                let hiddenLabels = model.effectiveHiddenSpotChannelLabels(for: ds)
-                HStack(spacing: 5) {
-                    Text(ds.channels.count > 1 ? "CHANNELS" : "CHANNEL")
-                        .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                        .tracking(0.6)
-                        .foregroundStyle(Darkroom.tertiary)
-                        .fixedSize()
-                    if ds.channels.count > 1 {
-                        Button("All") { model.showAllSpotChannels() }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: !model.spotSyncWithImageChannels && model.hiddenSpotChannels.isEmpty))
-                            .fixedSize()
-                    }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            ForEach(ds.channels) { ch in
-                                let hidden = hiddenLabels.contains(ch.label)
-                                let tint = model.spotChannelColor(wavelengthNm: ch.wavelengthNm, label: ch.label)
-                                Button {
-                                    model.toggleSpotChannel(ch.id)
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Circle().fill(tint).frame(width: 6, height: 6).opacity(hidden ? 0.25 : 1)
-                                        Text(verbatim: "\(ch.label) (\(Fmt.grouped(ch.totalSpots)))")
-                                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                    }
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: !hidden))
-                                .fixedSize()
-                            }
-                        }
-                    }
-                    .frame(minWidth: 0, maxWidth: .infinity)
-                    Button {
-                        model.toggleSpotSyncWithImageChannels()
-                    } label: {
-                        Label("Sync", systemImage: "link")
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotSyncWithImageChannels))
-                    .fixedSize()
-                    .help("Sync visible spot channels with the image's visible/soloed channels")
-                }
-                .padding(.horizontal, 12).padding(.vertical, 5)
-                .background(Darkroom.sidebar.opacity(0.22))
-            }
-
-            if activeDS != nil, let compAnalysis {
-                Divider().overlay(Darkroom.hairline)
-                compartmentFilterStrip(compAnalysis)
-            }
-
+            // Row 3: Calm ScientificSummaryBar
             if activeDS != nil {
                 Divider().overlay(Darkroom.hairline)
+                let summarySlug = FilenameSlugifier.slug(
+                    from: activeRun.map { model.spotLayerDisplayName($0) } ?? "spots",
+                    fallback: "spots"
+                )
                 ScientificSummaryBar(
                     summary: spotSummary,
                     config: Binding(
@@ -2195,12 +2687,31 @@ struct SpotManagerView: View {
                     ),
                     availableGroupings: [.byChannel, .overall, .byCellMembership],
                     availableChannels: activeDS?.channels.map(\.label) ?? [],
+                    effectiveGrouping: spotSummary.effectiveGrouping,
                     showCategoryToggles: false,
                     showSummaryTable: $showSummaryTable,
-                    suggestedCSVFilename: "\(activeRun.map { model.spotLayerDisplayName($0) } ?? "spots")_summary.csv",
+                    summarySortSpec: summarySortSpec,
+                    hideDuplicateTSVCSV: showSummaryTable,
+                    suggestedCSVFilename: "\(summarySlug)_summary.csv",
                     exportDirectoryURL: model.bundle?.sourceDirectory,
                     onFeedback: { model.flashStatus($0) }
                 )
+            }
+
+            if evaluatePSFEnabled && !showSummaryTable && totalFilteredCount > 500 {
+                Divider().overlay(Darkroom.hairline)
+                HStack(spacing: 5) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Darkroom.tertiary)
+                    Text(verbatim: "PSF fitted on top 500 of \(Fmt.grouped(totalFilteredCount))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Darkroom.tertiary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(Darkroom.sidebar.opacity(0.35))
             }
 
             Divider().overlay(Darkroom.hairline)
@@ -2214,10 +2725,7 @@ struct SpotManagerView: View {
                         .padding(.horizontal, 28)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if showSummaryTable {
-                ScientificSummaryTableView(result: spotSummary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if isComputingTable && displayRows.isEmpty {
+            } else if isComputingTable && displayRows.isEmpty && totalFilteredCount == 0 {
                 VStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("Updating spot table…")
@@ -2227,6 +2735,9 @@ struct SpotManagerView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if totalFilteredCount == 0, let ds = activeDS {
                 emptyFilteredDiagnosisView(ds: ds)
+            } else if showSummaryTable {
+                ScientificSummaryTableView(result: spotSummary, sortSpec: $summarySortSpec)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 let cols = spotTableColumns(hasMultiChannel: hasMultiChannel, hasCalibration: hasCalibration, hasCompartment: hasCompartment)
                 let spotsByID = displaySpotsByID
@@ -2361,6 +2872,9 @@ struct SpotManagerView: View {
                     if let compRule = model.activeCompartmentFilter, compRule != .all {
                         parts.append("\(compRule.shortLabel) compartment")
                     }
+                    if !model.spotCompartmentHighlightIDs.isEmpty {
+                        parts.append("compartment highlight")
+                    }
                     if quickChip != .all {
                         parts.append("\(quickChip.rawValue) chip")
                     } else if model.spotCellFilter != .all {
@@ -2386,6 +2900,7 @@ struct SpotManagerView: View {
                         quickChip = .all
                         model.activeCompartmentFilter = nil
                         model.spotCellFilter = .all
+                        model.clearSpotCompartmentHighlight()
                         if model.filteredSpots(in: ds, ignoringImageSync: false).isEmpty {
                             model.setSpotProbThreshold(0.0)
                         }
@@ -2399,10 +2914,11 @@ struct SpotManagerView: View {
     }
 
     private var probSliderControl: some View {
-        HStack(spacing: 4) {
-            Text(verbatim: String(format: "p≥%.2f", model.spotProbThreshold))
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(WorkbenchPalette.emerald)
+        HStack(spacing: 5) {
+            Text(verbatim: String(format: "p ≥ %.2f", model.spotProbThreshold))
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Darkroom.secondary)
+                .monospacedDigit()
                 .fixedSize()
             Slider(
                 value: Binding(
@@ -2412,18 +2928,21 @@ struct SpotManagerView: View {
                 in: 0.0...0.99
             )
             .controlSize(.mini)
-            .frame(width: 68)
+            .frame(minWidth: 96, idealWidth: 98, maxWidth: 104)
         }
         .fixedSize()
     }
 
     private func quickChipsControl(hasMultiChannel: Bool) -> some View {
-        HStack(spacing: 2) {
+        let activeDS = model.activeSpotiflowRun?.dataset
+        let hasCellMembership = (model.bundle?.hasMaskOverlay == true)
+            || (activeDS?.channels.contains(where: { $0.spotsInCells > 0 }) == true)
+        return HStack(spacing: 2) {
             ForEach(SpotQuickFilterChip.allCases) { chip in
                 let disabled: Bool = {
                     switch chip {
                     case .inCells, .outside:
-                        return model.bundle?.hasMaskOverlay != true
+                        return !hasCellMembership
                     case .multiColor:
                         return !hasMultiChannel
                     case .all, .confident:
@@ -2474,6 +2993,7 @@ struct SpotManagerView: View {
     private func fijiRSFishSettingsPopover(scopeNeedsROI: Bool) -> some View {
         let targetCh = resolvedFijiRSFishTargetChannel()
         let previewParams = targetCh.map { buildFijiRSFishParams(for: displayedPlane(for: $0)) }
+        let posixLocale = Locale(identifier: "en_US_POSIX")
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Fiji RS-FISH Settings")
@@ -2490,9 +3010,9 @@ struct SpotManagerView: View {
 
             HStack(spacing: 4) {
                 Button("Auto (Calibrated)") { rsInteractiveMode = false }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: !rsInteractiveMode))
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: !rsInteractiveMode, fill: true))
                 Button("Interactive Sliders") { rsInteractiveMode = true }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: rsInteractiveMode))
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: rsInteractiveMode, fill: true))
             }
 
             if rsInteractiveMode {
@@ -2508,7 +3028,7 @@ struct SpotManagerView: View {
                             .font(.system(size: 10.5))
                             .frame(width: 82, alignment: .leading)
                         if rsCustomThresholdEnabled {
-                            TextField("0.007", value: $rsCustomThreshold, format: .number.precision(.fractionLength(4)))
+                            TextField("0.007", value: $rsCustomThreshold, format: .number.precision(.fractionLength(4)).locale(posixLocale))
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .frame(width: 78)
@@ -2526,7 +3046,7 @@ struct SpotManagerView: View {
                             .font(.system(size: 10.5))
                             .frame(width: 82, alignment: .leading)
                         if rsCustomSpotMinEnabled {
-                            TextField("0", value: $rsCustomSpotMin, format: .number.precision(.fractionLength(0)))
+                            TextField("0", value: $rsCustomSpotMin, format: .number.precision(.fractionLength(0)).grouping(.never).locale(posixLocale))
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .frame(width: 78)
@@ -2541,21 +3061,21 @@ struct SpotManagerView: View {
                     HStack(spacing: 8) {
                         HStack(spacing: 3) {
                             Text("Support").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                            TextField("3", value: $rsSupportRadius, format: .number)
+                            TextField("3", value: $rsSupportRadius, format: .number.grouping(.never))
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 10, design: .monospaced))
                                 .frame(width: 34)
                         }
                         HStack(spacing: 3) {
                             Text("MaxErr").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                            TextField("1.5", value: $rsMaxError, format: .number.precision(.fractionLength(2)))
+                            TextField("1.5", value: $rsMaxError, format: .number.precision(.fractionLength(2)).locale(posixLocale))
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 10, design: .monospaced))
                                 .frame(width: 44)
                         }
                         HStack(spacing: 3) {
                             Text("Inlier").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                            TextField("0.10", value: $rsMinInlierRatio, format: .number.precision(.fractionLength(2)))
+                            TextField("0.10", value: $rsMinInlierRatio, format: .number.precision(.fractionLength(2)).locale(posixLocale))
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 10, design: .monospaced))
                                 .frame(width: 44)

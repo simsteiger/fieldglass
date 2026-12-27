@@ -93,6 +93,7 @@ extension AppModel {
                 for lutURL in lutFiles {
                     _ = try? FijiLUTLibrary.installUserLUT(from: lutURL)
                 }
+                LUTGradientCache.invalidate()
                 installedFijiLUTs = FijiLUTLibrary.installedLUTs()
                 pendingDroppedLUTs = lutFiles
             }
@@ -152,6 +153,7 @@ extension AppModel {
         }
         UserDefaults.standard.set(floatingSubwindows.map(\.rawValue), forKey: "FGFloatingSubwindows")
         windowManager?.setFloating(kind, floating: nowFloating)
+        NotificationCenter.default.post(name: .fieldglassPreferencesDidChange, object: self)
         flashStatus(nowFloating ? "Pinned \(kind.title) above canvas" : "Unpinned \(kind.title)")
     }
 
@@ -210,6 +212,11 @@ extension AppModel {
     func setAnalysisScope(_ scope: AnalysisScope) {
         analysisScope = scope
         thresholdPrefixCache = nil
+        lastParticleSummary = nil
+        lastParticlePopulationMeanIntensity = nil
+        lastColocalization = nil
+        particleRequestToken &+= 1
+        colocRequestToken &+= 1
         requestRedraw()
     }
 
@@ -232,7 +239,11 @@ extension AppModel {
         guard managedROIs.contains(where: { $0.id == id }) else { return }
         setAnalysisScope(.roi(id))
         analysisStudioTab = .threshold
-        if !thresholdEnabled { toggleThresholdOverlay() }
+        if isDepthColorProjectionActive {
+            warnDepthColorQuantificationBlocked()
+        } else if !thresholdEnabled {
+            toggleThresholdOverlay()
+        }
         openAnalysisStudio()
     }
 
@@ -299,10 +310,13 @@ extension AppModel {
                     return (data as Data, img.width, img.height)
                 }.value
                 await MainActor.run {
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setData(pngData, forType: .png)
-                    self?.flashStatus("Copied \(title) (\(w)×\(h) PNG) to clipboard")
+                    guard let self else { return }
+                    ClipboardAndSaveHelper.copyData(
+                        pngData,
+                        type: .png,
+                        status: "Copied \(title) (\(w)×\(h) PNG) to clipboard",
+                        model: self
+                    )
                 }
             } catch {
                 await MainActor.run {
@@ -622,7 +636,7 @@ extension AppModel {
         if let e = draggingROIInitialLineEnd { roi.lineEnd = CGPoint(x: e.x + dx, y: e.y + dy) }
         managedROIs[idx] = roi
         draggingROILastImagePt = curPt
-        bumpROIGeometryRevision()
+        bumpROIGeometryRevision(liveDragOnly: true)
         if case .roi(let scopedID) = analysisScope, scopedID == id {
             thresholdPrefixCache = nil
         }
@@ -756,7 +770,7 @@ extension AppModel {
         var roi = managedROIs[idx]
         roi.bounds = CGRect(x: x0, y: y0, width: max(minDim, x1 - x0), height: max(minDim, y1 - y0))
         managedROIs[idx] = roi
-        bumpROIGeometryRevision()
+        bumpROIGeometryRevision(liveDragOnly: true)
         if case .roi(let scopedID) = analysisScope, scopedID == id {
             thresholdPrefixCache = nil
         }
@@ -782,14 +796,20 @@ extension AppModel {
     }
 
     func deleteSelectedManagedROI() {
-        if effectiveSelectedROIIDs.count > 1 {
-            deleteSelectedROIs()
+        let visibleIDs = visibleSelectedROIIDs
+        guard !visibleIDs.isEmpty else {
+            if !effectiveSelectedROIIDs.isEmpty {
+                flashStatus("Selected ROI\(effectiveSelectedROIIDs.count == 1 ? "" : "s") hidden — show before deleting")
+            }
             return
         }
-        guard let id = selectedROIID else { return }
-        let name = managedROIs.first(where: { $0.id == id })?.name ?? "ROI"
-        removeManagedROI(id)
-        flashStatus("Deleted \(name) (⌘Z to undo)")
+        if visibleIDs.count == 1, let id = visibleIDs.first {
+            let name = managedROIs.first(where: { $0.id == id })?.name ?? "ROI"
+            removeManagedROI(id)
+            flashStatus("Deleted \(name) (⌘Z to undo)")
+            return
+        }
+        deleteROIs(ids: visibleIDs)
     }
 
     /// Multi-selection, batch delete, batch visibility, batch color & keyboard nudge for ROI Manager & Canvas!
@@ -797,6 +817,13 @@ extension AppModel {
         var ids = selectedROIIDs
         if let sel = selectedROIID { ids.insert(sel) }
         return ids.intersection(Set(managedROIs.map(\.id)))
+    }
+
+    /// Visible subset of `effectiveSelectedROIIDs` (guards canvas `⌫` delete from removing hidden ROIs).
+    var visibleSelectedROIIDs: Set<UUID> {
+        let selected = effectiveSelectedROIIDs
+        guard !selected.isEmpty else { return [] }
+        return Set(managedROIs.filter { $0.isVisible && selected.contains($0.id) }.map(\.id))
     }
 
     func selectROI(_ id: UUID, toggleMulti: Bool = false, rangeExtend: Bool = false, inOrderedList ordered: [ImageJROI]? = nil) {
@@ -844,14 +871,17 @@ extension AppModel {
     }
 
     func deleteSelectedROIs() {
-        let ids = effectiveSelectedROIIDs
+        deleteROIs(ids: effectiveSelectedROIIDs)
+    }
+
+    private func deleteROIs(ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
         recordUndo("Delete \(ids.count) ROI\(ids.count == 1 ? "" : "s")")
         managedROIs.removeAll { ids.contains($0.id) }
         selectedROIIDs.subtract(ids)
         if let sel = selectedROIID, ids.contains(sel) {
-            selectedROIID = managedROIs.first?.id
-            if let next = selectedROIID { selectedROIIDs = [next] }
+            selectedROIID = managedROIs.first(where: { selectedROIIDs.contains($0.id) })?.id ?? managedROIs.first?.id
+            if let next = selectedROIID { selectedROIIDs.insert(next) }
         }
         if case .roi(let scopedID) = analysisScope, ids.contains(scopedID) {
             setAnalysisScope(.fullImage)
@@ -1094,10 +1124,13 @@ extension AppModel {
                 resolvedURLs = [stagedURL]
                 stagedURLForMasks = stagedURL
                 resolvedChannels = croppedBundle.channels.map { c in
-                    let stagedPlane = TIFFPlane(url: stagedURL, metadata: c.plane.metadata, pixels: c.plane.pixels)
+                    let pixels = (showRaw ? c.rawPlane?.pixels : nil) ?? c.plane.pixels
+                    let meta = (showRaw ? c.rawPlane?.metadata : nil) ?? c.plane.metadata
+                    let stagedPlane = TIFFPlane(url: stagedURL, metadata: meta, pixels: pixels)
+                    let stats = (showRaw && c.rawPlane != nil) ? HistogramMath.computeStats(pixels: pixels) : c.stats
                     return LoadedChannel(
                         id: c.id, index: c.index, label: c.label, wavelengthNm: c.wavelengthNm,
-                        plane: stagedPlane, stats: c.stats,
+                        plane: stagedPlane, stats: stats,
                         rawSiblingURL: nil, rawPlane: nil, display: c.display
                     )
                 }
@@ -1350,10 +1383,12 @@ extension AppModel {
     func presentSaveDatasetPanel(
         cropRect: CGRect? = nil,
         suggestedTitle: String? = nil,
-        onSaved: (@MainActor () -> Void)? = nil
+        onSaved: (@MainActor () -> Void)? = nil,
+        onDismissWithoutSaving: (@MainActor () -> Void)? = nil
     ) {
         guard let b = bundle else {
             flashStatus("Open an image first")
+            onDismissWithoutSaving?()
             return
         }
         syncMaskLayersFromBundle()
@@ -1371,6 +1406,7 @@ extension AppModel {
                 : "Crop"
             guard let snap = buildCroppedDataset(for: cropRect, title: cropLabel, stageForWindow: false) else {
                 flashStatus("Invalid crop region")
+                onDismissWithoutSaving?()
                 return
             }
             targetBundle = snap.bundle
@@ -1428,7 +1464,10 @@ extension AppModel {
         let saveCompanions = controller.saveCompanions
         _ = controller // keep delegate/controller alive through modal lifecycle
 
-        guard response == .OK, let rawDest = panel.url else { return }
+        guard response == .OK, let rawDest = panel.url else {
+            onDismissWithoutSaving?()
+            return
+        }
 
         let recipe = DisplayRecipe.capture(
             from: targetBundle,
@@ -1438,6 +1477,10 @@ extension AppModel {
         )
         let useRaw = showRaw
         let isSavingActiveWindow = (cropRect == nil)
+        let savedLoadToken = loadToken
+        let wasUnsavedCrop = isUnsavedCropWorkspace
+        let wasMultiPlane = targetBundle.stackDimensions?.isMultiPlane == true
+        let savedMaskIDs = Set(targetMasks.map(\.id))
         let activeMaskName = activeMaskLayer?.name
         let activeMaskID = isSavingActiveWindow ? activeMaskLayer?.id : targetMasks.first?.id
         let activeSpotName = activeSpotiflowRun.map { spotLayerDisplayName($0) }
@@ -1468,10 +1511,23 @@ extension AppModel {
         let showManagedROIsCopy = showManagedROIs
         let removedSpotIDsCopy = (isSavingActiveWindow && !removedSpotLayerIDs.isEmpty) ? Array(removedSpotLayerIDs).sorted() : nil
         let planes32Snapshot = isSavingActiveWindow ? resolvedMaskPlanes32ByID() : [:]
-        let channelIndexByLabel: [String: Int] = Dictionary(
-            targetBundle.channels.map { ($0.label, $0.index) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        let rawPlanes32Snapshot = isSavingActiveWindow ? resolvedRawMaskPlanes32ByID() : [:]
+        let spatialBundlePathCopy = isSavingActiveWindow ? spatialBundle?.bundleURL.path : nil
+        let channelIndexByLabel: [String: Int] = {
+            var map: [String: Int] = [:]
+            for ch in targetBundle.channels {
+                let oneBased = ch.index + 1
+                if map[ch.label] == nil {
+                    map[ch.label] = oneBased
+                }
+                if let nm = ch.wavelengthNm {
+                    if map["\(nm) nm"] == nil { map["\(nm) nm"] = oneBased }
+                    if map["\(nm)nm"] == nil { map["\(nm)nm"] = oneBased }
+                    if map["\(nm)"] == nil { map["\(nm)"] = oneBased }
+                }
+            }
+            return map
+        }()
 
         flashStatus("Saving \(rawDest.lastPathComponent)…")
 
@@ -1507,11 +1563,13 @@ extension AppModel {
                                 try fm.createDirectory(at: masksDir, withIntermediateDirectories: true)
                                 var usedSlugs = Set<String>()
                                 for (i, layer) in targetMasks.enumerated() {
-                                    let slug = Self.uniqueDatasetSlug(layer.name, fallback: "layer\(i + 1)", used: &usedSlugs)
+                                    let slug = FilenameSlugifier.uniqueSlug(from: layer.name, fallback: "layer\(i + 1)", used: &usedSlugs)
                                     let maskURL = masksDir.appendingPathComponent("\(stem)_fg_\(slug)_mask.tif")
-                                    try AppModel.writeUint16LabelTIFF(
-                                        plane: layer.effectivePlane(),
-                                        physicalSizeXUm: targetBundle.physicalSizeXUm,
+                                    try AppModel.writeEffectiveLabelTIFF(
+                                        for: layer,
+                                        mask32: planes32Snapshot[layer.id],
+                                        physicalSizeXUm: targetBundle.hasValidCalibration ? targetBundle.physicalSizeXUm : nil,
+                                        physicalSizeYUm: targetBundle.hasValidCalibration ? targetBundle.effectivePhysicalSizeYUm : nil,
                                         to: maskURL
                                     )
                                     savedMaskURLs[layer.id] = maskURL
@@ -1523,7 +1581,7 @@ extension AppModel {
                                 var usedRunSlugs = Set<String>()
                                 var writtenRuns = 0
                                 for (i, entry) in targetSpotRuns.enumerated() where !entry.run.dataset.spots.isEmpty {
-                                    let rSlug = Self.uniqueDatasetSlug(entry.displayName, fallback: "spots\(i + 1)", used: &usedRunSlugs)
+                                    let rSlug = FilenameSlugifier.uniqueSlug(from: entry.displayName, fallback: "spots\(i + 1)", used: &usedRunSlugs)
                                     let csvURL = spotsRoot
                                         .appendingPathComponent(rSlug, isDirectory: true)
                                         .appendingPathComponent("\(stem)_spots.csv")
@@ -1550,7 +1608,7 @@ extension AppModel {
                             primaryPaths: targetBundle.sourceURLs.map(\.path),
                             partnerPath: partnerPathCopy,
                             partnerLabel: partnerLabelCopy,
-                            spatialBundlePath: nil,
+                            spatialBundlePath: spatialBundlePathCopy,
                             primaryRecipe: recipe,
                             partnerNudge: partnerNudgeCopy,
                             compareModeRaw: compareModeRaw,
@@ -1589,7 +1647,7 @@ extension AppModel {
                             primaryBundle: targetBundle,
                             partnerBundle: partnerForProject,
                             maskLayers: targetMasks,
-                            maskPlanes32ByID: planes32Snapshot,
+                            maskPlanes32ByID: rawPlanes32Snapshot,
                             spotRuns: targetSpotRuns,
                             embedImageData: true,
                             to: dest
@@ -1613,8 +1671,10 @@ extension AppModel {
                         try fm.createDirectory(at: dest, withIntermediateDirectories: true)
                         let stem = dest.lastPathComponent
                         var usedChSlugs = Set<String>()
+                        var savedChannelURLs: [URL] = []
+                        var savedMaskURLs: [UUID: URL] = [:]
                         for ch in targetBundle.channels {
-                            let chSlug = Self.uniqueDatasetSlug(ch.label, fallback: "C\(ch.index + 1)", used: &usedChSlugs)
+                            let chSlug = FilenameSlugifier.uniqueSlug(from: ch.label, fallback: "C\(ch.index + 1)", used: &usedChSlugs)
                             let singleBundle = ChannelBundle(
                                 title: "\(stem)_\(chSlug)",
                                 sourceDirectory: dest,
@@ -1634,6 +1694,7 @@ extension AppModel {
                                 showRaw: useRaw,
                                 preserveAllChannels: true
                             )
+                            savedChannelURLs.append(chURL)
                         }
                         var parts = ["\(targetBundle.channels.count) split 16-bit TIFF\(targetBundle.channels.count == 1 ? "" : "s")"]
                         if saveCompanions {
@@ -1647,13 +1708,16 @@ extension AppModel {
                                 try fm.createDirectory(at: masksDir, withIntermediateDirectories: true)
                                 var usedSlugs = Set<String>()
                                 for (i, layer) in targetMasks.enumerated() {
-                                    let slug = Self.uniqueDatasetSlug(layer.name, fallback: "layer\(i + 1)", used: &usedSlugs)
+                                    let slug = FilenameSlugifier.uniqueSlug(from: layer.name, fallback: "layer\(i + 1)", used: &usedSlugs)
                                     let maskURL = masksDir.appendingPathComponent("\(stem)_\(slug)_mask.tif")
-                                    try AppModel.writeUint16LabelTIFF(
-                                        plane: layer.effectivePlane(),
-                                        physicalSizeXUm: targetBundle.physicalSizeXUm,
+                                    try AppModel.writeEffectiveLabelTIFF(
+                                        for: layer,
+                                        mask32: planes32Snapshot[layer.id],
+                                        physicalSizeXUm: targetBundle.hasValidCalibration ? targetBundle.physicalSizeXUm : nil,
+                                        physicalSizeYUm: targetBundle.hasValidCalibration ? targetBundle.effectivePhysicalSizeYUm : nil,
                                         to: maskURL
                                     )
+                                    savedMaskURLs[layer.id] = maskURL
                                 }
                                 parts.append("\(targetMasks.count) mask\(targetMasks.count == 1 ? "" : "s")")
                             }
@@ -1662,7 +1726,7 @@ extension AppModel {
                                 var usedRunSlugs = Set<String>()
                                 var writtenRuns = 0
                                 for (i, entry) in targetSpotRuns.enumerated() where !entry.run.dataset.spots.isEmpty {
-                                    let rSlug = Self.uniqueDatasetSlug(entry.displayName, fallback: "spots\(i + 1)", used: &usedRunSlugs)
+                                    let rSlug = FilenameSlugifier.uniqueSlug(from: entry.displayName, fallback: "spots\(i + 1)", used: &usedRunSlugs)
                                     let csvURL = spotsRoot
                                         .appendingPathComponent(rSlug, isDirectory: true)
                                         .appendingPathComponent("\(stem)_spots.csv")
@@ -1678,18 +1742,23 @@ extension AppModel {
                                 }
                             }
                         }
-                        return .splitFolder(dest: dest, summary: parts.joined(separator: " · "))
+                        return .splitFolder(dest: dest, channelURLs: savedChannelURLs, savedMaskURLs: savedMaskURLs, summary: parts.joined(separator: " · "))
                     }
                 }
             }.value
 
             await MainActor.run {
-                guard let self else { return }
+                guard let self else {
+                    onDismissWithoutSaving?()
+                    return
+                }
+                let sameActiveDocument = isSavingActiveWindow && self.loadToken == savedLoadToken
+                let canRebindFlat2D = sameActiveDocument && (!wasMultiPlane || wasUnsavedCrop)
                 switch result {
                 case .success(let outcome):
                     switch outcome {
                     case .tiff(let dest, let stem, let savedMaskURLs, let summary):
-                        if isSavingActiveWindow {
+                        if sameActiveDocument {
                             for i in self.maskLayers.indices {
                                 let id = self.maskLayers[i].id
                                 if let savedURL = savedMaskURLs[id] {
@@ -1697,24 +1766,51 @@ extension AppModel {
                                     self.dirtyMaskLayerIDs.remove(id)
                                 }
                             }
-                            self.rebindSavedWorkspace(primaryURL: dest, displayTitle: stem)
+                            if canRebindFlat2D {
+                                self.rebindSavedWorkspace(primaryURL: dest, displayTitle: stem)
+                            }
                         }
                         self.flashStatus("Saved \(dest.lastPathComponent) (\(summary))")
                     case .project(let dest, let detail):
                         RecentItemsStore.recordProject(url: dest, detail: detail, projects: &self.recentProjects)
-                        if isSavingActiveWindow {
-                            self.isUnsavedCropWorkspace = false
+                        if sameActiveDocument {
+                            self.dirtyMaskLayerIDs.subtract(savedMaskIDs)
+                            let embeddedPrimary = dest.appendingPathComponent("images/primary.tif")
+                            if canRebindFlat2D && FileManager.default.fileExists(atPath: embeddedPrimary.path) {
+                                self.rebindSavedWorkspace(
+                                    primaryURL: embeddedPrimary,
+                                    displayTitle: dest.deletingPathExtension().lastPathComponent,
+                                    recordInRecents: false
+                                )
+                            } else if wasUnsavedCrop {
+                                self.isUnsavedCropWorkspace = false
+                                self.cleanupStagedCropCacheDirectory()
+                            }
                         }
                         self.flashStatus("Saved \(dest.lastPathComponent) (\(detail))")
-                    case .splitFolder(let dest, let summary):
-                        if isSavingActiveWindow {
-                            self.isUnsavedCropWorkspace = false
+                    case .splitFolder(let dest, let channelURLs, let savedMaskURLs, let summary):
+                        if sameActiveDocument {
+                            for i in self.maskLayers.indices {
+                                let id = self.maskLayers[i].id
+                                if let savedURL = savedMaskURLs[id] {
+                                    self.maskLayers[i].url = savedURL
+                                    self.dirtyMaskLayerIDs.remove(id)
+                                }
+                            }
+                            if canRebindFlat2D {
+                                self.rebindSavedSplitFolderWorkspace(
+                                    folderURL: dest,
+                                    channelURLs: channelURLs,
+                                    displayTitle: dest.lastPathComponent
+                                )
+                            }
                         }
                         self.flashStatus("Saved \(dest.lastPathComponent)/ (\(summary))")
                     }
                     onSaved?()
                 case .failure(let error):
                     self.errorMessage = "Save dataset failed: \(error.localizedDescription)"
+                    onDismissWithoutSaving?()
                 }
             }
         }
@@ -2025,7 +2121,7 @@ extension AppModel {
         managedROIs.removeAll { $0.id == id }
         selectedROIIDs.remove(id)
         if selectedROIID == id {
-            selectedROIID = managedROIs.first?.id
+            selectedROIID = managedROIs.first(where: { selectedROIIDs.contains($0.id) })?.id ?? managedROIs.first?.id
             if let s = selectedROIID { selectedROIIDs.insert(s) }
         }
         if case .roi(let scopedID) = analysisScope, scopedID == id {
@@ -2103,23 +2199,7 @@ extension AppModel {
         let spots: [SpotiflowSpot]? = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : nil
         let activePlane16 = activeMaskLayer?.effectivePlane()
             ?? (b.isLabelMask ? b.channels.first?.plane : b.maskPlane)
-        // Avoid mask32 shadowing: pass `mask32` ONLY when `activeMaskLayer` corresponds to `spatialMaskA`
-        // (or has its own intact 32-bit plane), never when the user switched to Mask B or a CellposeSAM layer.
-        let activeMask32: MaskPlane? = {
-            if maskLayers.isEmpty {
-                return spatialMaskA
-            }
-            guard let active = activeMaskLayer else { return nil }
-            guard active.excludedCellIDs.isEmpty else { return nil }
-            if let mapped = maskPlanes32ByID[active.id],
-               mapped.width == b.width, mapped.height == b.height {
-                return mapped
-            }
-            guard let m32 = spatialMaskA, m32.width == b.width, m32.height == b.height else { return nil }
-            let urlMatch = (active.url != nil && active.url?.standardizedFileURL == m32.url.standardizedFileURL)
-            let nameMatch = (active.name == "Spatial Mask A" && (active.source == .spatial || active.source == .dips))
-            return (urlMatch || nameMatch) ? m32 : nil
-        }()
+        let activeMask32 = activeMask32Plane(for: b)
         roiMeasurements = ROIMeasurementEngine.measure(
             rois: rois,
             in: b,
@@ -2134,7 +2214,7 @@ extension AppModel {
     // MARK: Mask ↔ ROI ↔ Spot Interoperability
 
     var hasActiveSegmentationMask: Bool {
-        if spatialMaskA != nil { return true }
+        if activeMaskLayer != nil || spatialMaskA != nil { return true }
         guard let b = bundle else { return false }
         return b.isLabelMask || b.maskPlane != nil
     }
@@ -2164,8 +2244,9 @@ extension AppModel {
         let y1 = max(y0, min(b.height - 1, Int(ceil(rect.maxY))))
         let excluded = activeMaskLayer?.excludedCellIDs ?? []
         var foundIDs = Set<UInt32>()
+        let activeM32 = activeMask32Plane(for: b)
 
-        if let m32 = spatialMaskA, m32.width == b.width, m32.height == b.height {
+        if let m32 = activeM32 {
             let w = m32.width
             m32.labels.withUnsafeBufferPointer { buf in
                 let base = buf.baseAddress!
@@ -2205,7 +2286,7 @@ extension AppModel {
         // Precompute FULL bounding boxes across the entire mask so cells touching the rect border are traced cleanly.
         let targetSet = Set(newIDs)
         var fullBounds: [UInt32: (minX: Int, minY: Int, maxX: Int, maxY: Int)] = [:]
-        if let m32 = spatialMaskA, m32.width == b.width, m32.height == b.height {
+        if let m32 = activeM32 {
             let w = m32.width, h = m32.height
             m32.labels.withUnsafeBufferPointer { buf in
                 let base = buf.baseAddress!
@@ -2273,7 +2354,7 @@ extension AppModel {
         colorARGB: UInt32
     ) -> ImageJROI? {
         let w = b.width, h = b.height
-        let m32: MaskPlane? = (spatialMaskA?.width == w && spatialMaskA?.height == h) ? spatialMaskA : nil
+        let m32: MaskPlane? = activeMask32Plane(for: b)
         let m16: TIFFPlane? = (m32 == nil) ? (activeMaskLayer?.effectivePlane() ?? (b.isLabelMask ? b.channels.first?.plane : b.maskPlane)) : nil
         guard m32 != nil || (m16 != nil && m16!.width == w && m16!.height == h && cellID <= UInt32(UInt16.max)) else {
             return nil
@@ -2351,36 +2432,57 @@ extension AppModel {
             .map { CGPoint(x: Double(minX + $0.x - 1) + 0.5, y: Double(minY + $0.y - 1) + 0.5) }
         let simplified = Self.simplifyClosedPolygon(traced, tolerance: 0.75, maxVertices: 256)
         if simplified.count >= 3 {
-            return ImageJROI.polygon(name: "Cell-\(cellID)", points: simplified, closed: true, colorARGB: colorARGB)
+            var area2 = 0.0
+            for i in 0..<simplified.count {
+                let p0 = simplified[i]
+                let p1 = simplified[(i + 1) % simplified.count]
+                area2 += Double(p0.x) * Double(p1.y) - Double(p1.x) * Double(p0.y)
+            }
+            if abs(area2) > 1e-3 {
+                return ImageJROI.polygon(name: "Cell-\(cellID)", points: simplified, closed: true, colorARGB: colorARGB)
+            }
         }
         let rect = CGRect(x: minX, y: minY, width: max(2, bw), height: max(2, bh))
         return ImageJROI.rectangle(name: "Cell-\(cellID)", rect: rect, colorARGB: colorARGB)
     }
 
-    /// Exact 8-connected Moore-neighbor outer contour trace on a 1-pixel zero-padded binary grid (preserves concavities!).
+    /// Exact 8-connected Moore-neighbor outer contour trace on a 1-pixel zero-padded binary grid
+    /// using Jacob's stopping criterion (handles concavities, thin bridges, pinch points, and 1-px cells cleanly).
     private static func traceMooreBoundary(grid: [UInt8], width: Int, height: Int, startX: Int, startY: Int) -> [(x: Int, y: Int)] {
         // Clockwise neighbor offsets starting from West (index 0): W, NW, N, NE, E, SE, S, SW
         let dirs: [(dx: Int, dy: Int)] = [(-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1)]
         var contour: [(x: Int, y: Int)] = [(startX, startY)]
         var cx = startX, cy = startY
-        // Entered start pixel from West (since start is topmost-leftmost, W is guaranteed 0)
-        var backDir = 0
+        // Entered topmost-leftmost start pixel from West (guaranteed empty)
+        let initialBackDir = 0
+        var backDir = initialBackDir
+        var firstStepDir: Int? = nil
         let maxSteps = max(32, width * height * 4)
         var steps = 0
 
         while steps < maxSteps {
             steps += 1
             var foundNext = false
-            // Search clockwise starting immediately after backDir
+            // Scan clockwise starting immediately after backDir (pointing from C back to entry pixel).
             for offset in 1...8 {
                 let d = (backDir + offset) & 7
                 let nx = cx + dirs[d].dx
                 let ny = cy + dirs[d].dy
                 if nx >= 0, nx < width, ny >= 0, ny < height, grid[ny * width + nx] == 1 {
-                    let prevDir = (d + 7) & 7 // last empty neighbor before (nx, ny)
-                    let nextBackDir = (prevDir + 4) & 7 // direction from (nx, ny) looking back toward empty cell
-                    if nx == startX && ny == startY && contour.count > 2 {
-                        return contour
+                    // Entering N from C in direction d sets nextBackDir pointing from N back to C.
+                    let nextBackDir = (d + 4) & 7
+                    if let first = firstStepDir {
+                        // Jacob's stopping criterion: either re-entering start with initialBackDir
+                        // or repeating the exact first outgoing step from start.
+                        if (nx == startX && ny == startY && nextBackDir == initialBackDir)
+                            || (cx == startX && cy == startY && d == first) {
+                            if contour.count > 1, let last = contour.last, last.x == startX && last.y == startY {
+                                contour.removeLast()
+                            }
+                            return contour
+                        }
+                    } else {
+                        firstStepDir = d
                     }
                     contour.append((nx, ny))
                     cx = nx
@@ -2391,6 +2493,9 @@ extension AppModel {
                 }
             }
             if !foundNext { break }
+        }
+        if contour.count > 1, let last = contour.last, last.x == startX && last.y == startY {
+            contour.removeLast()
         }
         return contour
     }
@@ -2486,6 +2591,10 @@ extension AppModel {
         maxAreaPx: Int = Int.max,
         excludeEdges: Bool = false
     ) -> (plane: TIFFPlane, keptObjects: Int, channelLabel: String)? {
+        guard !isDepthColorProjectionActive else {
+            warnDepthColorQuantificationBlocked()
+            return nil
+        }
         guard let b = bundle, b.channels.indices.contains(thresholdChannelIndex) else { return nil }
         let ch = b.channels[thresholdChannelIndex]
         let plane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
@@ -2638,18 +2747,16 @@ extension AppModel {
     ) {
         let token = expectedLoadToken ?? loadToken
         Task { [weak self] in
-            let loaded: Result<(TIFFPlane, Int), Error> = await Task.detached(priority: .userInitiated) {
+            let loaded: Result<(TIFFPlane, Int, MaskPlane?), Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     // Decode raw integer label IDs via `readMaskUInt32` FIRST so 8-bit masks never undergo ×257 scaling!
                     let mask32 = try TIFFReader.readMaskUInt32(url: maskURL)
                     let plane = mask32.toUInt16TIFFPlane()
-                    let count = mask32.maxLabelID <= UInt32(UInt16.max)
-                        ? mask32.uniqueCellCount
-                        : DIPSInspector.countUniqueLabels(in: plane.pixels)
-                    return .success((plane, count))
+                    let preserved32: MaskPlane? = mask32.maxLabelID > UInt32(UInt16.max) ? mask32 : nil
+                    return .success((plane, mask32.uniqueCellCount, preserved32))
                 } catch let maskErr {
                     if let plane = try? TIFFReader.read(url: maskURL) {
-                        return .success((plane, DIPSInspector.countUniqueLabels(in: plane.pixels)))
+                        return .success((plane, DIPSInspector.countUniqueLabels(in: plane.pixels), nil))
                     }
                     return .failure(maskErr)
                 }
@@ -2661,10 +2768,12 @@ extension AppModel {
                 }
                 let plane: TIFFPlane
                 let cells: Int
+                let mask32: MaskPlane?
                 switch loaded {
-                case .success(let pair):
-                    plane = pair.0
-                    cells = pair.1
+                case .success(let triple):
+                    plane = triple.0
+                    cells = triple.1
+                    mask32 = triple.2
                 case .failure(let err):
                     self.errorMessage = "Could not decode mask \(maskURL.lastPathComponent): \(err.localizedDescription)"
                     onResult?(false)
@@ -2690,7 +2799,8 @@ extension AppModel {
                     objectCount: cells,
                     roiScopeLabel: roiScopeLabel,
                     modelLabel: modelLabel,
-                    mode: mode
+                    mode: mode,
+                    mask32: mask32
                 )
                 onResult?(true)
             }
@@ -2701,10 +2811,7 @@ extension AppModel {
         let s = samples(at: coord)
         guard !s.isEmpty else { return }
         let text = "(\(coord.x), \(coord.y))\t" + s.map { "\($0.label)=\($0.value)" }.joined(separator: "\t")
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-        flashStatus("Copied raw 16-bit values at (\(coord.x), \(coord.y))")
+        ClipboardAndSaveHelper.copyText(text, status: "Copied raw 16-bit values at (\(coord.x), \(coord.y))", model: self)
     }
 
     func pinPixelMatrix(at coord: PixelCoord) {
@@ -2943,11 +3050,12 @@ extension AppModel {
 
         // 4. Right-clicked on a Segmented Mask Cell (16-bit Cellpose or 32-bit Spatial mask)
         if let p = pixelCoord {
+            let activeM32 = showDualMaskOverlay ? spatialMaskA : activeMask32Plane(for: b)
             var hitCell32: UInt32? = nil
-            if (showDualMaskOverlay || showMasks), let m32 = spatialMaskA {
+            if (showDualMaskOverlay || showMasks), let m32 = activeM32 {
                 if let lbl = m32.label(x: p.x, y: p.y), lbl > 0 { hitCell32 = lbl }
             }
-            if hitCell32 == nil, let lbl16 = labelID(at: p), lbl16 > 0 {
+            if hitCell32 == nil, activeM32 == nil, let lbl16 = labelID(at: p), lbl16 > 0 {
                 hitCell32 = UInt32(lbl16)
             }
 
@@ -2959,7 +3067,7 @@ extension AppModel {
                 menu.addItem(target.makeItem(title: "Select & Inspect Cell #\(cid)", symbol: "scope") { [weak self] in
                     self?.selectCell(atDevice: device)
                 })
-                let canCurateCell = (spatialMaskA == nil || !maskLayers.isEmpty) && cid <= UInt32(UInt16.max)
+                let canCurateCell = (activeM32 == nil || !maskLayers.isEmpty)
                 if canCurateCell {
                     menu.addItem(target.makeItem(
                         title: isMaskCellFlagged(cid) ? "Unflag Cell #\(cid)" : "Flag Cell #\(cid)",
@@ -2983,12 +3091,7 @@ extension AppModel {
                     self?.promoteMaskCellToROI(cellID: cid)
                 })
                 let cellRect: CGRect? = {
-                    if let m16 = (b.isLabelMask ? b.channels.first?.plane : b.maskPlane),
-                       cid <= UInt32(UInt16.max),
-                       let r = ZOrthoExtractor.cellBoundingRect(in: m16, cellID: UInt16(cid), padPx: 20) {
-                        return r
-                    }
-                    if let m32 = spatialMaskA, m32.width == b.width, m32.height == b.height {
+                    if let m32 = activeM32, m32.width == b.width, m32.height == b.height {
                         let w = m32.width, h = m32.height
                         var minX = w, maxX = -1, minY = h, maxY = -1
                         m32.labels.withUnsafeBufferPointer { buf in
@@ -3011,6 +3114,11 @@ extension AppModel {
                             let y1 = min(h, maxY + 1 + pad)
                             return CGRect(x: x0, y: y0, width: max(1, x1 - x0), height: max(1, y1 - y0))
                         }
+                    }
+                    if let m16 = activeMaskLayer?.effectivePlane() ?? (b.isLabelMask ? b.channels.first?.plane : b.maskPlane),
+                       cid <= UInt32(UInt16.max),
+                       let r = ZOrthoExtractor.cellBoundingRect(in: m16, cellID: UInt16(cid), padPx: 20) {
+                        return r
                     }
                     return nil
                 }()
@@ -3113,7 +3221,7 @@ extension AppModel {
         menu.addItem(target.makeItem(title: "Fit to Window (0)", symbol: "arrow.up.left.and.arrow.down.right") { [weak self] in self?.fit() })
 
         let overlaysSub = NSMenu(title: "Overlays")
-        if b.hasMaskOverlay {
+        if b.hasMaskOverlay || spatialMaskA != nil || !maskLayers.isEmpty || b.maskURL != nil {
             overlaysSub.addItem(target.makeItem(title: "Segmentation Masks (M)", state: showMasks ? .on : .off) { [weak self] in self?.toggleMasks() })
         }
         if canShowSpots {
@@ -3151,10 +3259,11 @@ extension AppModel {
             return
         }
         let tsv = ROIMeasurementEngine.formatTable(roiMeasurements, delimiter: "\t")
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(tsv, forType: .string)
-        flashStatus("Copied \(roiMeasurements.count) ROI measurement\(roiMeasurements.count == 1 ? "" : "s") (TSV — paste into Excel/Prism/R)")
+        ClipboardAndSaveHelper.copyText(
+            tsv,
+            status: "Copied \(roiMeasurements.count) ROI measurement\(roiMeasurements.count == 1 ? "" : "s") (TSV — paste into Excel/Prism/R)",
+            model: self
+        )
     }
 
     func exportROIMeasurementsCSV() {
@@ -3163,24 +3272,24 @@ extension AppModel {
             flashStatus("No ROI measurements to export")
             return
         }
-        let panel = NSSavePanel()
-        panel.title = "Export Multi-Channel ROI Measurements (CSV)"
-        panel.nameFieldStringValue = "\(bundle?.title ?? "Fieldglass")_measurements.csv"
-        panel.allowedContentTypes = [.commaSeparatedText]
-        guard panel.runModal() == .OK, let dest = panel.url else { return }
-        let csv = ROIMeasurementEngine.formatTable(roiMeasurements, delimiter: ",")
-        do {
-            try csv.write(to: dest, atomically: true, encoding: .utf8)
-            flashStatus("Exported measurements to \(dest.lastPathComponent)")
-        } catch {
-            errorMessage = "CSV export failed: \(error.localizedDescription)"
-        }
+        ClipboardAndSaveHelper.presentTextSavePanel(
+            title: "Export Multi-Channel ROI Measurements (CSV)",
+            defaultFilename: "\(bundle?.title ?? "Fieldglass")_measurements.csv",
+            allowedContentTypes: [.commaSeparatedText],
+            content: ROIMeasurementEngine.formatTable(roiMeasurements, delimiter: ","),
+            successStatus: { dest in "Exported measurements to \(dest.lastPathComponent)" },
+            model: self
+        )
     }
 
     // MARK: Live GPU Interactive Thresholding (O(1) Live %Area + Scoped Auto-Threshold + Particle Counter)
 
     func toggleThresholdOverlay() {
         guard let b = bundle, !b.isLabelMask else { return }
+        if !thresholdEnabled && isDepthColorProjectionActive {
+            warnDepthColorQuantificationBlocked()
+            return
+        }
         recordUndo(thresholdEnabled ? "Hide Threshold Overlay" : "Show Threshold Overlay")
         thresholdEnabled.toggle()
         if thresholdEnabled {
@@ -3196,6 +3305,10 @@ extension AppModel {
     }
 
     func setManualThreshold(lower: UInt16, upper: UInt16) {
+        if isDepthColorProjectionActive {
+            warnDepthColorQuantificationBlocked()
+            return
+        }
         let lo = min(lower, upper)
         let hi = max(lower, upper)
         guard lo != thresholdLower || hi != thresholdUpper || activeAutoThresholdMethod != nil || !thresholdEnabled else { return }
@@ -3260,6 +3373,10 @@ extension AppModel {
     }
 
     func applyAutoThreshold(_ method: AutoThresholdMethod) {
+        if isDepthColorProjectionActive {
+            warnDepthColorQuantificationBlocked()
+            return
+        }
         guard let b = bundle, b.channels.indices.contains(thresholdChannelIndex),
               let hist = histogramForCurrentThresholdScope() else { return }
         recordUndo("Auto Threshold (\(method.rawValue))")
@@ -3487,6 +3604,7 @@ extension AppModel {
             lastParticlePopulationMeanIntensity = nil
             return
         }
+        particleRequestToken &+= 1
         let ch = b.channels[thresholdChannelIndex]
         let plane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
         let useROI = restrictToROI ?? (analysisScope != .fullImage)
@@ -3516,17 +3634,17 @@ extension AppModel {
         excludeEdges: Bool = false,
         restrictToROI: Bool? = nil,
         silent: Bool = true,
-        onComplete: (@MainActor () -> Void)? = nil
+        onComplete: (@MainActor (Bool) -> Void)? = nil
     ) {
         guard let b = bundle, b.channels.indices.contains(thresholdChannelIndex) else {
-            onComplete?()
+            onComplete?(false)
             return
         }
         if isDepthColorProjectionActive {
             warnDepthColorQuantificationBlocked()
             lastParticleSummary = nil
             lastParticlePopulationMeanIntensity = nil
-            onComplete?()
+            onComplete?(false)
             return
         }
         let ch = b.channels[thresholdChannelIndex]
@@ -3541,6 +3659,8 @@ extension AppModel {
         let token = loadToken
         let pxGen = imagePixelGeneration
         let chIdx = thresholdChannelIndex
+        particleRequestToken &+= 1
+        let reqToken = particleRequestToken
 
         Task { [weak self] in
             let analyzed = await Task.detached(priority: .userInitiated) {
@@ -3557,9 +3677,10 @@ extension AppModel {
             }.value
             await MainActor.run {
                 guard let self, self.loadToken == token, self.imagePixelGeneration == pxGen,
+                      self.particleRequestToken == reqToken,
                       self.thresholdChannelIndex == chIdx,
                       self.thresholdLower == lower, self.thresholdUpper == upper else {
-                    onComplete?()
+                    onComplete?(true)
                     return
                 }
                 self.lastParticleSummary = analyzed.summary
@@ -3567,7 +3688,7 @@ extension AppModel {
                 if !silent {
                     self.flashStatus("Found \(Fmt.grouped(analyzed.summary.particleCount)) objects · \(String(format: "%.2f%%", analyzed.summary.areaFractionPercent)) area")
                 }
-                onComplete?()
+                onComplete?(false)
             }
         }
     }
@@ -3644,16 +3765,16 @@ extension AppModel {
         roiID: UUID? = nil,
         manualThresholdA: UInt16? = nil,
         manualThresholdB: UInt16? = nil,
-        onComplete: (@MainActor (ColocalizationResult?) -> Void)? = nil
+        onComplete: (@MainActor (ColocalizationResult?, Bool) -> Void)? = nil
     ) {
         guard let b = bundle, b.channels.indices.contains(channelA) else {
-            onComplete?(nil)
+            onComplete?(nil, false)
             return
         }
         if isDepthColorProjectionActive {
             warnDepthColorQuantificationBlocked()
             lastColocalization = nil
-            onComplete?(nil)
+            onComplete?(nil, false)
             return
         }
         let chA = b.channels[channelA]
@@ -3669,7 +3790,7 @@ extension AppModel {
             planeB = showRaw ? (chB.rawPlane ?? chB.plane) : chB.plane
             labelB = chB.label
         } else {
-            onComplete?(nil)
+            onComplete?(nil, false)
             return
         }
 
@@ -3694,7 +3815,7 @@ extension AppModel {
             await MainActor.run {
                 guard let self, self.loadToken == token, self.imagePixelGeneration == pxGen,
                       self.colocRequestToken == reqToken else {
-                    onComplete?(nil)
+                    onComplete?(nil, true)
                     return
                 }
                 if let result {
@@ -3705,7 +3826,7 @@ extension AppModel {
                         ? "Colocalization requires matching pixel dimensions (\(planeA.width)×\(planeA.height) vs \(planeB.width)×\(planeB.height))"
                         : "Colocalization unavailable for the selected region (insufficient pixels)")
                 }
-                onComplete?(result)
+                onComplete?(result, false)
             }
         }
     }
@@ -3749,10 +3870,11 @@ extension AppModel {
         let tsv = mat.rows.map { row in
             row.map { $0.map(String.init) ?? "" }.joined(separator: "\t")
         }.joined(separator: "\n") + "\n"
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(tsv, forType: .string)
-        flashStatus("Copied 9×9 raw uint16 matrix at (\(mat.center.x), \(mat.center.y))")
+        ClipboardAndSaveHelper.copyText(
+            tsv,
+            status: "Copied 9×9 raw uint16 matrix at (\(mat.center.x), \(mat.center.y))",
+            model: self
+        )
     }
 
     // MARK: Unified Color / LUT Helpers & 5D Time-Series Trajectory
@@ -3823,17 +3945,18 @@ extension AppModel {
 
     func copyTimeSeriesTSV() {
         guard let prof = timeSeriesProfile else { return }
-        let tsv = TimeSeriesProfile.formatTSV(prof)
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(tsv, forType: .string)
-        flashStatus("Copied \(prof.frameCount)-frame time-series table (TSV)")
+        ClipboardAndSaveHelper.copyText(
+            TimeSeriesProfile.formatTSV(prof),
+            status: "Copied \(prof.frameCount)-frame time-series table (TSV)",
+            model: self
+        )
     }
 
     // MARK: Multimodal Workspace Project (.fgproject Package: All Image Data + All Masks + All ROIs + All Spot Layers!)
 
     func buildProjectSession() -> FieldglassProjectSession? {
         guard let b = bundle else { return nil }
+        syncMaskLayersFromBundle()
         let recipe = DisplayRecipe.capture(from: b, showScaleBar: showScaleBar, showMasks: showMasks, showClipOverlay: showClipOverlay)
         let activeSpotName = activeSpotiflowRun.map { spotLayerDisplayName($0) }
         return FieldglassProjectSession(
@@ -3877,9 +4000,13 @@ extension AppModel {
         )
     }
 
-    func presentSaveProjectPanel() {
+    func presentSaveProjectPanel(
+        onSaved: (@MainActor () -> Void)? = nil,
+        onDismissWithoutSaving: (@MainActor () -> Void)? = nil
+    ) {
         guard let b = bundle, let session = buildProjectSession() else {
             flashStatus("Open an image first to save a .fgproject workspace")
+            onDismissWithoutSaving?()
             return
         }
         syncMaskLayersFromBundle()
@@ -3890,7 +4017,7 @@ extension AppModel {
         panel.nameFieldStringValue = "\(stem.isEmpty ? b.title : stem).fgproject"
         panel.allowedContentTypes = [UTType(filenameExtension: "fgproject") ?? .package]
 
-        let hasHyperstack = (b.stackDimensions?.hasZ == true || b.stackDimensions?.hasT == true)
+        let hasHyperstack = (b.stackDimensions?.isMultiPlane == true)
         let primaryBytes = Int64(b.width) * Int64(b.height) * Int64(max(1, b.channels.count)) * 2
         let partnerBytes = compareBundle.map { Int64($0.width) * Int64($0.height) * Int64(max(1, $0.channels.count)) * 2 } ?? 0
         let masksBytes = maskLayers.reduce(Int64(0)) { $0 + Int64($1.plane.width) * Int64($1.plane.height) * 2 }
@@ -3924,10 +4051,17 @@ extension AppModel {
         accessory.addSubview(noteLabel)
         panel.accessoryView = accessory
 
-        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        guard panel.runModal() == .OK, let dest = panel.url else {
+            onDismissWithoutSaving?()
+            return
+        }
         let embedImages = forceEmbed || (embedCheckbox.state == .on)
+        let savedLoadToken = loadToken
+        let wasUnsavedCrop = isUnsavedCropWorkspace
+        let wasMultiPlane = hasHyperstack
         let layersSnapshot = maskLayers
-        let planes32Snapshot = resolvedMaskPlanes32ByID()
+        let savedMaskIDs = Set(layersSnapshot.map(\.id))
+        let planes32Snapshot = resolvedRawMaskPlanes32ByID()
         let partnerSnapshot = compareBundle
         let spotRunsSnapshot: [(run: SpotiflowRun, displayName: String, isVisible: Bool, colorARGB: UInt32)] = allSpotiflowRuns.map { run in
             (run: run, displayName: spotLayerDisplayName(run), isVisible: isSpotLayerVisible(run.id), colorARGB: spotLayerColorARGB(run))
@@ -3953,11 +4087,28 @@ extension AppModel {
             }.value
 
             await MainActor.run {
-                guard let self else { return }
+                guard let self else {
+                    onDismissWithoutSaving?()
+                    return
+                }
+                let sameActiveDocument = (self.loadToken == savedLoadToken)
                 switch saveResult {
                 case .success:
-                    if forceEmbed {
-                        self.isUnsavedCropWorkspace = false
+                    if sameActiveDocument {
+                        self.dirtyMaskLayerIDs.subtract(savedMaskIDs)
+                        if forceEmbed {
+                            let embeddedPrimary = dest.appendingPathComponent("images/primary.tif")
+                            if (!wasMultiPlane || wasUnsavedCrop) && FileManager.default.fileExists(atPath: embeddedPrimary.path) {
+                                self.rebindSavedWorkspace(
+                                    primaryURL: embeddedPrimary,
+                                    displayTitle: dest.deletingPathExtension().lastPathComponent,
+                                    recordInRecents: false
+                                )
+                            } else if wasUnsavedCrop {
+                                self.isUnsavedCropWorkspace = false
+                                self.cleanupStagedCropCacheDirectory()
+                            }
+                        }
                     }
                     var parts = [
                         "\(channelCount) ch",
@@ -3971,8 +4122,10 @@ extension AppModel {
                     let detail = parts.joined(separator: " · ")
                     RecentItemsStore.recordProject(url: dest, detail: detail, projects: &self.recentProjects)
                     self.flashStatus("Saved project \(dest.lastPathComponent) (\(detail))")
+                    onSaved?()
                 case .failure(let error):
                     self.errorMessage = "Save project failed: \(error.localizedDescription)"
+                    onDismissWithoutSaving?()
                 }
             }
         }
@@ -4028,6 +4181,7 @@ extension AppModel {
 
                     var restoredMasks: [SegmentationMaskLayer] = []
                     var restoredPlanes32ByID: [UUID: MaskPlane] = [:]
+                    var warnings = loadedPkg.warnings
 
                     if !loadedPkg.maskPlanes.isEmpty {
                         for entry in loadedPkg.maskPlanes {
@@ -4069,7 +4223,13 @@ extension AppModel {
                                 }
                                 return nil
                             }()
-                            guard let mURL = maskURL else { continue }
+                            guard let mURL = maskURL else {
+                                let displayRef = rec.relativePath ?? rec.externalPath ?? rec.name
+                                let filename = URL(fileURLWithPath: displayRef).lastPathComponent
+                                let msg = "Missing mask layer “\(rec.name)” (\(filename))."
+                                if !warnings.contains(msg) { warnings.append(msg) }
+                                continue
+                            }
                             let layerID = rec.layerID ?? UUID()
                             if let mask32 = (try? TIFFReader.readMaskUInt32(url: mURL)) ?? (try? MaskReader.read(url: mURL)) {
                                 restoredMasks.append(SegmentationMaskLayer(
@@ -4104,6 +4264,9 @@ extension AppModel {
                                     excludedCellIDs: Set(rec.excludedCellIDs ?? []),
                                     flaggedCellIDs: Set(rec.flaggedCellIDs ?? [])
                                 ))
+                            } else {
+                                let msg = "Unreadable mask layer “\(rec.name)” (\(mURL.lastPathComponent))."
+                                if !warnings.contains(msg) { warnings.append(msg) }
                             }
                         }
                     }
@@ -4120,8 +4283,8 @@ extension AppModel {
                                     csvURLs: [csvURL],
                                     channels: [],
                                     maskPlane: initialMaskPlane,
-                                    width: max(1, initialMaskPlane?.width ?? 16384),
-                                    height: max(1, initialMaskPlane?.height ?? 16384)
+                                    width: max(1, initialMaskPlane?.width ?? 1_000_000),
+                                    height: max(1, initialMaskPlane?.height ?? 1_000_000)
                                   ) else { continue }
                             let run = SpotiflowRun(
                                 id: rec.id,
@@ -4148,7 +4311,7 @@ extension AppModel {
                         restoredMasks: restoredMasks,
                         restoredMaskPlanes32ByID: restoredPlanes32ByID,
                         restoredSpots: restoredSpots,
-                        warnings: loadedPkg.warnings,
+                        warnings: warnings,
                         spatialURL: spatialURL,
                         primaryURLs: primaryURLs
                     )
@@ -4197,21 +4360,6 @@ extension AppModel {
             }
         }
     }
-    private nonisolated static func uniqueDatasetSlug(_ raw: String, fallback: String, used: inout Set<String>) -> String {
-        let cleaned = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "_", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "._- "))
-        let base = cleaned.isEmpty ? fallback : cleaned
-        var slug = base
-        var n = 2
-        while used.contains(slug.lowercased()) {
-            slug = "\(base)_\(n)"
-            n += 1
-        }
-        used.insert(slug.lowercased())
-        return slug
-    }
 }
 
 // MARK: - Save Image / Dataset Panel Accessory Controller
@@ -4219,7 +4367,7 @@ extension AppModel {
 private enum SaveDatasetOutcome: Sendable {
     case tiff(dest: URL, stem: String, savedMaskURLs: [UUID: URL], summary: String)
     case project(dest: URL, detail: String)
-    case splitFolder(dest: URL, summary: String)
+    case splitFolder(dest: URL, channelURLs: [URL], savedMaskURLs: [UUID: URL], summary: String)
 }
 
 private enum SaveDatasetFormat: Int, CaseIterable {

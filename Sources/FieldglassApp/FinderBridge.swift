@@ -73,7 +73,7 @@ enum FinderBridge {
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return false }
         if isDir.boolValue { return true }
         let ext = url.pathExtension.lowercased()
-        return ["tif", "tiff", "btf", "tf8", "qptiff", "svs", "ims", "png", "jpg", "jpeg", "webp", "heic", "npy", "nrrd", "czi", "nd2", "lif", "fgproject"].contains(ext)
+        return ["tif", "tiff", "btf", "tf8", "qptiff", "svs", "ims", "png", "jpg", "jpeg", "webp", "heic", "heif", "bmp", "jp2", "npy", "nrrd", "czi", "nd2", "lif", "lsm", "oib", "oif", "vsi", "fgproject"].contains(ext)
     }
 }
 
@@ -222,6 +222,56 @@ enum FijiBridge {
     private static let bioFormatsExtensions: Set<String> = [
         "ims", "czi", "nd2", "lif", "lsm", "oib", "oif", "vsi", "btf", "tf8", "qptiff", "svs", "zarr",
     ]
+
+    private nonisolated static let fijiIncompatibleExtensions: Set<String> = [
+        "npy", "nrrd", "heic", "heif", "webp", "zarr",
+    ]
+
+    /// Expands plain folders into their image files and stages Fiji-incompatible formats
+    /// (`.npy`, `.nrrd`, `.heic`, `.heif`, `.webp`, `.zarr`) into lossless temporary 16-bit TIFFs so Fiji opens them cleanly.
+    nonisolated static func stageFijiIncompatibleFiles(_ urls: [URL], expandDirectories: Bool = true) -> [URL] {
+        let fm = FileManager.default
+        var expanded: [URL] = []
+        for url in urls {
+            var isDir: ObjCBool = false
+            let exists = fm.fileExists(atPath: url.path, isDirectory: &isDir)
+            if exists && isDir.boolValue && !OMEZarrReader.isOMEZarrDirectory(url) && url.pathExtension.lowercased() != "zarr" {
+                if expandDirectories {
+                    expanded.append(contentsOf: ChannelLoader.listTIFFsInDirectory(of: url.appendingPathComponent("_")))
+                } else {
+                    expanded.append(url)
+                }
+            } else {
+                expanded.append(url)
+            }
+        }
+        guard !expanded.isEmpty else { return [] }
+        let handoffDir = fm.temporaryDirectory.appendingPathComponent("FieldglassFijiHandoff", isDirectory: true)
+        var stagedList: [URL] = []
+        for url in expanded {
+            let ext = url.pathExtension.lowercased()
+            let needsStaging = fijiIncompatibleExtensions.contains(ext) || OMEZarrReader.isOMEZarrDirectory(url)
+            guard needsStaging else {
+                stagedList.append(url)
+                continue
+            }
+            if let loaded = try? ChannelLoader.load(urls: [url]) {
+                try? fm.createDirectory(at: handoffDir, withIntermediateDirectories: true)
+                let base = url.deletingPathExtension().lastPathComponent
+                let clean = (base.isEmpty ? "image" : base)
+                    .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "_", options: .regularExpression)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "._- "))
+                let tag = UUID().uuidString.prefix(8)
+                let stagedURL = handoffDir.appendingPathComponent("\(clean.isEmpty ? "image" : clean)_\(tag)_16bit.tif")
+                if (try? HeadlessExporter.writeRaw16BitTIFF(bundle: loaded, to: stagedURL, showRaw: false, preserveAllChannels: true)) != nil {
+                    stagedList.append(stagedURL)
+                    continue
+                }
+            }
+            stagedList.append(url)
+        }
+        return stagedList
+    }
 
     /// Generates an ImageJ macro that opens TIFFs, OME-TIFFs, BigTIFFs, multi-file stacks, or Imaris `.ims`
     /// cleanly (using Bio-Formats windowless `series_1` for `.ims`/proprietary/BigTIFF) and restores Fieldglass B/W + LUTs + ROIs.

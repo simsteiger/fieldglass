@@ -5,23 +5,90 @@ import FieldglassCore
 
 // MARK: - Spotiflow Subpixel Spot Canvas Overlay (Grid-Safe, Per-Channel, Border-Clipped) & Spatial-First Investigator
 
-enum SpotCellFilter: String, CaseIterable {
+enum SpotCellFilter: String, CaseIterable, Sendable {
     case all = "All"
     case inCell = "In Cells"
     case outsideCell = "Outside"
 }
 
-enum SpotColorMode: String, CaseIterable {
+enum SpotColorMode: String, CaseIterable, Sendable {
     case channel = "By Channel"
     case layer = "By Layer"
     case probability = "By Prob"
 }
 
-enum SpotCompareFilter: String, CaseIterable {
+enum SpotCompareFilter: String, CaseIterable, Sendable {
     case all = "All"
     case consensus = "Consensus"
     case onlyA = "A Only"
     case onlyB = "B Only"
+}
+
+/// Shared channel-matching and O(1) spot lookup helpers for Spotiflow canvas overlays,
+/// decoupled from `model.bundle` so B/W and gamma slider drags never invalidate spot rendering.
+private enum SpotiflowOverlayChannelMatcher {
+    @inline(__always)
+    static func spotMatches(_ spot: SpotiflowSpot, channel: SpotOverlayChannelInfo) -> Bool {
+        if let cNm = channel.wavelengthNm {
+            if let sNm = spot.wavelengthNm { return sNm == cNm }
+            if let parsed = ChannelLoader.parseWavelengthNm(from: spot.channelLabel) {
+                return parsed == cNm
+            }
+            return false
+        }
+        return spot.channelLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            == channel.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    static func summaryMatches(_ summary: SpotiflowChannelSummary, channel: SpotOverlayChannelInfo) -> Bool {
+        if let cNm = channel.wavelengthNm {
+            if let sNm = summary.wavelengthNm { return sNm == cNm }
+            if let parsed = ChannelLoader.parseWavelengthNm(from: summary.label) {
+                return parsed == cNm
+            }
+            return false
+        }
+        return summary.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            == channel.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    static func hiddenChannelLabels(
+        for dataset: SpotiflowDataset,
+        hiddenSpotChannels: Set<String>,
+        syncWithImageChannels: Bool,
+        ignoringImageSync: Bool,
+        channelMeta: [SpotOverlayChannelInfo]
+    ) -> Set<String> {
+        var hidden = Set(dataset.channels.filter { hiddenSpotChannels.contains($0.id) }.map(\.label))
+        if syncWithImageChannels && !ignoringImageSync && !channelMeta.isEmpty {
+            for ch in dataset.channels {
+                var matchesAny = false
+                var matchesVisible = false
+                for imgCh in channelMeta {
+                    if summaryMatches(ch, channel: imgCh) {
+                        matchesAny = true
+                        if imgCh.isVisible {
+                            matchesVisible = true
+                            break
+                        }
+                    }
+                }
+                if matchesAny && !matchesVisible {
+                    hidden.insert(ch.label)
+                }
+            }
+        }
+        return hidden
+    }
+
+    @inline(__always)
+    static func findSpot(id: Int, in spots: [SpotiflowSpot]) -> SpotiflowSpot? {
+        let directIdx = id - 1
+        if spots.indices.contains(directIdx), spots[directIdx].id == id {
+            return spots[directIdx]
+        }
+        return spots.first(where: { $0.id == id })
+    }
 }
 
 struct SpotiflowCanvasOverlay: View {
@@ -30,21 +97,82 @@ struct SpotiflowCanvasOverlay: View {
 
     var body: some View {
         let s = max(model.backingScale, 0.5)
-        let filteredComposite = model.filteredSpotiflowSpots(ignoringImageSync: false)
-        let filteredSingleTiles = model.splitGrid ? model.filteredSpotiflowSpots(ignoringImageSync: true) : filteredComposite
+        let splitGrid = model.splitGrid
         let comparison = model.activeSpotiflowComparison()
-        let selectedID = model.selectedSpotID
-        let selectedRunID = model.selectedSpotRunID
-        let hoveredID = model.hoveredSpotID
         let tiles = model.renderTiles
         let markerStyle = model.spotMarkerStyle
+        let colorMode = model.spotColorMode
+        let compareFilter = model.spotCompareFilter
         let activeRunID = model.activeSpotiflowRun?.id
-        let compareRunID = model.compareSpotiflowRun?.id
+        let compareRun = model.compareSpotiflowRun
+        let channelMeta = model.spotOverlayChannelMeta
+        let imageSize = model.spotOverlayImageSize
+        let probThreshold = model.spotProbThreshold
+        let perChannelThresholds = model.spotChannelThresholds
+        let hiddenSpotChannels = model.hiddenSpotChannels
+        let syncWithImageChannels = model.spotSyncWithImageChannels
+        let cellFilter = model.spotCellFilter
+        let colocOnlyOverlay = model.spotColocOnlyOverlay
+        let colocHighlightIDs = model.spotColocHighlightIDs
+        let _ = model.spotRevisionToken
+
         let compareRunBHiddenComposite: Set<String> = {
-            guard let runB = model.compareSpotiflowRun else { return [] }
-            return model.effectiveHiddenSpotChannelLabels(for: runB.dataset, ignoringImageSync: false)
+            guard let runB = compareRun else { return [] }
+            return SpotiflowOverlayChannelMatcher.hiddenChannelLabels(
+                for: runB.dataset,
+                hiddenSpotChannels: hiddenSpotChannels,
+                syncWithImageChannels: syncWithImageChannels,
+                ignoringImageSync: false,
+                channelMeta: channelMeta
+            )
         }()
-        let visibleLayerEntries: [(run: SpotiflowRun, compSpots: [SpotiflowSpot], singleSpots: [SpotiflowSpot], layerColor: Color)] = {
+
+        let pxScale = CGFloat(model.scale / s)
+        let origin = model.viewOrigin
+        let imgW = max(1.0, Double(imageSize.width))
+        let imgH = max(1.0, Double(imageSize.height))
+        let imgArea = imgW * imgH
+
+        let allTilesZoomedIn: Bool = {
+            guard comparison == nil, !tiles.isEmpty else { return false }
+            var foundPrimary = false
+            for tile in tiles {
+                guard tile.source == .primary || tile.source == .mergedComposite else { continue }
+                let tileRectPt = CGRect(
+                    x: tile.rect.minX / s,
+                    y: tile.rect.minY / s,
+                    width: tile.rect.width / s,
+                    height: tile.rect.height / s
+                )
+                guard tileRectPt.width > 2, tileRectPt.height > 2 else { continue }
+                foundPrimary = true
+                let ox = (tile.rect.minX + origin.x) / s
+                let oy = (tile.rect.minY + origin.y) / s
+                let padImg = Double(14.0 / max(pxScale, 0.01))
+                let minImgX = Double((tileRectPt.minX - ox) / max(pxScale, 0.001)) - padImg
+                let maxImgX = Double((tileRectPt.maxX - ox) / max(pxScale, 0.001)) + padImg
+                let minImgY = Double((tileRectPt.minY - oy) / max(pxScale, 0.001)) - padImg
+                let maxImgY = Double((tileRectPt.maxY - oy) / max(pxScale, 0.001)) + padImg
+                let visibleArea = max(0.0, maxImgX - minImgX) * max(0.0, maxImgY - minImgY)
+                if visibleArea >= 0.35 * imgArea { return false }
+            }
+            return foundPrimary
+        }()
+
+        let activeCompSpots: [SpotiflowSpot] = comparison != nil
+            ? model.filteredSpotiflowSpots(ignoringImageSync: false)
+            : []
+        let activeSingleSpots: [SpotiflowSpot] = (comparison != nil && splitGrid)
+            ? model.filteredSpotiflowSpots(ignoringImageSync: true)
+            : activeCompSpots
+
+        let visibleLayerMeta: [(
+            run: SpotiflowRun,
+            layerColor: Color,
+            spatialIndex: SpotiflowSpatialIndex?,
+            compSpots: [SpotiflowSpot],
+            singleSpots: [SpotiflowSpot]
+        )] = {
             guard comparison == nil else { return [] }
             return model.visibleSpotLayers.map { run in
                 let argb = model.spotLayerColorARGB(run)
@@ -53,28 +181,79 @@ struct SpotiflowCanvasOverlay: View {
                     green: Double((argb >> 8) & 0xFF) / 255.0,
                     blue: Double(argb & 0xFF) / 255.0
                 )
-                if run.id == activeRunID {
-                    return (run, filteredComposite, filteredSingleTiles, col)
-                }
-                let comp = model.filteredSpots(in: run.dataset, ignoringImageSync: false, applyColocFilter: false)
-                let single = model.splitGrid
-                    ? model.filteredSpots(in: run.dataset, ignoringImageSync: true, applyColocFilter: false)
+                let useSpatial = run.dataset.totalCount > 2_000
+                let index: SpotiflowSpatialIndex? = useSpatial ? model.spotSpatialIndex(for: run) : nil
+                let needsFilteredArrays = !useSpatial || !allTilesZoomedIn || pxScale < 1.25
+                let comp: [SpotiflowSpot] = needsFilteredArrays
+                    ? (run.id == activeRunID
+                        ? model.filteredSpotiflowSpots(ignoringImageSync: false)
+                        : model.cachedFilteredSpots(for: run, ignoringImageSync: false))
+                    : []
+                let single: [SpotiflowSpot] = (needsFilteredArrays && splitGrid)
+                    ? (run.id == activeRunID
+                        ? model.filteredSpotiflowSpots(ignoringImageSync: true)
+                        : model.cachedFilteredSpots(for: run, ignoringImageSync: true))
                     : comp
-                return (run, comp, single, col)
+                return (run, col, index, comp, single)
             }
         }()
 
         Canvas { ctx, _ in
-            let pxScale = CGFloat(model.scale / s)
-            let origin = model.viewOrigin
-            let channels = model.bundle?.channels ?? []
-
             let crosshairMode = pxScale >= 3.5
             let ringRadius: CGFloat = min(8.5, max(2.8, pxScale * 2.0))
             let dotRadius: CGFloat = markerStyle == 1
                 ? min(4.2, max(1.7, pxScale * 0.85))
                 : (pxScale < 0.6 ? 1.5 : 1.9)
             let crossArm: CGFloat = min(7.5, max(3.0, pxScale * 1.6))
+
+            // Precompute channel tint lookup tables ONCE outside all tile/spot loops (zero `.lowercased()` per spot!)
+            var colorByWavelength: [Int: Color] = [:]
+            var colorByLowerLabel: [String: Color] = [:]
+            colorByWavelength.reserveCapacity(channelMeta.count)
+            colorByLowerLabel.reserveCapacity(channelMeta.count)
+            for info in channelMeta {
+                let col = Color(red: info.tintR, green: info.tintG, blue: info.tintB)
+                if let nm = info.wavelengthNm, colorByWavelength[nm] == nil {
+                    colorByWavelength[nm] = col
+                }
+                let lower = info.label.lowercased()
+                if colorByLowerLabel[lower] == nil {
+                    colorByLowerLabel[lower] = col
+                }
+            }
+            var colorByLabel: [String: Color] = [:]
+            for entry in visibleLayerMeta {
+                for ch in entry.run.dataset.channels where colorByLabel[ch.label] == nil {
+                    if let nm = ch.wavelengthNm, let c = colorByWavelength[nm] {
+                        colorByLabel[ch.label] = c
+                    } else if let c = colorByLowerLabel[ch.label.lowercased()] {
+                        colorByLabel[ch.label] = c
+                    } else if let nm = ch.wavelengthNm {
+                        colorByLabel[ch.label] = ChannelLoader.defaultTint(forWavelengthNm: nm, fallbackIndex: 0).color
+                    } else {
+                        colorByLabel[ch.label] = WorkbenchPalette.emerald
+                    }
+                }
+            }
+
+            @inline(__always)
+            func resolvedChannelColor(for spot: SpotiflowSpot) -> Color {
+                if let cached = colorByLabel[spot.channelLabel] {
+                    return cached
+                }
+                let resolved: Color
+                if let nm = spot.wavelengthNm, let c = colorByWavelength[nm] {
+                    resolved = c
+                } else if let c = colorByLowerLabel[spot.channelLabel.lowercased()] {
+                    resolved = c
+                } else if let nm = spot.wavelengthNm {
+                    resolved = ChannelLoader.defaultTint(forWavelengthNm: nm, fallbackIndex: 0).color
+                } else {
+                    resolved = WorkbenchPalette.emerald
+                }
+                colorByLabel[spot.channelLabel] = resolved
+                return resolved
+            }
 
             func addMarker(to path: inout Path, x: CGFloat, y: CGFloat, denseDot: Bool) {
                 if markerStyle == 1 || (markerStyle == 0 && denseDot) {
@@ -116,25 +295,58 @@ struct SpotiflowCanvasOverlay: View {
                 let minImgY = Double((tileRectPt.minY - oy) / max(pxScale, 0.001)) - padImg
                 let maxImgY = Double((tileRectPt.maxY - oy) / max(pxScale, 0.001)) + padImg
 
-                let tileChannel: LoadedChannel? = (tile.source == .primary && tile.channelIndex >= 0 && tile.channelIndex < channels.count)
-                    ? channels[tile.channelIndex]
+                let tileChannel: SpotOverlayChannelInfo? = (tile.source == .primary && tile.channelIndex >= 0 && tile.channelIndex < channelMeta.count)
+                    ? channelMeta[tile.channelIndex]
                     : nil
-                let tileSpots = tileChannel != nil ? filteredSingleTiles : filteredComposite
-                let totalTileSpotCount: Int = {
-                    if comparison != nil { return tileSpots.count }
-                    return visibleLayerEntries.reduce(0) { $0 + (tileChannel != nil ? $1.singleSpots.count : $1.compSpots.count) }
-                }()
+                let isSingleChannelTile = (tileChannel != nil)
+                let visibleArea = max(0.0, maxImgX - minImgX) * max(0.0, maxImgY - minImgY)
+                let isZoomedInTile = visibleArea < 0.35 * imgArea
+
+                // Per-tile memoized channel matcher (100% identical to SpotiflowReader.spotMatchesChannel, zero per-spot lowercasing)
+                let tileChannelNormLabel: String? = tileChannel?.label
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                var parsedNmByLabel: [String: Int] = [:]
+                var parsedNmMisses: Set<String> = []
+                var labelMatchCache: [String: Bool] = [:]
+
+                @inline(__always)
+                func matchesTileChannel(_ spot: SpotiflowSpot) -> Bool {
+                    guard let tileChannel else { return true }
+                    if let cNm = tileChannel.wavelengthNm {
+                        if let sNm = spot.wavelengthNm { return sNm == cNm }
+                        if let cached = parsedNmByLabel[spot.channelLabel] { return cached == cNm }
+                        if parsedNmMisses.contains(spot.channelLabel) { return false }
+                        if let parsed = ChannelLoader.parseWavelengthNm(from: spot.channelLabel) {
+                            parsedNmByLabel[spot.channelLabel] = parsed
+                            return parsed == cNm
+                        }
+                        parsedNmMisses.insert(spot.channelLabel)
+                        return false
+                    }
+                    if let cached = labelMatchCache[spot.channelLabel] { return cached }
+                    let matched = spot.channelLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == tileChannelNormLabel
+                    labelMatchCache[spot.channelLabel] = matched
+                    return matched
+                }
 
                 @inline(__always)
                 func matchesTile(_ spot: SpotiflowSpot) -> Bool {
                     guard spot.xPx >= minImgX && spot.xPx <= maxImgX && spot.yPx >= minImgY && spot.yPx <= maxImgY else {
                         return false
                     }
-                    if let tileChannel {
-                        return SpotiflowReader.spotMatchesChannel(spot, channel: tileChannel)
-                    }
-                    return true
+                    return matchesTileChannel(spot)
                 }
+
+                let totalTileSpotCount: Int = {
+                    guard pxScale < 1.25 else { return 0 }
+                    if comparison != nil {
+                        return (isSingleChannelTile ? activeSingleSpots : activeCompSpots).count
+                    }
+                    return visibleLayerMeta.reduce(0) { acc, entry in
+                        acc + (isSingleChannelTile ? entry.singleSpots : entry.compSpots).count
+                    }
+                }()
 
                 // Fast flat occupancy grid for ultra-dense (>3,500) zoomed-out spot clouds (5× faster than Set<Int>)
                 let gridCell: CGFloat = 3.0
@@ -160,13 +372,11 @@ struct SpotiflowCanvasOverlay: View {
                 ctx.drawLayer { layerCtx in
                     layerCtx.clip(to: Path(tileRectPt))
 
-                    var selectedSpot: SpotiflowSpot?
-                    var hoveredSpot: SpotiflowSpot?
-
                     if let cmp = comparison {
-                        let showConsensus = model.spotCompareFilter == .all || model.spotCompareFilter == .consensus
-                        let showOnlyA = model.spotCompareFilter == .all || model.spotCompareFilter == .onlyA
-                        let showOnlyB = model.spotCompareFilter == .all || model.spotCompareFilter == .onlyB
+                        let showConsensus = compareFilter == .all || compareFilter == .consensus
+                        let showOnlyA = compareFilter == .all || compareFilter == .onlyA
+                        let showOnlyB = compareFilter == .all || compareFilter == .onlyB
+                        let tileSpots = isSingleChannelTile ? activeSingleSpots : activeCompSpots
 
                         var sharedPath = Path()
                         var onlyAPath = Path()
@@ -177,11 +387,6 @@ struct SpotiflowCanvasOverlay: View {
                             let isShared = cmp.sharedIDsA.contains(spot.id)
                             if isShared && !showConsensus { continue }
                             if !isShared && !showOnlyA { continue }
-                            if spot.id == selectedID && (selectedRunID == nil || selectedRunID == activeRunID) {
-                                selectedSpot = spot
-                                continue
-                            }
-                            if spot.id == hoveredID { hoveredSpot = spot }
                             let vx = ox + CGFloat(spot.xPx + 0.5) * pxScale
                             let vy = oy + CGFloat(spot.yPx + 0.5) * pxScale
                             guard claimCell(vx: vx, vy: vy) else { continue }
@@ -192,11 +397,6 @@ struct SpotiflowCanvasOverlay: View {
                             for spot in cmp.onlyInB {
                                 guard matchesTile(spot) else { continue }
                                 if tileChannel == nil && compareRunBHiddenComposite.contains(spot.channelLabel) { continue }
-                                if spot.id == selectedID && (selectedRunID == compareRunID || (selectedRunID == nil && selectedSpot == nil)) {
-                                    selectedSpot = spot
-                                    continue
-                                }
-                                if spot.id == hoveredID { hoveredSpot = spot }
                                 let vx = ox + CGFloat(spot.xPx + 0.5) * pxScale
                                 let vy = oy + CGFloat(spot.yPx + 0.5) * pxScale
                                 guard claimCell(vx: vx, vy: vy) else { continue }
@@ -217,79 +417,274 @@ struct SpotiflowCanvasOverlay: View {
                             layerCtx.stroke(onlyBPath, with: .color(amber.opacity(0.90)), style: StrokeStyle(lineWidth: 1.25, dash: [3, 2]))
                         }
                     } else {
-                        var buckets: [String: (color: Color, path: Path)] = [:]
-                        let colorMode = model.spotColorMode
+                        var probHiPath = Path()
+                        var probMidPath = Path()
+                        var probLoPath = Path()
+                        var layerBuckets: [(color: Color, path: Path)] = []
+                        var channelBucketIdx: [String: Int] = [:]
+                        var channelColors: [Color] = []
+                        var channelPaths: [Path] = []
+                        let hasPerChannelOverrides = !perChannelThresholds.isEmpty
 
-                        for entry in visibleLayerEntries {
-                            let layerSpots = tileChannel != nil ? entry.singleSpots : entry.compSpots
-                            let runID = entry.run.id
-                            let isActiveLayer = (runID == activeRunID)
-                            for spot in layerSpots {
-                                guard matchesTile(spot) else { continue }
-                                if spot.id == selectedID && (selectedRunID == nil ? (isActiveLayer || selectedSpot == nil) : selectedRunID == runID) {
-                                    selectedSpot = spot
-                                    continue
-                                }
-                                if spot.id == hoveredID && (isActiveLayer || hoveredSpot == nil) {
-                                    hoveredSpot = spot
-                                }
+                        for entry in visibleLayerMeta {
+                            let run = entry.run
+                            let isActiveLayer = (run.id == activeRunID)
+                            var currentLayerPath = Path()
+
+                            @inline(__always)
+                            func emitSpot(_ spot: SpotiflowSpot) {
                                 let vx = ox + CGFloat(spot.xPx + 0.5) * pxScale
                                 let vy = oy + CGFloat(spot.yPx + 0.5) * pxScale
-                                guard claimCell(vx: vx, vy: vy) else { continue }
-                                let bucketKey: String
-                                let color: Color
+                                guard claimCell(vx: vx, vy: vy) else { return }
                                 switch colorMode {
                                 case .probability:
-                                    if spot.probability >= 0.85 { bucketKey = "p-hi"; color = WorkbenchPalette.emerald }
-                                    else if spot.probability >= 0.60 { bucketKey = "p-mid"; color = WorkbenchPalette.amber }
-                                    else { bucketKey = "p-lo"; color = WorkbenchPalette.red }
+                                    if spot.probability >= 0.85 {
+                                        addMarker(to: &probHiPath, x: vx, y: vy, denseDot: denseDotMode)
+                                    } else if spot.probability >= 0.60 {
+                                        addMarker(to: &probMidPath, x: vx, y: vy, denseDot: denseDotMode)
+                                    } else {
+                                        addMarker(to: &probLoPath, x: vx, y: vy, denseDot: denseDotMode)
+                                    }
                                 case .layer:
-                                    bucketKey = "layer-\(entry.run.id)"
-                                    color = entry.layerColor
+                                    addMarker(to: &currentLayerPath, x: vx, y: vy, denseDot: denseDotMode)
                                 case .channel:
-                                    bucketKey = spot.channelLabel
-                                    color = model.spotChannelColor(wavelengthNm: spot.wavelengthNm, label: spot.channelLabel)
+                                    let idx: Int
+                                    if let existing = channelBucketIdx[spot.channelLabel] {
+                                        idx = existing
+                                    } else {
+                                        idx = channelPaths.count
+                                        channelBucketIdx[spot.channelLabel] = idx
+                                        channelColors.append(resolvedChannelColor(for: spot))
+                                        channelPaths.append(Path())
+                                    }
+                                    addMarker(to: &channelPaths[idx], x: vx, y: vy, denseDot: denseDotMode)
                                 }
-                                if buckets[bucketKey] == nil {
-                                    buckets[bucketKey] = (color, Path())
-                                }
-                                addMarker(to: &buckets[bucketKey]!.path, x: vx, y: vy, denseDot: denseDotMode)
                             }
-                        }
 
-                        for (_, entry) in buckets {
-                            if fillMode {
-                                layerCtx.fill(entry.path, with: .color(entry.color.opacity(markerStyle == 1 ? 0.82 : 0.68)))
+                            if isZoomedInTile, let spatialIndex = entry.spatialIndex {
+                                // Zoomed-in O(visible) spatial index query — avoids scanning 118,000+ spots per frame!
+                                let hiddenLabels = SpotiflowOverlayChannelMatcher.hiddenChannelLabels(
+                                    for: run.dataset,
+                                    hiddenSpotChannels: hiddenSpotChannels,
+                                    syncWithImageChannels: syncWithImageChannels,
+                                    ignoringImageSync: isSingleChannelTile,
+                                    channelMeta: channelMeta
+                                )
+                                let hasHidden = !hiddenLabels.isEmpty
+                                let applyColoc = isActiveLayer && colocOnlyOverlay
+                                spatialIndex.forEachSpot(
+                                    inMinX: minImgX,
+                                    maxX: maxImgX,
+                                    minY: minImgY,
+                                    maxY: maxImgY
+                                ) { spot in
+                                    let thresh = hasPerChannelOverrides
+                                        ? (perChannelThresholds[spot.channelLabel] ?? probThreshold)
+                                        : probThreshold
+                                    guard spot.probability >= thresh else { return }
+                                    if applyColoc && !colocHighlightIDs.contains(spot.id) { return }
+                                    if hasHidden && hiddenLabels.contains(spot.channelLabel) { return }
+                                    switch cellFilter {
+                                    case .all: break
+                                    case .inCell: guard spot.isInsideCell else { return }
+                                    case .outsideCell: guard !spot.isInsideCell else { return }
+                                    }
+                                    guard matchesTileChannel(spot) else { return }
+                                    emitSpot(spot)
+                                }
                             } else {
-                                layerCtx.stroke(entry.path, with: .color(entry.color.opacity(0.86)), lineWidth: 1.2)
+                                let layerSpots = isSingleChannelTile ? entry.singleSpots : entry.compSpots
+                                for spot in layerSpots {
+                                    guard matchesTile(spot) else { continue }
+                                    emitSpot(spot)
+                                }
+                            }
+
+                            if colorMode == .layer && !currentLayerPath.isEmpty {
+                                layerBuckets.append((entry.layerColor, currentLayerPath))
                             }
                         }
-                    }
 
-                    // Hover target halo (instant click feedback before you even press the mouse button!)
-                    if let hov = hoveredSpot, hov.id != selectedSpot?.id {
-                        let vx = ox + CGFloat(hov.xPx + 0.5) * pxScale
-                        let vy = oy + CGFloat(hov.yPx + 0.5) * pxScale
-                        let r = max(ringRadius * 1.45, 7.0)
-                        layerCtx.stroke(Path(ellipseIn: CGRect(x: vx - r, y: vy - r, width: r * 2, height: r * 2)),
-                                        with: .color(Color.white.opacity(0.92)), lineWidth: 1.6)
-                    }
-
-                    // Selected spot glowing gold ring
-                    if let sel = selectedSpot {
-                        let vx = ox + CGFloat(sel.xPx + 0.5) * pxScale
-                        let vy = oy + CGFloat(sel.yPx + 0.5) * pxScale
-                        let r = max(ringRadius * 1.65, 7.5)
-                        layerCtx.stroke(Path(ellipseIn: CGRect(x: vx - r, y: vy - r, width: r * 2, height: r * 2)),
-                                        with: .color(WorkbenchPalette.gold), lineWidth: 2.2)
-                        layerCtx.fill(Path(ellipseIn: CGRect(x: vx - 1.5, y: vy - 1.5, width: 3, height: 3)),
-                                      with: .color(.white))
+                        let fillOpacity: Double = (markerStyle == 1 ? 0.82 : 0.68)
+                        switch colorMode {
+                        case .probability:
+                            if fillMode {
+                                if !probHiPath.isEmpty { layerCtx.fill(probHiPath, with: .color(WorkbenchPalette.emerald.opacity(fillOpacity))) }
+                                if !probMidPath.isEmpty { layerCtx.fill(probMidPath, with: .color(WorkbenchPalette.amber.opacity(fillOpacity))) }
+                                if !probLoPath.isEmpty { layerCtx.fill(probLoPath, with: .color(WorkbenchPalette.red.opacity(fillOpacity))) }
+                            } else {
+                                if !probHiPath.isEmpty { layerCtx.stroke(probHiPath, with: .color(WorkbenchPalette.emerald.opacity(0.86)), lineWidth: 1.2) }
+                                if !probMidPath.isEmpty { layerCtx.stroke(probMidPath, with: .color(WorkbenchPalette.amber.opacity(0.86)), lineWidth: 1.2) }
+                                if !probLoPath.isEmpty { layerCtx.stroke(probLoPath, with: .color(WorkbenchPalette.red.opacity(0.86)), lineWidth: 1.2) }
+                            }
+                        case .layer:
+                            for entry in layerBuckets {
+                                if fillMode {
+                                    layerCtx.fill(entry.path, with: .color(entry.color.opacity(fillOpacity)))
+                                } else {
+                                    layerCtx.stroke(entry.path, with: .color(entry.color.opacity(0.86)), lineWidth: 1.2)
+                                }
+                            }
+                        case .channel:
+                            for idx in channelPaths.indices {
+                                if fillMode {
+                                    layerCtx.fill(channelPaths[idx], with: .color(channelColors[idx].opacity(fillOpacity)))
+                                } else {
+                                    layerCtx.stroke(channelPaths[idx], with: .color(channelColors[idx].opacity(0.86)), lineWidth: 1.2)
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(false)
+    }
+}
+
+/// Lightweight hover & selection reticle overlay mounted directly above `SpotiflowCanvasOverlay`.
+/// Isolates `hoveredSpotID` / `selectedSpotID` observation so mouse hover and click selection
+/// redraw ONLY 1–2 markers (< 0.05 ms) without re-rendering 118,000+ spot markers.
+struct SpotHoverSelectionOverlay: View {
+    let model: AppModel
+
+    private func resolveSelectedSpot(id: Int, runID: String?) -> (spot: SpotiflowSpot, dataset: SpotiflowDataset)? {
+        let comparisonActive = (model.compareSpotiflowRun != nil)
+        let candidateRuns: [SpotiflowRun] = comparisonActive
+            ? model.allSpotiflowRuns
+            : model.visibleSpotLayers
+        if let runID, let run = candidateRuns.first(where: { $0.id == runID }),
+           let hit = SpotiflowOverlayChannelMatcher.findSpot(id: id, in: run.dataset.spots) {
+            return (hit, run.dataset)
+        }
+        if let active = model.activeSpotiflowRun,
+           (comparisonActive || model.isSpotLayerVisible(active.id)),
+           let hit = SpotiflowOverlayChannelMatcher.findSpot(id: id, in: active.dataset.spots) {
+            return (hit, active.dataset)
+        }
+        for run in candidateRuns {
+            if let hit = SpotiflowOverlayChannelMatcher.findSpot(id: id, in: run.dataset.spots) {
+                return (hit, run.dataset)
+            }
+        }
+        return nil
+    }
+
+    var body: some View {
+        let hoveredID = model.hoveredSpotID
+        let selectedID = model.selectedSpotID
+        let selectedRunID = model.selectedSpotRunID
+
+        if hoveredID == nil && selectedID == nil {
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+        } else {
+            let s = max(model.backingScale, 0.5)
+            let tiles = model.renderTiles
+            let channelMeta = model.spotOverlayChannelMeta
+            let hiddenSpotChannels = model.hiddenSpotChannels
+            let syncWithImageChannels = model.spotSyncWithImageChannels
+            let hoveredSpot: SpotiflowSpot? = hoveredID != nil ? model.hoveredSpot : nil
+            let selectedMatch: (spot: SpotiflowSpot, dataset: SpotiflowDataset)? = selectedID.flatMap {
+                resolveSelectedSpot(id: $0, runID: selectedRunID)
+            }
+            let selectedCompositeHidden: Bool = {
+                guard let sel = selectedMatch else { return false }
+                let hidden = SpotiflowOverlayChannelMatcher.hiddenChannelLabels(
+                    for: sel.dataset,
+                    hiddenSpotChannels: hiddenSpotChannels,
+                    syncWithImageChannels: syncWithImageChannels,
+                    ignoringImageSync: false,
+                    channelMeta: channelMeta
+                )
+                return hidden.contains(sel.spot.channelLabel)
+            }()
+
+            Canvas { ctx, _ in
+                let pxScale = CGFloat(model.scale / s)
+                let origin = model.viewOrigin
+                let ringRadius: CGFloat = min(8.5, max(2.8, pxScale * 2.0))
+
+                for tile in tiles {
+                    guard tile.source == .primary || tile.source == .mergedComposite else { continue }
+                    let tileRectPt = CGRect(
+                        x: tile.rect.minX / s,
+                        y: tile.rect.minY / s,
+                        width: tile.rect.width / s,
+                        height: tile.rect.height / s
+                    )
+                    guard tileRectPt.width > 2, tileRectPt.height > 2 else { continue }
+
+                    let ox = (tile.rect.minX + origin.x) / s
+                    let oy = (tile.rect.minY + origin.y) / s
+                    let padImg = Double(14.0 / max(pxScale, 0.01))
+                    let minImgX = Double((tileRectPt.minX - ox) / max(pxScale, 0.001)) - padImg
+                    let maxImgX = Double((tileRectPt.maxX - ox) / max(pxScale, 0.001)) + padImg
+                    let minImgY = Double((tileRectPt.minY - oy) / max(pxScale, 0.001)) - padImg
+                    let maxImgY = Double((tileRectPt.maxY - oy) / max(pxScale, 0.001)) + padImg
+
+                    let tileChannel: SpotOverlayChannelInfo? = (tile.source == .primary && tile.channelIndex >= 0 && tile.channelIndex < channelMeta.count)
+                        ? channelMeta[tile.channelIndex]
+                        : nil
+
+                    func spotVisibleOnTile(_ spot: SpotiflowSpot) -> Bool {
+                        guard spot.xPx >= minImgX && spot.xPx <= maxImgX && spot.yPx >= minImgY && spot.yPx <= maxImgY else {
+                            return false
+                        }
+                        if let tileChannel {
+                            return SpotiflowOverlayChannelMatcher.spotMatches(spot, channel: tileChannel)
+                        }
+                        return true
+                    }
+
+                    let drawSelected: SpotiflowSpot? = selectedMatch.flatMap { sel in
+                        if tileChannel == nil && selectedCompositeHidden { return nil }
+                        return spotVisibleOnTile(sel.spot) ? sel.spot : nil
+                    }
+                    let drawHover: SpotiflowSpot? = hoveredSpot.flatMap { hov in
+                        if let sel = drawSelected, hov.id == sel.id { return nil }
+                        return spotVisibleOnTile(hov) ? hov : nil
+                    }
+                    guard drawHover != nil || drawSelected != nil else { continue }
+
+                    ctx.drawLayer { layerCtx in
+                        layerCtx.clip(to: Path(tileRectPt))
+
+                        // Hover target halo (instant click feedback before you even press the mouse button!)
+                        if let hov = drawHover {
+                            let vx = ox + CGFloat(hov.xPx + 0.5) * pxScale
+                            let vy = oy + CGFloat(hov.yPx + 0.5) * pxScale
+                            let r = max(ringRadius * 1.45, 7.0)
+                            layerCtx.stroke(
+                                Path(ellipseIn: CGRect(x: vx - r, y: vy - r, width: r * 2, height: r * 2)),
+                                with: .color(Color.white.opacity(0.92)),
+                                lineWidth: 1.6
+                            )
+                        }
+
+                        // Selected spot glowing gold ring
+                        if let sel = drawSelected {
+                            let vx = ox + CGFloat(sel.xPx + 0.5) * pxScale
+                            let vy = oy + CGFloat(sel.yPx + 0.5) * pxScale
+                            let r = max(ringRadius * 1.65, 7.5)
+                            layerCtx.stroke(
+                                Path(ellipseIn: CGRect(x: vx - r, y: vy - r, width: r * 2, height: r * 2)),
+                                with: .color(WorkbenchPalette.gold),
+                                lineWidth: 2.2
+                            )
+                            layerCtx.fill(
+                                Path(ellipseIn: CGRect(x: vx - 1.5, y: vy - 1.5, width: 3, height: 3)),
+                                with: .color(.white)
+                            )
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .allowsHitTesting(false)
+        }
     }
 }
 
@@ -403,12 +798,12 @@ struct SpotiflowTopRibbon: View {
                         Text(verbatim: "\(runs.count)")
                             .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                             .padding(.horizontal, 4).padding(.vertical, 0.5)
-                            .background(Capsule().fill(showLayersPopover ? Color.black.opacity(0.16) : WorkbenchPalette.emerald.opacity(0.20)))
-                            .foregroundStyle(showLayersPopover ? Color.black.opacity(0.85) : WorkbenchPalette.emerald)
+                            .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.20)))
+                            .foregroundStyle(WorkbenchPalette.emerald)
                             .fixedSize()
                         Image(systemName: "chevron.down")
                             .font(.system(size: 7.5, weight: .bold))
-                            .foregroundStyle(showLayersPopover ? Color.black.opacity(0.75) : Darkroom.tertiary)
+                            .foregroundStyle(Darkroom.tertiary)
                     }
                     .frame(maxWidth: 160, alignment: .leading)
                 }
@@ -417,6 +812,21 @@ struct SpotiflowTopRibbon: View {
                 .popover(isPresented: $showLayersPopover, arrowEdge: .bottom) {
                     spotLayersPickerPopover(runs: runs)
                 }
+            }
+
+            if !model.spotCompartmentHighlightIDs.isEmpty {
+                let compLabel = model.activeCompartmentFilter?.shortLabel ?? "Compartment"
+                Button {
+                    model.clearSpotCompartmentHighlight()
+                    model.invalidateSpotCaches()
+                    model.requestRedraw()
+                } label: {
+                    Text(verbatim: "Comp: \(compLabel) (\(Fmt.grouped(model.spotCompartmentHighlightIDs.count))) ✕")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Darkroom.text)
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: true))
+                .help("Highlighting spots in this spatial compartment with cyan halos on the canvas — click to clear highlight")
             }
 
             if model.spotColocOnlyOverlay, let pair = model.spotColocPairLabels {
@@ -429,7 +839,7 @@ struct SpotiflowTopRibbon: View {
                 } label: {
                     Text(verbatim: badgeLabel)
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(Color.black.opacity(0.85))
+                        .foregroundStyle(Darkroom.text)
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: true))
                 .help("Showing only cross-channel overlapping spots — click to show all spots again")
@@ -453,7 +863,7 @@ struct SpotiflowTopRibbon: View {
             Button { model.openSpotManager() } label: {
                 Label("Spots", systemImage: "sparkles")
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true, active: model.showSpotManager))
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
             .help("Open unified Spots workspace — Layers, Detection, PSF & Overlap (⇧⌘O)")
             Button { model.toggleSpots() } label: {
                 Image(systemName: "xmark")
@@ -626,6 +1036,7 @@ private struct CrossChannelPSFCheck: Equatable {
     let nativeFit: SpotPSFFit?
     let targetChannelLabel: String
     let targetWavelengthNm: Int?
+    let radiusPx: Double
     let nearestPartner: SpotiflowSpot?
     let partnerDistancePx: Double?
     let partnerDistanceNm: Double?
@@ -652,11 +1063,14 @@ struct SpotiflowInvestigatorView: View {
     @ViewState private var psfTableSortSpec: ScientificSortSpec? = ScientificSortSpec(columnID: "reliable", direction: .descending)
     @ViewState private var loupeImage: NSImage?
     @ViewState private var selectedSpotPSF: SpotPSFFit?
+    @ViewState private var unmatchedSpotChannelLabel: String?
     @ViewState private var crossChannelPSFCheck: CrossChannelPSFCheck?
     @ViewState private var showPSFRingOnLoupe = true
     @ViewState private var psfEnsemble: SpotPSFEnsembleSummary?
     @ViewState private var isComputingPSFEnsemble = false
     @ViewState private var psfEnsembleToken = 0
+    @ViewState private var psfEnsembleNeedsRefresh = true
+    @ViewState private var lastAnalyticsSignature = ""
     @ViewState private var psfProfileMode = 0 // 0 = X / Y, 1 = Radial I(r)
     @ViewState private var selectedPSFChannelLabel: String?
     @ViewState private var ensembleMeanPSFImage: NSImage?
@@ -671,10 +1085,37 @@ struct SpotiflowInvestigatorView: View {
     @ViewState private var heatmapToken = 0
     @ViewState private var sortMode: SpotiflowReader.SpotSortMode = .probabilityDesc
     @ViewState private var scopedComparison: SpotiflowComparison?
-    @ViewState private var displayRefreshToken = 0
+    @ViewState private var lastObservedVisMask: String = ""
+    @ViewState private var scopeCropDebounceTask: Task<Void, Never>?
+    @ViewState private var analyticsTask: Task<Void, Never>?
+    @ViewState private var analyticsToken = 0
+    @ViewState private var overlapAnalysisRevision = 0
+    @ViewState private var cachedOverlapRowsKey = ""
+    @ViewState private var cachedOverlapSortedRows: [ScientificTableRow] = []
+    @ViewState private var cachedOverlapClusterByID: [String: SpotOverlapCluster] = [:]
+    @ViewState private var showDisplayPopover = false
+    @ViewState private var highBitCellScope: (cellID: UInt32, rect: CGRect)? = nil
 
     private var dataset: SpotiflowDataset? { model.effectiveSpotiflow }
     private var activeScope: SpotInvestigationScope { model.spotInvestigationScope }
+    private var currentChannelVisMask: String {
+        model.bundle?.channels.map { $0.display.isVisible ? "1" : "0" }.joined() ?? ""
+    }
+    private var overlapRowsCacheKey: String {
+        let sortKey = overlapSortSpec.map { "\($0.columnID):\($0.direction.rawValue)" } ?? "none"
+        return "\(overlapAnalysisRevision)|\(overlapAnalysis?.clusters.count ?? -1)|\(overlapColorFilter.shortTag)|\(selectedComboSignature ?? "")|\(sortKey)"
+    }
+
+    private func matchesHighBitCellScope(_ scope: SpotInvestigationScope, cellID: UInt32) -> Bool {
+        guard let hb = highBitCellScope, hb.cellID == cellID else { return false }
+        if case .region(let x0, let y0, let x1, let y1) = scope {
+            return abs(x0 - Double(hb.rect.minX)) < 0.5
+                && abs(y0 - Double(hb.rect.minY)) < 0.5
+                && abs(x1 - Double(hb.rect.maxX)) < 0.5
+                && abs(y1 - Double(hb.rect.maxY)) < 0.5
+        }
+        return false
+    }
 
     private var currentTableRunID: String? {
         if scopedComparison != nil && model.spotCompareFilter == .onlyB {
@@ -688,6 +1129,9 @@ struct SpotiflowInvestigatorView: View {
     }
 
     private func honestScopeLabel(_ scope: SpotInvestigationScope) -> String {
+        if let hb = highBitCellScope, matchesHighBitCellScope(scope, cellID: hb.cellID) {
+            return "Cell #\(hb.cellID)"
+        }
         switch scope {
         case .spotNeighborhood(let id, _, _, let rad):
             return "Around #\(id) (±\(Int(rad.rounded())) px)"
@@ -727,10 +1171,13 @@ struct SpotiflowInvestigatorView: View {
             if let s = summary?.topSpots.first(where: { $0.id == id }) { return s }
             if let runID = model.selectedSpotRunID,
                let run = model.allSpotiflowRuns.first(where: { $0.id == runID }),
-               let s = run.dataset.spots.first(where: { $0.id == id }) {
+               let s = SpotiflowOverlayChannelMatcher.findSpot(id: id, in: run.dataset.spots) {
                 return s
             }
-            if let s = dataset?.spots.first(where: { $0.id == id }) { return s }
+            if let spots = dataset?.spots,
+               let s = SpotiflowOverlayChannelMatcher.findSpot(id: id, in: spots) {
+                return s
+            }
         }
         return summary?.topSpots.first
     }
@@ -791,11 +1238,20 @@ struct SpotiflowInvestigatorView: View {
             listTab = initialTab
             model.activeSpotInvestigatorListTabIsOverlap = (initialTab == .colocalization)
             selectedSpotID = model.selectedSpotID
+            lastObservedVisMask = currentChannelVisMask
             recomputeAnalytics()
+            rebuildOverlapRowsCache()
         }
         .onDisappear {
             overlapTask?.cancel()
             overlapTask = nil
+            scopeCropDebounceTask?.cancel()
+            scopeCropDebounceTask = nil
+            if analyticsTask != nil {
+                analyticsTask?.cancel()
+                analyticsTask = nil
+                lastAnalyticsSignature = ""
+            }
             model.activeSpotInvestigatorListTabIsOverlap = false
         }
     }
@@ -875,22 +1331,43 @@ struct SpotiflowInvestigatorView: View {
             }
             .onChange(of: listTab) { _, tab in
                 model.activeSpotInvestigatorListTabIsOverlap = (tab == .colocalization)
+                if tab == .psfSize {
+                    if psfEnsembleNeedsRefresh || psfEnsemble == nil {
+                        psfEnsembleNeedsRefresh = false
+                        recomputePSFEnsemble()
+                    } else {
+                        refreshPSFChannelVisuals()
+                    }
+                }
             }
             .onChange(of: model.spotOverlapRadiusPx) { _, _ in
                 recomputeOverlapAnalysis(updateLoupeIfOverlapTab: listTab == .colocalization, immediate: true)
+                if listTab == .psfSize {
+                    updateCrossChannelPSFCheck()
+                }
             }
             .onChange(of: model.spotOverlapClusterStepSignal) { _, _ in
                 stepSelectedOverlapCluster(by: model.spotOverlapClusterStepDelta)
             }
+            .onChange(of: overlapRowsCacheKey) { _, _ in
+                rebuildOverlapRowsCache()
+            }
+    }
+
+    private func rebuildOverlapRowsCache() {
+        let key = overlapRowsCacheKey
+        guard key != cachedOverlapRowsKey else { return }
+        let visible = filteredOverlapClusters
+        let rawRows = buildOverlapClusterRows(visible)
+        cachedOverlapSortedRows = ScientificDataTableSorter.sort(rawRows, by: overlapSortSpec)
+        cachedOverlapClusterByID = Dictionary(visible.map { ("\($0.id)", $0) }, uniquingKeysWith: { first, _ in first })
+        cachedOverlapRowsKey = key
     }
 
     private func stepSelectedOverlapCluster(by delta: Int) {
         guard case .colocalization = listTab, delta != 0 else { return }
-        let visible = filteredOverlapClusters
-        guard !visible.isEmpty else { return }
-        let sortedRows = ScientificDataTableSorter.sort(buildOverlapClusterRows(visible), by: overlapSortSpec)
-        let byID = Dictionary(visible.map { ("\($0.id)", $0) }, uniquingKeysWith: { first, _ in first })
-        let ordered = sortedRows.compactMap { byID[$0.id] }
+        rebuildOverlapRowsCache()
+        let ordered = cachedOverlapSortedRows.compactMap { cachedOverlapClusterByID[$0.id] }
         guard !ordered.isEmpty else { return }
         let curIdx = selectedCluster.flatMap { cur in ordered.firstIndex(where: { $0.id == cur.id }) } ?? -1
         let nextIdx: Int
@@ -922,13 +1399,18 @@ struct SpotiflowInvestigatorView: View {
         selectedClusterID = nil
         selectedComboSignature = nil
         selectedPSFChannelLabel = nil
+        unmatchedSpotChannelLabel = nil
         crossChannelPSFCheck = nil
+        psfEnsemble = nil
+        ensembleMeanPSFImage = nil
+        psfEnsembleNeedsRefresh = true
+        lastAnalyticsSignature = ""
         if let ds = dataset {
             normalizeListTab(for: ds)
         } else {
             listTab = .all
         }
-        recomputeAnalytics()
+        recomputeAnalytics(force: true)
     }
 
     private func handleSelectedSpotChanged(_ newID: Int?) {
@@ -965,25 +1447,36 @@ struct SpotiflowInvestigatorView: View {
         }
     }
 
-    private func handleDisplayRevisionChanged() {
-        displayRefreshToken += 1
-        let tok = displayRefreshToken
-        Task {
-            try? await Task.sleep(for: .milliseconds(80))
+    private func scheduleDebouncedScopeCropPreview(delayMs: Int = 200) {
+        scopeCropDebounceTask?.cancel()
+        scopeCropDebounceTask = Task {
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard displayRefreshToken == tok else { return }
-                if model.spotSyncWithImageChannels {
-                    recomputeAnalytics()
+                guard !Task.isCancelled else { return }
+                refreshScopeCropPreview()
+                if case .colocalization = listTab {
+                    updateClusterLoupe(for: selectedCluster)
                 } else {
-                    refreshScopeCropPreview()
-                    if case .colocalization = listTab {
-                        updateClusterLoupe(for: selectedCluster)
-                    } else {
-                        updateLoupe(for: selectedSpot)
-                        refreshPSFChannelVisuals()
-                    }
+                    updateLoupe(for: selectedSpot)
+                    refreshPSFChannelVisuals()
                 }
             }
+        }
+    }
+
+    private func handleDisplayRevisionChanged() {
+        let visMask = currentChannelVisMask
+        let visChanged = (visMask != lastObservedVisMask)
+        if visChanged {
+            lastObservedVisMask = visMask
+        }
+        if model.spotSyncWithImageChannels && visChanged {
+            recomputeAnalytics()
+        } else {
+            scheduleDebouncedScopeCropPreview(delayMs: 200)
         }
     }
 
@@ -1029,7 +1522,7 @@ struct SpotiflowInvestigatorView: View {
             .help(isPinned ? "Unpin window" : "Pin window above canvas")
 
             Button("Done") { model.closeSubwindow(.spotManager) }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .buttonStyle(DarkroomButtonStyle(compact: true))
                 .keyboardShortcut(.cancelAction)
                 .help("Close Spot PSF & Overlap (Esc)")
         }
@@ -1068,19 +1561,45 @@ struct SpotiflowInvestigatorView: View {
 
             ScrollView(.horizontal) {
                 HStack(spacing: 6) {
-                    if let cid = model.selectedCellID {
-                        let isCellScope: Bool = { if case .cell(let c) = activeScope { return c == cid }; return false }()
+                    let activeCellID32 = model.selectedCellID32 ?? model.selectedCellID.map(UInt32.init)
+                    if let cid32 = activeCellID32 {
+                        let isCellScope: Bool = {
+                            if cid32 <= UInt32(UInt16.max) {
+                                if case .cell(let c) = activeScope { return UInt32(c) == cid32 }
+                                return false
+                            }
+                            return matchesHighBitCellScope(activeScope, cellID: cid32)
+                        }()
                         Button {
-                            model.spotInvestigationScope = .cell(cid)
+                            if cid32 <= UInt32(UInt16.max) {
+                                highBitCellScope = nil
+                                model.spotInvestigationScope = .cell(UInt16(cid32))
+                            } else if let b = model.bundle,
+                                      let r = model.activeMask32Plane(for: b)?.boundingRect(of: cid32, padPx: 0) {
+                                highBitCellScope = (cid32, r)
+                                model.spotInvestigationScope = .region(
+                                    minX: Double(r.minX),
+                                    minY: Double(r.minY),
+                                    maxX: Double(r.maxX),
+                                    maxY: Double(r.maxY)
+                                )
+                            } else {
+                                model.flashStatus("Cell #\(cid32) bounds unavailable in active mask")
+                            }
                         } label: {
-                            Label { Text(verbatim: "Cell #\(cid)") } icon: { Image(systemName: "circle.dotted") }
+                            Label { Text(verbatim: "Cell #\(cid32)") } icon: { Image(systemName: "circle.dotted") }
                         }
                         .buttonStyle(DarkroomButtonStyle(compact: true, active: isCellScope))
                     }
 
                     if let r = model.spotROIRect, r.width >= AppModel.minROISizePx, r.height >= AppModel.minROISizePx {
-                        let isROIScope: Bool = { if case .region = activeScope { return true }; return false }()
+                        let isROIScope: Bool = {
+                            if let hb = highBitCellScope, matchesHighBitCellScope(activeScope, cellID: hb.cellID) { return false }
+                            if case .region = activeScope { return true }
+                            return false
+                        }()
                         Button {
+                            highBitCellScope = nil
                             model.spotInvestigationScope = .region(minX: r.minX, minY: r.minY, maxX: r.maxX, maxY: r.maxY)
                         } label: {
                             Label { Text(verbatim: "ROI \(Int(r.width))×\(Int(r.height))") } icon: { Image(systemName: "rectangle.dashed") }
@@ -1095,6 +1614,7 @@ struct SpotiflowInvestigatorView: View {
                         }()
                         let isSpotScope: Bool = { if case .spotNeighborhood(let id, _, _, _) = activeScope { return id == sid }; return false }()
                         Button {
+                            highBitCellScope = nil
                             model.spotInvestigationScope = .spotNeighborhood(spotID: sp.id, centerX: sp.xPx, centerY: sp.yPx, radiusPx: neighborhoodRadius)
                         } label: {
                             Label { Text(verbatim: "Around #\(sid) (±\(Int(neighborhoodRadius.rounded())) px)") } icon: { Image(systemName: "scope") }
@@ -1106,6 +1626,7 @@ struct SpotiflowInvestigatorView: View {
                     if let vp = model.currentViewportImageRect() {
                         let isVP: Bool = { if case .viewport = activeScope { return true }; return false }()
                         Button {
+                            highBitCellScope = nil
                             model.spotInvestigationScope = .viewport(minX: vp.minX, minY: vp.minY, maxX: vp.maxX, maxY: vp.maxY)
                         } label: {
                             Label("Current View", systemImage: "viewfinder")
@@ -1114,6 +1635,7 @@ struct SpotiflowInvestigatorView: View {
                     }
 
                     Button {
+                        highBitCellScope = nil
                         model.spotInvestigationScope = .fullImage
                     } label: {
                         Label { Text(verbatim: "Full Image (\(Fmt.grouped(ds.totalCount)))") } icon: { Image(systemName: "square.grid.3x3") }
@@ -1127,9 +1649,23 @@ struct SpotiflowInvestigatorView: View {
     }
 
     private func scopeActionButtons(ds: SpotiflowDataset) -> some View {
-        HStack(spacing: 6) {
+        let canExportCurrentTab: Bool = {
+            switch listTab {
+            case .psfSize:
+                return !(psfEnsemble?.channels.isEmpty ?? true)
+            case .colocalization:
+                return !filteredOverlapClusters.isEmpty
+            case .all:
+                return (summary?.passingCount ?? 0) > 0
+            case .channel(let lbl):
+                return (summary?.perChannelPassing[lbl] ?? 0) > 0
+            }
+        }()
+
+        return HStack(spacing: 6) {
             if let cluster = ds.denseCluster {
                 Button {
+                    highBitCellScope = nil
                     model.spotInvestigationScope = .region(
                         minX: max(0, cluster.xPx - 64), minY: max(0, cluster.yPx - 64),
                         maxX: cluster.xPx + 64, maxY: cluster.yPx + 64
@@ -1149,6 +1685,7 @@ struct SpotiflowInvestigatorView: View {
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .fixedSize()
+            .disabled(!canExportCurrentTab)
             .help(listTab == .colocalization
                   ? "Copy filtered multi-color overlap clusters as TSV"
                   : (listTab == .psfSize
@@ -1162,6 +1699,7 @@ struct SpotiflowInvestigatorView: View {
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .fixedSize()
+            .disabled(!canExportCurrentTab)
             .help(listTab == .colocalization
                   ? "Export filtered multi-color overlap clusters as CSV"
                   : (listTab == .psfSize
@@ -1254,18 +1792,27 @@ struct SpotiflowInvestigatorView: View {
             if !runs.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 4) {
-                        Text(verbatim: "SPOT LAYERS (\(runs.count))")
-                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                            .tracking(0.6)
+                        Text(verbatim: "Spot Layers (\(runs.count))")
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(Darkroom.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 2)
                         if cmp != nil {
                             Button("Exit B") {
                                 model.toggleSpotiflowCompare(with: nil)
-                                recomputeAnalytics()
                             }
                             .buttonStyle(DarkroomButtonStyle(compact: true))
+                        }
+                        Button {
+                            showDisplayPopover.toggle()
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 9.5))
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: showDisplayPopover))
+                        .help("Spot color mode & marker style")
+                        .popover(isPresented: $showDisplayPopover, arrowEdge: .bottom) {
+                            investigatorDisplayPopover
                         }
                         Button("Layers") {
                             model.activeSpotsTab = .layers
@@ -1312,7 +1859,6 @@ struct SpotiflowInvestigatorView: View {
                                     if runs.count >= 2 && !isActive {
                                         Button {
                                             model.toggleSpotiflowCompare(with: r.id)
-                                            recomputeAnalytics()
                                         } label: {
                                             Text("B")
                                                 .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
@@ -1388,7 +1934,6 @@ struct SpotiflowInvestigatorView: View {
                                     }
                                     Button {
                                         model.spotCompareFilter = f
-                                        recomputeAnalytics()
                                     } label: {
                                         HStack(spacing: 3) {
                                             if let dotColor { Circle().fill(dotColor).frame(width: 5.5, height: 5.5) }
@@ -1397,9 +1942,8 @@ struct SpotiflowInvestigatorView: View {
                                                 .lineLimit(1)
                                                 .minimumScaleFactor(0.8)
                                         }
-                                        .frame(maxWidth: .infinity)
                                     }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotCompareFilter == f))
+                                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotCompareFilter == f, fill: true))
                                 }
                             }
                         }
@@ -1451,7 +1995,6 @@ struct SpotiflowInvestigatorView: View {
                             } else {
                                 model.setSpotProbThreshold(v)
                             }
-                            recomputeAnalytics()
                         }
                     ),
                     in: 0.0...0.99
@@ -1460,42 +2003,21 @@ struct SpotiflowInvestigatorView: View {
                 Text("0.99").font(.system(size: 9, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
             }
 
-            // Spatial filter + color mode (two crisp rows so 268 pt sidebar NEVER overflows!)
-            VStack(spacing: 4) {
-                HStack(spacing: 4) {
-                    ForEach(SpotCellFilter.allCases, id: \.self) { f in
-                        let lbl = f == .inCell ? "In Cells" : f.rawValue
-                        Button {
-                            model.spotCellFilter = f
-                            model.invalidateSpotCaches()
-                            recomputeAnalytics()
-                        } label: {
-                            Text(verbatim: lbl)
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotCellFilter == f))
-                        .disabled(f != .all && model.bundle?.hasMaskOverlay != true)
+            // Spatial filter (clean full-width buttons; Color/Marker mode tucked into Display popover)
+            let hasCellMembership = (model.bundle?.hasMaskOverlay == true)
+                || ds.channels.contains(where: { $0.spotsInCells > 0 })
+            HStack(spacing: 4) {
+                ForEach(SpotCellFilter.allCases, id: \.self) { f in
+                    let lbl = f == .inCell ? "In Cells" : f.rawValue
+                    Button {
+                        model.spotCellFilter = f
+                        model.invalidateSpotCaches()
+                    } label: {
+                        Text(verbatim: lbl)
+                            .font(.system(size: 10, weight: .semibold))
                     }
-                }
-                HStack(spacing: 4) {
-                    ForEach(SpotColorMode.allCases, id: \.self) { m in
-                        let lbl: String = switch m {
-                        case .channel: "By Ch"
-                        case .layer: "By Layer"
-                        case .probability: "By Prob"
-                        }
-                        Button {
-                            model.spotColorMode = m
-                            model.requestRedraw()
-                        } label: {
-                            Text(verbatim: lbl)
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotColorMode == m))
-                        .help(m == .channel ? "Color spots by fluorescence channel" : (m == .layer ? "Color spots by spot layer color" : "Color spots by probability"))
-                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotCellFilter == f, fill: true))
+                    .disabled(f != .all && !hasCellMembership)
                 }
             }
 
@@ -1509,19 +2031,16 @@ struct SpotiflowInvestigatorView: View {
                 if model.hasCustomPerChannelSpotThresholds {
                     Button("Sync p") {
                         model.resetSpotChannelThresholds()
-                        recomputeAnalytics()
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .help("Reset all per-channel probability overrides back to global p")
                 }
                 Button("All") {
                     model.showAllSpotChannels()
-                    recomputeAnalytics()
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: !model.spotSyncWithImageChannels && model.hiddenSpotChannels.isEmpty))
                 Button("Sync") {
                     model.toggleSpotSyncWithImageChannels()
-                    recomputeAnalytics()
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotSyncWithImageChannels))
                 .help("Mirror the image's visible / soloed channels automatically")
@@ -1557,7 +2076,7 @@ struct SpotiflowInvestigatorView: View {
                                             .foregroundStyle(isHidden ? Darkroom.tertiary : Darkroom.text)
                                             .lineLimit(1)
                                         Text(verbatim: String(
-                                            format: "med %.2f · %@ in scope%@",
+                                            format: "med %.2f · n=%@%@",
                                             ch.medianProbability, Fmt.grouped(inScopeTotal),
                                             ch.heatmapURL != nil ? " · hm" : ""
                                         ))
@@ -1573,10 +2092,13 @@ struct SpotiflowInvestigatorView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help("Click to focus spot list strictly on \(ch.label)")
+                            .help(String(
+                                format: "Click to focus spot list strictly on %@ (med %.2f · %@ in scope%@)",
+                                ch.label, ch.medianProbability, Fmt.grouped(inScopeTotal),
+                                ch.heatmapURL != nil ? " · heatmap available" : ""
+                            ))
                             Button {
                                 model.toggleSpotChannel(ch.id)
-                                recomputeAnalytics()
                             } label: {
                                 Image(systemName: isHidden ? "eye.slash" : "eye").frame(width: 14)
                             }
@@ -1585,7 +2107,6 @@ struct SpotiflowInvestigatorView: View {
                             if ds.channels.count > 1 {
                                 Button("S") {
                                     model.soloSpotChannel(ch.id)
-                                    recomputeAnalytics()
                                 }
                                 .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSpotChannelSoloed(ch.id)))
                                 .help("Solo \(ch.label) spots")
@@ -1602,7 +2123,6 @@ struct SpotiflowInvestigatorView: View {
                                         get: { model.effectiveSpotThreshold(for: ch.label) },
                                         set: {
                                             model.setSpotChannelThreshold($0, for: ch.label)
-                                            recomputeAnalytics()
                                         }
                                     ),
                                     in: 0.0...0.99
@@ -1689,6 +2209,55 @@ struct SpotiflowInvestigatorView: View {
         .scrollIndicators(.never)
     }
 
+    private var investigatorDisplayPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Spot Display")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Darkroom.text)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Color")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.secondary)
+                HStack(spacing: 4) {
+                    ForEach(SpotColorMode.allCases, id: \.self) { m in
+                        let lbl: String = switch m {
+                        case .channel: "By Ch"
+                        case .layer: "By Layer"
+                        case .probability: "By Prob"
+                        }
+                        Button(lbl) {
+                            model.spotColorMode = m
+                            model.requestRedraw()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotColorMode == m, fill: true))
+                        .help(m == .channel ? "Color spots by fluorescence channel" : (m == .layer ? "Color spots by spot layer color" : "Color spots by probability"))
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Style")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.secondary)
+                HStack(spacing: 4) {
+                    ForEach([(0, "Rings"), (1, "Dots"), (2, "Cross")], id: \.0) { code, label in
+                        Button(label) {
+                            model.spotMarkerStyle = code
+                            if !model.showSpotiflowOverlay && !model.allSpotiflowRuns.isEmpty { model.toggleSpots() }
+                            model.requestRedraw()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotMarkerStyle == code, fill: true))
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 248)
+        .background(Darkroom.card)
+        .preferredColorScheme(.dark)
+    }
+
     // MARK: - Right Column: Subpixel PSF Loupe + Per-Channel Tabs & Multi-Color Spot Overlap Finder
 
     private func loupeAndTableColumn(_ ds: SpotiflowDataset) -> some View {
@@ -1735,6 +2304,20 @@ struct SpotiflowInvestigatorView: View {
                                 }
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
                                 .padding(5)
+                        } else if !isColocTab, let unmatched = unmatchedSpotChannelLabel {
+                            VStack(spacing: 5) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(WorkbenchPalette.amber)
+                                Text("Channel unmatched")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(WorkbenchPalette.amber)
+                                Text(verbatim: "No loaded image channel matches '\(unmatched)'.")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(Darkroom.secondary)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .padding(10)
                         } else {
                             Text(isColocTab ? "Select an overlap cluster" : "Select a spot to inspect PSF")
                                 .font(.system(size: 11))
@@ -1815,7 +2398,7 @@ struct SpotiflowInvestigatorView: View {
                                 } label: {
                                     Label("Zoom 8×", systemImage: "scope")
                                 }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
 
                                 if model.canOpenZOrtho, let anchor = cluster.spots.first {
                                     Button {
@@ -1914,7 +2497,7 @@ struct SpotiflowInvestigatorView: View {
                                 } label: {
                                     Label("Zoom 8×", systemImage: "scope")
                                 }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
                                 .help("Center the main image on Spot #\(s.id) at 800%")
 
                                 if let cid = s.cellID {
@@ -1955,92 +2538,140 @@ struct SpotiflowInvestigatorView: View {
             }
             .frame(height: 244)
 
-            // Per-Channel Tab Strip (horizontally scrollable) + pinned Sort buttons so Peak ↓ NEVER clips!
+            // Segmented View Switcher (Spots | PSF Size | Overlap) cleanly separated from Channel Filter Pills
             let allPassingCount = summary?.perChannelPassing.values.reduce(0, +) ?? passingTotal
-            HStack(spacing: 6) {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 5) {
-                        Button {
+            let isSpotsView: Bool = {
+                switch listTab {
+                case .all, .channel: return true
+                case .psfSize, .colocalization: return false
+                }
+            }()
+
+            HStack(spacing: 8) {
+                // 1. Primary View Segmented Control
+                HStack(spacing: 2) {
+                    Button {
+                        if !isSpotsView {
                             listTab = .all
                             recomputeAnalytics()
-                        } label: {
-                            Text(verbatim: "All (\(Fmt.grouped(allPassingCount)))")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: listTab == .all))
+                    } label: {
+                        Text(verbatim: "Spots (\(Fmt.grouped(allPassingCount)))")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: isSpotsView))
+                    .fixedSize()
 
-                        ForEach(ds.channels) { ch in
-                            let cnt = summary?.perChannelPassing[ch.label] ?? 0
-                            let tint = model.spotChannelColor(wavelengthNm: ch.wavelengthNm, label: ch.label)
-                            let isPillActive = (listTab == .channel(ch.label))
-                                || (listTab == .psfSize && activePSFChannelLabel == ch.label)
-                            Button {
-                                if listTab == .psfSize {
-                                    // Stay inside PSF Size! Switch histogram + Mean PSF + Cross-Channel Check to this wavelength.
-                                    selectedPSFChannelLabel = ch.label
-                                    refreshPSFChannelVisuals()
-                                } else {
-                                    listTab = .channel(ch.label)
-                                    recomputeAnalytics()
+                    Button {
+                        listTab = .psfSize
+                        let chosen = selectedSpot ?? summary?.topSpots.first
+                        selectedSpotID = chosen?.id
+                        updateLoupe(for: chosen)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "waveform.path.ecg")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(psfCyan)
+                            Text(verbatim: psfEnsemble.map {
+                                if let nm = $0.overallMedianFWHMNm, $0.totalReliable > 0 {
+                                    return String(format: "PSF Size (%.0f nm)", nm)
                                 }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Circle().fill(tint).frame(width: 6, height: 6)
-                                    Text(verbatim: "\(ch.label) (\(Fmt.grouped(cnt)))")
-                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                }
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: isPillActive))
-                            .help(listTab == .psfSize
-                                  ? "Focus PSF histogram, Mean PSF, and cross-channel check on \(ch.label) without leaving PSF Size"
-                                  : "Filter spot list to \(ch.label)")
-                        }
-
-                        Button {
-                            listTab = .psfSize
-                            let chosen = selectedSpot ?? summary?.topSpots.first
-                            selectedSpotID = chosen?.id
-                            updateLoupe(for: chosen)
-                            recomputePSFEnsemble()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "waveform.path.ecg")
-                                    .font(.system(size: 9.5))
-                                    .foregroundStyle(psfCyan)
-                                Text(verbatim: psfEnsemble.map {
-                                    if let nm = $0.overallMedianFWHMNm, $0.totalReliable > 0 {
-                                        return String(format: "PSF Size (%.0f nm)", nm)
-                                    }
-                                    return $0.totalReliable > 0 ? String(format: "PSF Size (%.2f px)", $0.overallMedianFWHMPx) : "PSF Size"
-                                } ?? "PSF Size")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            }
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: listTab == .psfSize))
-                        .help("Inspect 2D Gaussian PSF profile, FWHM spot size distribution, and ensemble average PSF")
-
-                        if ds.channels.count >= 2 {
-                            Button {
-                                listTab = .colocalization
-                                recomputeOverlapAnalysis(updateLoupeIfOverlapTab: true, immediate: true)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "circle.lefthalf.filled.righthalf.striped.horizontal")
-                                        .font(.system(size: 9.5))
-                                        .foregroundStyle(WorkbenchPalette.emerald)
-                                    Text(verbatim: "Overlap (\(Fmt.grouped(overlap?.clusters.count ?? 0)))")
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                }
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: isColocTab))
-                            .help("Smart 2-color, 3-color, and N-color Spot Overlap Finder with Poisson CSR enrichment")
+                                return $0.totalReliable > 0 ? String(format: "PSF Size (%.2f px)", $0.overallMedianFWHMPx) : "PSF Size"
+                            } ?? "PSF Size")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         }
                     }
-                }
-                .scrollIndicators(.never)
-                .frame(minWidth: 0, maxWidth: .infinity)
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: listTab == .psfSize))
+                    .fixedSize()
+                    .help("Inspect 2D Gaussian PSF profile, FWHM spot size distribution, and ensemble average PSF")
 
-                if !isColocTab && listTab != .psfSize {
+                    if ds.channels.count >= 2 {
+                        Button {
+                            listTab = .colocalization
+                            recomputeOverlapAnalysis(updateLoupeIfOverlapTab: true, immediate: true)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "circle.lefthalf.filled.righthalf.striped.horizontal")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(WorkbenchPalette.emerald)
+                                Text(verbatim: "Overlap (\(Fmt.grouped(overlap?.clusters.count ?? 0)))")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            }
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: isColocTab))
+                        .fixedSize()
+                        .help("Smart 2-color, 3-color, and N-color Spot Overlap Finder with Poisson CSR enrichment")
+                    }
+                }
+                .padding(2)
+                .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.28)))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
+                .fixedSize()
+
+                // 2. Separate Channel Filter Pills (for Spots & PSF Size views only)
+                if !isColocTab {
+                    Divider().frame(height: 16).overlay(Darkroom.hairline)
+
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 4) {
+                            if listTab == .psfSize {
+                                let inspectableChannels = allInspectablePSFChannels(ds: ds)
+                                let activeLabel = selectedPSFChannelLabel ?? activePSFChannelLabel
+                                ForEach(inspectableChannels, id: \.label) { ch in
+                                    let tint = model.spotChannelColor(wavelengthNm: ch.wavelengthNm, label: ch.label)
+                                    let isPillActive = (activeLabel == ch.label)
+                                    Button {
+                                        selectedPSFChannelLabel = ch.label
+                                        refreshPSFChannelVisuals()
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Circle().fill(tint).frame(width: 6, height: 6)
+                                            Text(verbatim: ch.wavelengthNm.map { "\($0) nm" } ?? ch.label)
+                                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        }
+                                    }
+                                    .buttonStyle(DarkroomButtonStyle(compact: true, active: isPillActive))
+                                    .fixedSize()
+                                    .help(ch.spotCount == 0
+                                          ? "Inspect cross-channel pixel intensity & PSF fit on \(ch.label) (0 detected spots) at the selected spot's coordinates"
+                                          : "Focus PSF histogram, Mean PSF, and cross-channel check on \(ch.label) (\(Fmt.grouped(ch.spotCount)) spots)")
+                                }
+                            } else {
+                                Button("All") {
+                                    listTab = .all
+                                    recomputeAnalytics()
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, active: listTab == .all))
+                                .fixedSize()
+
+                                ForEach(ds.channels) { ch in
+                                    let cnt = summary?.perChannelPassing[ch.label] ?? 0
+                                    let tint = model.spotChannelColor(wavelengthNm: ch.wavelengthNm, label: ch.label)
+                                    let isPillActive = (listTab == .channel(ch.label))
+                                    Button {
+                                        listTab = .channel(ch.label)
+                                        recomputeAnalytics()
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Circle().fill(tint).frame(width: 6, height: 6)
+                                            Text(verbatim: ch.wavelengthNm.map { "\($0) nm" } ?? ch.label)
+                                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        }
+                                    }
+                                    .buttonStyle(DarkroomButtonStyle(compact: true, active: isPillActive))
+                                    .fixedSize()
+                                    .help("Filter spot list to \(ch.label) (\(Fmt.grouped(cnt)) spots)")
+                                }
+                            }
+                        }
+                    }
+                    .scrollIndicators(.never)
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                } else {
+                    Spacer(minLength: 0)
+                }
+
+                if isSpotsView {
                     HStack(spacing: 4) {
                         Button {
                             sortMode = .probabilityDesc
@@ -2062,68 +2693,91 @@ struct SpotiflowInvestigatorView: View {
             } else if isColocTab, ds.channels.count >= 2 {
                 overlapFinderControlsAndTable(ds)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(topSpots) { spot in
-                            let isSel = spot.id == currentSelID
-                            let chCol = model.spotChannelColor(wavelengthNm: spot.wavelengthNm, label: spot.channelLabel)
-                            let spotCluster = overlap?.clusterBySpotID[spot.id]
-                            Button {
-                                selectedSpotID = spot.id
-                                model.selectedSpotID = spot.id
-                                model.selectedSpotRunID = currentTableRunID
-                                selectedPSFChannelLabel = nil
-                                if heatmapAlpha > 0.01, let ds = dataset {
-                                    ensureHeatmapLoaded(for: spot, in: ds)
-                                }
-                                updateLoupe(for: spot)
-                                refreshPSFChannelVisuals()
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Text(verbatim: "#\(spot.id)")
-                                        .frame(width: 58, alignment: .leading)
-                                        .foregroundStyle(Darkroom.tertiary)
-                                    HStack(spacing: 4) {
-                                        Circle().fill(chCol).frame(width: 6, height: 6)
-                                        Text(verbatim: spot.channelLabel)
-                                            .lineLimit(1)
+                let tabTotalCount: Int = {
+                    if case .channel(let lbl) = listTab {
+                        return summary?.perChannelPassing[lbl] ?? topSpots.count
+                    }
+                    return allPassingCount
+                }()
+                VStack(spacing: 0) {
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(topSpots) { spot in
+                                let isSel = spot.id == currentSelID
+                                let chCol = model.spotChannelColor(wavelengthNm: spot.wavelengthNm, label: spot.channelLabel)
+                                let spotCluster = overlap?.clusterBySpotID[spot.id]
+                                Button {
+                                    selectedSpotID = spot.id
+                                    model.selectedSpotID = spot.id
+                                    model.selectedSpotRunID = currentTableRunID
+                                    selectedPSFChannelLabel = nil
+                                    if heatmapAlpha > 0.01, let ds = dataset {
+                                        ensureHeatmapLoaded(for: spot, in: ds)
                                     }
-                                    .frame(width: 72, alignment: .leading)
-                                    .foregroundStyle(Darkroom.text)
-                                    Text(verbatim: String(format: "(%.1f, %.1f)", spot.xPx, spot.yPx))
-                                        .frame(width: 108, alignment: .leading)
-                                        .foregroundStyle(Darkroom.secondary)
-                                    Text(verbatim: String(format: "p %.3f", spot.probability))
-                                        .frame(width: 52, alignment: .trailing)
-                                        .foregroundStyle(spot.probability >= 0.85 ? WorkbenchPalette.emerald : WorkbenchPalette.amber)
-                                    Text(verbatim: spot.peakIntensity.map { Fmt.grouped(Int($0)) } ?? "—")
-                                        .frame(width: 58, alignment: .trailing)
+                                    updateLoupe(for: spot)
+                                    refreshPSFChannelVisuals()
+                                    model.requestRedraw()
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(verbatim: "#\(spot.id)")
+                                            .frame(width: 58, alignment: .leading)
+                                            .foregroundStyle(Darkroom.tertiary)
+                                        HStack(spacing: 4) {
+                                            Circle().fill(chCol).frame(width: 6, height: 6)
+                                            Text(verbatim: spot.channelLabel)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(width: 72, alignment: .leading)
                                         .foregroundStyle(Darkroom.text)
-                                    Text(spotCluster.map { "\($0.colorCount)c" } ?? "")
-                                        .frame(width: 22, alignment: .center)
-                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                        .foregroundStyle((spotCluster?.colorCount ?? 0) >= 3 ? WorkbenchPalette.gold : WorkbenchPalette.emerald)
-                                        .help(spotCluster.map { "\($0.colorCount)-color overlap (\($0.shortSignature)) within \(String(format: "%.1f", model.spotOverlapRadiusPx)) px" } ?? "")
-                                    Spacer(minLength: 4)
-                                    if let cid = spot.cellID {
-                                        Text(verbatim: "Cell #\(cid)")
-                                            .foregroundStyle(WorkbenchPalette.gold)
-                                            .fixedSize()
-                                    } else {
-                                        Text("bg").foregroundStyle(Darkroom.tertiary)
+                                        Text(verbatim: String(format: "(%.1f, %.1f)", spot.xPx, spot.yPx))
+                                            .frame(width: 108, alignment: .leading)
+                                            .foregroundStyle(Darkroom.secondary)
+                                        Text(verbatim: String(format: "p %.3f", spot.probability))
+                                            .frame(width: 52, alignment: .trailing)
+                                            .foregroundStyle(spot.probability >= 0.85 ? WorkbenchPalette.emerald : WorkbenchPalette.amber)
+                                        Text(verbatim: spot.peakIntensity.map { Fmt.grouped(Int($0)) } ?? "—")
+                                            .frame(width: 58, alignment: .trailing)
+                                            .foregroundStyle(Darkroom.text)
+                                        Text(spotCluster.map { "\($0.colorCount)c" } ?? "")
+                                            .frame(width: 22, alignment: .center)
+                                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle((spotCluster?.colorCount ?? 0) >= 3 ? WorkbenchPalette.gold : WorkbenchPalette.emerald)
+                                            .help(spotCluster.map { "\($0.colorCount)-color overlap (\($0.shortSignature)) within \(String(format: "%.1f", model.spotOverlapRadiusPx)) px" } ?? "")
+                                        Spacer(minLength: 4)
+                                        if let cid = spot.cellID {
+                                            Text(verbatim: "Cell #\(cid)")
+                                                .foregroundStyle(WorkbenchPalette.gold)
+                                                .fixedSize()
+                                        } else {
+                                            Text("bg").foregroundStyle(Darkroom.tertiary)
+                                        }
                                     }
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .padding(.horizontal, 9).padding(.vertical, 4.5)
+                                    .background(RoundedRectangle(cornerRadius: 5).fill(isSel ? Color.white.opacity(0.12) : Darkroom.card.opacity(0.45)))
+                                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(isSel ? WorkbenchPalette.gold.opacity(0.6) : Color.clear))
+                                    .contentShape(Rectangle())
                                 }
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .padding(.horizontal, 9).padding(.vertical, 4.5)
-                                .background(RoundedRectangle(cornerRadius: 5).fill(isSel ? Color.white.opacity(0.12) : Darkroom.card.opacity(0.45)))
-                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(isSel ? WorkbenchPalette.gold.opacity(0.6) : Color.clear))
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
+                    .frame(maxHeight: .infinity)
+
+                    if tabTotalCount > topSpots.count {
+                        HStack(spacing: 5) {
+                            Image(systemName: "line.3.horizontal.decrease.circle")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(Darkroom.tertiary)
+                            Text(verbatim: "Showing top \(Fmt.grouped(topSpots.count)) of \(Fmt.grouped(tabTotalCount)) spots — Copy / Export writes all \(Fmt.grouped(tabTotalCount)) spots.")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(Darkroom.tertiary)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.top, 5)
+                    }
                 }
-                .frame(maxHeight: .infinity)
             }
         }
         .padding(12)
@@ -2195,13 +2849,13 @@ struct SpotiflowInvestigatorView: View {
                 }
             }
 
-            // Clickable Combination Chips (counts + Poisson CSR enrichment ratio!)
+            // Clickable Combination Chips (compact wavelength signature · count · Poisson CSR enrichment!)
             if let analysis, !analysis.combinations.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         ForEach(analysis.combinations) { combo in
                             let isSelected = (selectedComboSignature == combo.signature)
-                            let compactName = combo.shortSignature.replacingOccurrences(of: " + ", with: "+")
+                            let compactName = compactWavelengthSignature(for: combo.channels, fallback: combo.shortSignature)
                             let enrichSuffix = combo.enrichmentRatio.map { " · \(formatEnrichmentRatio($0))" } ?? ""
                             let accentCol: Color = combo.colorCount >= 3 ? WorkbenchPalette.gold : WorkbenchPalette.emerald
                             Button {
@@ -2214,7 +2868,7 @@ struct SpotiflowInvestigatorView: View {
                             } label: {
                                 HStack(spacing: 4) {
                                     Circle().fill(accentCol).frame(width: 5.5, height: 5.5)
-                                    Text(verbatim: "\(compactName) (\(Fmt.grouped(combo.clusterCount))\(enrichSuffix))")
+                                    Text(verbatim: "\(compactName) · \(Fmt.grouped(combo.clusterCount))\(enrichSuffix)")
                                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                                 }
                             }
@@ -2226,10 +2880,15 @@ struct SpotiflowInvestigatorView: View {
                 }
             }
 
-            // Matching clusters in unified sortable ScientificDataTable
+            // Matching clusters in unified sortable ScientificDataTable (memoized in @ViewState!)
             let cols = overlapClusterTableColumns()
-            let rows = buildOverlapClusterRows(visibleClusters)
-            let clusterByID = Dictionary(visibleClusters.map { ("\($0.id)", $0) }, uniquingKeysWith: { first, _ in first })
+            let cacheHit = (cachedOverlapRowsKey == overlapRowsCacheKey)
+            let rows = cacheHit
+                ? cachedOverlapSortedRows
+                : ScientificDataTableSorter.sort(buildOverlapClusterRows(visibleClusters), by: overlapSortSpec)
+            let clusterByID = cacheHit
+                ? cachedOverlapClusterByID
+                : Dictionary(visibleClusters.map { ("\($0.id)", $0) }, uniquingKeysWith: { first, _ in first })
             let selRowID = selectedCluster.map { "\($0.id)" }
 
             ScientificDataTable(
@@ -2265,7 +2924,8 @@ struct SpotiflowInvestigatorView: View {
                 emptyTitle: "No overlapping clusters match the current filter",
                 emptySubtitle: "Increase radius r or broaden scope / probability threshold to discover 2-color and 3-color clusters.",
                 maxRenderedRows: 2_000,
-                rowHeight: 25
+                rowHeight: 25,
+                preSorted: true
             ) { row in
                 if let cluster = clusterByID[row.id] {
                     Button("Zoom 8× to Cluster #\(cluster.id)") {
@@ -2285,7 +2945,6 @@ struct SpotiflowInvestigatorView: View {
                             model.selectedSpotRunID = currentTableRunID
                             listTab = .psfSize
                             updateLoupe(for: anchor)
-                            recomputePSFEnsemble()
                         }
                     }
                     if model.canOpenZOrtho, let anchor = cluster.spots.first {
@@ -2361,9 +3020,10 @@ struct SpotiflowInvestigatorView: View {
                     .foregroundStyle(Darkroom.secondary)
                     .lineLimit(2)
                 } else {
+                    let searchRadius = max(20.0, model.spotOverlapRadiusPx * 4.0)
                     Text(verbatim: String(
-                        format: "Spot #%d (%@): No other-channel partner within %.1f px (no other-channel spots in scope)",
-                        spot.id, spot.channelLabel, model.spotOverlapRadiusPx
+                        format: "Spot #%d (%@): No other-channel partner within %.1f px (none within %.0f px)",
+                        spot.id, spot.channelLabel, model.spotOverlapRadiusPx, searchRadius
                     ))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Darkroom.secondary)
@@ -2382,20 +3042,44 @@ struct SpotiflowInvestigatorView: View {
     }
 
     private func nearestOtherChannelSpot(to spot: SpotiflowSpot, in ds: SpotiflowDataset) -> (spot: SpotiflowSpot, distancePx: Double)? {
-        let scoped = scopedPassingSpots(for: ds)
-        var bestSpot: SpotiflowSpot?
-        var bestD2 = Double.infinity
-        for cand in scoped where cand.channelLabel != spot.channelLabel {
-            let dx = cand.xPx - spot.xPx
-            let dy = cand.yPx - spot.yPx
-            let d2 = dx * dx + dy * dy
-            if d2 < bestD2 {
-                bestD2 = d2
-                bestSpot = cand
+        guard let index = model.activeSpotSpatialIndex() else { return nil }
+        let searchRadius = max(20.0, model.spotOverlapRadiusPx * 4.0)
+        let scope = activeScope
+        let thresh = model.spotProbThreshold
+        let perCh = model.spotChannelThresholds
+        let hasOverrides = !perCh.isEmpty
+        let hidden = model.effectiveHiddenSpotChannelLabels(for: ds)
+        let cellFilter = model.spotCellFilter
+        let cmp = scopedComparison
+        let cmpFilter = model.spotCompareFilter
+
+        guard let hit = index.nearestSpot(
+            toX: spot.xPx,
+            y: spot.yPx,
+            maxRadiusPx: searchRadius,
+            matching: { cand in
+                guard cand.channelLabel != spot.channelLabel && cand.id != spot.id else { return false }
+                let minP = hasOverrides ? (perCh[cand.channelLabel] ?? thresh) : thresh
+                guard cand.probability >= minP,
+                      !hidden.contains(cand.channelLabel),
+                      scope.contains(cand) else { return false }
+                if let cmp {
+                    switch cmpFilter {
+                    case .all, .onlyB: break
+                    case .consensus:
+                        guard cmp.sharedIDsA.contains(cand.id) else { return false }
+                    case .onlyA:
+                        guard !cmp.sharedIDsA.contains(cand.id) else { return false }
+                    }
+                }
+                switch cellFilter {
+                case .all: return true
+                case .inCell: return cand.isInsideCell
+                case .outsideCell: return !cand.isInsideCell
+                }
             }
-        }
-        guard let bestSpot else { return nil }
-        return (bestSpot, sqrt(bestD2))
+        ) else { return nil }
+        return (hit, hypot(hit.xPx - spot.xPx, hit.yPx - spot.yPx))
     }
 
     private func overlapColorFilterPills(total: Int, threePlus: Int, twoOnly: Int, showThreePlus: Bool) -> some View {
@@ -2511,6 +3195,24 @@ struct SpotiflowInvestigatorView: View {
             return String(format: "%.0f×", ratio)
         }
         return String(format: "%.1f×", ratio)
+    }
+
+    private func compactWavelengthSignature(for channels: [String], fallback: String) -> String {
+        guard !channels.isEmpty else {
+            return fallback.replacingOccurrences(of: " + ", with: "+")
+        }
+        return channels.map { raw -> String in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let leadingDigits = trimmed.prefix { $0.isNumber }
+            if leadingDigits.count == 3 {
+                return String(leadingDigits)
+            }
+            if let range = trimmed.range(of: "·") {
+                let after = trimmed[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !after.isEmpty { return after }
+            }
+            return SpotOverlapClusterEngine.shortChannelName(trimmed)
+        }.joined(separator: "+")
     }
 
     private func combinationChipHelp(_ combo: SpotCombinationSummary) -> String {
@@ -2745,7 +3447,13 @@ struct SpotiflowInvestigatorView: View {
                 width: max(16, Int(ceil(x1 - x0))), height: max(16, Int(ceil(y1 - y0)))
             ).clamped(toWidth: bundle.width, height: bundle.height)
         case .cell(let cid):
-            if let mask = bundle.maskPlane, let r = ZOrthoExtractor.cellBoundingRect(in: mask, cellID: cid, padPx: 24) {
+            if let mask32 = model.activeMask32Plane(for: bundle),
+               let r = mask32.boundingRect(of: UInt32(cid), padPx: 24) {
+                return ExportCropRect(x: Int(r.minX), y: Int(r.minY), width: max(16, Int(r.width)), height: max(16, Int(r.height)))
+                    .clamped(toWidth: bundle.width, height: bundle.height)
+            }
+            if let mask = model.activeMaskLayer?.effectivePlane() ?? (bundle.isLabelMask ? bundle.channels.first?.plane : bundle.maskPlane),
+               let r = ZOrthoExtractor.cellBoundingRect(in: mask, cellID: cid, padPx: 24) {
                 return ExportCropRect(x: Int(r.minX), y: Int(r.minY), width: max(16, Int(r.width)), height: max(16, Int(r.height)))
                     .clamped(toWidth: bundle.width, height: bundle.height)
             }
@@ -2808,8 +3516,7 @@ struct SpotiflowInvestigatorView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 8).padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 6).fill(Darkroom.canvas))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.035)))
     }
 
     // MARK: - Single-Pass O(N) Analytics + Lazy Heatmap + O(1) Loupe + PSF & Multi-Color Overlap
@@ -2877,6 +3584,11 @@ struct SpotiflowInvestigatorView: View {
             let r = max(1.0, rad)
             return Double.pi * r * r
         case .cell(let cid):
+            if let mask32 = model.activeMask32Plane(for: bundle) {
+                let target = UInt32(cid)
+                let count = mask32.labels.reduce(0) { $0 + ($1 == target ? 1 : 0) }
+                if count > 0 { return Double(count) }
+            }
             if let mask = model.activeMaskLayer?.effectivePlane() ?? bundle.maskPlane {
                 let count = mask.pixels.reduce(0) { $0 + ($1 == cid ? 1 : 0) }
                 if count > 0 { return Double(count) }
@@ -2888,77 +3600,120 @@ struct SpotiflowInvestigatorView: View {
         }
     }
 
-    private func recomputeAnalytics() {
-        guard let ds = dataset else {
-            summary = nil
-            overlapAnalysis = nil
-            loupeImage = nil
-            selectedSpotPSF = nil
-            crossChannelPSFCheck = nil
-            listTab = .all
-            selectedClusterID = nil
-            return
-        }
-        normalizeListTab(for: ds)
-        let hidden = model.effectiveHiddenSpotChannelLabels(for: ds)
-        let cellFilterMode: Int = switch model.spotCellFilter {
-        case .all: 0
-        case .inCell: 1
-        case .outsideCell: 2
-        }
-
-        // Scoped multi-run comparison (runs only on scoped spots so even 110k stitches compare in milliseconds!)
-        var sourceSpots = ds.spots
-        var effectiveHidden = hidden
-        var allowedIDs: Set<Int>? = nil
-        if let runA = model.activeSpotiflowRun, let runB = model.compareSpotiflowRun {
-            let scope = activeScope
-            let thresh = model.spotProbThreshold
-            let perCh = model.spotChannelThresholds
-            let hiddenB = model.effectiveHiddenSpotChannelLabels(for: runB.dataset)
-            let spotsA = runA.dataset.spots.filter { s in
-                scope.contains(s) && s.probability >= (perCh[s.channelLabel] ?? thresh) && !hidden.contains(s.channelLabel) &&
-                (cellFilterMode == 0 || (cellFilterMode == 1 ? s.isInsideCell : !s.isInsideCell))
+    private func allInspectablePSFChannels(ds: SpotiflowDataset) -> [(label: String, wavelengthNm: Int?, spotCount: Int)] {
+        var out: [(label: String, wavelengthNm: Int?, spotCount: Int)] = []
+        var seenSpotLabels = Set<String>()
+        if let b = model.bundle {
+            for imgCh in b.channels {
+                let matchingDS = ds.channels.filter { SpotiflowReader.summaryMatchesChannel($0, channel: imgCh) }
+                let count = matchingDS.reduce(0) { $0 + (summary?.perChannelPassing[$1.label] ?? 0) }
+                for m in matchingDS { seenSpotLabels.insert(m.label) }
+                let label = matchingDS.first?.label ?? imgCh.label
+                out.append((label: label, wavelengthNm: imgCh.wavelengthNm, spotCount: count))
             }
-            let spotsB = runB.dataset.spots.filter { s in
-                scope.contains(s) && s.probability >= (perCh[s.channelLabel] ?? thresh) && !hiddenB.contains(s.channelLabel) &&
-                (cellFilterMode == 0 || (cellFilterMode == 1 ? s.isInsideCell : !s.isInsideCell))
+        }
+        for dsCh in ds.channels where !seenSpotLabels.contains(dsCh.label) {
+            let count = summary?.perChannelPassing[dsCh.label] ?? 0
+            out.append((label: dsCh.label, wavelengthNm: dsCh.wavelengthNm, spotCount: count))
+        }
+        return out
+    }
+
+    private func currentAnalyticsSignature(for ds: SpotiflowDataset) -> String {
+        let runID = model.activeSpotiflowRun?.id ?? "none"
+        let cmpID = model.compareSpotiflowRunID ?? "none"
+        let focus: String = {
+            if case .channel(let lbl) = listTab { return lbl }
+            return ""
+        }()
+        let perCh = model.spotChannelThresholds.keys.sorted().map {
+            "\($0)=\(String(format: "%.3f", model.spotChannelThresholds[$0] ?? model.spotProbThreshold))"
+        }.joined(separator: ";")
+        let hidden = model.hiddenSpotChannels.sorted().joined(separator: ",")
+        let visImg = model.spotSyncWithImageChannels
+            ? (model.bundle?.channels.map { $0.display.isVisible ? "1" : "0" }.joined() ?? "")
+            : "indep"
+        return "\(runID)|\(ds.totalCount)|\(model.allSpotiflowRuns.count)|\(activeScope)|\(String(format: "%.4f", model.spotProbThreshold))|\(perCh)|\(hidden)|\(model.spotSyncWithImageChannels)|\(visImg)|\(model.spotCellFilter.rawValue)|\(cmpID)|\(model.spotCompareFilter.rawValue)|\(focus)|\(sortMode)|\(model.imagePixelGeneration)|\(model.showRaw ? 1 : 0)"
+    }
+
+    private struct AnalyticsCompareSnapshot: Sendable {
+        let runAName: String
+        let runASpots: [SpotiflowSpot]
+        let runBName: String
+        let runBSpots: [SpotiflowSpot]
+        let hiddenB: Set<String>
+        let matchRadiusPx: Double
+        let compareFilter: SpotCompareFilter
+    }
+
+    nonisolated private static func computeAnalyticsSnapshot(
+        baseSpots: [SpotiflowSpot],
+        scope: SpotInvestigationScope,
+        threshold: Double,
+        perChannelThresholds: [String: Double],
+        hiddenChannelLabels: Set<String>,
+        cellFilterMode: Int,
+        focusChannelLabel: String?,
+        sortMode: SpotiflowReader.SpotSortMode,
+        compare: AnalyticsCompareSnapshot?
+    ) -> (summary: SpotiflowAnalyticsSummary, comparison: SpotiflowComparison?) {
+        var sourceSpots = baseSpots
+        var effectiveHidden = hiddenChannelLabels
+        var allowedIDs: Set<Int>? = nil
+        var computedComparison: SpotiflowComparison? = nil
+
+        if let compare {
+            let spotsA = compare.runASpots.filter { s in
+                scope.contains(s)
+                    && s.probability >= (perChannelThresholds[s.channelLabel] ?? threshold)
+                    && !hiddenChannelLabels.contains(s.channelLabel)
+                    && (cellFilterMode == 0 || (cellFilterMode == 1 ? s.isInsideCell : !s.isInsideCell))
+            }
+            let spotsB = compare.runBSpots.filter { s in
+                scope.contains(s)
+                    && s.probability >= (perChannelThresholds[s.channelLabel] ?? threshold)
+                    && !compare.hiddenB.contains(s.channelLabel)
+                    && (cellFilterMode == 0 || (cellFilterMode == 1 ? s.isInsideCell : !s.isInsideCell))
             }
             let cmp = SpotiflowReader.compare(
-                runAName: runA.name, spotsA: spotsA,
-                runBName: runB.name, spotsB: spotsB,
-                matchRadiusPx: model.spotMatchRadiusPx
+                runAName: compare.runAName,
+                spotsA: spotsA,
+                runBName: compare.runBName,
+                spotsB: spotsB,
+                matchRadiusPx: compare.matchRadiusPx
             )
-            scopedComparison = cmp
-            switch model.spotCompareFilter {
+            computedComparison = cmp
+            switch compare.compareFilter {
             case .all: break
             case .consensus: allowedIDs = cmp.sharedIDsA
             case .onlyA: allowedIDs = Set(cmp.onlyInA.map(\.id))
             case .onlyB:
                 sourceSpots = cmp.onlyInB
-                effectiveHidden = hiddenB
+                effectiveHidden = compare.hiddenB
             }
-        } else {
-            scopedComparison = nil
         }
-
-        let focusLabel: String? = {
-            if case .channel(let onlyLabel) = listTab { return onlyLabel }
-            return nil
-        }()
 
         let result = SpotiflowReader.analyze(
             spots: sourceSpots,
-            scope: activeScope,
-            threshold: model.spotProbThreshold,
-            perChannelThresholds: model.spotChannelThresholds,
+            scope: scope,
+            threshold: threshold,
+            perChannelThresholds: perChannelThresholds,
             hiddenChannelLabels: effectiveHidden,
             cellFilterMode: cellFilterMode,
             allowedIDs: allowedIDs,
-            focusChannelLabel: focusLabel,
+            focusChannelLabel: focusChannelLabel,
             sortMode: sortMode,
             topK: 300
         )
+        return (result, computedComparison)
+    }
+
+    private func applyAnalyticsResult(
+        _ result: SpotiflowAnalyticsSummary,
+        comparison: SpotiflowComparison?,
+        for ds: SpotiflowDataset
+    ) {
+        scopedComparison = comparison
         summary = result
         refreshScopeCropPreview()
         recomputeOverlapAnalysis(updateLoupeIfOverlapTab: listTab == .colocalization, immediate: false)
@@ -2970,7 +3725,116 @@ struct SpotiflowInvestigatorView: View {
             if let chosen, heatmapAlpha > 0.01 { ensureHeatmapLoaded(for: chosen, in: ds) }
             updateLoupe(for: chosen)
         }
-        recomputePSFEnsemble()
+        // Lazy PSF ensemble: compute ONLY while PSF Size sub-tab is active!
+        if listTab == .psfSize {
+            psfEnsembleNeedsRefresh = false
+            recomputePSFEnsemble()
+        } else {
+            psfEnsembleNeedsRefresh = true
+        }
+    }
+
+    private func recomputeAnalytics(force: Bool = false) {
+        guard let ds = dataset else {
+            analyticsTask?.cancel()
+            analyticsTask = nil
+            analyticsToken &+= 1
+            summary = nil
+            scopedComparison = nil
+            overlapAnalysis = nil
+            overlapAnalysisRevision &+= 1
+            cachedOverlapRowsKey = ""
+            cachedOverlapSortedRows = []
+            cachedOverlapClusterByID = [:]
+            loupeImage = nil
+            selectedSpotPSF = nil
+            unmatchedSpotChannelLabel = nil
+            crossChannelPSFCheck = nil
+            psfEnsemble = nil
+            ensembleMeanPSFImage = nil
+            psfEnsembleNeedsRefresh = true
+            lastAnalyticsSignature = ""
+            listTab = .all
+            selectedClusterID = nil
+            return
+        }
+        normalizeListTab(for: ds)
+        let sig = currentAnalyticsSignature(for: ds)
+        if !force && sig == lastAnalyticsSignature && summary != nil {
+            return
+        }
+        lastAnalyticsSignature = sig
+        lastObservedVisMask = currentChannelVisMask
+
+        let hidden = model.effectiveHiddenSpotChannelLabels(for: ds)
+        let cellFilterMode: Int = switch model.spotCellFilter {
+        case .all: 0
+        case .inCell: 1
+        case .outsideCell: 2
+        }
+        let scope = activeScope
+        let thresh = model.spotProbThreshold
+        let perCh = model.spotChannelThresholds
+        let focusLabel: String? = {
+            if case .channel(let onlyLabel) = listTab { return onlyLabel }
+            return nil
+        }()
+        let currentSortMode = sortMode
+        let baseSpots = ds.spots
+        let compareSnap: AnalyticsCompareSnapshot? = {
+            guard let runA = model.activeSpotiflowRun, let runB = model.compareSpotiflowRun else { return nil }
+            return AnalyticsCompareSnapshot(
+                runAName: runA.name,
+                runASpots: runA.dataset.spots,
+                runBName: runB.name,
+                runBSpots: runB.dataset.spots,
+                hiddenB: model.effectiveHiddenSpotChannelLabels(for: runB.dataset),
+                matchRadiusPx: model.spotMatchRadiusPx,
+                compareFilter: model.spotCompareFilter
+            )
+        }()
+
+        analyticsTask?.cancel()
+        analyticsTask = nil
+        analyticsToken &+= 1
+        let token = analyticsToken
+
+        let maxSpotCount = max(ds.totalCount, compareSnap?.runBSpots.count ?? 0)
+        if maxSpotCount <= 5_000 {
+            let computed = Self.computeAnalyticsSnapshot(
+                baseSpots: baseSpots,
+                scope: scope,
+                threshold: thresh,
+                perChannelThresholds: perCh,
+                hiddenChannelLabels: hidden,
+                cellFilterMode: cellFilterMode,
+                focusChannelLabel: focusLabel,
+                sortMode: currentSortMode,
+                compare: compareSnap
+            )
+            applyAnalyticsResult(computed.summary, comparison: computed.comparison, for: ds)
+        } else {
+            analyticsTask = Task {
+                let computed = await Task.detached(priority: .userInitiated) {
+                    Self.computeAnalyticsSnapshot(
+                        baseSpots: baseSpots,
+                        scope: scope,
+                        threshold: thresh,
+                        perChannelThresholds: perCh,
+                        hiddenChannelLabels: hidden,
+                        cellFilterMode: cellFilterMode,
+                        focusChannelLabel: focusLabel,
+                        sortMode: currentSortMode,
+                        compare: compareSnap
+                    )
+                }.value
+                await MainActor.run {
+                    guard token == analyticsToken, !Task.isCancelled, let curDS = dataset else { return }
+                    analyticsTask = nil
+                    applyAnalyticsResult(computed.summary, comparison: computed.comparison, for: curDS)
+                }
+            }
+        }
     }
 
     private func recomputePSFEnsemble() {
@@ -3007,8 +3871,16 @@ struct SpotiflowInvestigatorView: View {
                 guard token == psfEnsembleToken else { return }
                 psfEnsemble = ensemble
                 isComputingPSFEnsemble = false
-                if let sel = selectedPSFChannelLabel, !ensemble.channels.contains(where: { $0.channelLabel == sel }) {
-                    selectedPSFChannelLabel = nil
+                // Preserve selectedPSFChannelLabel even for 0-spot loaded image channels!
+                if let sel = selectedPSFChannelLabel {
+                    let inEnsemble = ensemble.channels.contains(where: { $0.channelLabel == sel })
+                    let inLoadedChannels = b.channels.contains(where: {
+                        $0.label.caseInsensitiveCompare(sel) == .orderedSame
+                            || ($0.wavelengthNm != nil && sel.contains("\($0.wavelengthNm!)"))
+                    })
+                    if !inEnsemble && !inLoadedChannels {
+                        selectedPSFChannelLabel = nil
+                    }
                 }
                 refreshPSFChannelVisuals()
             }
@@ -3022,6 +3894,12 @@ struct SpotiflowInvestigatorView: View {
 
     private func refreshEnsembleMeanPSFImage() {
         guard let ensemble = psfEnsemble, let b = model.bundle else {
+            ensembleMeanPSFImage = nil
+            return
+        }
+        // If user explicitly focused a 0-spot loaded image channel, do not display a different channel's Mean PSF.
+        if let explicit = selectedPSFChannelLabel,
+           !ensemble.channels.contains(where: { $0.channelLabel == explicit }) {
             ensembleMeanPSFImage = nil
             return
         }
@@ -3048,18 +3926,44 @@ struct SpotiflowInvestigatorView: View {
     private func updateCrossChannelPSFCheck() {
         guard let selSpot = selectedSpot,
               let b = model.bundle,
-              let ds = dataset,
-              let activeChSum = effectivePSFChannelSummary(from: psfEnsemble),
-              activeChSum.channelLabel != selSpot.channelLabel else {
+              let ds = dataset else {
             crossChannelPSFCheck = nil
             return
         }
 
-        let targetLabel = activeChSum.channelLabel
-        let targetNm = activeChSum.wavelengthNm
+        // Resolve target channel from explicit selection (including 0-spot loaded channels!) or active ensemble summary.
+        let targetLabel: String
+        let targetNm: Int?
+        if let explicit = selectedPSFChannelLabel {
+            if let ensMatch = psfEnsemble?.channels.first(where: { $0.channelLabel == explicit }) {
+                targetLabel = ensMatch.channelLabel
+                targetNm = ensMatch.wavelengthNm
+            } else if let dsMatch = ds.channels.first(where: { $0.label == explicit }) {
+                targetLabel = dsMatch.label
+                targetNm = dsMatch.wavelengthNm
+            } else if let imgMatch = b.channels.first(where: { $0.label.caseInsensitiveCompare(explicit) == .orderedSame }) {
+                targetLabel = imgMatch.label
+                targetNm = imgMatch.wavelengthNm
+            } else {
+                targetLabel = explicit
+                targetNm = nil
+            }
+        } else if let activeChSum = effectivePSFChannelSummary(from: psfEnsemble) {
+            targetLabel = activeChSum.channelLabel
+            targetNm = activeChSum.wavelengthNm
+        } else {
+            crossChannelPSFCheck = nil
+            return
+        }
+
+        guard targetLabel.caseInsensitiveCompare(selSpot.channelLabel) != .orderedSame else {
+            crossChannelPSFCheck = nil
+            return
+        }
+
         let targetImgCh = b.channels.first { ch in
             (targetNm != nil && ch.wavelengthNm == targetNm)
-            || ch.label.lowercased() == targetLabel.lowercased()
+            || ch.label.caseInsensitiveCompare(targetLabel) == .orderedSame
         }
         guard let targetImgCh else {
             crossChannelPSFCheck = nil
@@ -3095,11 +3999,13 @@ struct SpotiflowInvestigatorView: View {
             }
         }
 
-        // Check for a detected passing partner spot in target channel within 3 px
-        let effThresh = model.effectiveSpotThreshold(for: targetLabel)
+        // Check for a detected passing partner spot in target channel within `model.spotOverlapRadiusPx`
+        let overlapRadiusPx = max(0.5, model.spotOverlapRadiusPx)
         var bestPartner: SpotiflowSpot?
-        var bestD2 = 9.0 // 3.0 px^2
-        for sp in ds.spots where sp.channelLabel == targetLabel && sp.probability >= effThresh {
+        var bestD2 = overlapRadiusPx * overlapRadiusPx
+        for sp in ds.spots where SpotiflowReader.spotMatchesChannel(sp, channel: targetImgCh) {
+            let effThresh = model.effectiveSpotThreshold(for: sp.channelLabel)
+            guard sp.probability >= effThresh else { continue }
             let dx = sp.xPx - selSpot.xPx
             let dy = sp.yPx - selSpot.yPx
             let d2 = dx * dx + dy * dy
@@ -3116,6 +4022,7 @@ struct SpotiflowInvestigatorView: View {
             nativeFit: selectedSpotPSF,
             targetChannelLabel: targetLabel,
             targetWavelengthNm: targetImgCh.wavelengthNm,
+            radiusPx: overlapRadiusPx,
             nearestPartner: bestPartner,
             partnerDistancePx: partnerDistPx,
             partnerDistanceNm: partnerDistNm,
@@ -3191,7 +4098,7 @@ struct SpotiflowInvestigatorView: View {
                     .background(RoundedRectangle(cornerRadius: 7).fill(Color(hex: 0x07090D)))
                     .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
 
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 5) {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                     let majMinStr: String = {
                         if let um = fit.physicalSizeXUm, um > 0 {
                             return String(format: "%.0f × %.0f nm", fit.fwhmMajorPx * um * 1000.0, fit.fwhmMinorPx * um * 1000.0)
@@ -3207,21 +4114,39 @@ struct SpotiflowInvestigatorView: View {
                     let sigStr = fit.sigmaXYNm.map { String(format: "%.2f px · %.0f nm", fit.sigmaXYPx, $0) }
                         ?? String(format: "%.2f px", fit.sigmaXYPx)
 
-                    psfMiniStat("FWHM Maj × Min", majMinStr, color: psfCyan)
+                    // Row 1: 3 key headline metrics (FWHM, SNR, Fit R²)
+                    psfMiniStat("FWHM", majMinStr, color: psfCyan, headline: true)
                         .help("Principal-axis FWHM (Major × Minor); Ellipticity = Major / Minor = \(String(format: "%.2f×", fit.ellipticity))")
-                    psfMiniStat("FWHM X / Y", xyStr, color: WorkbenchPalette.amber)
+                    psfMiniStat("SNR", String(format: "%.1f", fit.snr), color: fit.snr >= 5.0 ? WorkbenchPalette.emerald : Darkroom.text, headline: true)
+                    psfMiniStat("Fit R²", String(format: "%.3f", fit.rSquared), color: fit.rSquared >= 0.80 ? WorkbenchPalette.emerald : (fit.rSquared >= 0.55 ? WorkbenchPalette.amber : WorkbenchPalette.red), headline: true)
+
+                    // Row 2: Geometry details
+                    psfMiniStat("FWHM X / Y", xyStr, color: Darkroom.text)
                         .help("Axis-aligned FWHM along image X and Y")
                     psfMiniStat("σ (iso)", sigStr, color: Darkroom.text)
-
-                    psfMiniStat("Ellipticity", String(format: "%.2f× (Maj/Min)", fit.ellipticity), color: fit.ellipticity <= 1.35 ? WorkbenchPalette.emerald : WorkbenchPalette.amber)
+                    psfMiniStat("Ellipticity", String(format: "%.2f×", fit.ellipticity), color: fit.ellipticity <= 1.35 ? Darkroom.text : WorkbenchPalette.amber)
                         .help("Ratio of Major to Minor principal Gaussian axes (1.00× = circular)")
+
+                    // Row 3: Photometry details
                     psfMiniStat("Amplitude", "\(Fmt.grouped(Int(fit.amplitude.rounded()))) ADU", color: Darkroom.text)
                     psfMiniStat("Background", "\(Fmt.grouped(Int(fit.background.rounded()))) ADU", color: Darkroom.secondary)
-
-                    psfMiniStat("Local SNR", String(format: "%.1f", fit.snr), color: fit.snr >= 5.0 ? WorkbenchPalette.emerald : Darkroom.secondary)
-                    psfMiniStat("Integrated Flux", Fmt.grouped(Int(fit.integratedFlux.rounded())), color: Darkroom.text)
-                    psfMiniStat("Fit R²", String(format: "%.3f", fit.rSquared), color: fit.rSquared >= 0.80 ? WorkbenchPalette.emerald : (fit.rSquared >= 0.55 ? WorkbenchPalette.amber : WorkbenchPalette.red))
+                    psfMiniStat("Flux", Fmt.grouped(Int(fit.integratedFlux.rounded())), color: Darkroom.text)
                 }
+            } else if let unmatched = unmatchedSpotChannelLabel {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(WorkbenchPalette.amber)
+                    Text(verbatim: "Channel '\(unmatched)' unmatched")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(WorkbenchPalette.amber)
+                    Text("No loaded image channel matches this spot's wavelength or label, so PSF fitting was skipped instead of fitting an unrelated channel.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Darkroom.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, minHeight: 170, alignment: .center)
+                .padding(12)
             } else {
                 VStack(spacing: 8) {
                     Text("Select a spot in the All or Channel tab to inspect its 2D Gaussian PSF fit and cross-section.")
@@ -3257,6 +4182,11 @@ struct SpotiflowInvestigatorView: View {
         activeChSum: SpotPSFChannelSummary?
     ) -> some View {
         let totalAttempted = ensemble?.channels.reduce(0) { $0 + $1.attemptedCount } ?? 0
+        let zeroSpotFocusedLabel: String? = {
+            guard let sel = selectedPSFChannelLabel else { return nil }
+            if ensemble?.channels.contains(where: { $0.channelLabel == sel }) == true { return nil }
+            return sel
+        }()
         let neighborhoodNote: String? = {
             guard case .spotNeighborhood(_, _, _, let rad) = activeScope else { return nil }
             let countInNeighborhood = summary?.passingCount ?? 0
@@ -3266,7 +4196,9 @@ struct SpotiflowInvestigatorView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 1.5) {
-                    Text(activeChSum.map { "FWHM Distribution · \($0.channelLabel)" } ?? "Spot Size Distribution (FWHM)")
+                    Text(zeroSpotFocusedLabel.map { "FWHM Distribution · \($0)" }
+                         ?? activeChSum.map { "FWHM Distribution · \($0.channelLabel)" }
+                         ?? "Spot Size Distribution (FWHM)")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Darkroom.text)
                         .lineLimit(1)
@@ -3292,17 +4224,30 @@ struct SpotiflowInvestigatorView: View {
                 .disabled(ensemble == nil || (ensemble?.totalReliable ?? 0) == 0)
             }
 
-            if let ensemble, let chSum = activeChSum {
-                let badgeText = "\(chSum.reliableCount)/\(chSum.attemptedCount) reliable · R² ≥ 0.55 · \(ensemble.totalReliable)/\(totalAttempted) all ch"
-                Text(verbatim: badgeText)
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(chSum.reliableCount > 0 ? psfCyan : WorkbenchPalette.amber)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help("Spots whose 2D Gaussian fit passed R² ≥ 0.55 and physical width bounds (excluded spots are low-SNR, overlapping, or edge detections)")
-            }
+            if let zeroLabel = zeroSpotFocusedLabel {
+                VStack(spacing: 6) {
+                    Text(verbatim: "0 spots detected in \(zeroLabel)")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(WorkbenchPalette.amber)
+                    Text("Cross-channel pixel intensity and 2D Gaussian PSF fit at the selected spot's coordinates are shown below.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Darkroom.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, minHeight: 170, alignment: .center)
+                .padding(10)
+            } else {
+                if let ensemble, let chSum = activeChSum {
+                    let badgeText = "\(chSum.reliableCount)/\(chSum.attemptedCount) reliable · R² ≥ 0.55 · \(ensemble.totalReliable)/\(totalAttempted) all ch"
+                    Text(verbatim: badgeText)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(chSum.reliableCount > 0 ? psfCyan : WorkbenchPalette.amber)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help("Spots whose 2D Gaussian fit passed R² ≥ 0.55 and physical width bounds (excluded spots are low-SNR, overlapping, or edge detections)")
+                }
 
-            if let ensemble, ensemble.totalReliable > 0 {
+                if let ensemble, ensemble.totalReliable > 0 {
                 PSFSizeHistogramCanvas(
                     ensemble: ensemble,
                     focusedChannel: activeChSum?.channelLabel,
@@ -3390,8 +4335,9 @@ struct SpotiflowInvestigatorView: View {
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: 170, alignment: .center)
-                .padding(10)
+                    .frame(maxWidth: .infinity, minHeight: 170, alignment: .center)
+                    .padding(10)
+                }
             }
         }
         .padding(10)
@@ -3412,6 +4358,7 @@ struct SpotiflowInvestigatorView: View {
             return "No fit"
         }()
 
+        let radiusText = String(format: "%.1f px", check.radiusPx)
         let targetSummary: String = {
             if let partner = check.nearestPartner, let dPx = check.partnerDistancePx {
                 let dStr = check.partnerDistanceNm.map { String(format: "%.2f px (%.0f nm)", dPx, $0) }
@@ -3425,11 +4372,11 @@ struct SpotiflowInvestigatorView: View {
             if let tf = check.targetFit {
                 if tf.isReliable {
                     let w = tf.fwhmXYNm.map { String(format: "%.0f nm", $0) } ?? String(format: "%.2f px", tf.fwhmXYPx)
-                    return "No \(check.targetChannelLabel) spot detected within 3 px — sub-threshold local signal: FWHM \(w) · SNR \(String(format: "%.1f", tf.snr)) · R² \(String(format: "%.2f", tf.rSquared))"
+                    return "No \(check.targetChannelLabel) spot detected within \(radiusText) — sub-threshold local signal: FWHM \(w) · SNR \(String(format: "%.1f", tf.snr)) · R² \(String(format: "%.2f", tf.rSquared))"
                 }
-                return "No \(check.targetChannelLabel) spot detected within 3 px — local peak \(Fmt.grouped(Int(check.localPeak3x3))) ADU · SNR \(String(format: "%.1f", tf.snr)) · R² \(String(format: "%.2f", tf.rSquared)) (background)"
+                return "No \(check.targetChannelLabel) spot detected within \(radiusText) — local peak \(Fmt.grouped(Int(check.localPeak3x3))) ADU · SNR \(String(format: "%.1f", tf.snr)) · R² \(String(format: "%.2f", tf.rSquared)) (background)"
             }
-            return "No \(check.targetChannelLabel) spot detected within 3 px — local peak \(Fmt.grouped(Int(check.localPeak3x3))) ADU"
+            return "No \(check.targetChannelLabel) spot detected within \(radiusText) — local peak \(Fmt.grouped(Int(check.localPeak3x3))) ADU"
         }()
 
         return VStack(alignment: .leading, spacing: 5) {
@@ -3569,21 +4516,35 @@ struct SpotiflowInvestigatorView: View {
         }
     }
 
-    private func psfMiniStat(_ label: String, _ value: String, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 1.5) {
+    private func psfMiniStat(_ label: String, _ value: String, color: Color, headline: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
             Text(verbatim: label)
-                .font(.system(size: 9, weight: .medium))
+                .font(.system(size: 9.5, weight: .medium))
                 .foregroundStyle(Darkroom.tertiary)
                 .lineLimit(1)
             Text(verbatim: value)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .font(.system(size: headline ? 11.5 : 10.5, weight: headline ? .bold : .semibold, design: .monospaced))
+                .monospacedDigit()
                 .foregroundStyle(color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
         }
-        .padding(.horizontal, 6).padding(.vertical, 4)
+        .padding(.horizontal, 7).padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 5).fill(Darkroom.sidebar.opacity(0.75)))
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.035)))
+    }
+
+    private static func escapeDelimitedCell(_ raw: String, delimiter: String) -> String {
+        if delimiter == "," {
+            if raw.contains(",") || raw.contains("\"") || raw.contains("\n") || raw.contains("\r") {
+                return "\"\(raw.replacingOccurrences(of: "\"", with: "\"\""))\""
+            }
+            return raw
+        }
+        return raw
+            .replacingOccurrences(of: "\t", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
     }
 
     private func copyPSFSummaryTSV() {
@@ -3594,21 +4555,25 @@ struct SpotiflowInvestigatorView: View {
         var lines = ["channel\treliable\ttotal_attempted\tmedian_fwhm_px\tiqr_low_px\tiqr_high_px\tmedian_fwhm_nm\tmedian_sigma_px\tmedian_ellipticity\tmedian_r2\tmedian_snr"]
         for ch in ensemble.channels {
             let nm = ch.medianFWHMNm.map { String(format: "%.1f", $0) } ?? ""
+            let safeCh = Self.escapeDelimitedCell(ch.channelLabel, delimiter: "\t")
             lines.append(String(format: "%@\t%d\t%d\t%.3f\t%.3f\t%.3f\t%@\t%.3f\t%.3f\t%.3f\t%.2f",
-                                ch.channelLabel, ch.reliableCount, ch.attemptedCount,
+                                safeCh, ch.reliableCount, ch.attemptedCount,
                                 ch.medianFWHMPx, ch.iqrLowFWHMPx, ch.iqrHighFWHMPx,
                                 nm, ch.medianSigmaPx, ch.medianEllipticity, ch.medianRSquared, ch.medianSNR))
         }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(lines.joined(separator: "\n") + "\n", forType: .string)
-        model.flashStatus("Copied PSF summary (\(ensemble.channels.count) channel(s)) as TSV")
+        ClipboardAndSaveHelper.copyText(
+            lines.joined(separator: "\n") + "\n",
+            status: "Copied PSF summary (\(ensemble.channels.count) channel(s)) as TSV",
+            model: model
+        )
     }
 
     private func recomputeOverlapAnalysis(updateLoupeIfOverlapTab: Bool = true, immediate: Bool = false) {
         overlapTask?.cancel()
         guard let ds = dataset, ds.channels.count >= 2, let b = model.bundle else {
             overlapAnalysis = nil
+            overlapAnalysisRevision &+= 1
+            rebuildOverlapRowsCache()
             isComputingOverlap = false
             return
         }
@@ -3638,6 +4603,12 @@ struct SpotiflowInvestigatorView: View {
         let channelOrder = b.channels.map(\.label)
         let bundleW = b.width
         let bundleH = b.height
+        let cellMaskPlane32: MaskPlane? = {
+            if case .cell = scope {
+                return model.activeMask32Plane(for: b)
+            }
+            return nil
+        }()
         let cellMaskPlane: TIFFPlane? = {
             if case .cell = scope {
                 return model.activeMaskLayer?.effectivePlane() ?? b.maskPlane
@@ -3687,6 +4658,11 @@ struct SpotiflowInvestigatorView: View {
                         let r = max(1.0, rad)
                         return Double.pi * r * r
                     case .cell(let cid):
+                        if let mask32 = cellMaskPlane32 {
+                            let target = UInt32(cid)
+                            let count = mask32.labels.reduce(0) { $0 + ($1 == target ? 1 : 0) }
+                            if count > 0 { return Double(count) }
+                        }
                         if let mask = cellMaskPlane {
                             let count = mask.pixels.reduce(0) { $0 + ($1 == cid ? 1 : 0) }
                             if count > 0 { return Double(count) }
@@ -3706,11 +4682,13 @@ struct SpotiflowInvestigatorView: View {
             await MainActor.run {
                 guard token == overlapToken, !Task.isCancelled else { return }
                 overlapAnalysis = result
+                overlapAnalysisRevision &+= 1
                 isComputingOverlap = false
                 if let sig = selectedComboSignature,
                    !result.combinations.contains(where: { $0.signature == sig || $0.shortSignature == sig }) {
                     selectedComboSignature = nil
                 }
+                rebuildOverlapRowsCache()
                 if model.spotColocOnlyOverlay {
                     applyCanvasOverlapHighlight(clusters: filteredOverlapClusters)
                     model.invalidateSpotCaches()
@@ -3757,8 +4735,8 @@ struct SpotiflowInvestigatorView: View {
         if cluster.spots.count == 2 {
             let sA = cluster.spots[0]
             let sB = cluster.spots[1]
-            let chA = b.channels.first { SpotiflowReader.spotMatchesChannel(sA, channel: $0) } ?? b.channels.first
-            let chB = b.channels.first { SpotiflowReader.spotMatchesChannel(sB, channel: $0) } ?? b.channels.last
+            let chA = SpotPSFAnalyzer.matchingChannel(for: sA, in: b.channels)
+            let chB = SpotPSFAnalyzer.matchingChannel(for: sB, in: b.channels)
             if let chA, let chB {
                 let planeA = displayedPlane(for: chA)
                 let planeB = displayedPlane(for: chB)
@@ -3806,12 +4784,12 @@ struct SpotiflowInvestigatorView: View {
         var matchedChannels: [LoadedChannel] = []
         var seenIndices = Set<Int>()
         for sp in cluster.spots {
-            if let ch = b.channels.first(where: { SpotiflowReader.spotMatchesChannel(sp, channel: $0) }),
+            if let ch = SpotPSFAnalyzer.matchingChannel(for: sp, in: b.channels),
                seenIndices.insert(ch.index).inserted {
                 matchedChannels.append(ch)
             }
         }
-        if matchedChannels.isEmpty { matchedChannels = Array(b.channels.prefix(3)) }
+        guard !matchedChannels.isEmpty else { return nil }
 
         for ch in matchedChannels {
             let plane = displayedPlane(for: ch)
@@ -3910,16 +4888,18 @@ struct SpotiflowInvestigatorView: View {
         guard let spot, let b = model.bundle else {
             loupeImage = nil
             selectedSpotPSF = nil
+            unmatchedSpotChannelLabel = nil
             crossChannelPSFCheck = nil
             return
         }
-        let ch = b.channels.first { SpotiflowReader.spotMatchesChannel(spot, channel: $0) } ?? b.channels.first
-        guard let ch else {
+        guard let ch = SpotPSFAnalyzer.matchingChannel(for: spot, in: b.channels) else {
+            unmatchedSpotChannelLabel = spot.channelLabel
             loupeImage = nil
             selectedSpotPSF = nil
             crossChannelPSFCheck = nil
             return
         }
+        unmatchedSpotChannelLabel = nil
         let activePlane = displayedPlane(for: ch)
         selectedSpotPSF = SpotPSFAnalyzer.fitSpot(
             plane: activePlane,
@@ -3973,44 +4953,49 @@ struct SpotiflowInvestigatorView: View {
 
     private func exportCSV() {
         guard let ds = dataset else { return }
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.commaSeparatedText]
-        let scopeSlug = activeScope.shortLabel.lowercased().replacingOccurrences(of: " ", with: "_")
-        if case .psfSize = listTab, let ensemble = psfEnsemble, !ensemble.channels.isEmpty {
-            panel.title = "Export PSF & Spot Size Summary CSV"
-            panel.nameFieldStringValue = "spot_psf_summary_\(scopeSlug).csv"
-            guard panel.runModal() == .OK, let url = panel.url else { return }
+        let scopeSlug = FilenameSlugifier.slug(from: honestScopeLabel(activeScope).lowercased(), fallback: "scope")
+        let exportDir = model.bundle?.sourceDirectory
+
+        if case .psfSize = listTab {
+            guard let ensemble = psfEnsemble, !ensemble.channels.isEmpty else {
+                model.flashStatus("No PSF fits to export in current scope")
+                return
+            }
             var lines = ["channel,reliable,total_attempted,median_fwhm_px,iqr_low_px,iqr_high_px,median_fwhm_nm,median_sigma_px,median_ellipticity,median_r2,median_snr"]
             for ch in ensemble.channels {
                 let nm = ch.medianFWHMNm.map { String(format: "%.1f", $0) } ?? ""
+                let quotedLabel = Self.escapeDelimitedCell(ch.channelLabel, delimiter: ",")
                 lines.append(String(format: "%@,%d,%d,%.3f,%.3f,%.3f,%@,%.3f,%.3f,%.3f,%.2f",
-                                    ch.channelLabel, ch.reliableCount, ch.attemptedCount,
+                                    quotedLabel, ch.reliableCount, ch.attemptedCount,
                                     ch.medianFWHMPx, ch.iqrLowFWHMPx, ch.iqrHighFWHMPx,
                                     nm, ch.medianSigmaPx, ch.medianEllipticity, ch.medianRSquared, ch.medianSNR))
             }
-            do {
-                try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
-                model.flashStatus("Exported PSF summary to \(url.lastPathComponent)")
-            } catch {
-                model.errorMessage = "Could not export PSF CSV: \(error.localizedDescription)"
-            }
+            ClipboardAndSaveHelper.presentTextSavePanel(
+                title: "Export PSF & Spot Size Summary CSV",
+                defaultFilename: "spot_psf_summary_\(scopeSlug).csv",
+                allowedContentTypes: [.commaSeparatedText],
+                content: lines.joined(separator: "\n") + "\n",
+                directoryURL: exportDir,
+                successStatus: { url in "Exported PSF summary to \(url.lastPathComponent)" },
+                model: model
+            )
             return
         }
 
-        if case .colocalization = listTab, let filteredOverlap = filteredOverlapResultForExport() {
-            guard !filteredOverlap.clusters.isEmpty else {
-                model.flashStatus("No overlapping spot clusters in scope to export")
+        if case .colocalization = listTab {
+            guard let filteredOverlap = filteredOverlapResultForExport(), !filteredOverlap.clusters.isEmpty else {
+                model.flashStatus("No overlap clusters to export in current scope")
                 return
             }
-            panel.title = "Export Multi-Color Overlap Clusters CSV"
-            panel.nameFieldStringValue = "spot_overlap_clusters_\(scopeSlug)_r\(String(format: "%.1f", filteredOverlap.radiusPx))px.csv"
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            do {
-                try filteredOverlap.formatTable(delimiter: ",").write(to: url, atomically: true, encoding: .utf8)
-                model.flashStatus("Exported \(Fmt.grouped(filteredOverlap.clusters.count)) overlap clusters to \(url.lastPathComponent)")
-            } catch {
-                model.errorMessage = "Could not export overlap CSV: \(error.localizedDescription)"
-            }
+            ClipboardAndSaveHelper.presentTextSavePanel(
+                title: "Export Multi-Color Overlap Clusters CSV",
+                defaultFilename: "spot_overlap_clusters_\(scopeSlug)_r\(String(format: "%.1f", filteredOverlap.radiusPx))px.csv",
+                allowedContentTypes: [.commaSeparatedText],
+                content: filteredOverlap.formatTable(delimiter: ","),
+                directoryURL: exportDir,
+                successStatus: { url in "Exported \(Fmt.grouped(filteredOverlap.clusters.count)) overlap clusters to \(url.lastPathComponent)" },
+                model: model
+            )
             return
         }
 
@@ -4023,19 +5008,32 @@ struct SpotiflowInvestigatorView: View {
             model.flashStatus("No spots passing current filter in scope to export")
             return
         }
-        panel.title = "Export Scoped Spotiflow CSV"
         let tabTag: String = {
-            if case .channel(let lbl) = listTab { return "_\(lbl.replacingOccurrences(of: " ", with: ""))" }
+            if case .channel(let lbl) = listTab {
+                return "_\(FilenameSlugifier.slug(from: lbl.lowercased(), fallback: "channel"))"
+            }
             return ""
         }()
-        panel.nameFieldStringValue = "spotiflow_\(scopeSlug)\(tabTag)_p\(Int((model.spotProbThreshold * 100).rounded())).csv"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try SpotiflowReader.exportFilteredCSV(spots: exportSpots, to: url)
-            model.flashStatus("Exported \(Fmt.grouped(exportSpots.count)) spots to \(url.lastPathComponent)")
-        } catch {
-            model.errorMessage = "Could not export spots CSV: \(error.localizedDescription)"
+        var lines = ["spot_id,channel,wavelength_nm,x_px,y_px,z_px,probability,cell_id,peak_uint16"]
+        lines.reserveCapacity(exportSpots.count + 1)
+        for s in exportSpots {
+            let chQuoted = Self.escapeDelimitedCell(s.channelLabel, delimiter: ",")
+            let nm = s.wavelengthNm.map(String.init) ?? ""
+            let z = s.zPx.map { String(format: "%.3f", $0) } ?? ""
+            let cid = s.cellID.map(String.init) ?? "0"
+            let peak = s.peakIntensity.map(String.init) ?? ""
+            lines.append(String(format: "%d,%@,%@,%.3f,%.3f,%@,%.5f,%@,%@",
+                                s.id, chQuoted, nm, s.xPx, s.yPx, z, s.probability, cid, peak))
         }
+        ClipboardAndSaveHelper.presentTextSavePanel(
+            title: "Export Scoped Spotiflow CSV",
+            defaultFilename: "spotiflow_\(scopeSlug)\(tabTag)_p\(Int((model.spotProbThreshold * 100).rounded())).csv",
+            allowedContentTypes: [.commaSeparatedText],
+            content: lines.joined(separator: "\n") + "\n",
+            directoryURL: exportDir,
+            successStatus: { url in "Exported \(Fmt.grouped(exportSpots.count)) spots to \(url.lastPathComponent)" },
+            model: model
+        )
     }
 
     private func copyFilteredSpotsTSV() {
@@ -4048,10 +5046,11 @@ struct SpotiflowInvestigatorView: View {
                 model.flashStatus("No overlapping spot clusters in scope to copy")
                 return
             }
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.setString(filteredOverlap.formatTable(delimiter: "\t"), forType: .string)
-            model.flashStatus("Copied \(Fmt.grouped(filteredOverlap.clusters.count)) overlap clusters (TSV) to clipboard")
+            ClipboardAndSaveHelper.copyText(
+                filteredOverlap.formatTable(delimiter: "\t"),
+                status: "Copied \(Fmt.grouped(filteredOverlap.clusters.count)) overlap clusters (TSV) to clipboard",
+                model: model
+            )
             return
         }
         guard let ds = dataset else { return }
@@ -4069,13 +5068,15 @@ struct SpotiflowInvestigatorView: View {
         for s in filtered {
             let cid = s.cellID.map(String.init) ?? ""
             let peak = s.peakIntensity.map(String.init) ?? ""
+            let safeCh = Self.escapeDelimitedCell(s.channelLabel, delimiter: "\t")
             lines.append(String(format: "%d\t%.3f\t%.3f\t%.5f\t%@\t%@\t%@",
-                                s.id, s.xPx, s.yPx, s.probability, peak, s.channelLabel, cid))
+                                s.id, s.xPx, s.yPx, s.probability, peak, safeCh, cid))
         }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(lines.joined(separator: "\n") + "\n", forType: .string)
-        model.flashStatus("Copied \(Fmt.grouped(filtered.count)) filtered spots (TSV) to clipboard")
+        ClipboardAndSaveHelper.copyText(
+            lines.joined(separator: "\n") + "\n",
+            status: "Copied \(Fmt.grouped(filtered.count)) filtered spots (TSV) to clipboard",
+            model: model
+        )
     }
 }
 
