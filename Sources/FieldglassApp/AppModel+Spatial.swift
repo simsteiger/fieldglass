@@ -2794,15 +2794,20 @@ extension AppModel {
                 )
             }
 
+            final class WeakSpatialModelRef: @unchecked Sendable {
+                weak var value: AppModel?
+                init(_ value: AppModel?) { self.value = value }
+            }
+            let weakModelRef = WeakSpatialModelRef(self)
             let outcome = await withTaskCancellationHandler {
                 await detachedWorker.value
             } onCancel: {
                 cancelBox.cancel()
                 detachedWorker.cancel()
-                Task { @MainActor [weak self] in
-                    guard let self, SpatialRegRunSequenceStore.isLatest(regSeq, for: self) else { return }
-                    self.activeSpatialRegProcess?.cancel()
-                    self.activeSpatialRegProcess = nil
+                Task { @MainActor in
+                    guard let model = weakModelRef.value, SpatialRegRunSequenceStore.isLatest(regSeq, for: model) else { return }
+                    model.activeSpatialRegProcess?.cancel()
+                    model.activeSpatialRegProcess = nil
                 }
             }
 

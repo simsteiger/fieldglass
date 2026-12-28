@@ -475,6 +475,36 @@ struct SpotManagerView: View {
         return "Fiji RS-FISH"
     }
 
+    private func spotiflowButtonLabel(selectedChIndices: Set<Int>) -> String {
+        if selectedChIndices.count > 1 {
+            return "Spotiflow (\(selectedChIndices.count) ch)…"
+        }
+        if let ch = resolvedFijiRSFishTargetChannel() {
+            return "Spotiflow (\(shortChannelTag(for: ch)))…"
+        }
+        return "Spotiflow…"
+    }
+
+    /// Opens the Spotiflow AI runner pre-populated with the selected channels and ROI scope
+    /// from the Detect Spots panel so DoG + RS, Fiji RS-FISH, and Spotiflow share one unified workflow.
+    private func openSpotiflowWithSelectedChannels() {
+        model.openRunner(.spots)
+        model.runner.spotiflowROIScope = spotRunScope
+        guard let b = model.bundle else { return }
+        let selectedIndices = model.resolvedSpotDetectionChannelIndices()
+            .filter { b.channels.indices.contains($0) }
+            .sorted()
+        guard !selectedIndices.isEmpty else { return }
+        let selectedWavelengths = selectedIndices.compactMap { b.channels[$0].wavelengthNm }
+        guard selectedWavelengths.count == selectedIndices.count, !selectedWavelengths.isEmpty else { return }
+        if model.runner.spotiflowRuns.isEmpty {
+            model.runner.spotiflowRuns = SpotiflowRunner.singleDefaultPreset(for: b)
+        }
+        for idx in model.runner.spotiflowRuns.indices where model.runner.spotiflowRuns[idx].enabled {
+            model.runner.spotiflowRuns[idx].channels = selectedWavelengths
+        }
+    }
+
     private func selectVisibleNonNuclearSpotChannels() {
         guard let b = model.bundle, !b.channels.isEmpty else { return }
         let nonNuclear = model.defaultSpotDetectionChannels(for: b)
@@ -1923,15 +1953,17 @@ struct SpotManagerView: View {
                 .help("Configure spatial mask compartments (Inside A, Cytoplasm A−B, Overlap A∩B, Rim)")
             }
 
-            Button {
-                model.openRunner(.spots)
-            } label: {
-                Label(compact ? "Spotiflow" : "Spotiflow…", systemImage: "play.rectangle")
+            if model.activeSpotsTab != .layers {
+                Button {
+                    openSpotiflowWithSelectedChannels()
+                } label: {
+                    Label(compact ? "Spotiflow" : "Spotiflow…", systemImage: "play.rectangle")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .fixedSize()
+                .disabled(model.bundle == nil)
+                .help("Open Spotiflow AI spot detection runner (MPS/GPU)")
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .fixedSize()
-            .disabled(model.bundle == nil)
-            .help("Open Spotiflow Batch Runner (MPS/GPU)")
 
             Button {
                 model.presentLoadSpotiflowCSVPanel()
@@ -2250,6 +2282,7 @@ struct SpotManagerView: View {
                          ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
                          : "Find subpixel spots with native 2D DoG + Radial Symmetry on selected channel(s)"))
 
+                let spotiflowLabel = spotiflowButtonLabel(selectedChIndices: selectedChIndices)
                 HStack(spacing: 5) {
                     Button {
                         launchFijiRSFish()
@@ -2257,8 +2290,7 @@ struct SpotManagerView: View {
                         Label(rsLabel, systemImage: "arrow.up.forward.app")
                             .lineLimit(1)
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .fixedSize()
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
                     .disabled(model.bundle == nil || selectedChIndices.isEmpty || scopeNeedsROI || model.isFijiRSFISHBatchRunning)
                     .help(scopeNeedsROI
                           ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
@@ -2289,18 +2321,30 @@ struct SpotManagerView: View {
                     .popover(isPresented: $showRSFishSettings, arrowEdge: .trailing) {
                         fijiRSFishSettingsPopover(scopeNeedsROI: scopeNeedsROI)
                     }
+                }
 
-                    if let rsStatus, model.fijiRSFISHQueueProgress == nil {
-                        Text(verbatim: rsStatus)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(WorkbenchPalette.emerald)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                            .help(rsStatus)
-                    } else {
-                        Spacer(minLength: 0)
-                    }
+                Button {
+                    openSpotiflowWithSelectedChannels()
+                } label: {
+                    Label(spotiflowLabel, systemImage: "play.rectangle")
+                        .lineLimit(1)
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                .disabled(model.bundle == nil || selectedChIndices.isEmpty || scopeNeedsROI)
+                .help(selectedChIndices.isEmpty
+                      ? "Select at least one channel above"
+                      : (scopeNeedsROI
+                         ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
+                         : "Open Spotiflow AI spot detection (MPS/GPU) pre-filled with the selected channel(s) and \(spotRunScope.rawValue) scope"))
+
+                if let rsStatus, model.fijiRSFISHQueueProgress == nil {
+                    Text(verbatim: rsStatus)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(WorkbenchPalette.emerald)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help(rsStatus)
                 }
 
                 if let queueProgress = model.fijiRSFISHQueueProgress {

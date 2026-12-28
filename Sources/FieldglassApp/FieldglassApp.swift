@@ -2217,7 +2217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let analyze = NSMenu(title: "Analyze")
         add(analyze, "ROI Manager…", #selector(menuROIManager), "r", [.command, .shift])
         add(analyze, "Masks & Cellpose Manager…", #selector(menuMaskManager), "m", [.command, .shift])
-        add(analyze, "Spots & RS-FISH…", #selector(menuSpotManager), "o", [.command, .shift])
+        add(analyze, "Spots (DoG · RS-FISH · Spotiflow)…", #selector(menuSpotManager), "o", [.command, .shift])
         add(analyze, "Spot PSF & Overlap…", #selector(menuSpotiflowInvestigator), "o", [.command, .option])
         add(analyze, "Run Spotiflow Batch…", #selector(menuRunSpotiflow), "", [])
         add(analyze, "Import Spots CSV…", #selector(menuLoadSpotiflowCSV), "", [])
