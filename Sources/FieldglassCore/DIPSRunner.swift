@@ -442,7 +442,8 @@ public enum DIPSRunner {
         singleStageOnly: Bool = false,
         options: DIPSCommandOptions? = nil,
         parameters: [String: String] = [:],
-        stageNameOverride: String? = nil
+        stageNameOverride: String? = nil,
+        supportsBorderCrop: Bool = true
     ) -> URL? {
         var comps = URLComponents()
         comps.scheme = "dipsstudio"
@@ -505,10 +506,11 @@ public enum DIPSRunner {
                 let dMode = options.denoiseMode.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !dMode.isEmpty { mergedParams["mode"] = dMode }
             case .stitch?:
-                if options.stitchCropBlackBorders {
+                // DIPS v0.15.4 removed `--crop-black-borders`; only inject when explicitly enabled AND supported.
+                if options.stitchCropBlackBorders && supportsBorderCrop {
                     items.append(URLQueryItem(name: "crop_black_borders", value: "1"))
+                    mergedParams["crop_black_borders"] = "true"
                 }
-                mergedParams["crop_black_borders"] = options.stitchCropBlackBorders ? "true" : "false"
                 if !options.stitchRegistration.isEmpty {
                     items.append(URLQueryItem(name: "registration", value: options.stitchRegistration))
                 }

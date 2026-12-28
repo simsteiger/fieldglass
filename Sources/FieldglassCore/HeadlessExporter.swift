@@ -188,6 +188,10 @@ public struct ExportPartnerSpec: Sendable, Equatable {
     public var fullImageHeight: Int?
     public var cropOriginX: Int
     public var cropOriginY: Int
+    /// Optional non-rigid GPU warp displacement field (Live TPS or Fiji `bUnwarpJ`) taking priority over affine/nudge.
+    public var warpField: WarpDisplacementField?
+    /// Optional 2D landmark affine fit taking priority over manual nudge when `warpField == nil`.
+    public var affineFit: Affine2DFitResult?
 
     public init(
         mode: ExportPartnerMode,
@@ -198,7 +202,9 @@ public struct ExportPartnerSpec: Sendable, Equatable {
         fullImageWidth: Int? = nil,
         fullImageHeight: Int? = nil,
         cropOriginX: Int = 0,
-        cropOriginY: Int = 0
+        cropOriginY: Int = 0,
+        warpField: WarpDisplacementField? = nil,
+        affineFit: Affine2DFitResult? = nil
     ) {
         self.mode = mode
         self.partnerNudge = partnerNudge
@@ -209,6 +215,8 @@ public struct ExportPartnerSpec: Sendable, Equatable {
         self.fullImageHeight = fullImageHeight
         self.cropOriginX = cropOriginX
         self.cropOriginY = cropOriginY
+        self.warpField = warpField
+        self.affineFit = affineFit
     }
 }
 
@@ -394,10 +402,11 @@ public enum HeadlessExporter {
                     }
                     return .bitmap(mask)
                 case .rect:
-                    let x0 = max(0, min(width, Int(floor(roi.bounds.minX))))
-                    let y0 = max(0, min(height, Int(floor(roi.bounds.minY))))
-                    let x1 = max(x0, min(width, Int(ceil(roi.bounds.maxX))))
-                    let y1 = max(y0, min(height, Int(ceil(roi.bounds.maxY))))
+                    let b = roi.bounds.standardized
+                    let x0 = max(0, min(width, Int(ceil(b.minX - 0.5))))
+                    let y0 = max(0, min(height, Int(ceil(b.minY - 0.5))))
+                    let x1 = max(x0, min(width, Int(ceil(b.maxX - 0.5))))
+                    let y1 = max(y0, min(height, Int(ceil(b.maxY - 0.5))))
                     return .rect(x0: x0, y0: y0, x1: x1, y1: y1)
                 default:
                     break
@@ -525,7 +534,7 @@ public enum HeadlessExporter {
 
         @inline(__always)
         func sampleBilinear(x: Float, y: Float) -> UInt16? {
-            if x < 0 || y < 0 || x >= Float(width) || y >= Float(height) { return nil }
+            if !x.isFinite || !y.isFinite || x < 0 || y < 0 || x >= Float(width) || y >= Float(height) { return nil }
             let px = x - 0.5
             let py = y - 0.5
             let fx = floor(px)
@@ -612,6 +621,123 @@ public enum HeadlessExporter {
         return simd_clamp(normalSum, .zero, SIMD3(repeating: 1))
     }
 
+    private struct DifferencePair: Sendable {
+        let cur: [UInt16]
+        let par: [UInt16]
+        let parWidth: Int
+        let parHeight: Int
+        let curCal: IntensityCalibration
+        let parCal: IntensityCalibration
+        let usePhysicalCalibration: Bool
+        let invRange: Double
+
+        init(
+            curPlane: TIFFPlane,
+            curDisplay: ChannelDisplaySettings,
+            parPlane: TIFFPlane,
+            parDisplay: ChannelDisplaySettings
+        ) {
+            self.cur = curPlane.pixels
+            self.par = parPlane.pixels
+            self.parWidth = parPlane.width
+            self.parHeight = parPlane.height
+            let cCal = curPlane.intensityCalibration
+            let pCal = parPlane.intensityCalibration
+            self.curCal = cCal
+            self.parCal = pCal
+            let calibrated = cCal != pCal
+                || !cCal.isIdentity
+                || !pCal.isIdentity
+                || curPlane.metadata.isFloat32Source
+                || parPlane.metadata.isFloat32Source
+                || curPlane.metadata.isSignedInt16Source
+                || parPlane.metadata.isSignedInt16Source
+            self.usePhysicalCalibration = calibrated
+            if calibrated {
+                let cSpan = abs(
+                    cCal.physicalValue(forUInt16: curDisplay.whitePoint)
+                        - cCal.physicalValue(forUInt16: curDisplay.blackPoint)
+                )
+                let pSpan = abs(
+                    pCal.physicalValue(forUInt16: parDisplay.whitePoint)
+                        - pCal.physicalValue(forUInt16: parDisplay.blackPoint)
+                )
+                let cFull = abs(
+                    cCal.physicalValue(forUInt16: 65535)
+                        - cCal.physicalValue(forUInt16: 0)
+                )
+                let pFull = abs(
+                    pCal.physicalValue(forUInt16: 65535)
+                        - pCal.physicalValue(forUInt16: 0)
+                )
+                let range: Double
+                if cSpan > 1e-12 {
+                    range = cSpan
+                } else if pSpan > 1e-12 {
+                    range = pSpan
+                } else if cFull > 1e-12 {
+                    range = cFull
+                } else if pFull > 1e-12 {
+                    range = pFull
+                } else {
+                    let mag = max(abs(cCal.offset), abs(pCal.offset))
+                    range = mag > 1e-12 ? mag : 1.0
+                }
+                self.invRange = 1.0 / range
+            } else {
+                let range = max(1.0, Double(curDisplay.whitePoint) - Double(curDisplay.blackPoint))
+                self.invRange = 1.0 / range
+            }
+        }
+
+        @inline(__always)
+        func directDelta(at index: Int) -> Double {
+            if usePhysicalCalibration {
+                let cVal = curCal.physicalValue(forUInt16: cur[index])
+                let pVal = parCal.physicalValue(forUInt16: par[index])
+                return (cVal - pVal) * invRange
+            }
+            return (Double(cur[index]) - Double(par[index])) * invRange
+        }
+
+        @inline(__always)
+        func sampledDelta(at index: Int, parX: Float, parY: Float) -> Double? {
+            if !parX.isFinite || !parY.isFinite || parX < 0 || parY < 0 || parX >= Float(parWidth) || parY >= Float(parHeight) {
+                return nil
+            }
+            let px = parX - 0.5
+            let py = parY - 0.5
+            let fx = floor(px)
+            let fy = floor(py)
+            let frX = Double(px - fx)
+            let frY = Double(py - fy)
+            let x0 = max(0, min(parWidth - 1, Int(fx)))
+            let y0 = max(0, min(parHeight - 1, Int(fy)))
+            let x1 = max(0, min(parWidth - 1, x0 + 1))
+            let y1 = max(0, min(parHeight - 1, y0 + 1))
+            if usePhysicalCalibration {
+                let cVal = curCal.physicalValue(forUInt16: cur[index])
+                let a = parCal.physicalValue(forUInt16: par[y0 * parWidth + x0])
+                let b = parCal.physicalValue(forUInt16: par[y0 * parWidth + x1])
+                let c = parCal.physicalValue(forUInt16: par[y1 * parWidth + x0])
+                let d = parCal.physicalValue(forUInt16: par[y1 * parWidth + x1])
+                let top = a + (b - a) * frX
+                let bot = c + (d - c) * frX
+                let pVal = top + (bot - top) * frY
+                return (cVal - pVal) * invRange
+            }
+            let cVal = Double(cur[index])
+            let a = Double(par[y0 * parWidth + x0])
+            let b = Double(par[y0 * parWidth + x1])
+            let c = Double(par[y1 * parWidth + x0])
+            let d = Double(par[y1 * parWidth + x1])
+            let top = a + (b - a) * frX
+            let bot = c + (d - c) * frX
+            let pVal = top + (bot - top) * frY
+            return (cVal - pVal) * invRange
+        }
+    }
+
     /// Backward-compatible single-call renderer (delegates to the full parity renderer).
     public static func renderCGImage(
         bundle: ChannelBundle,
@@ -650,7 +776,8 @@ public enum HeadlessExporter {
         thresholdOverlay: ExportThresholdSpec? = nil,
         partner: ChannelBundle? = nil,
         partnerSpec: ExportPartnerSpec? = nil,
-        labelSize: ExportLabelSize = .standard
+        labelSize: ExportLabelSize = .standard,
+        partnerIsUncropped: Bool = false
     ) throws -> CGImage {
         let width = bundle.width
         let height = bundle.height
@@ -659,10 +786,12 @@ public enum HeadlessExporter {
         }
         let count = width * height
         let standaloneMask32: MaskPlane? = bundle.isLabelMask
-            ? maskLayers.first(where: {
+            ? (maskLayers.first(where: {
                 guard let m32 = $0.mask32 else { return false }
                 return m32.width == width && m32.height == height && m32.labels.count == count
-            })?.mask32
+            })?.mask32 ?? bundle.maskPlane32.flatMap {
+                ($0.width == width && $0.height == height && $0.labels.count == count) ? $0 : nil
+            })
             : nil
         let standaloneLabels = bundle.isLabelMask ? bundle.channels.first?.plane : nil
         if bundle.isLabelMask && standaloneMask32 == nil {
@@ -678,7 +807,10 @@ public enum HeadlessExporter {
                 return $0.plane.width == width && $0.plane.height == height && $0.plane.pixels.count == count
             }
             : []
-        let legacyMaskPlane: TIFFPlane? = (showMasks && !bundle.isLabelMask && validCustomMaskLayers.isEmpty) ? bundle.maskPlane : nil
+        let legacyMask32: MaskPlane? = (showMasks && !bundle.isLabelMask && validCustomMaskLayers.isEmpty)
+            ? bundle.maskPlane32.flatMap { ($0.width == width && $0.height == height && $0.labels.count == count) ? $0 : nil }
+            : nil
+        let legacyMaskPlane: TIFFPlane? = (showMasks && !bundle.isLabelMask && validCustomMaskLayers.isEmpty && legacyMask32 == nil) ? bundle.maskPlane : nil
         if let lm = legacyMaskPlane {
             guard lm.width == width, lm.height == height, lm.pixels.count == count else {
                 throw FieldglassError.exportFailed("Invalid mask dimensions.")
@@ -716,17 +848,76 @@ public enum HeadlessExporter {
             return []
         }()
         let partnerInvCount = partnerLayers.reduce(0) { $0 + ($1.isInvertedGray ? 1 : 0) }
-        let effectivePartnerSpec: ExportPartnerSpec? = (!partnerLayers.isEmpty) ? partnerSpec : nil
+        let differencePairs: [DifferencePair] = {
+            guard let pSpec = partnerSpec, case .difference = pSpec.mode, !bundle.isLabelMask else { return [] }
+            if let pBundle = partner {
+                return bundle.channels.enumerated().compactMap { i, ch in
+                    guard ch.display.isVisible else { return nil }
+                    let curPlane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
+                    guard curPlane.width == width, curPlane.height == height, curPlane.pixels.count == count else { return nil }
+                    let partnerCh = matchingDifferencePartnerChannel(for: ch, at: i, in: pBundle)
+                    guard let partnerCh,
+                          partnerCh.plane.width > 0, partnerCh.plane.height > 0,
+                          partnerCh.plane.pixels.count == partnerCh.plane.width * partnerCh.plane.height else { return nil }
+                    let parDisp: ChannelDisplaySettings = {
+                        if let pIdx = pBundle.channels.firstIndex(where: { $0.id == partnerCh.id }),
+                           pIdx < pSpec.partnerChannelDisplay.count {
+                            return pSpec.partnerChannelDisplay[pIdx]
+                        }
+                        return partnerCh.display
+                    }()
+                    return DifferencePair(curPlane: curPlane, curDisplay: ch.display, parPlane: partnerCh.plane, parDisplay: parDisp)
+                }
+            } else if pSpec.useRawSiblingAsPartner || bundle.hasAnyRawSibling {
+                return bundle.channels.compactMap { ch in
+                    guard ch.display.isVisible,
+                          let rp = ch.rawPlane,
+                          ch.plane.width == width, ch.plane.height == height, ch.plane.pixels.count == count,
+                          rp.width == width, rp.height == height, rp.pixels.count == count else { return nil }
+                    return DifferencePair(curPlane: ch.plane, curDisplay: ch.display, parPlane: rp, parDisplay: ch.display)
+                }
+            }
+            return []
+        }()
+        let isDifferenceMode: Bool = {
+            if let pSpec = partnerSpec, case .difference = pSpec.mode { return true }
+            return false
+        }()
+        let effectivePartnerSpec: ExportPartnerSpec? = (!partnerLayers.isEmpty || !differencePairs.isEmpty || (isDifferenceMode && partner != nil)) ? partnerSpec : nil
 
+        let warpField = effectivePartnerSpec?.warpField
+        let affineFit = (warpField == nil) ? effectivePartnerSpec?.affineFit : nil
         let nudge = effectivePartnerSpec?.partnerNudge ?? .identity
-        let refW = Double(effectivePartnerSpec?.fullImageWidth ?? partner?.width ?? width)
-        let refH = Double(effectivePartnerSpec?.fullImageHeight ?? partner?.height ?? height)
-        let (nRow0, nRow1, nRow2) = nudge.inverseMatrixRows(imageWidth: refW, imageHeight: refH)
-        let isIdentityNudge = nudge.isIdentity && (effectivePartnerSpec?.cropOriginX ?? 0) == 0 && (effectivePartnerSpec?.cropOriginY ?? 0) == 0
-            && (partnerLayers.first?.width == width && partnerLayers.first?.height == height)
-        let cropOX = Float(effectivePartnerSpec?.cropOriginX ?? 0)
-        let cropOY = Float(effectivePartnerSpec?.cropOriginY ?? 0)
-        let partnerIsFullUnCropped = (partnerLayers.first.map { $0.width != width || $0.height != height } ?? false)
+        let cropOriginX = effectivePartnerSpec?.cropOriginX ?? 0
+        let cropOriginY = effectivePartnerSpec?.cropOriginY ?? 0
+        let partnerIsFullUnCropped = partnerIsUncropped
+        let isCroppedTarget = cropOriginX != 0 || cropOriginY != 0
+            || (effectivePartnerSpec?.fullImageWidth != nil && effectivePartnerSpec?.fullImageWidth != width)
+            || (effectivePartnerSpec?.fullImageHeight != nil && effectivePartnerSpec?.fullImageHeight != height)
+        let fixedRefW = Double(effectivePartnerSpec?.fullImageWidth ?? width)
+        let fixedRefH = Double(effectivePartnerSpec?.fullImageHeight ?? height)
+        let partnerRefW: Double = (partnerIsFullUnCropped || !isCroppedTarget)
+            ? Double(partner?.width ?? effectivePartnerSpec?.fullImageWidth ?? width)
+            : fixedRefW
+        let partnerRefH: Double = (partnerIsFullUnCropped || !isCroppedTarget)
+            ? Double(partner?.height ?? effectivePartnerSpec?.fullImageHeight ?? height)
+            : fixedRefH
+        let (nRow0, nRow1, nRow2) = nudge.inverseMatrixRows(
+            fixedWidth: fixedRefW,
+            fixedHeight: fixedRefH,
+            partnerWidth: partnerRefW,
+            partnerHeight: partnerRefH
+        )
+        let partnerPlaneW = partnerLayers.first?.width ?? differencePairs.first?.parWidth
+        let partnerPlaneH = partnerLayers.first?.height ?? differencePairs.first?.parHeight
+        let isIdentityNudge = warpField == nil && affineFit == nil
+            && nudge.isIdentity
+            && abs(fixedRefW - partnerRefW) < 1e-6
+            && abs(fixedRefH - partnerRefH) < 1e-6
+            && (!partnerIsFullUnCropped || (cropOriginX == 0 && cropOriginY == 0))
+            && partnerPlaneW == width && partnerPlaneH == height
+        let cropOX = Float(cropOriginX)
+        let cropOY = Float(cropOriginY)
 
         // Optional threshold plane + exact ROI clip shape (oval/polygon/rect)
         let thresholdPlane: [UInt16]? = {
@@ -779,10 +970,22 @@ public enum HeadlessExporter {
                         if let pSpec = effectivePartnerSpec {
                             let gx = Float(x) + 0.5 + cropOX
                             let gy = Float(y) + 0.5 + cropOY
-                            var px = nRow0.x * gx + nRow0.y * gy + nRow0.z
-                            var py = nRow1.x * gx + nRow1.y * gy + nRow1.z
-                            let pw = nRow2.x * gx + nRow2.y * gy + nRow2.z
-                            if abs(pw) > 1e-6 && abs(pw - 1.0) > 1e-6 { px /= pw; py /= pw }
+                            var px: Float
+                            var py: Float
+                            if let wf = warpField {
+                                let sampled = wf.sampleMovingCoord(fixedX: Double(gx), fixedY: Double(gy))
+                                px = Float(sampled.x)
+                                py = Float(sampled.y)
+                            } else if let fit = affineFit,
+                                      let inv = fit.inverseTransform(fixedX: Double(gx), fixedY: Double(gy)) {
+                                px = Float(inv.x)
+                                py = Float(inv.y)
+                            } else {
+                                px = nRow0.x * gx + nRow0.y * gy + nRow0.z
+                                py = nRow1.x * gx + nRow1.y * gy + nRow1.z
+                                let pw = nRow2.x * gx + nRow2.y * gy + nRow2.z
+                                if abs(pw) > 1e-6 && abs(pw - 1.0) > 1e-6 { px /= pw; py /= pw }
+                            }
                             if !partnerIsFullUnCropped {
                                 px -= cropOX
                                 py -= cropOY
@@ -831,17 +1034,24 @@ public enum HeadlessExporter {
 
                             case .difference(let gain):
                                 suppressClip = true
-                                let effGain = max(0.5, gain)
-                                let curRGB = evaluateComposite(layers: layers, at: i, invCount: invCount).rgb
-                                let parRGB = evaluatePartnerComposite(
-                                    layers: partnerLayers, invCount: partnerInvCount,
-                                    x: px, y: py, isIdentityNudge: isIdentityNudge, pixelIndex: i
-                                )
-                                let lumCur = min(1, max(0, max(curRGB.x, max(curRGB.y, curRGB.z))))
-                                let lumPar = min(1, max(0, max(parRGB.x, max(parRGB.y, parRGB.z))))
-                                let d = (lumCur - lumPar) * effGain
-                                let mag = min(1, abs(d))
-                                rgb = obsidianBG * (1 - mag) + (d < 0 ? negCol : posCol) * mag
+                                let effGain: Float = (gain.isFinite && gain > 0) ? gain : 0.5
+                                var best: Float = 0
+                                if !differencePairs.isEmpty {
+                                    for pair in differencePairs {
+                                        let delta: Double?
+                                        if isIdentityNudge && pair.parWidth == width && pair.parHeight == height {
+                                            delta = pair.directDelta(at: i)
+                                        } else {
+                                            delta = pair.sampledDelta(at: i, parX: px, parY: py)
+                                        }
+                                        if let delta {
+                                            let d = Float(delta) * effGain
+                                            if abs(d) > abs(best) { best = d }
+                                        }
+                                    }
+                                }
+                                let mag = min(1, abs(best))
+                                rgb = obsidianBG * (1 - mag) + (best < 0 ? negCol : posCol) * mag
 
                             case .blinkPartner:
                                 suppressClip = true
@@ -859,6 +1069,9 @@ public enum HeadlessExporter {
                         // Apply multi-layer or legacy single-layer segmentation masks
                         if !validCustomMaskLayers.isEmpty {
                             rgb = applyMaskLayers(rgb, at: i, width: width, layers: validCustomMaskLayers)
+                        } else if let lm32 = legacyMask32 {
+                            let lp = labelPixel32(lm32.labels, at: i, width: width, over: rgb)
+                            rgb = SIMD3(Float(lp.x) / 255.0, Float(lp.y) / 255.0, Float(lp.z) / 255.0)
                         } else if let lm = legacyMaskPlane {
                             let lp = labelPixel(lm.pixels, at: i, width: width, over: rgb)
                             rgb = SIMD3(Float(lp.x) / 255.0, Float(lp.y) / 255.0, Float(lp.z) / 255.0)
@@ -1326,6 +1539,27 @@ public enum HeadlessExporter {
         try writePNG(image: image, to: outputURL)
     }
 
+    /// Matches a visible primary channel to its partner channel for difference/residual rendering.
+    /// When `ch.wavelengthNm` is set, requires an exact wavelength match whenever the partner carries
+    /// any wavelength metadata (never falls back by index to subtract mismatched fluorophores).
+    private static func matchingDifferencePartnerChannel(
+        for ch: LoadedChannel,
+        at index: Int,
+        in partner: ChannelBundle
+    ) -> LoadedChannel? {
+        if let nm = ch.wavelengthNm {
+            if let exact = partner.channels.first(where: { $0.wavelengthNm == nm }) {
+                return exact
+            }
+            if partner.channels.contains(where: { $0.wavelengthNm != nil }) {
+                return nil
+            }
+            return partner.channels.indices.contains(index) ? partner.channels[index] : nil
+        }
+        guard partner.channels.indices.contains(index) else { return nil }
+        return partner.channels[index]
+    }
+
     /// Signed residual QC image (`current - partner`) in diverging blue (−removed) / obsidian (0) / amber-red (+amplified).
     public static func renderStageDifferenceCGImage(
         current: ChannelBundle,
@@ -1341,25 +1575,18 @@ public enum HeadlessExporter {
             )
         }
         let count = width * height
-        struct Pair: Sendable {
-            let cur: [UInt16]
-            let par: [UInt16]
-            let invRange: Float
-        }
-        let pairs: [Pair] = current.channels.enumerated().compactMap { i, ch in
+        let pairs: [DifferencePair] = current.channels.enumerated().compactMap { i, ch in
             guard ch.display.isVisible else { return nil }
-            let partnerCh = partner.channels.first { ch.wavelengthNm != nil && $0.wavelengthNm == ch.wavelengthNm }
-                ?? (partner.channels.indices.contains(i) ? partner.channels[i] : nil)
+            let partnerCh = matchingDifferencePartnerChannel(for: ch, at: i, in: partner)
             guard let partnerCh, partnerCh.plane.pixels.count == count, ch.plane.pixels.count == count else { return nil }
-            let range = max(1, Float(ch.display.whitePoint) - Float(ch.display.blackPoint))
-            return Pair(cur: ch.plane.pixels, par: partnerCh.plane.pixels, invRange: 1.0 / range)
+            return DifferencePair(curPlane: ch.plane, curDisplay: ch.display, parPlane: partnerCh.plane, parDisplay: partnerCh.display)
         }
         guard !pairs.isEmpty else {
             throw FieldglassError.exportFailed("No matching visible channels to compare.")
         }
 
         var data = Data(count: count * 4)
-        let effectiveGain = max(0.5, gain)
+        let effectiveGain: Float = (gain.isFinite && gain > 0) ? gain : 0.5
         data.withUnsafeMutableBytes { bytes in
             nonisolated(unsafe) let output = bytes.bindMemory(to: SIMD4<UInt8>.self).baseAddress!
             let chunk = 4096
@@ -1375,7 +1602,7 @@ public enum HeadlessExporter {
                     for idx in start..<end {
                         var best: Float = 0
                         for pair in pairs {
-                            let d = (Float(pair.cur[idx]) - Float(pair.par[idx])) * pair.invRange * effectiveGain
+                            let d = Float(pair.directDelta(at: idx)) * effectiveGain
                             if abs(d) > abs(best) { best = d }
                         }
                         let mag = min(1, abs(best))

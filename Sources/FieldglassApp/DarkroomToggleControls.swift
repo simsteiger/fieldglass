@@ -1,19 +1,23 @@
 import SwiftUI
 
-// MARK: - Canonical Edge-to-Edge Clickable Darkroom Toggle Primitives
+// MARK: - Canonical Edge-to-Edge Clickable Darkroom Primitives
 //
-// Five unambiguous toggle controls replacing ad-hoc text-flipping buttons ("On"/"Off", "Show"/"Hidden"):
+// Borderless, fixed-height (24 pt compact / 28 pt regular) optical graphite controls:
 //   1. DarkroomEyeToggle       — Uniform visibility control (bright `eye` vs muted `eye.slash`)
 //   2. DarkroomSwitchToggle    — Compact sliding macOS pill-and-thumb toggle switch
-//   3. DarkroomSegmentedSwitch — Clean 2- or 3-option segmented pill switcher
-//   4. DarkroomTogglePill      — Compact toolbar toggle pill with lit dot + tinted border when ON
-//   5. DarkroomSoloButton      — Unmistakable amber/gold "S" solo button
+//   3. DarkroomSegmentedSwitch — Recessed-well segmented switcher (`Darkroom.well` + raised borderless thumb)
+//   4. DarkroomTogglePill      — Borderless toolbar toggle pill (lit dot only when ON & icon-free; zero hollow rings)
+//   5. DarkroomSoloButton      — Unmistakable borderless amber "S" solo button
+//   6. DarkroomPopUp           — Borderless `Button + .popover` replacement for native pale macOS `Picker`s
+//   7. DarkroomTextFieldStyle  — Recessed `#101011` (`Darkroom.well`) text field + `.darkroomField(height:)`
+//   8. CanvasHUDShellModifier  — Neutral opaque obsidian HUD shell (`.canvasHUDShell(cornerRadius:)`)
+//   9. DarkroomControlCluster  — Recessed `#101011` toolbar pod for grouped ghost controls
 //
 // Every control places all visual padding, frames, backgrounds, and `.contentShape(Rectangle())`
 // strictly INSIDE `Button.label` so clicking anywhere inside the visible frame triggers it.
 
 private enum DarkroomTogglePalette {
-    static let defaultAccent = Color(red: 0.22, green: 0.80, blue: 0.62)
+    static let defaultAccent = Color(hex: 0x2FA878)
 }
 
 private struct OptionalHelpModifier: ViewModifier {
@@ -60,27 +64,23 @@ struct DarkroomEyeToggle: View {
     var body: some View {
         let iconColor: Color = isVisible ? Darkroom.text : Darkroom.tertiary
         let textColor: Color = isVisible ? Darkroom.text : Darkroom.tertiary
+        let controlHeight: CGFloat = compact ? 24 : 28
         let fillColor: Color = {
             if bordered {
                 if isVisible {
-                    return Color.white.opacity(isHovered && isEnabled ? 0.17 : 0.13)
+                    return Color.white.opacity(isHovered && isEnabled ? 0.16 : 0.11)
                 }
-                return Color.white.opacity(isHovered && isEnabled ? 0.08 : 0.04)
+                return Color.white.opacity(isHovered && isEnabled ? 0.10 : 0.04)
             }
-            return Color.white.opacity(isHovered && isEnabled ? 0.09 : 0.0)
+            return Color.white.opacity(isHovered && isEnabled ? 0.14 : 0.0)
         }()
-        let borderColor: Color = {
-            guard bordered else { return Color.clear }
-            if isVisible {
-                return Color.white.opacity(isHovered && isEnabled ? 0.34 : 0.28)
-            }
-            return Color.white.opacity(isHovered && isEnabled ? 0.15 : 0.09)
-        }()
+
+        let accessibilityTitle = label.flatMap { $0.isEmpty ? nil : $0 } ?? helpText ?? "Visibility"
 
         Button(action: action) {
             Group {
                 if let label {
-                    HStack(spacing: 4.5) {
+                    HStack(spacing: 5) {
                         Image(systemName: isVisible ? "eye" : "eye.slash")
                             .font(.system(size: compact ? 11.5 : 12.5, weight: .medium))
                             .foregroundStyle(iconColor)
@@ -90,29 +90,27 @@ struct DarkroomEyeToggle: View {
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(.horizontal, compact ? 7.5 : 10)
-                    .padding(.vertical, compact ? 4 : 5.5)
-                    .frame(minHeight: compact ? 22 : 26)
+                    .padding(.horizontal, compact ? 8 : 10)
+                    .frame(height: controlHeight)
                 } else {
                     Image(systemName: isVisible ? "eye" : "eye.slash")
                         .font(.system(size: compact ? 11.5 : 12.5, weight: .medium))
                         .foregroundStyle(iconColor)
-                        .frame(minWidth: compact ? 24 : 28, minHeight: compact ? 22 : 26)
+                        .frame(width: controlHeight, height: controlHeight)
                 }
             }
             .background(
                 RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
                     .fill(fillColor)
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
-                    .strokeBorder(borderColor, lineWidth: bordered ? 1 : 0)
-            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .opacity(isEnabled ? 1.0 : 0.36)
         .onHover { isHovered = $0 }
+        .accessibilityLabel(Text(verbatim: accessibilityTitle))
+        .accessibilityValue(isVisible ? "Visible" : "Hidden")
+        .accessibilityAddTraits(isVisible ? [.isToggle, .isSelected] : .isToggle)
         .modifier(OptionalHelpModifier(text: helpText))
     }
 }
@@ -211,21 +209,15 @@ struct DarkroomSwitchToggle: View {
         let trackFill: Color = isOn
             ? accent
             : Color.white.opacity(isHovered && isEnabled ? 0.20 : 0.14)
-        let trackStroke: Color = isOn
-            ? Color.white.opacity(0.22)
-            : Color.white.opacity(0.14)
         let surfaceFill: Color = fill
-            ? Color.white.opacity(isHovered && isEnabled ? 0.08 : 0.0)
-            : Color.white.opacity(isHovered && isEnabled ? 0.09 : 0.045)
-        let surfaceBorder: Color = fill
-            ? Color.clear
-            : (isOn ? accent.opacity(0.32) : Color.white.opacity(isHovered && isEnabled ? 0.18 : 0.10))
+            ? Color.white.opacity(isHovered && isEnabled ? 0.05 : 0.0)
+            : Color.clear
 
         Button(action: action) {
             HStack(spacing: fill ? 8 : 6) {
                 Text(verbatim: title)
                     .font(.system(size: compact ? 11 : 12, weight: isOn ? .semibold : .medium))
-                    .foregroundStyle(isOn || fill ? Darkroom.text : Darkroom.secondary)
+                    .foregroundStyle(isOn || fill || (isHovered && isEnabled) ? Darkroom.text : Darkroom.secondary)
                     .lineLimit(1)
                     .fixedSize(horizontal: !fill, vertical: false)
 
@@ -236,11 +228,10 @@ struct DarkroomSwitchToggle: View {
                 ZStack {
                     Capsule()
                         .fill(trackFill)
-                        .overlay(Capsule().strokeBorder(trackStroke, lineWidth: 0.7))
                         .frame(width: 26, height: 14)
 
                     Circle()
-                        .fill(Color.white.opacity(isOn ? 0.98 : 0.86))
+                        .fill(Color.white.opacity(isOn ? 0.98 : 0.88))
                         .frame(width: 10, height: 10)
                         .shadow(color: .black.opacity(0.35), radius: 1, y: 0.5)
                         .offset(x: isOn ? 6 : -6)
@@ -248,32 +239,40 @@ struct DarkroomSwitchToggle: View {
                 .animation(.easeOut(duration: 0.14), value: isOn)
             }
             .frame(maxWidth: fill ? .infinity : nil, alignment: .leading)
-            .padding(.horizontal, compact ? 7 : 9)
-            .padding(.vertical, fill ? 5 : (compact ? 4 : 5.5))
-            .frame(minHeight: compact ? 22 : 26)
-            .background(
-                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
-                    .fill(surfaceFill)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
-                    .strokeBorder(surfaceBorder, lineWidth: fill ? 0 : 1)
-            )
+            .frame(minHeight: compact ? 24 : 28)
+            .background {
+                if fill {
+                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                        .fill(surfaceFill)
+                        .padding(.horizontal, -4)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .opacity(isEnabled ? 1.0 : 0.36)
         .onHover { isHovered = $0 }
+        .accessibilityLabel(Text(verbatim: title))
+        .accessibilityValue(isOn ? "On" : "Off")
+        .accessibilityAddTraits(isOn ? [.isToggle, .isSelected] : .isToggle)
         .modifier(OptionalHelpModifier(text: helpText))
     }
 }
 
-// MARK: - 3. DarkroomSegmentedSwitch (2- or 3-Option Segmented Pill Switcher)
+// MARK: - 3. DarkroomSegmentedSwitch (Recessed Well Segmented Switcher)
 
 struct DarkroomSegmentedSwitch<Value: Hashable>: View {
-    let options: [(value: Value, title: String)]
+    private struct SegmentItem {
+        let value: Value
+        let title: String
+        let systemImage: String?
+        let dotColor: Color?
+    }
+
+    private let items: [SegmentItem]
     let selection: Value
     var compact: Bool = true
+    var fill: Bool = false
     var disabledValues: Set<Value> = []
     var helpText: String? = nil
     let onSelect: (Value) -> Void
@@ -284,12 +283,14 @@ struct DarkroomSegmentedSwitch<Value: Hashable>: View {
         options: [(value: Value, title: String)],
         selection: Binding<Value>,
         compact: Bool = true,
+        fill: Bool = false,
         disabledValues: Set<Value> = [],
         helpText: String? = nil
     ) {
-        self.options = options
+        self.items = options.map { SegmentItem(value: $0.value, title: $0.title, systemImage: nil, dotColor: nil) }
         self.selection = selection.wrappedValue
         self.compact = compact
+        self.fill = fill
         self.disabledValues = disabledValues
         self.helpText = helpText
         self.onSelect = { selection.wrappedValue = $0 }
@@ -299,13 +300,35 @@ struct DarkroomSegmentedSwitch<Value: Hashable>: View {
         options: [(value: Value, title: String)],
         selection: Value,
         compact: Bool = true,
+        fill: Bool = false,
         disabledValues: Set<Value> = [],
         helpText: String? = nil,
         onSelect: @escaping (Value) -> Void
     ) {
-        self.options = options
+        self.items = options.map { SegmentItem(value: $0.value, title: $0.title, systemImage: nil, dotColor: nil) }
         self.selection = selection
         self.compact = compact
+        self.fill = fill
+        self.disabledValues = disabledValues
+        self.helpText = helpText
+        self.onSelect = onSelect
+    }
+
+    init(
+        richOptions: [(value: Value, title: String, systemImage: String?, dotColor: Color?)],
+        selection: Value,
+        compact: Bool = true,
+        fill: Bool = false,
+        disabledValues: Set<Value> = [],
+        helpText: String? = nil,
+        onSelect: @escaping (Value) -> Void
+    ) {
+        self.items = richOptions.map {
+            SegmentItem(value: $0.value, title: $0.title, systemImage: $0.systemImage, dotColor: $0.dotColor)
+        }
+        self.selection = selection
+        self.compact = compact
+        self.fill = fill
         self.disabledValues = disabledValues
         self.helpText = helpText
         self.onSelect = onSelect
@@ -313,29 +336,30 @@ struct DarkroomSegmentedSwitch<Value: Hashable>: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
-                let isSelected = (option.value == selection)
-                let isOptionDisabled = disabledValues.contains(option.value)
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                let isSelected = (item.value == selection)
+                let isOptionDisabled = disabledValues.contains(item.value)
                 DarkroomSegmentedOptionButton(
-                    title: option.title,
+                    title: item.title,
+                    systemImage: item.systemImage,
+                    dotColor: item.dotColor,
                     isSelected: isSelected,
                     compact: compact,
+                    fill: fill,
                     isDisabled: isOptionDisabled
                 ) {
                     if !isSelected && !isOptionDisabled {
-                        onSelect(option.value)
+                        onSelect(item.value)
                     }
                 }
             }
         }
         .padding(2)
+        .frame(maxWidth: fill ? .infinity : nil)
+        .frame(height: compact ? 24 : 28)
         .background(
             RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
-                .fill(Color.white.opacity(0.05))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
-                .strokeBorder(Color.white.opacity(0.11), lineWidth: 1)
+                .fill(Darkroom.well)
         )
         .opacity(isEnabled ? 1.0 : 0.36)
         .animation(.easeOut(duration: 0.12), value: selection)
@@ -345,8 +369,11 @@ struct DarkroomSegmentedSwitch<Value: Hashable>: View {
 
 private struct DarkroomSegmentedOptionButton: View {
     let title: String
+    let systemImage: String?
+    let dotColor: Color?
     let isSelected: Bool
     let compact: Bool
+    let fill: Bool
     let isDisabled: Bool
     let action: () -> Void
 
@@ -356,38 +383,62 @@ private struct DarkroomSegmentedOptionButton: View {
     var body: some View {
         let effectiveEnabled = isEnabled && !isDisabled
         let fillColor: Color = isSelected
-            ? Color.white.opacity(0.16)
-            : (isHovered && effectiveEnabled ? Color.white.opacity(0.07) : Color.clear)
-        let borderColor: Color = isSelected ? Color.white.opacity(0.30) : Color.clear
-        let textColor: Color = isSelected
-            ? Color.white.opacity(0.96)
-            : (isDisabled ? Darkroom.tertiary.opacity(0.65) : Darkroom.secondary)
+            ? Color.white.opacity(isDisabled ? 0.10 : 0.16)
+            : (isHovered && effectiveEnabled ? Color.white.opacity(0.06) : Color.clear)
+        let textColor: Color = isDisabled
+            ? Darkroom.secondary
+            : (isSelected ? Color.white.opacity(0.96) : Darkroom.secondary)
 
         Button(action: action) {
-            Text(verbatim: title)
-                .font(.system(size: compact ? 10.5 : 11.5, weight: isSelected ? .semibold : .medium))
-                .foregroundStyle(textColor)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, compact ? 7 : 10)
-                .padding(.vertical, compact ? 3 : 4.5)
-                .background(
-                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl - 1.5)
-                        .fill(fillColor)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl - 1.5)
-                        .strokeBorder(borderColor, lineWidth: 0.8)
-                )
-                .contentShape(Rectangle())
+            HStack(spacing: 5) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: compact ? 10.5 : 11, weight: .medium))
+                }
+                Text(verbatim: title)
+                    .font(.system(size: compact ? 11 : 11.5, weight: isSelected ? .semibold : .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: !fill, vertical: false)
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 5, height: 5)
+                }
+            }
+            .foregroundStyle(textColor)
+            .padding(.horizontal, compact ? 7 : 10)
+            .frame(maxWidth: fill ? .infinity : nil, maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                    .fill(fillColor)
+                    .shadow(color: (isSelected && !isDisabled) ? Color.black.opacity(0.35) : .clear, radius: 1, y: 0.5)
+            )
+            .overlay {
+                if isSelected && !isDisabled {
+                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.14), .clear],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.5
+                        )
+                }
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
+        .opacity(isDisabled ? 0.45 : 1.0)
         .onHover { isHovered = $0 }
+        .accessibilityLabel(Text(verbatim: title))
+        .accessibilityValue(isSelected ? "Selected" : "Not selected")
+        .accessibilityAddTraits(isSelected ? .isSelected : AccessibilityTraits())
     }
 }
 
-// MARK: - 4. DarkroomTogglePill (Compact Toolbar Toggle Pill)
+// MARK: - 4. DarkroomTogglePill (Borderless Toolbar Toggle Pill)
 
 struct DarkroomTogglePill: View {
     let title: String?
@@ -446,33 +497,25 @@ struct DarkroomTogglePill: View {
 
     var body: some View {
         let fillColor: Color = isOn
-            ? activeTint.opacity(isHovered && isEnabled ? 0.20 : 0.14)
-            : Color.white.opacity(isHovered && isEnabled ? 0.10 : 0.05)
-        let borderColor: Color = isOn
-            ? activeTint.opacity(isHovered && isEnabled ? 0.54 : 0.40)
-            : Color.white.opacity(isHovered && isEnabled ? 0.20 : 0.11)
+            ? activeTint.opacity(isHovered && isEnabled ? 0.24 : 0.18)
+            : Color.white.opacity(isHovered && isEnabled ? 0.10 : 0.06)
         let labelColor: Color = isOn ? Color.white.opacity(0.96) : Darkroom.text
         let iconColor: Color = isOn ? activeTint : Darkroom.secondary
         let isIconOnly = (title == nil || title?.isEmpty == true)
+        let controlHeight: CGFloat = compact ? 24 : 28
+        let accessibilityTitle = title.flatMap { $0.isEmpty ? nil : $0 } ?? helpText ?? "Toggle"
 
         Button(action: action) {
-            HStack(spacing: isIconOnly ? 3 : 4) {
+            HStack(spacing: 5) {
                 if isLoading {
                     ProgressView()
                         .controlSize(.mini)
                         .scaleEffect(0.72)
                         .frame(width: 9, height: 9)
-                } else {
-                    ZStack {
-                        if isOn {
-                            Circle()
-                                .fill(activeTint)
-                        } else {
-                            Circle()
-                                .strokeBorder(Color.white.opacity(0.24), lineWidth: 1.0)
-                        }
-                    }
-                    .frame(width: 5, height: 5)
+                } else if systemImage == nil && isOn {
+                    Circle()
+                        .fill(activeTint)
+                        .frame(width: 5, height: 5)
                 }
 
                 if let systemImage {
@@ -489,27 +532,26 @@ struct DarkroomTogglePill: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
             }
-            .padding(.horizontal, isIconOnly ? (compact ? 5.5 : 7.5) : (compact ? 6.5 : 9.5))
-            .padding(.vertical, compact ? 4 : 5.5)
-            .frame(minHeight: compact ? 22 : 26)
+            .padding(.horizontal, isIconOnly ? 0 : (compact ? 7.5 : 10))
+            .frame(minWidth: isIconOnly ? controlHeight : nil)
+            .frame(height: controlHeight)
             .background(
                 RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
                     .fill(fillColor)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
-                    .strokeBorder(borderColor, lineWidth: 1)
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .opacity(isEnabled ? 1.0 : 0.36)
         .onHover { isHovered = $0 }
+        .accessibilityLabel(Text(verbatim: accessibilityTitle))
+        .accessibilityValue(isOn ? "On" : "Off")
+        .accessibilityAddTraits(isOn ? [.isToggle, .isSelected] : .isToggle)
         .modifier(OptionalHelpModifier(text: helpText))
     }
 }
 
-// MARK: - 5. DarkroomSoloButton (Amber/Gold Solo Toggle)
+// MARK: - 5. DarkroomSoloButton (Borderless Amber Solo Toggle)
 
 struct DarkroomSoloButton: View {
     let isSoloed: Bool
@@ -533,32 +575,299 @@ struct DarkroomSoloButton: View {
     }
 
     var body: some View {
+        let controlSize: CGFloat = compact ? 24 : 28
         let fillColor: Color = isSoloed
-            ? Darkroom.amber.opacity(isHovered && isEnabled ? 0.26 : 0.20)
-            : Color.white.opacity(isHovered && isEnabled ? 0.10 : 0.045)
-        let borderColor: Color = isSoloed
-            ? Darkroom.amber.opacity(isHovered && isEnabled ? 0.78 : 0.62)
-            : Color.white.opacity(isHovered && isEnabled ? 0.20 : 0.11)
+            ? Darkroom.amber.opacity(isHovered && isEnabled ? 0.24 : 0.18)
+            : Color.white.opacity(isHovered && isEnabled ? 0.10 : 0.05)
         let textColor: Color = isSoloed ? Darkroom.amber : Darkroom.secondary
 
         Button(action: action) {
             Text("S")
                 .font(.system(size: compact ? 10.5 : 11.5, weight: .bold, design: .monospaced))
                 .foregroundStyle(textColor)
-                .frame(minWidth: compact ? 22 : 26, minHeight: compact ? 22 : 26)
+                .frame(width: controlSize, height: controlSize)
                 .background(
                     RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
                         .fill(fillColor)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
-                        .strokeBorder(borderColor, lineWidth: 1)
                 )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .opacity(isEnabled ? 1.0 : 0.36)
         .onHover { isHovered = $0 }
+        .accessibilityLabel(Text(verbatim: helpText ?? "Solo channel"))
+        .accessibilityValue(isSoloed ? "Soloed" : "Not soloed")
+        .accessibilityAddTraits(isSoloed ? [.isToggle, .isSelected] : .isToggle)
         .modifier(OptionalHelpModifier(text: helpText))
+    }
+}
+
+// MARK: - 6. DarkroomPopUp (Borderless Button + Popover Replacement for Native Pickers)
+
+struct DarkroomPopUp<Value: Hashable>: View {
+    let options: [(value: Value, title: String)]
+    let selection: Value
+    var prefix: String? = nil
+    var compact: Bool = true
+    var fill: Bool = false
+    var helpText: String? = nil
+    let onSelect: (Value) -> Void
+
+    @Environment(\.isEnabled) private var isEnabled
+    @ViewState private var isOpen = false
+    @ViewState private var isHovered = false
+
+    init(
+        options: [(value: Value, title: String)],
+        selection: Value,
+        prefix: String? = nil,
+        compact: Bool = true,
+        fill: Bool = false,
+        helpText: String? = nil,
+        onSelect: @escaping (Value) -> Void
+    ) {
+        self.options = options
+        self.selection = selection
+        self.prefix = prefix
+        self.compact = compact
+        self.fill = fill
+        self.helpText = helpText
+        self.onSelect = onSelect
+    }
+
+    init(
+        options: [(value: Value, title: String)],
+        selection: Binding<Value>,
+        prefix: String? = nil,
+        compact: Bool = true,
+        fill: Bool = false,
+        helpText: String? = nil
+    ) {
+        self.init(
+            options: options,
+            selection: selection.wrappedValue,
+            prefix: prefix,
+            compact: compact,
+            fill: fill,
+            helpText: helpText,
+            onSelect: { selection.wrappedValue = $0 }
+        )
+    }
+
+    private var selectedTitle: String {
+        options.first(where: { $0.value == selection })?.title ?? ""
+    }
+
+    var body: some View {
+        let controlHeight: CGFloat = compact ? 24 : 28
+        let fillColor = Color.white.opacity(
+            isOpen ? 0.14 : (isHovered && isEnabled ? 0.10 : 0.06)
+        )
+        let cleanedPrefix = prefix.flatMap { raw -> String? in
+            let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " :"))
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let accessibilityTitle = cleanedPrefix ?? helpText ?? "Selection"
+
+        Button {
+            isOpen.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                if let prefix, !prefix.isEmpty {
+                    Text(verbatim: prefix)
+                        .font(.system(size: compact ? 11 : 12, weight: .medium))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                Text(verbatim: selectedTitle)
+                    .font(.system(size: compact ? 11 : 12, weight: .medium))
+                    .foregroundStyle(Darkroom.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if fill {
+                    Spacer(minLength: 4)
+                }
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+            .padding(.horizontal, compact ? 8 : 10)
+            .frame(maxWidth: fill ? .infinity : nil, alignment: .leading)
+            .frame(height: controlHeight)
+            .background(
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                    .fill(fillColor)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .opacity(isEnabled ? 1.0 : 0.36)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(Text(verbatim: accessibilityTitle))
+        .accessibilityValue(Text(verbatim: selectedTitle))
+        .modifier(OptionalHelpModifier(text: helpText))
+        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
+            popoverList
+        }
+    }
+
+    @ViewBuilder
+    private var popoverList: some View {
+        let rows = VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                DarkroomPopUpRow(
+                    title: option.title,
+                    isSelected: option.value == selection
+                ) {
+                    isOpen = false
+                    if option.value != selection {
+                        onSelect(option.value)
+                    }
+                }
+            }
+        }
+        .padding(6)
+
+        Group {
+            if options.count > 12 {
+                ScrollView {
+                    rows
+                }
+                .frame(maxHeight: 320)
+            } else {
+                rows
+            }
+        }
+        .frame(minWidth: 156, maxWidth: 300)
+        .background(Darkroom.card)
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct DarkroomPopUpRow: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(isSelected ? Color.white.opacity(0.92) : .clear)
+                    .frame(width: 12)
+                Text(verbatim: title)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Color.white.opacity(0.96) : Darkroom.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 6)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(
+                        isSelected
+                            ? Darkroom.raised
+                            : (isHovered ? Color.white.opacity(0.08) : Color.clear)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(Text(verbatim: title))
+        .accessibilityAddTraits(isSelected ? .isSelected : AccessibilityTraits())
+    }
+}
+
+// MARK: - 7. DarkroomTextFieldStyle & .darkroomField(height:)
+
+struct DarkroomFieldModifier: ViewModifier {
+    var height: CGFloat = 24
+    var cornerRadius: CGFloat = DarkroomMetrics.radiusControl
+
+    func body(content: Content) -> some View {
+        content
+            .textFieldStyle(.plain)
+            .padding(.horizontal, 8)
+            .frame(height: height)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .fill(Darkroom.well)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+            )
+    }
+}
+
+struct DarkroomTextFieldStyle: TextFieldStyle {
+    var height: CGFloat = 24
+    var cornerRadius: CGFloat = DarkroomMetrics.radiusControl
+
+    func _body(configuration: TextField<Self._Label>) -> some View {
+        configuration
+            .padding(.horizontal, 8)
+            .frame(height: height)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .fill(Darkroom.well)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+            )
+    }
+}
+
+extension View {
+    func darkroomField(
+        height: CGFloat = 24,
+        cornerRadius: CGFloat = DarkroomMetrics.radiusControl
+    ) -> some View {
+        modifier(DarkroomFieldModifier(height: height, cornerRadius: cornerRadius))
+    }
+}
+
+// MARK: - 8. CanvasHUDShellModifier (.canvasHUDShell)
+
+struct CanvasHUDShellModifier: ViewModifier {
+    var cornerRadius: CGFloat = 10
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(shape.fill(Color(hex: 0x1A1A1C).opacity(0.93)))
+            .overlay(shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
+            .shadow(color: Color.black.opacity(0.45), radius: 12, y: 4)
+    }
+}
+
+extension View {
+    func canvasHUDShell(cornerRadius: CGFloat = 10) -> some View {
+        modifier(CanvasHUDShellModifier(cornerRadius: cornerRadius))
+    }
+}
+
+// MARK: - 9. DarkroomControlCluster (Recessed Well Pod for Ghost Toolbar Buttons)
+
+struct DarkroomControlCluster<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        HStack(spacing: 2) {
+            content
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl + 1)
+                .fill(Darkroom.well)
+        )
     }
 }

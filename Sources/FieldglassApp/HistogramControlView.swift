@@ -17,6 +17,7 @@ struct HistogramControlView: View {
     var useFullAxis: Bool = false
     var hasDetachedZeroPadding: Bool = false
     let tint: Color
+    var lutColors: [Color]? = nil
     let black: UInt16
     let white: UInt16
     var gamma: Float = 1.0
@@ -24,6 +25,7 @@ struct HistogramControlView: View {
     let p99: UInt16
     var compact: Bool = false
     var onDragStart: (() -> Void)? = nil
+    var onDragEnd: (() -> Void)? = nil
     let onChange: (UInt16, UInt16) -> Void
 
     private enum Handle { case black, white, pan }
@@ -34,12 +36,14 @@ struct HistogramControlView: View {
     @ViewState private var dragDomain: ClosedRange<Double>?
     @ViewState private var panStartBlack: Double = 0
     @ViewState private var panStartWhite: Double = 1
-    @ViewState private var panStartValue: Double = 0
+    @ViewState private var panStartDomainSpan: Double = 1
     @ViewState private var didNotifyDragStart = false
 
     private var controlHeight: CGFloat { compact ? 18 : 52 }
     /// Dragging past this fraction of the width keeps extending the adaptive axis toward 0 / 65535.
     private static let edgeFraction: CGFloat = 0.98
+    private static let pillWidth: CGFloat = 14
+    private static let pillHeight: CGFloat = 13
 
     /// Current display domain in uint16 units.
     private var domain: ClosedRange<Double> {
@@ -84,11 +88,11 @@ struct HistogramControlView: View {
 
                 if !compact && hasDetachedZeroPadding && !useFullAxis {
                     Text("0-pad")
-                        .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Color(red: 0.45, green: 0.72, blue: 1.0))
-                        .padding(.horizontal, 3).padding(.vertical, 1)
-                        .background(RoundedRectangle(cornerRadius: 2).fill(Color.black.opacity(0.65)))
-                        .padding(.leading, 2).padding(.bottom, 2)
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge).fill(Color.black.opacity(0.72)))
+                        .padding(.leading, 3).padding(.bottom, 4)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                         .allowsHitTesting(false)
                 }
@@ -101,7 +105,11 @@ struct HistogramControlView: View {
                     let nearB = abs(loc.x - xb)
                     let nearW = abs(loc.x - xw)
                     let nextHandle: Handle
-                    if abs(xb - xw) <= 2 {
+                    if !compact && loc.y <= 15 && loc.x >= pills.b && loc.x <= pills.b + Self.pillWidth {
+                        nextHandle = .black
+                    } else if !compact && loc.y <= 15 && loc.x >= pills.w && loc.x <= pills.w + Self.pillWidth {
+                        nextHandle = .white
+                    } else if abs(xb - xw) <= 2 {
                         nextHandle = loc.x <= xb ? .black : .white
                     } else if xw - xb >= 32, loc.x > xb + 10, loc.x < xw - 10 {
                         nextHandle = .pan
@@ -121,8 +129,12 @@ struct HistogramControlView: View {
                 }
             }
             .onDisappear {
-                if isHovering {
+                if isHovering || active != nil {
                     isHovering = false
+                    hoveredHandle = nil
+                    active = nil
+                    dragDomain = nil
+                    didNotifyDragStart = false
                     NSCursor.arrow.set()
                 }
             }
@@ -138,6 +150,7 @@ struct HistogramControlView: View {
                         } else {
                             NSCursor.arrow.set()
                         }
+                        onDragEnd?()
                     }
             )
         }
@@ -164,6 +177,15 @@ struct HistogramControlView: View {
 
     // MARK: Drag
 
+    private func emitWindowChange(_ nb: UInt16, _ nw: UInt16) {
+        guard nb != black || nw != white else { return }
+        if !didNotifyDragStart {
+            didNotifyDragStart = true
+            onDragStart?()
+        }
+        onChange(nb, nw)
+    }
+
     private func dragChanged(_ g: DragGesture.Value, width w: CGFloat) {
         var d = dragDomain ?? domain
         if dragDomain == nil { dragDomain = d }
@@ -171,14 +193,24 @@ struct HistogramControlView: View {
             let xb = x(for: black, width: w, domain: d)
             let xw = x(for: white, width: w, domain: d)
             let sx = g.startLocation.x
+            let sy = g.startLocation.y
             let isOptionPan = NSEvent.modifierFlags.contains(.option)
-            let isMidBandPan = (xw - xb >= 32) && (sx > xb + 10) && (sx < xw - 10)
+            let pills = separatedPillPositions(xb: xb, xw: xw, width: w)
+            let hitBlackPill = !compact && sy <= 15 && sx >= pills.b && sx <= pills.b + Self.pillWidth
+            let hitWhitePill = !compact && sy <= 15 && sx >= pills.w && sx <= pills.w + Self.pillWidth
+            let isMidBandPan = !hitBlackPill && !hitWhitePill && (xw - xb >= 32) && (sx > xb + 10) && (sx < xw - 10)
             if isOptionPan || isMidBandPan {
                 active = .pan
                 panStartBlack = Double(black)
                 panStartWhite = Double(white)
-                panStartValue = exactValue(for: sx, width: w, domain: d)
+                panStartDomainSpan = max(1.0, d.upperBound - d.lowerBound)
                 NSCursor.closedHand.set()
+            } else if hitBlackPill {
+                active = .black
+                NSCursor.resizeLeftRight.set()
+            } else if hitWhitePill {
+                active = .white
+                NSCursor.resizeLeftRight.set()
             } else if abs(xb - xw) <= 2.0 || abs(sx - xb) == abs(sx - xw) {
                 if sx < xb - 1.0 {
                     active = .black
@@ -194,21 +226,25 @@ struct HistogramControlView: View {
                 active = abs(sx - xb) < abs(sx - xw) ? .black : .white
                 NSCursor.resizeLeftRight.set()
             }
-            if !didNotifyDragStart {
-                didNotifyDragStart = true
-                onDragStart?()
-            }
         }
 
         if active == .pan {
-            let curVal = exactValue(for: g.location.x, width: w, domain: d)
             let span = max(1.0, panStartWhite - panStartBlack)
-            var delta = curVal - panStartValue
+            var delta = Double((g.location.x - g.startLocation.x) / w) * panStartDomainSpan
             if panStartBlack + delta < 0 { delta = -panStartBlack }
             if panStartWhite + delta > 65535 { delta = 65535 - panStartWhite }
             let nb = UInt16(min(max((panStartBlack + delta).rounded(), 0), 65534))
             let nw = UInt16(min(max((Double(nb) + span).rounded(), Double(nb) + 1), 65535))
-            onChange(nb, nw)
+            if !useFullAxis {
+                var nextLo = d.lowerBound
+                var nextHi = d.upperBound
+                if Double(nb) < nextLo { nextLo = Double(nb) }
+                if Double(nw) > nextHi { nextHi = Double(nw) }
+                if nextLo != d.lowerBound || nextHi != d.upperBound {
+                    dragDomain = nextLo...nextHi
+                }
+            }
+            emitWindowChange(nb, nw)
             return
         }
 
@@ -225,8 +261,8 @@ struct HistogramControlView: View {
 
         let v = value(for: g.location.x, width: w, domain: d)
         switch active {
-        case .black: onChange(min(v, white > 0 ? white - 1 : 0), white)
-        case .white: onChange(black, max(v, black < 65535 ? black + 1 : 65535))
+        case .black: emitWindowChange(min(v, white > 0 ? white - 1 : 0), white)
+        case .white: emitWindowChange(black, max(v, black < 65535 ? black + 1 : 65535))
         case .pan, nil: break
         }
     }
@@ -249,15 +285,17 @@ struct HistogramControlView: View {
     }
 
     private func separatedPillPositions(xb: CGFloat, xw: CGFloat, width w: CGFloat) -> (b: CGFloat, w: CGFloat) {
-        let maxW = max(w - 13, 14)
-        var pb = min(max(xb - 6, 1), max(w - 26, 1))
-        var pw = min(max(xw - 6, 14), maxW)
-        if pw - pb < 13 {
+        let sep = Self.pillWidth + 1
+        let half = Self.pillWidth * 0.5
+        let maxW = max(w - sep, sep + 1)
+        var pb = min(max(xb - half, 1), max(w - sep * 2, 1))
+        var pw = min(max(xw - half, sep + 1), maxW)
+        if pw - pb < sep {
             let mid = (pb + pw) * 0.5
-            pb = min(max(mid - 6.5, 1), max(w - 26, 1))
-            pw = min(maxW, pb + 13)
-            if pw - pb < 13 {
-                pb = max(1, pw - 13)
+            pb = min(max(mid - sep * 0.5, 1), max(w - sep * 2, 1))
+            pw = min(maxW, pb + sep)
+            if pw - pb < sep {
+                pb = max(1, pw - sep)
             }
         }
         return (pb, pw)
@@ -294,7 +332,7 @@ struct HistogramControlView: View {
     private func drawHistogram(ctx: inout GraphicsContext, size: CGSize, domain d: ClosedRange<Double>, xb: CGFloat, xw: CGFloat) {
         let w = size.width
         let h = size.height
-        let top: CGFloat = compact ? 2 : 14
+        let top: CGFloat = compact ? 2 : 15
         let stripH: CGFloat = 2.5
         let plotH: CGFloat = max(top + 2, h - stripH)
 
@@ -375,19 +413,23 @@ struct HistogramControlView: View {
         let rampColor = isNonLinearGamma ? Darkroom.amber.opacity(0.72) : Color.white.opacity(0.72)
         ctx.stroke(activeRamp, with: .color(rampColor), style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
 
-        // 5. 2.5-pt LUT gradient strip along the bottom edge from B to W (clamped flanks: black < B, full tint > W).
+        // 5. 2.5-pt LUT gradient strip along the bottom edge from B to W (clamped flanks match the active LUT endpoints).
         let stripY = h - stripH
+        let hasCustomStops = (lutColors?.count ?? 0) >= 2
+        let resolvedStops: [Color] = hasCustomStops ? lutColors! : [Color.black, tint]
+        let lowFlankColor: Color = hasCustomStops ? resolvedStops[0] : Color.black.opacity(0.9)
+        let highFlankColor: Color = resolvedStops.last ?? tint
         if clampedLo > 0 {
-            ctx.fill(Path(CGRect(x: 0, y: stripY, width: clampedLo, height: stripH)), with: .color(Color.black.opacity(0.9)))
+            ctx.fill(Path(CGRect(x: 0, y: stripY, width: clampedLo, height: stripH)), with: .color(lowFlankColor))
         }
         let activeStripRect = CGRect(x: clampedLo, y: stripY, width: max(1, clampedHi - clampedLo), height: stripH)
-        let grad = Gradient(colors: [Color.black, tint])
+        let grad = Gradient(colors: resolvedStops)
         ctx.fill(
             Path(activeStripRect),
             with: .linearGradient(grad, startPoint: CGPoint(x: clampedLo, y: stripY), endPoint: CGPoint(x: clampedHi, y: stripY))
         )
         if clampedHi < w {
-            ctx.fill(Path(CGRect(x: clampedHi, y: stripY, width: w - clampedHi, height: stripH)), with: .color(tint))
+            ctx.fill(Path(CGRect(x: clampedHi, y: stripY, width: w - clampedHi, height: stripH)), with: .color(highFlankColor))
         }
     }
 
@@ -410,9 +452,9 @@ struct HistogramControlView: View {
                 .fill(Color.white.opacity(highlighted ? 1 : 0.88))
             } else {
                 Text(label)
-                    .font(.system(size: 8, weight: .bold, design: .rounded))
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
                     .foregroundStyle(Color.black.opacity(0.85))
-                    .frame(width: 12, height: 11)
+                    .frame(width: Self.pillWidth, height: Self.pillHeight)
                     .background(RoundedRectangle(cornerRadius: 2.5).fill(Color.white.opacity(highlighted ? 1 : 0.85)))
                     .offset(x: pillX, y: 1)
             }

@@ -228,10 +228,11 @@ enum ScientificDataTableExporter {
         for row in rows {
             let line = columns.map { col -> String in
                 let c = row.cell(for: col.id)
+                let primary = c.text.isEmpty ? (c.badge?.text ?? c.leadingBadge?.text ?? "") : c.text
                 if let sec = c.secondaryText, !sec.isEmpty {
-                    return escape("\(c.text) \(sec)")
+                    return escape(primary.isEmpty ? sec : "\(primary) \(sec)")
                 }
-                return escape(c.text)
+                return escape(primary)
             }.joined(separator: delimiter)
             lines.append(line)
         }
@@ -282,6 +283,7 @@ struct ScientificDataTable<RowContextMenu: View>: View {
     let rows: [ScientificTableRow]
     @Binding var sortSpec: ScientificSortSpec?
     var selectedRowID: String?
+    var selectedRowIDs: Set<String>
     var onSelectRow: ((ScientificTableRow) -> Void)?
     var onDoubleClickRow: ((ScientificTableRow) -> Void)?
     var emptyTitle: String
@@ -290,6 +292,8 @@ struct ScientificDataTable<RowContextMenu: View>: View {
     var rowHeight: CGFloat
     var preSorted: Bool
     var totalRowCount: Int?
+    var scrollToRowID: String?
+    var scrollToRowToken: Int
     let rowContextMenu: (ScientificTableRow) -> RowContextMenu
 
     @FocusState private var isTableFocused: Bool
@@ -300,20 +304,24 @@ struct ScientificDataTable<RowContextMenu: View>: View {
         rows: [ScientificTableRow],
         sortSpec: Binding<ScientificSortSpec?>,
         selectedRowID: String? = nil,
+        selectedRowIDs: Set<String> = [],
         onSelectRow: ((ScientificTableRow) -> Void)? = nil,
         onDoubleClickRow: ((ScientificTableRow) -> Void)? = nil,
         emptyTitle: String = "No rows to display",
         emptySubtitle: String? = nil,
         maxRenderedRows: Int = 4_000,
-        rowHeight: CGFloat = 25,
+        rowHeight: CGFloat = 26,
         preSorted: Bool = false,
         totalRowCount: Int? = nil,
+        scrollToRowID: String? = nil,
+        scrollToRowToken: Int = 0,
         @ViewBuilder rowContextMenu: @escaping (ScientificTableRow) -> RowContextMenu
     ) {
         self.columns = columns
         self.rows = rows
         self._sortSpec = sortSpec
         self.selectedRowID = selectedRowID
+        self.selectedRowIDs = selectedRowIDs
         self.onSelectRow = onSelectRow
         self.onDoubleClickRow = onDoubleClickRow
         self.emptyTitle = emptyTitle
@@ -322,6 +330,8 @@ struct ScientificDataTable<RowContextMenu: View>: View {
         self.rowHeight = rowHeight
         self.preSorted = preSorted
         self.totalRowCount = totalRowCount
+        self.scrollToRowID = scrollToRowID
+        self.scrollToRowToken = scrollToRowToken
         self.rowContextMenu = rowContextMenu
     }
 
@@ -337,23 +347,44 @@ struct ScientificDataTable<RowContextMenu: View>: View {
 
     var body: some View {
         let allSorted = sortedRows
-        let displayRows = allSorted.count > maxRenderedRows ? Array(allSorted.prefix(maxRenderedRows)) : allSorted
+        let prefixRows = allSorted.count > maxRenderedRows ? Array(allSorted.prefix(maxRenderedRows)) : allSorted
+        let pinnedSlice: (rows: [ScientificTableRow], startIndex: Int, skippedCount: Int) = {
+            guard allSorted.count > maxRenderedRows else { return ([], 0, 0) }
+            let candidateIDs: [String] = [scrollToRowID, selectedRowID].compactMap { id in
+                guard let id, !id.isEmpty else { return nil }
+                return id
+            }
+            for targetID in candidateIDs {
+                if let targetIdx = allSorted[maxRenderedRows...].firstIndex(where: { $0.id == targetID }) {
+                    let sliceStart = max(maxRenderedRows, targetIdx - 12)
+                    let sliceEnd = min(allSorted.count, targetIdx + 13)
+                    return (Array(allSorted[sliceStart..<sliceEnd]), sliceStart, sliceStart - maxRenderedRows)
+                }
+            }
+            return ([], 0, 0)
+        }()
+        let allDisplayedRows = pinnedSlice.rows.isEmpty ? prefixRows : (prefixRows + pinnedSlice.rows)
         let effectiveTotal = max(allSorted.count, totalRowCount ?? allSorted.count)
-        let truncatedCount = max(0, effectiveTotal - displayRows.count)
+        let truncatedCount = max(0, effectiveTotal - allDisplayedRows.count)
 
         GeometryReader { geo in
             let viewportW = max(240, geo.size.width)
-            let tableW = max(viewportW, totalMinimumWidth)
             let needsHScroll = totalMinimumWidth > viewportW + 1
+            let trailingPad: CGFloat = needsHScroll ? 38 : 10
+            let tableW = max(viewportW, totalMinimumWidth + (needsHScroll ? 32 : 0))
 
-            ZStack(alignment: .trailing) {
+            ZStack(alignment: .topTrailing) {
                 Group {
                     if needsHScroll {
                         ScrollView(.horizontal, showsIndicators: true) {
                             tableBody(
                                 width: tableW,
                                 viewportWidth: viewportW,
-                                displayRows: displayRows,
+                                trailingPadding: trailingPad,
+                                displayRows: prefixRows,
+                                pinnedRows: pinnedSlice.rows,
+                                pinnedStartIndex: pinnedSlice.startIndex,
+                                skippedBeforePinned: pinnedSlice.skippedCount,
                                 truncatedCount: truncatedCount,
                                 totalCount: effectiveTotal
                             )
@@ -362,7 +393,11 @@ struct ScientificDataTable<RowContextMenu: View>: View {
                         tableBody(
                             width: viewportW,
                             viewportWidth: viewportW,
-                            displayRows: displayRows,
+                            trailingPadding: trailingPad,
+                            displayRows: prefixRows,
+                            pinnedRows: pinnedSlice.rows,
+                            pinnedStartIndex: pinnedSlice.startIndex,
+                            skippedBeforePinned: pinnedSlice.skippedCount,
                             truncatedCount: truncatedCount,
                             totalCount: effectiveTotal
                         )
@@ -371,41 +406,57 @@ struct ScientificDataTable<RowContextMenu: View>: View {
                 .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
 
                 if needsHScroll {
+                    // Body edge fade matched to the 38 pt header cap so overflowing numbers dissolve cleanly before the right edge
                     LinearGradient(
-                        colors: [.clear, Darkroom.canvas.opacity(0.85)],
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: Darkroom.canvas.opacity(0.92), location: 0.48),
+                            .init(color: Darkroom.canvas, location: 0.72),
+                            .init(color: Darkroom.canvas, location: 1.0),
+                        ],
                         startPoint: .leading,
                         endPoint: .trailing
                     )
-                    .frame(width: 22)
+                    .frame(width: 38)
                     .frame(maxHeight: .infinity)
+                    .padding(.top, 29)
                     .allowsHitTesting(false)
 
-                    VStack(spacing: 0) {
-                        HStack(spacing: 0) {
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(Darkroom.secondary.opacity(0.85))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 3)
-                                .background(Darkroom.sidebar.opacity(0.88), in: Capsule())
-                        }
-                        .padding(.top, 5)
-                        .padding(.trailing, 3)
-                        Spacer(minLength: 0)
+                    // Opaque-at-trailing header cap so clipped header characters fade cleanly BEFORE the chevron
+                    ZStack(alignment: .trailing) {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: Darkroom.sidebar.opacity(0.92), location: 0.45),
+                                .init(color: Darkroom.sidebar, location: 0.68),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .padding(.trailing, 7)
                     }
-                    .frame(width: 22)
+                    .frame(width: 38, height: 28)
                     .allowsHitTesting(false)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
         }
         .background(Darkroom.canvas)
+        .overlay {
+            if isTableFocused {
+                Rectangle()
+                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
         .focusable()
         .focused($isTableFocused)
         .focusEffectDisabled()
         .onKeyPress { press in
-            handleKeyPress(press, displayRows: displayRows)
+            handleKeyPress(press, displayRows: allDisplayedRows)
         }
     }
 
@@ -457,16 +508,20 @@ struct ScientificDataTable<RowContextMenu: View>: View {
     private func tableBody(
         width: CGFloat,
         viewportWidth: CGFloat,
+        trailingPadding: CGFloat,
         displayRows: [ScientificTableRow],
+        pinnedRows: [ScientificTableRow],
+        pinnedStartIndex: Int,
+        skippedBeforePinned: Int,
         truncatedCount: Int,
         totalCount: Int
     ) -> some View {
         VStack(spacing: 0) {
-            headerRow
+            headerRow(trailingPadding: trailingPadding)
                 .frame(width: width, alignment: .leading)
             Divider().overlay(Darkroom.hairline)
 
-            if displayRows.isEmpty {
+            if displayRows.isEmpty && pinnedRows.isEmpty {
                 VStack(spacing: 6) {
                     Text(emptyTitle)
                         .font(.system(size: 12, weight: .medium))
@@ -502,8 +557,9 @@ struct ScientificDataTable<RowContextMenu: View>: View {
                                     row: row,
                                     index: idx,
                                     width: width,
+                                    trailingPadding: trailingPadding,
                                     rowHeight: rowHeight,
-                                    isSelected: selectedRowID == row.id,
+                                    isSelected: selectedRowID == row.id || selectedRowIDs.contains(row.id),
                                     onSelectRow: rowSelectHandler,
                                     onDoubleClickRow: onDoubleClickRow
                                 )
@@ -512,12 +568,48 @@ struct ScientificDataTable<RowContextMenu: View>: View {
                                 }
                                 .id(row.id)
                             }
+                            if !pinnedRows.isEmpty {
+                                if skippedBeforePinned > 0 {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "ellipsis")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(Darkroom.tertiary)
+                                        Text(verbatim: "\(Fmt.grouped(skippedBeforePinned)) rows skipped · showing rows \(Fmt.grouped(pinnedStartIndex + 1))–\(Fmt.grouped(pinnedStartIndex + pinnedRows.count)) around target")
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(Darkroom.secondary)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(Darkroom.sidebar.opacity(0.55))
+                                }
+                                ForEach(Array(pinnedRows.enumerated()), id: \.element.id) { offset, row in
+                                    ScientificTableRowView(
+                                        columns: columns,
+                                        row: row,
+                                        index: pinnedStartIndex + offset,
+                                        width: width,
+                                        trailingPadding: trailingPadding,
+                                        rowHeight: rowHeight,
+                                        isSelected: selectedRowID == row.id || selectedRowIDs.contains(row.id),
+                                        onSelectRow: rowSelectHandler,
+                                        onDoubleClickRow: onDoubleClickRow
+                                    )
+                                    .contextMenu {
+                                        rowContextMenu(row)
+                                    }
+                                    .id(row.id)
+                                }
+                            }
                             if truncatedCount > 0 {
+                                let shownCount = displayRows.count + pinnedRows.count
                                 HStack(spacing: 6) {
                                     Image(systemName: "line.3.horizontal.decrease.circle")
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(Darkroom.amber)
-                                    Text("Showing first \(displayRows.count.formatted()) of \(totalCount.formatted()) rows — filter or export for the complete table.")
+                                    Text(verbatim: pinnedRows.isEmpty
+                                         ? "Showing first \(Fmt.grouped(displayRows.count)) of \(Fmt.grouped(totalCount)) rows — filter or export for the complete table."
+                                         : "Showing \(Fmt.grouped(shownCount)) of \(Fmt.grouped(totalCount)) rows — filter or export for the complete table.")
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(Darkroom.secondary)
                                     Spacer(minLength: 0)
@@ -537,6 +629,12 @@ struct ScientificDataTable<RowContextMenu: View>: View {
                             scrollProxy.scrollTo(req.rowID, anchor: nil)
                         }
                     }
+                    .onChange(of: scrollToRowToken) { _, _ in
+                        guard let target = scrollToRowID, !target.isEmpty else { return }
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            scrollProxy.scrollTo(target, anchor: .center)
+                        }
+                    }
                 }
             }
         }
@@ -544,7 +642,7 @@ struct ScientificDataTable<RowContextMenu: View>: View {
         .frame(maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private var headerRow: some View {
+    private func headerRow(trailingPadding: CGFloat) -> some View {
         HStack(spacing: 8) {
             ForEach(columns) { col in
                 ScientificHeaderCellView(
@@ -566,8 +664,9 @@ struct ScientificDataTable<RowContextMenu: View>: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.leading, 10)
+        .padding(.trailing, trailingPadding)
+        .frame(height: 28)
         .background(Darkroom.sidebar)
     }
 }
@@ -598,11 +697,11 @@ private struct ScientificHeaderCellView: View {
                     .truncationMode(.tail)
                 if isSorted {
                     Image(systemName: direction == .ascending ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(Color.accentColor)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Color.white.opacity(0.85))
                 } else if column.isSortable && isHovered {
                     Image(systemName: "arrow.up.arrow.down")
-                        .font(.system(size: 8))
+                        .font(.system(size: 10))
                         .foregroundStyle(Darkroom.tertiary)
                 }
                 if column.alignment == .leading {
@@ -611,8 +710,9 @@ private struct ScientificHeaderCellView: View {
             }
             .padding(.horizontal, 3)
             .padding(.vertical, 2)
+            .modifier(ScientificColumnWidthModifier(width: column.width, alignment: column.alignment.swiftUIAlignment))
             .background(
-                RoundedRectangle(cornerRadius: 4)
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
                     .fill(isHovered && column.isSortable ? Color.white.opacity(0.06) : Color.clear)
             )
             .contentShape(Rectangle())
@@ -622,7 +722,13 @@ private struct ScientificHeaderCellView: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .modifier(ScientificColumnWidthModifier(width: column.width, alignment: column.alignment.swiftUIAlignment))
+        .accessibilityLabel(Text(verbatim: column.title))
+        .accessibilityValue(
+            isSorted
+                ? (direction == .ascending ? "Sorted ascending" : "Sorted descending")
+                : (column.isSortable ? "Sortable" : "")
+        )
+        .accessibilityAddTraits(.isHeader)
         .help(column.help ?? (column.isSortable ? "Sort by \(column.title)" : column.title))
     }
 }
@@ -632,6 +738,7 @@ private struct ScientificTableRowView: View {
     let row: ScientificTableRow
     let index: Int
     let width: CGFloat
+    let trailingPadding: CGFloat
     let rowHeight: CGFloat
     let isSelected: Bool
     let onSelectRow: ((ScientificTableRow) -> Void)?
@@ -639,12 +746,22 @@ private struct ScientificTableRowView: View {
 
     @ViewState private var isHovered = false
 
+    private var rowAccessibilityLabel: String {
+        let summary = columns.prefix(4).compactMap { col -> String? in
+            let cell = row.cell(for: col.id)
+            let value = cell.text.isEmpty ? (cell.badge?.text ?? cell.leadingBadge?.text ?? "") : cell.text
+            guard !value.isEmpty, value != "—" else { return nil }
+            return "\(col.title) \(value)"
+        }.joined(separator: ", ")
+        return summary.isEmpty ? "Row \(index + 1)" : summary
+    }
+
     var body: some View {
         let bg: Color = {
-            if isSelected { return Color.accentColor.opacity(0.20) }
+            if isSelected { return Color.white.opacity(0.13) }
             if isHovered { return Color.white.opacity(0.05) }
             if let tint = row.rowTint { return tint }
-            return (index % 2 == 1) ? Color.white.opacity(0.02) : Color.clear
+            return Color.clear
         }()
 
         let rowBase = HStack(spacing: 8) {
@@ -653,22 +770,29 @@ private struct ScientificTableRowView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
+        .padding(.leading, 10)
+        .padding(.trailing, trailingPadding)
         .frame(width: width, alignment: .leading)
         .frame(minHeight: rowHeight)
         .background(bg)
         .overlay(alignment: .leading) {
             if isSelected {
-                Rectangle().fill(Color.accentColor).frame(width: 2.5)
+                Rectangle().fill(Color.white.opacity(0.85)).frame(width: 2)
             } else if row.isFlagged {
-                Rectangle().fill(Darkroom.amber).frame(width: 2.5)
+                Rectangle().fill(Darkroom.amber).frame(width: 2)
             }
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.white.opacity(0.04)).frame(height: 0.5)
         }
         .opacity(row.isDimmed ? 0.55 : 1.0)
         .contentShape(Rectangle())
         .onHover { hovering in
             isHovered = hovering
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(verbatim: rowAccessibilityLabel))
+        .accessibilityAddTraits(isSelected ? .isSelected : AccessibilityTraits())
 
         if let onDoubleClickRow {
             rowBase
@@ -758,20 +882,24 @@ extension ScientificDataTable where RowContextMenu == EmptyView {
         rows: [ScientificTableRow],
         sortSpec: Binding<ScientificSortSpec?>,
         selectedRowID: String? = nil,
+        selectedRowIDs: Set<String> = [],
         onSelectRow: ((ScientificTableRow) -> Void)? = nil,
         onDoubleClickRow: ((ScientificTableRow) -> Void)? = nil,
         emptyTitle: String = "No rows to display",
         emptySubtitle: String? = nil,
         maxRenderedRows: Int = 4_000,
-        rowHeight: CGFloat = 25,
+        rowHeight: CGFloat = 26,
         preSorted: Bool = false,
-        totalRowCount: Int? = nil
+        totalRowCount: Int? = nil,
+        scrollToRowID: String? = nil,
+        scrollToRowToken: Int = 0
     ) {
         self.init(
             columns: columns,
             rows: rows,
             sortSpec: sortSpec,
             selectedRowID: selectedRowID,
+            selectedRowIDs: selectedRowIDs,
             onSelectRow: onSelectRow,
             onDoubleClickRow: onDoubleClickRow,
             emptyTitle: emptyTitle,
@@ -780,6 +908,8 @@ extension ScientificDataTable where RowContextMenu == EmptyView {
             rowHeight: rowHeight,
             preSorted: preSorted,
             totalRowCount: totalRowCount,
+            scrollToRowID: scrollToRowID,
+            scrollToRowToken: scrollToRowToken,
             rowContextMenu: { _ in EmptyView() }
         )
     }
@@ -977,6 +1107,59 @@ struct ScientificSummaryTableView: View {
         return spec
     }
 
+    private func columnDecimalPlaces(for colIdx: Int, in table: SummaryTableResult) -> Int {
+        guard colIdx >= 0, colIdx < table.columns.count else { return 0 }
+        let col = table.columns[colIdx]
+        guard col.isNumeric,
+              col.id != "metric_n",
+              col.id != "cell_id",
+              col.id != "objects",
+              col.id != "cells",
+              col.id != "spots",
+              col.id != "pixels",
+              !col.id.hasPrefix("ch_spots_") else {
+            return 0
+        }
+        var maxFrac = 0
+        for row in table.rows {
+            let raw = row.displayValue(at: colIdx, placeholder: "")
+            guard !raw.isEmpty, let dot = raw.firstIndex(of: ".") else { continue }
+            let frac = raw[raw.index(after: dot)...]
+            if !frac.isEmpty, frac.allSatisfy(\.isASCII), frac.allSatisfy(\.isNumber) {
+                maxFrac = max(maxFrac, frac.count)
+            }
+        }
+        return min(maxFrac, 3)
+    }
+
+    private func formattedSummaryCell(
+        in table: SummaryTableResult,
+        row: SummaryRow,
+        colIdx: Int,
+        decimalPlaces: Int
+    ) -> String {
+        let base = table.displayCell(for: row, at: colIdx, placeholder: "—")
+        guard base != "—",
+              decimalPlaces > 0,
+              colIdx < row.sortValues.count,
+              let num = row.sortValues[colIdx],
+              num.isFinite else {
+            return base
+        }
+        let stripped = base.replacingOccurrences(of: ",", with: "")
+        let body = stripped.hasPrefix("-") ? stripped.dropFirst() : stripped[...]
+        let parts = body.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count <= 2,
+              !parts[0].isEmpty,
+              parts.allSatisfy({ p in p.allSatisfy(\.isASCII) && p.allSatisfy(\.isNumber) }) else {
+            return base
+        }
+        let epsilon = 0.5 * pow(10.0, -Double(decimalPlaces))
+        let cleanVal = abs(num) < epsilon ? 0.0 : num
+        let formatted = String(format: "%.\(decimalPlaces)f", cleanVal)
+        return SummaryTableResult.formatGroupedNumericString(formatted)
+    }
+
     private var columns: [ScientificTableColumn] {
         result.columns.enumerated().map { idx, col in
             let accent: Color? = col.accentARGB.map { argb in
@@ -986,6 +1169,7 @@ struct ScientificSummaryTableView: View {
                     blue: Double(argb & 0xFF) / 255.0
                 )
             }
+            let decimals = columnDecimalPlaces(for: idx, in: result)
             let titleWidth = CGFloat(col.title.count) * 6.8 + 26
             let width: ScientificColumnWidth = {
                 if idx == 0 {
@@ -997,7 +1181,7 @@ struct ScientificSummaryTableView: View {
                     return .flexible(min: minW, ideal: minW + 16, max: 220)
                 }
                 let maxCellChars = result.rows.prefix(120).reduce(0) { best, row in
-                    max(best, result.displayCell(for: row, at: idx, placeholder: "—").count)
+                    max(best, formattedSummaryCell(in: result, row: row, colIdx: idx, decimalPlaces: decimals).count)
                 }
                 let contentWidth = CGFloat(maxCellChars) * 6.9 + 18
                 let floorW: CGFloat = (col.title == "N") ? 46 : 78
@@ -1018,11 +1202,12 @@ struct ScientificSummaryTableView: View {
     private var partitionSortedRows: [ScientificTableRow] {
         let sorted = ScientificSummaryTableSorter.sortedResult(result, by: activeSortSpec)
         let cols = sorted.columns
+        let colDecimals = cols.indices.map { columnDecimalPlaces(for: $0, in: sorted) }
         return sorted.rows.map { row in
             var map: [String: ScientificCellContent] = [:]
             map.reserveCapacity(cols.count)
             for (idx, col) in cols.enumerated() {
-                let text = sorted.displayCell(for: row, at: idx, placeholder: "—")
+                let text = formattedSummaryCell(in: sorted, row: row, colIdx: idx, decimalPlaces: colDecimals[idx])
                 let isPlaceholder = (text == "—")
                 let num: Double? = isPlaceholder ? nil : (idx < row.sortValues.count ? row.sortValues[idx] : nil)
                 map[col.id] = ScientificCellContent(
@@ -1078,9 +1263,8 @@ struct ScientificSummaryTableView: View {
                         .help("View all \(result.notes.count) summary notes")
                         .popover(isPresented: $showNotesPopover, arrowEdge: .bottom) {
                             VStack(alignment: .leading, spacing: 8) {
-                                Text("SUMMARY NOTES (\(result.notes.count))")
-                                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                                    .tracking(0.5)
+                                Text("Summary notes (\(result.notes.count))")
+                                    .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(Darkroom.secondary)
                                 Divider().overlay(Darkroom.hairline)
                                 ScrollView {
@@ -1152,23 +1336,27 @@ private struct SummaryOptionChip: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity)
+                .frame(height: 24)
                 .padding(.horizontal, 6)
-                .padding(.vertical, 4.5)
                 .background(
                     isSelected
                         ? Color.white.opacity(isHovered ? 0.20 : 0.16)
-                        : (isHovered ? Color.white.opacity(0.09) : Darkroom.card),
-                    in: RoundedRectangle(cornerRadius: 6)
+                        : (isHovered ? Color.white.opacity(0.10) : Color.white.opacity(0.06)),
+                    in: RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(
-                            isSelected
-                                ? Color.white.opacity(0.38)
-                                : (isHovered ? Color.white.opacity(0.20) : Darkroom.hairline),
-                            lineWidth: 1
-                        )
-                )
+                .overlay {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.16), .clear],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.5
+                            )
+                    }
+                }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1221,6 +1409,7 @@ struct ScientificSummaryBar: View {
     var availableChannels: [String] = []
     var effectiveGrouping: SummaryGrouping? = nil
     var showCategoryToggles: Bool = true
+    var showSpotsCategoryToggle: Bool = true
     var showModeToggle: Bool = true
     var showHighlightPills: Bool = true
     @Binding var showSummaryTable: Bool
@@ -1265,12 +1454,7 @@ struct ScientificSummaryBar: View {
     }
 
     private var showExtraColumnToggles: Bool {
-        showCategoryToggles && (
-            displayedGrouping.isWidePivot
-                || !perEntityGroupings.isEmpty
-                || availableGroupings.contains(.byROI)
-                || availableGroupings.contains(.byMaskLayer)
-        )
+        showCategoryToggles && (displayedGrouping.isWidePivot || !perEntityGroupings.isEmpty)
     }
 
     @ViewBuilder
@@ -1298,22 +1482,12 @@ struct ScientificSummaryBar: View {
                 .fixedSize()
         }
         .padding(.horizontal, 8.5)
-        .padding(.vertical, 4)
-        .frame(minHeight: 24)
+        .frame(height: 24)
         .background(
             showConfigPopover
                 ? Color.white.opacity(0.16)
-                : (isConfigHovered ? Color.white.opacity(0.10) : Darkroom.card),
-            in: RoundedRectangle(cornerRadius: 6)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .stroke(
-                    showConfigPopover
-                        ? Color.white.opacity(0.36)
-                        : (isConfigHovered ? Color.white.opacity(0.22) : Darkroom.hairline),
-                    lineWidth: 1
-                )
+                : (isConfigHovered ? Color.white.opacity(0.10) : Color.white.opacity(0.06)),
+            in: RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
         )
         .contentShape(Rectangle())
     }
@@ -1349,6 +1523,7 @@ struct ScientificSummaryBar: View {
                         configureButtonLabel(primary: fullPrimary, secondary: nil)
                         configureButtonLabel(primary: "Configure", secondary: nil)
                     }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .onHover { isConfigHovered = $0 }
@@ -1388,51 +1563,65 @@ struct ScientificSummaryBar: View {
             Spacer(minLength: 4)
 
             if isShowingSummary {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 5) {
-                        Button("Copy TSV") {
-                            copySummaryTSV(sortedExportSummary)
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .fixedSize()
-                        .disabled(!canExport)
-                        .help("Copy the displayed summary table as tab-separated values")
-
-                        Button("Copy MD") {
-                            copySummaryMarkdown(sortedExportSummary)
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .fixedSize()
-                        .disabled(!canExport)
-                        .help("Copy the displayed summary table as formatted Markdown")
-
-                        Button("Save CSV…") {
-                            saveSummaryCSV(sortedExportSummary)
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .fixedSize()
-                        .disabled(!canExport)
-                        .help("Save the displayed summary table as CSV")
+                if hideDuplicateTSVCSV {
+                    Button("Copy MD") {
+                        copySummaryMarkdown(sortedExportSummary)
                     }
-
-                    Button {
-                        showSummaryExportPopover.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("Export Summary")
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: showSummaryExportPopover))
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
                     .fixedSize()
                     .disabled(!canExport)
-                    .help("Copy or save the displayed summary table (TSV, Markdown, CSV)")
-                    .popover(isPresented: $showSummaryExportPopover, arrowEdge: .bottom) {
-                        summaryExportPopoverContent(sortedExportSummary: sortedExportSummary)
+                    .help("Copy the displayed summary table as formatted Markdown")
+                    .layoutPriority(3)
+                } else {
+                    let tsvLabel = "Copy \(exportButtonPrefix)TSV"
+                    let mdLabel = "Copy \(exportButtonPrefix)MD"
+                    let csvLabel = "Save \(exportButtonPrefix)CSV…"
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 5) {
+                            Button(tsvLabel) {
+                                copySummaryTSV(sortedExportSummary)
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .fixedSize()
+                            .disabled(!canExport)
+                            .help("Copy the displayed summary table as tab-separated values")
+
+                            Button(mdLabel) {
+                                copySummaryMarkdown(sortedExportSummary)
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .fixedSize()
+                            .disabled(!canExport)
+                            .help("Copy the displayed summary table as formatted Markdown")
+
+                            Button(csvLabel) {
+                                saveSummaryCSV(sortedExportSummary)
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .fixedSize()
+                            .disabled(!canExport)
+                            .help("Save the displayed summary table as CSV")
+                        }
+
+                        Button {
+                            showSummaryExportPopover.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("Export Summary")
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: showSummaryExportPopover))
+                        .fixedSize()
+                        .disabled(!canExport)
+                        .help("Copy or save the displayed summary table (TSV, Markdown, CSV)")
+                        .popover(isPresented: $showSummaryExportPopover, arrowEdge: .bottom) {
+                            summaryExportPopoverContent(sortedExportSummary: sortedExportSummary)
+                        }
                     }
+                    .layoutPriority(3)
                 }
-                .layoutPriority(3)
             }
         }
         .padding(.horizontal, 12)
@@ -1468,18 +1657,22 @@ struct ScientificSummaryBar: View {
 
     private func summaryExportPopoverContent(sortedExportSummary: SummaryTableResult) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            SummaryExportRowButton(title: "Copy Summary TSV", symbol: "doc.on.clipboard") {
-                showSummaryExportPopover = false
-                copySummaryTSV(sortedExportSummary)
+            if !hideDuplicateTSVCSV {
+                SummaryExportRowButton(title: "Copy \(exportButtonPrefix)TSV", symbol: "doc.on.clipboard") {
+                    showSummaryExportPopover = false
+                    copySummaryTSV(sortedExportSummary)
+                }
             }
             SummaryExportRowButton(title: "Copy Markdown", symbol: "doc.text") {
                 showSummaryExportPopover = false
                 copySummaryMarkdown(sortedExportSummary)
             }
-            Divider().overlay(Darkroom.hairline).padding(.vertical, 2)
-            SummaryExportRowButton(title: "Save Summary CSV…", symbol: "tablecells") {
-                showSummaryExportPopover = false
-                saveSummaryCSV(sortedExportSummary)
+            if !hideDuplicateTSVCSV {
+                Divider().overlay(Darkroom.hairline).padding(.vertical, 2)
+                SummaryExportRowButton(title: "Save \(exportButtonPrefix)CSV…", symbol: "tablecells") {
+                    showSummaryExportPopover = false
+                    saveSummaryCSV(sortedExportSummary)
+                }
             }
         }
         .padding(8)
@@ -1502,22 +1695,22 @@ struct ScientificSummaryBar: View {
                     VStack(alignment: .leading, spacing: 8) {
                         if showDualGroupingSections {
                             VStack(alignment: .leading, spacing: 5) {
-                                Text("ACROSS ALL")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(Darkroom.tertiary)
+                                Text("Across all")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(Darkroom.secondary)
                                 groupingGrid(acrossAll)
                             }
                             VStack(alignment: .leading, spacing: 5) {
-                                Text("PER ENTITY (WIDE COLUMNS)")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(Darkroom.tertiary)
+                                Text("Per entity (wide columns)")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(Darkroom.secondary)
                                 groupingGrid(perEntity)
                             }
                         } else {
                             VStack(alignment: .leading, spacing: 5) {
-                                Text(perEntity.isEmpty ? "GROUP BY" : "PER ENTITY (WIDE COLUMNS)")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(Darkroom.tertiary)
+                                Text(perEntity.isEmpty ? "Group by" : "Per entity (wide columns)")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(Darkroom.secondary)
                                 groupingGrid(availableGroupings)
                             }
                         }
@@ -1526,9 +1719,9 @@ struct ScientificSummaryBar: View {
 
                 // Statistical Presets
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("STATISTICAL PRESETS")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Darkroom.tertiary)
+                    Text("Statistical presets")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Darkroom.secondary)
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], alignment: .leading, spacing: 6) {
                         ForEach(allPresets) { preset in
                             presetCard(preset)
@@ -1538,9 +1731,9 @@ struct ScientificSummaryBar: View {
 
                 // Metrics
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("STATISTICS")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Darkroom.tertiary)
+                    Text("Statistics")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Darkroom.secondary)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 62), spacing: 5)], alignment: .leading, spacing: 5) {
                         ForEach(SummaryMetric.allCases) { metric in
                             let selected = config.effectiveMetrics.contains(metric)
@@ -1568,25 +1761,34 @@ struct ScientificSummaryBar: View {
 
                 // Categories & Extra Per-Entity Columns
                 if showCategoryToggles {
+                    let activeCategoryCount =
+                        (config.includeGeometry ? 1 : 0)
+                        + (config.includeIntensity ? 1 : 0)
+                        + ((showSpotsCategoryToggle && config.includeSpots) ? 1 : 0)
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("INCLUDED CATEGORIES")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Darkroom.tertiary)
+                        Text("Included categories")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.secondary)
                         HStack(spacing: 6) {
                             DarkroomTogglePill("Geometry", isOn: config.includeGeometry, compact: true) {
+                                if config.includeGeometry && activeCategoryCount <= 1 { return }
                                 var c = config
                                 c.includeGeometry.toggle()
                                 config = c
                             }
                             DarkroomTogglePill("Intensity", isOn: config.includeIntensity, compact: true) {
+                                if config.includeIntensity && activeCategoryCount <= 1 { return }
                                 var c = config
                                 c.includeIntensity.toggle()
                                 config = c
                             }
-                            DarkroomTogglePill("Spots", isOn: config.includeSpots, compact: true) {
-                                var c = config
-                                c.includeSpots.toggle()
-                                config = c
+                            if showSpotsCategoryToggle {
+                                DarkroomTogglePill("Spots", isOn: config.includeSpots, compact: true) {
+                                    if config.includeSpots && activeCategoryCount <= 1 { return }
+                                    var c = config
+                                    c.includeSpots.toggle()
+                                    config = c
+                                }
                             }
                         }
                     }
@@ -1594,9 +1796,9 @@ struct ScientificSummaryBar: View {
 
                 if showExtraColumnToggles {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("PER-ENTITY COLUMNS")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Darkroom.tertiary)
+                        Text("Per-entity columns")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.secondary)
                         HStack(spacing: 6) {
                             DarkroomTogglePill(
                                 "Spread (SD)",
@@ -1636,9 +1838,9 @@ struct ScientificSummaryBar: View {
                 if availableChannels.count > 1 || config.selectedChannelLabels != nil {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack {
-                            Text("CHANNELS")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(Darkroom.tertiary)
+                            Text("Channels")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Darkroom.secondary)
                             Spacer()
                             if config.selectedChannelLabels != nil {
                                 Button {
@@ -1687,17 +1889,14 @@ struct ScientificSummaryBar: View {
                 // Save custom preset
                 HStack(spacing: 6) {
                     TextField("Save preset name…", text: $newPresetName)
-                        .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11))
+                        .foregroundStyle(Darkroom.text)
+                        .darkroomField(height: 24)
+                        .onSubmit {
+                            saveCustomPreset()
+                        }
                     Button("Save Preset") {
-                        let liveSelectedChannels = config.selectedChannelLabels
-                        let saved = SummaryPresetStore.saveCustomPreset(name: newPresetName, config: config)
-                        var next = saved.config
-                        next.selectedChannelLabels = liveSelectedChannels
-                        config = next
-                        newPresetName = ""
-                        presetsRevision &+= 1
-                        onFeedback?("Saved preset '\(saved.name)'")
+                        saveCustomPreset()
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1709,6 +1908,19 @@ struct ScientificSummaryBar: View {
         .frame(maxHeight: 540)
         .background(Darkroom.sidebar)
         .preferredColorScheme(.dark)
+    }
+
+    private func saveCustomPreset() {
+        let trimmed = newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let liveSelectedChannels = config.selectedChannelLabels
+        let saved = SummaryPresetStore.saveCustomPreset(name: trimmed, config: config)
+        var next = saved.config
+        next.selectedChannelLabels = liveSelectedChannels
+        config = next
+        newPresetName = ""
+        presetsRevision &+= 1
+        onFeedback?("Saved preset '\(saved.name)'")
     }
 
     @ViewBuilder
@@ -1774,13 +1986,22 @@ struct ScientificSummaryBar: View {
                 .padding(.horizontal, 8.5)
                 .padding(.vertical, 6)
                 .background(
-                    isSelected ? Color.white.opacity(0.15) : Darkroom.card,
-                    in: RoundedRectangle(cornerRadius: 6)
+                    isSelected ? Color.white.opacity(0.16) : Darkroom.card,
+                    in: RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(isSelected ? Color.white.opacity(0.36) : Darkroom.hairline, lineWidth: 1)
-                )
+                .overlay {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.16), .clear],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.5
+                            )
+                    }
+                }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

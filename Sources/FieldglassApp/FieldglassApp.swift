@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import SwiftUI
 import FieldglassCore
@@ -10,6 +11,7 @@ import FieldglassCore
 @main
 enum FieldglassMain {
     static func main() {
+        _ = Darwin.signal(SIGPIPE, SIG_IGN)
         let args = Array(CommandLine.arguments.dropFirst())
         if args.contains("--mcp") {
             exit(FieldglassMCPServer.runStdioLoop())
@@ -77,6 +79,7 @@ enum HeadlessCLI {
           [--recipe <r>] apply a saved .fieldglass.json display recipe
           [--mip]        compute Max Intensity Projection across all Z slices
           [--z <1..N>]   select a 1-based Z slice instead of the middle slice
+          [--t <1..N>]   select a 1-based time frame T (default 1)
     """
 
     /// Returns an exit code when the invocation is headless (export / help), nil to launch the GUI.
@@ -85,13 +88,9 @@ enum HeadlessCLI {
             print(usage)
             return 0
         }
-        guard let exportIndex = args.firstIndex(of: "--export") else { return nil }
+        guard args.contains(where: { $0 == "--export" || $0.hasPrefix("--export=") }) else { return nil }
 
-        guard exportIndex + 1 < args.count, !args[exportIndex + 1].hasPrefix("--") else {
-            printError("--export requires an output PNG path.\n\n\(usage)")
-            return 2
-        }
-        let outputURL = resolve(args[exportIndex + 1])
+        var outputURL: URL?
         var showRaw = false
         var showClip = false
         var showMasks = false
@@ -103,98 +102,176 @@ enum HeadlessCLI {
         var recipeURL: URL?
         var computeMIP = false
         var requestedZ: Int?
+        var requestedT: Int = 0
         var inputs: [URL] = []
+        var parsingFlags = true
         var i = 0
         while i < args.count {
-            defer { i += 1 }
-            if i == exportIndex || i == exportIndex + 1 { continue }
-            let a = args[i]
-            switch a {
-            case "--raw": showRaw = true
-            case "--clip": showClip = true
-            case "--masks": showMasks = true
-            case "--scale-bar": showScaleBar = true
-            case "--seams": showSeams = true
-            case "--grid": exportGrid = true
-            case "--diff":
-                guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else {
-                    printError("--diff requires a partner image path.\n\n\(usage)")
-                    return 2
-                }
-                diffPartnerURL = resolve(args[i + 1])
-                i += 1
-            case "--diff-gain":
-                guard i + 1 < args.count else {
-                    printError("--diff-gain requires a positive number (e.g. --diff-gain 3.0).\n\n\(usage)")
-                    return 2
-                }
-                guard let g = Float(args[i + 1]), g.isFinite, g > 0 else {
-                    printError("invalid --diff-gain value '\(args[i + 1])' (must be > 0).\n\n\(usage)")
-                    return 2
-                }
-                diffGain = g
-                i += 1
-            case "--recipe":
-                guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else {
-                    printError("--recipe requires a .fieldglass.json path.\n\n\(usage)")
-                    return 2
-                }
-                recipeURL = resolve(args[i + 1])
-                i += 1
-            case "--mip": computeMIP = true
-            case "--z":
-                guard i + 1 < args.count else {
-                    printError("--z requires a 1-based slice index (>= 1).\n\n\(usage)")
-                    return 2
-                }
-                guard let z1 = Int(args[i + 1]), z1 >= 1 else {
-                    printError("invalid --z slice index '\(args[i + 1])' (must be an integer >= 1).\n\n\(usage)")
-                    return 2
-                }
-                requestedZ = z1 - 1
-                i += 1
-            default:
-                if a.hasPrefix("-") { continue }
-                inputs.append(resolve(a))
+            let rawArg = args[i]
+            i += 1
+            if parsingFlags && rawArg == "--" {
+                parsingFlags = false
+                continue
             }
+            if parsingFlags && rawArg.hasPrefix("-") {
+                let flag: String
+                let inlineValue: String?
+                if rawArg.hasPrefix("--"), let eqIdx = rawArg.firstIndex(of: "=") {
+                    flag = String(rawArg[..<eqIdx])
+                    inlineValue = String(rawArg[rawArg.index(after: eqIdx)...])
+                } else {
+                    flag = rawArg
+                    inlineValue = nil
+                }
+
+                func consumeValue(allowLeadingDash: Bool = false) -> String? {
+                    if let inlineValue {
+                        return inlineValue.isEmpty ? nil : inlineValue
+                    }
+                    guard i < args.count else { return nil }
+                    let next = args[i]
+                    if !allowLeadingDash && next.hasPrefix("-") { return nil }
+                    i += 1
+                    return next
+                }
+
+                if inlineValue != nil,
+                   ["--raw", "--clip", "--masks", "--scale-bar", "--seams", "--grid", "--mip"].contains(flag) {
+                    printError("flag '\(flag)' does not take a value.\n\n\(usage)")
+                    return 2
+                }
+
+                switch flag {
+                case "--export":
+                    guard let val = consumeValue() else {
+                        printError("--export requires an output PNG path.\n\n\(usage)")
+                        return 2
+                    }
+                    outputURL = resolve(val)
+                case "--raw": showRaw = true
+                case "--clip": showClip = true
+                case "--masks": showMasks = true
+                case "--scale-bar": showScaleBar = true
+                case "--seams": showSeams = true
+                case "--grid": exportGrid = true
+                case "--diff":
+                    guard let val = consumeValue() else {
+                        printError("--diff requires a partner image path.\n\n\(usage)")
+                        return 2
+                    }
+                    diffPartnerURL = resolve(val)
+                case "--diff-gain":
+                    guard let val = consumeValue(allowLeadingDash: true) else {
+                        printError("--diff-gain requires a positive number (e.g. --diff-gain 3.0).\n\n\(usage)")
+                        return 2
+                    }
+                    guard let g = Float(val), g.isFinite, g > 0 else {
+                        printError("invalid --diff-gain value '\(val)' (must be > 0).\n\n\(usage)")
+                        return 2
+                    }
+                    diffGain = g
+                case "--recipe":
+                    guard let val = consumeValue() else {
+                        printError("--recipe requires a .fieldglass.json path.\n\n\(usage)")
+                        return 2
+                    }
+                    recipeURL = resolve(val)
+                case "--mip": computeMIP = true
+                case "--z":
+                    guard let val = consumeValue(allowLeadingDash: true) else {
+                        printError("--z requires a 1-based slice index (>= 1).\n\n\(usage)")
+                        return 2
+                    }
+                    guard let z1 = Int(val), z1 >= 1 else {
+                        printError("invalid --z slice index '\(val)' (must be an integer >= 1).\n\n\(usage)")
+                        return 2
+                    }
+                    requestedZ = z1 - 1
+                case "--t":
+                    guard let val = consumeValue(allowLeadingDash: true) else {
+                        printError("--t requires a 1-based time frame index (>= 1).\n\n\(usage)")
+                        return 2
+                    }
+                    guard let t1 = Int(val), t1 >= 1 else {
+                        printError("invalid --t time frame index '\(val)' (must be an integer >= 1).\n\n\(usage)")
+                        return 2
+                    }
+                    requestedT = t1 - 1
+                default:
+                    printError("unrecognized flag '\(rawArg)'.\n\n\(usage)")
+                    return 2
+                }
+                continue
+            }
+            inputs.append(resolve(rawArg))
+        }
+        guard let outputURL else {
+            printError("--export requires an output PNG path.\n\n\(usage)")
+            return 2
         }
         guard !inputs.isEmpty else {
             printError("no input TIFF files or folder given.\n\n\(usage)")
             return 2
         }
 
+        let effectiveShowRaw: Bool
+        let effectiveShowClip: Bool
+        let effectiveShowMasks: Bool
+        let effectiveShowSeams: Bool
+        let effectiveExportGrid: Bool
+        if diffPartnerURL != nil {
+            let unsupported: [String] = [
+                showRaw ? "--raw" : nil,
+                showMasks ? "--masks" : nil,
+                showClip ? "--clip" : nil,
+                showSeams ? "--seams" : nil,
+                exportGrid ? "--grid" : nil,
+            ].compactMap { $0 }
+            if !unsupported.isEmpty {
+                printWarning("--diff does not support \(unsupported.joined(separator: ", ")); ignoring unsupported flag\(unsupported.count == 1 ? "" : "s") for stage residual export.")
+            }
+            effectiveShowRaw = false
+            effectiveShowClip = false
+            effectiveShowMasks = false
+            effectiveShowSeams = false
+            effectiveExportGrid = false
+        } else {
+            effectiveShowRaw = showRaw
+            effectiveShowClip = showClip
+            effectiveShowMasks = showMasks
+            effectiveShowSeams = showSeams
+            effectiveExportGrid = exportGrid
+        }
+
         do {
             let started = Date()
-            var bundle = try ChannelLoader.load(urls: inputs, zIndex: requestedZ, tIndex: 0, mip: computeMIP)
+            var bundle = try ChannelLoader.load(urls: inputs, zIndex: requestedZ, tIndex: requestedT, mip: computeMIP)
             if let recipeURL {
                 let recipe = try DisplayRecipe.load(from: recipeURL)
                 bundle = recipe.applied(to: bundle)
             }
             if let partnerURL = diffPartnerURL {
-                let partner = try ChannelLoader.load(urls: [partnerURL], zIndex: requestedZ, tIndex: 0, mip: computeMIP)
+                let partner = try ChannelLoader.load(urls: [partnerURL], zIndex: requestedZ, tIndex: requestedT, mip: computeMIP)
                 try HeadlessExporter.exportStageDifferencePNG(current: bundle, partner: partner, to: outputURL,
                                                               gain: diffGain, showScaleBar: showScaleBar)
-            } else if exportGrid && showSeams {
+            } else if effectiveExportGrid {
                 var cfg = ExportConfiguration()
                 cfg.format = .png
                 cfg.layout = .splitGrid
-                cfg.showRaw = showRaw
-                cfg.showClipOverlay = showClip
-                cfg.showMasks = showMasks
+                cfg.showRaw = effectiveShowRaw
+                cfg.showClipOverlay = effectiveShowClip
+                cfg.showMasks = effectiveShowMasks
                 cfg.showScaleBar = showScaleBar
-                cfg.showStitchSeams = true
+                cfg.showStitchSeams = effectiveShowSeams
                 cfg.splitGridVisibleOnly = false
                 try HeadlessExporter.exportConfigured(bundle: bundle, config: cfg, to: outputURL)
-            } else if exportGrid {
-                try HeadlessExporter.exportSplitGridPNG(bundle: bundle, to: outputURL, showRaw: showRaw,
-                                                        showClipOverlay: showClip, showMasks: showMasks, showScaleBar: showScaleBar)
             } else {
-                try HeadlessExporter.exportPNG(bundle: bundle, to: outputURL, showRaw: showRaw,
-                                               showClipOverlay: showClip, showMasks: showMasks,
-                                               showScaleBar: showScaleBar, showStitchSeams: showSeams)
+                try HeadlessExporter.exportPNG(bundle: bundle, to: outputURL, showRaw: effectiveShowRaw,
+                                               showClipOverlay: effectiveShowClip, showMasks: effectiveShowMasks,
+                                               showScaleBar: showScaleBar, showStitchSeams: effectiveShowSeams)
             }
-            printSummary(bundle: bundle, output: outputURL, showRaw: showRaw, showClip: showClip, showMasks: showMasks,
-                         showScaleBar: showScaleBar, showSeams: showSeams, exportGrid: exportGrid,
+            printSummary(bundle: bundle, output: outputURL, showRaw: effectiveShowRaw, showClip: effectiveShowClip, showMasks: effectiveShowMasks,
+                         showScaleBar: showScaleBar, showSeams: effectiveShowSeams, exportGrid: effectiveExportGrid,
                          diffPartnerURL: diffPartnerURL, diffGain: diffGain,
                          elapsed: Date().timeIntervalSince(started))
             return 0
@@ -284,6 +361,10 @@ enum HeadlessCLI {
     static func printError(_ message: String) {
         FileHandle.standardError.write(Data("fieldglass: error: \(message)\n".utf8))
     }
+
+    static func printWarning(_ message: String) {
+        FileHandle.standardError.write(Data("fieldglass: warning: \(message)\n".utf8))
+    }
 }
 
 // MARK: - App delegate
@@ -317,6 +398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private weak var activeScrollCanvas: CompositorMTKView?
     private weak var activeMagnifyCanvas: CompositorMTKView?
     private weak var lastFocusedDarkroomModel: AppModel?
+    private weak var lastFocusedNonQuickViewModel: AppModel?
     private var openRecentMenu: NSMenu?
     private let initialURLs: [URL]
     private let quickViewURLs: [URL]
@@ -380,12 +462,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private func resolvedLastFocusedDarkroomModel() -> AppModel {
         if let last = lastFocusedDarkroomModel {
-            if last === model || (loadedQuickView.map { last === $0.model } ?? false)
-                || extraDarkroomWindows.contains(where: { $0.model === last }) {
+            if last === model {
+                if window?.isVisible == true { return last }
+            } else if let qv = loadedQuickView, last === qv.model {
+                if qv.isVisible { return last }
+            } else if extraDarkroomWindows.contains(where: { $0.model === last && $0.window.isVisible }) {
                 return last
             }
         }
-        return model
+        if window?.isVisible == true {
+            return model
+        }
+        return extraDarkroomWindows.first(where: { $0.window.isVisible })?.model ?? model
+    }
+
+    private func resolvedLastFocusedNonQuickViewModel() -> AppModel {
+        if let last = lastFocusedNonQuickViewModel {
+            if last === model {
+                if window?.isVisible == true { return last }
+            } else if extraDarkroomWindows.contains(where: { $0.model === last && $0.window.isVisible }) {
+                return last
+            }
+        }
+        if window?.isVisible == true {
+            return model
+        }
+        return extraDarkroomWindows.first(where: { $0.window.isVisible })?.model ?? model
     }
 
     /// Dismisses the topmost visible popover window attached to (or represented by) `win`.
@@ -413,6 +515,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return extraDarkroomWindows.first(where: { $0.window === win })?.model.canvas
     }
 
+    private func model(for win: NSWindow?) -> AppModel? {
+        guard let win else { return nil }
+        if win === window { return model }
+        if let qv = loadedQuickView, win === qv.hudPanel { return qv.model }
+        return extraDarkroomWindows.first(where: { $0.window === win })?.model
+    }
+
     func isDarkroomDocumentWindow(_ win: NSWindow) -> Bool {
         win === window || extraDarkroomWindows.contains(where: { $0.window === win })
     }
@@ -420,6 +529,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func noteWorkbenchWindowFocused(model focusedModel: AppModel?) {
         guard let focusedModel else { return }
         lastFocusedDarkroomModel = focusedModel
+        if !focusedModel.isQuickView {
+            lastFocusedNonQuickViewModel = focusedModel
+        }
     }
 
     /// App-scoped & active-darkroom floating level reconciliation:
@@ -437,9 +549,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     extra.window.level = .normal
                 }
             }
+            if let qvPanel = loadedQuickView?.hudPanel, qvPanel.level != .normal {
+                qvPanel.level = .normal
+            }
             return
         }
 
+        if let qvPanel = loadedQuickView?.hudPanel, qvPanel.level != .floating {
+            qvPanel.level = .floating
+        }
         let mainIsActive = (activeOwner == nil || activeOwner === model)
         workbenchWindows.setFloatingActive(mainIsActive, keepPinnedSingletonsFloating: true)
         for extra in extraDarkroomWindows {
@@ -465,6 +583,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     static var activeWindowModel: AppModel? {
         guard let app = shared else { return nil }
         return app.resolvedOwner(for: NSApp.keyWindow).model
+    }
+
+    /// Active non-QuickView darkroom model (used by Settings sidecar actions & footer status so
+    /// QuickView HUD never hijacks sidecar saves or auto-save toggles).
+    static var activeDarkroomModel: AppModel? {
+        guard let app = shared else { return nil }
+        let candidate = app.resolvedOwner(for: NSApp.keyWindow).model
+        if !candidate.isQuickView {
+            return candidate
+        }
+        return app.resolvedLastFocusedNonQuickViewModel()
     }
 
     /// True while an editable text field (e.g. numeric B/W entry, search, rename) has keyboard focus:
@@ -501,7 +630,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 sourceWindow: self?.window
             )
         }
-        WindowSyncManager.shared.register(model)
+        model.onResetAllWindowPositions = { [weak self] in
+            self?.performResetAllWindowPositions()
+        }
         NSApp.mainMenu = buildMainMenu()
         installStatusItem()
         NSApp.servicesProvider = self
@@ -523,7 +654,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     canvas.handleMagnify(magnification: Double(event.magnification), screenPoint: screenPt)
                     return nil
                 }
-                if event.phase == .began {
+                if event.phase == .mayBegin || event.phase == .began {
                     if let (_, canvas) = self.canvasUnderPointer(for: screenPt), canvas.hasModelBundle {
                         self.activeMagnifyCanvas = canvas
                     } else {
@@ -537,7 +668,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                         return event
                     }
                 }
-                guard let canvas = self.activeMagnifyCanvas, canvas.hasModelBundle else {
+                guard let canvas = self.activeMagnifyCanvas,
+                      canvas.hasModelBundle,
+                      !canvas.isHiddenOrHasHiddenAncestor else {
                     self.activeMagnifyCanvas = nil
                     return event
                 }
@@ -559,7 +692,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     canvas.handleScrollWheel(event, screenPoint: screenPt)
                     return nil
                 }
-                if event.phase == .began || (event.phase == [] && event.momentumPhase == []) {
+                let isUnphased = (event.phase == [] && event.momentumPhase == [])
+                if event.phase == .mayBegin || event.phase == .began || isUnphased {
                     if let (win, canvas) = self.canvasUnderPointer(for: screenPt),
                        canvas.hasModelBundle,
                        !self.isInsideScrollView(screenPoint: screenPt, in: win) {
@@ -569,9 +703,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                         return event
                     }
                 }
-                guard let canvas = self.activeScrollCanvas else { return event }
+                guard let canvas = self.activeScrollCanvas,
+                      canvas.hasModelBundle,
+                      !canvas.isHiddenOrHasHiddenAncestor else {
+                    self.activeScrollCanvas = nil
+                    return event
+                }
                 canvas.handleScrollWheel(event, screenPoint: screenPt)
-                if event.phase == .cancelled || event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+                if isUnphased
+                    || event.phase == .cancelled
+                    || event.momentumPhase == .ended
+                    || event.momentumPhase == .cancelled {
                     self.activeScrollCanvas = nil
                 }
                 return nil
@@ -689,20 +831,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let winNum = NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0)
         guard winNum > 0, let targetWin = NSApp.window(withWindowNumber: winNum) else { return nil }
         guard targetWin.isVisible, targetWin.attachedSheet == nil else { return nil }
-        let candidateCanvas: CompositorMTKView? = {
-            if targetWin === self.window { return self.model.canvas }
-            if let qv = self.loadedQuickView, targetWin === qv.hudPanel { return qv.model.canvas }
+        let owner: (model: AppModel, canvas: CompositorMTKView?)? = {
+            if targetWin === self.window { return (self.model, self.model.canvas) }
+            if let qv = self.loadedQuickView, targetWin === qv.hudPanel { return (qv.model, qv.model.canvas) }
             if let extra = self.extraDarkroomWindows.first(where: { $0.window === targetWin }) {
-                return extra.model.canvas
+                return (extra.model, extra.model.canvas)
             }
             return nil
         }()
-        guard let canvas = candidateCanvas,
+        guard let owner,
+              !owner.model.showCommandPalette,
+              !(owner.model.isLoading && !owner.model.isFolderStepLoading),
+              let canvas = owner.canvas,
               canvas.window === targetWin,
               !canvas.isHiddenOrHasHiddenAncestor else { return nil }
         let winPt = targetWin.convertPoint(fromScreen: screenPoint)
         let canvasPt = canvas.convert(winPt, from: nil)
         guard canvas.bounds.contains(canvasPt) else { return nil }
+        if let content = targetWin.contentView {
+            let hitPt = content.superview?.convert(winPt, from: nil) ?? winPt
+            if let hit = content.hitTest(hitPt), hit !== canvas, !hit.isDescendant(of: canvas) {
+                return nil
+            }
+        }
         return (targetWin, canvas)
     }
 
@@ -729,25 +880,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return .terminateNow
         }
 
-        // Flush any pending auto-save sidecars synchronously first so auto-saved mask edits never cause false prompts.
-        model.flushPendingAutoSaveSidecarIfNeeded(synchronous: true)
-        for extra in extraDarkroomWindows {
-            extra.model.flushPendingAutoSaveSidecarIfNeeded(synchronous: true)
+        // If any window has a pending debounce timer, queued follow-up write, or currently executing
+        // background auto-save write, wait/flush asynchronously via `.terminateLater` (bounded) so
+        // edits written at quit are never truncated or dropped before checking unsaved-work guards.
+        let allModels: [AppModel] = [model] + extraDarkroomWindows.map(\.model)
+        if allModels.contains(where: \.hasPendingOrActiveAutoSaveWork) {
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                    return
+                }
+                let modelsToFlush: [AppModel] = [self.model] + self.extraDarkroomWindows.map(\.model)
+                for m in modelsToFlush where m.hasPendingOrActiveAutoSaveWork {
+                    await m.flushAutoSaveAsync(timeoutSeconds: 10.0)
+                }
+                let guarded = self.collectGuardedWindowsForQuit()
+                if guarded.isEmpty {
+                    self.finalizeTerminationCleanup()
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                    return
+                }
+                self.promptUnsavedWorkBeforeQuit(remaining: guarded, pendingDiscards: [], pendingJobCancels: [])
+            }
+            return .terminateLater
         }
 
-        var guarded: [(window: NSWindow?, model: AppModel)] = []
-        if let win = window, (model.bundle != nil || model.runner.isRunning),
-           modelNeedsCloseOrQuitGuard(model) {
-            guarded.append((win, model))
-        }
-        for extra in extraDarkroomWindows
-            where (extra.model.bundle != nil || extra.model.runner.isRunning) && modelNeedsCloseOrQuitGuard(extra.model) {
-            guarded.append((extra.window, extra.model))
-        }
-        if let qv = loadedQuickView, qv.model.runner.isRunning {
-            guarded.append((qv.hudPanel, qv.model))
-        }
-
+        let guarded = collectGuardedWindowsForQuit()
         if guarded.isEmpty {
             finalizeTerminationCleanup()
             return .terminateNow
@@ -758,11 +916,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return .terminateLater
     }
 
+    private func collectGuardedWindowsForQuit() -> [(window: NSWindow?, model: AppModel)] {
+        var guarded: [(window: NSWindow?, model: AppModel)] = []
+        if let win = window, (model.bundle != nil || model.runner.isRunning || model.isRefittingRegistration),
+           modelNeedsCloseOrQuitGuard(model) {
+            guarded.append((win, model))
+        }
+        for extra in extraDarkroomWindows
+            where (extra.model.bundle != nil || extra.model.runner.isRunning || extra.model.isRefittingRegistration) && modelNeedsCloseOrQuitGuard(extra.model) {
+            guarded.append((extra.window, extra.model))
+        }
+        if let qv = loadedQuickView, (qv.model.runner.isRunning || qv.model.isRefittingRegistration) {
+            guarded.append((qv.hudPanel, qv.model))
+        }
+        return guarded
+    }
+
     private func modelNeedsCloseOrQuitGuard(_ m: AppModel) -> Bool {
         let hasUnsavedCrop = m.isUnsavedCropWorkspace && m.bundle != nil
         let hasDirtyMasks = !m.dirtyMaskLayerIDs.isEmpty && m.bundle != nil
-        let hasRunningJob = m.runner.isRunning
+        let hasRunningJob = m.runner.isRunning || m.isRefittingRegistration
         return hasUnsavedCrop || hasDirtyMasks || hasRunningJob
+    }
+
+    private func cancelRunningBackgroundJobs(on m: AppModel) {
+        if m.runner.isRunning {
+            m.runner.cancel()
+        }
+        m.activeSpatialRegProcess?.cancel()
+        m.activeSpatialRegProcess = nil
+        m.activeSpatialRegTask?.cancel()
+        m.activeSpatialRegTask = nil
+        m.isRefittingRegistration = false
     }
 
     private func promptUnsavedWorkBeforeQuit(
@@ -779,8 +964,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let m = next.model
             let hasUnsavedCrop = m.isUnsavedCropWorkspace && m.bundle != nil
             let hasDirtyMasks = !m.dirtyMaskLayerIDs.isEmpty && m.bundle != nil
-            let hasRunningJob = m.runner.isRunning
+            let hasRunningJob = m.runner.isRunning || m.isRefittingRegistration
             guard hasUnsavedCrop || hasDirtyMasks || hasRunningJob else { continue }
+            let runningJobLabel = m.runner.isRunning ? m.runner.kind.rawValue : "Spatial Registration"
 
             if let win = next.window {
                 if win.isMiniaturized { win.deminiaturize(nil) }
@@ -796,7 +982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 alert.messageText = "Save cropped dataset “\(winTitle)” before quitting?"
                 var details = "This cropped workspace has not been saved yet. Save it as a 16-bit TIFF, .fgproject, or split-channel folder, or discard it."
                 if hasRunningJob {
-                    details += " Quitting will also cancel the running \(m.runner.kind.rawValue) job."
+                    details += " Quitting will also cancel the running \(runningJobLabel) job."
                 }
                 alert.informativeText = details
                 alert.addButton(withTitle: "Save Dataset…")
@@ -809,17 +995,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     let capturedDiscards = discards
                     var capturedCancels = jobCancels
                     if hasRunningJob { capturedCancels.append(m) }
-                    m.presentSaveDatasetPanel(
-                        onSaved: { [weak self] in
-                            self?.promptUnsavedWorkBeforeQuit(
-                                remaining: rest,
-                                pendingDiscards: capturedDiscards,
-                                pendingJobCancels: capturedCancels
-                            )
-                        },
-                        onDismissWithoutSaving: {
-                            NSApp.reply(toApplicationShouldTerminate: false)
-                        }
+                    presentSaveBeforeQuit(
+                        for: m,
+                        windowTitle: winTitle,
+                        hasRunningJob: hasRunningJob,
+                        remaining: rest,
+                        pendingDiscards: capturedDiscards,
+                        pendingJobCancels: capturedCancels
                     )
                     return
                 case .alertSecondButtonReturn:
@@ -835,7 +1017,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 alert.messageText = "Save \(dirtyCount) edited mask layer\(dirtyCount == 1 ? "" : "s") in “\(winTitle)” before quitting?"
                 var details = "Unsaved segmentation mask edits exist in this workspace. Save them before quitting, or discard your mask edits."
                 if hasRunningJob {
-                    details += " Quitting will also cancel the running \(m.runner.kind.rawValue) job."
+                    details += " Quitting will also cancel the running \(runningJobLabel) job."
                 }
                 alert.informativeText = details
                 alert.addButton(withTitle: "Save Dataset / Masks…")
@@ -848,17 +1030,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     let capturedDiscards = discards
                     var capturedCancels = jobCancels
                     if hasRunningJob { capturedCancels.append(m) }
-                    m.presentSaveDatasetPanel(
-                        onSaved: { [weak self] in
-                            self?.promptUnsavedWorkBeforeQuit(
-                                remaining: rest,
-                                pendingDiscards: capturedDiscards,
-                                pendingJobCancels: capturedCancels
-                            )
-                        },
-                        onDismissWithoutSaving: {
-                            NSApp.reply(toApplicationShouldTerminate: false)
-                        }
+                    presentSaveBeforeQuit(
+                        for: m,
+                        windowTitle: winTitle,
+                        hasRunningJob: hasRunningJob,
+                        remaining: rest,
+                        pendingDiscards: capturedDiscards,
+                        pendingJobCancels: capturedCancels
                     )
                     return
                 case .alertSecondButtonReturn:
@@ -870,7 +1048,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     return
                 }
             } else {
-                alert.messageText = "Cancel running \(m.runner.kind.rawValue) job in “\(winTitle)” and quit?"
+                alert.messageText = "Cancel running \(runningJobLabel) job in “\(winTitle)” and quit?"
                 alert.informativeText = "A background processing job is still running. Quitting now will terminate the subprocess."
                 alert.addButton(withTitle: "Stop Job & Quit")
                 alert.addButton(withTitle: "Cancel")
@@ -888,7 +1066,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         // All windows confirmed: apply deferred destructive discard & job-cancel actions atomically before exiting.
         for m in jobCancels {
-            m.runner.cancel()
+            cancelRunningBackgroundJobs(on: m)
         }
         for m in discards {
             m.isUnsavedCropWorkspace = false
@@ -899,21 +1077,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NSApp.reply(toApplicationShouldTerminate: true)
     }
 
+    private func presentSaveBeforeQuit(
+        for m: AppModel,
+        windowTitle: String,
+        hasRunningJob: Bool,
+        remaining: [(window: NSWindow?, model: AppModel)],
+        pendingDiscards: [AppModel],
+        pendingJobCancels: [AppModel]
+    ) {
+        m.presentSaveDatasetPanel(
+            onSaved: { [weak self] in
+                guard let self else {
+                    NSApp.reply(toApplicationShouldTerminate: false)
+                    return
+                }
+                let stillDirty = (m.isUnsavedCropWorkspace || !m.dirtyMaskLayerIDs.isEmpty) && m.bundle != nil
+                if stillDirty {
+                    switch m.promptRemainingUnsavedAfterPartialSave(
+                        documentTitle: windowTitle,
+                        actionDescription: "quitting",
+                        discardButtonTitle: hasRunningJob ? "Discard & Stop Job" : "Discard Remaining"
+                    ) {
+                    case .saveAgain:
+                        self.presentSaveBeforeQuit(
+                            for: m,
+                            windowTitle: windowTitle,
+                            hasRunningJob: hasRunningJob,
+                            remaining: remaining,
+                            pendingDiscards: pendingDiscards,
+                            pendingJobCancels: pendingJobCancels
+                        )
+                        return
+                    case .discard:
+                        var nextDiscards = pendingDiscards
+                        nextDiscards.append(m)
+                        self.promptUnsavedWorkBeforeQuit(
+                            remaining: remaining,
+                            pendingDiscards: nextDiscards,
+                            pendingJobCancels: pendingJobCancels
+                        )
+                        return
+                    case .cancel:
+                        NSApp.reply(toApplicationShouldTerminate: false)
+                        return
+                    }
+                }
+                self.promptUnsavedWorkBeforeQuit(
+                    remaining: remaining,
+                    pendingDiscards: pendingDiscards,
+                    pendingJobCancels: pendingJobCancels
+                )
+            },
+            onDismissWithoutSaving: {
+                NSApp.reply(toApplicationShouldTerminate: false)
+            }
+        )
+    }
+
     private func finalizeTerminationCleanup() {
         if let m = pointerZoomMonitor { NSEvent.removeMonitor(m); pointerZoomMonitor = nil }
         if let m = mainKeyMonitor { NSEvent.removeMonitor(m); mainKeyMonitor = nil }
         if let m = keyUpMonitor { NSEvent.removeMonitor(m); keyUpMonitor = nil }
+        cancelRunningBackgroundJobs(on: model)
         model.flushPendingAutoSaveSidecarIfNeeded(synchronous: true)
         workbenchWindows.closeAll()
         model.cleanupStagedCropCacheDirectory()
         model.runner.cleanupStagedTempTIFF()
         for extra in extraDarkroomWindows {
+            cancelRunningBackgroundJobs(on: extra.model)
             extra.model.flushPendingAutoSaveSidecarIfNeeded(synchronous: true)
             extra.workbench.closeAll()
             extra.model.cleanupStagedCropCacheDirectory()
             extra.model.runner.cleanupStagedTempTIFF()
         }
         if let qv = loadedQuickView {
+            cancelRunningBackgroundJobs(on: qv.model)
             qv.model.runner.cleanupStagedTempTIFF()
             qv.close()
         }
@@ -945,6 +1183,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         activeScrollCanvas = nil
         activeMagnifyCanvas = nil
         clearAllSpacePanning()
+        model.endActiveCanvasInteractionsOnFocusLoss()
+        model.canvas?.resetAllDragStates()
+        loadedQuickView?.model.endActiveCanvasInteractionsOnFocusLoss()
+        loadedQuickView?.model.canvas?.resetAllDragStates()
+        for extra in extraDarkroomWindows {
+            extra.model.endActiveCanvasInteractionsOnFocusLoss()
+            extra.model.canvas?.resetAllDragStates()
+        }
         reconcileFloatingLevels(activeOwner: nil, appIsActive: false)
     }
 
@@ -988,7 +1234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         win.title = "Fieldglass"
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
-        win.backgroundColor = NSColor(srgbRed: 0x0B / 255, green: 0x0E / 255, blue: 0x13 / 255, alpha: 1)
+        win.backgroundColor = NSColor(srgbRed: 0x0D / 255.0, green: 0x0D / 255.0, blue: 0x0E / 255.0, alpha: 1)
         win.minSize = NSSize(width: 760, height: 520)
         win.isReleasedWhenClosed = false
         // Finder double-click brings the window to the user's current Space and allows native macOS full-screen.
@@ -1006,8 +1252,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     private func promoteFromQuickView(_ state: ViewStateSnapshot) {
-        showMainWindow()
-        model.adopt(state)
+        model.confirmDiscardUnsavedWorkIfNeeded { [weak self] in
+            guard let self else { return }
+            self.loadedQuickView?.close()
+            self.showMainWindow()
+            self.model.adopt(state)
+        }
     }
 
     // MARK: NSWindowDelegate
@@ -1021,15 +1271,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard let win = notification.object as? NSWindow else { return }
         if win === window {
             lastFocusedDarkroomModel = model
+            lastFocusedNonQuickViewModel = model
             reconcileFloatingLevels(activeOwner: model, appIsActive: NSApp.isActive)
         } else if let match = extraDarkroomWindows.first(where: { $0.window === win }) {
             lastFocusedDarkroomModel = match.model
+            lastFocusedNonQuickViewModel = match.model
             reconcileFloatingLevels(activeOwner: match.model, appIsActive: NSApp.isActive)
         }
     }
 
     func windowDidResignKey(_ notification: Notification) {
         clearAllSpacePanning()
+        if let win = notification.object as? NSWindow {
+            if activeScrollCanvas?.window === win { activeScrollCanvas = nil }
+            if activeMagnifyCanvas?.window === win { activeMagnifyCanvas = nil }
+            model(for: win)?.endActiveCanvasInteractionsOnFocusLoss()
+            canvas(for: win)?.resetAllDragStates()
+        }
     }
 
     /// Prompts to save or discard unsaved cropped workspaces, edited mask layers, or running jobs
@@ -1049,10 +1307,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         let hasUnsavedCrop = targetModel.isUnsavedCropWorkspace && targetModel.bundle != nil
         let hasDirtyMasks = !targetModel.dirtyMaskLayerIDs.isEmpty && targetModel.bundle != nil
-        let hasRunningJob = targetModel.runner.isRunning
+        let hasRunningJob = targetModel.runner.isRunning || targetModel.isRefittingRegistration
         guard hasUnsavedCrop || hasDirtyMasks || hasRunningJob else {
             return true
         }
+        let runningJobLabel = targetModel.runner.isRunning ? targetModel.runner.kind.rawValue : "Spatial Registration"
 
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -1062,7 +1321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             alert.messageText = "Save cropped dataset before closing?"
             var details = "This cropped workspace has not been saved yet. Save it as a 16-bit TIFF or .fgproject, or discard it."
             if hasRunningJob {
-                details += " Closing will also cancel the running \(targetModel.runner.kind.rawValue) job."
+                details += " Closing will also cancel the running \(runningJobLabel) job."
             }
             alert.informativeText = details
             alert.addButton(withTitle: "Save Dataset…")
@@ -1071,19 +1330,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let response = alert.runModal()
             switch response {
             case .alertFirstButtonReturn:
-                targetModel.presentSaveDatasetPanel(onSaved: { [weak sender, weak targetModel] in
-                    if targetModel?.runner.isRunning == true {
-                        targetModel?.runner.cancel()
-                    }
-                    targetModel?.dirtyMaskLayerIDs.removeAll()
-                    sender?.close()
-                })
+                presentSaveBeforeClose(for: targetModel, window: sender, hasRunningJob: hasRunningJob)
                 return false
             case .alertSecondButtonReturn:
                 targetModel.isUnsavedCropWorkspace = false
                 targetModel.dirtyMaskLayerIDs.removeAll()
                 targetModel.cleanupStagedCropCacheDirectory()
-                if hasRunningJob { targetModel.runner.cancel() }
+                if hasRunningJob { cancelRunningBackgroundJobs(on: targetModel) }
                 return true
             default:
                 return false
@@ -1093,7 +1346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             alert.messageText = "Save \(dirtyCount) edited mask layer\(dirtyCount == 1 ? "" : "s") before closing?"
             var details = "Unsaved segmentation mask edits exist in this workspace. Save them before closing, or discard your mask edits."
             if hasRunningJob {
-                details += " Closing will also cancel the running \(targetModel.runner.kind.rawValue) job."
+                details += " Closing will also cancel the running \(runningJobLabel) job."
             }
             alert.informativeText = details
             alert.addButton(withTitle: "Save Dataset / Masks…")
@@ -1102,30 +1355,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let response = alert.runModal()
             switch response {
             case .alertFirstButtonReturn:
-                targetModel.presentSaveDatasetPanel(onSaved: { [weak sender, weak targetModel] in
-                    if targetModel?.runner.isRunning == true {
-                        targetModel?.runner.cancel()
-                    }
-                    targetModel?.dirtyMaskLayerIDs.removeAll()
-                    sender?.close()
-                })
+                presentSaveBeforeClose(for: targetModel, window: sender, hasRunningJob: hasRunningJob)
                 return false
             case .alertSecondButtonReturn:
                 targetModel.dirtyMaskLayerIDs.removeAll()
-                if hasRunningJob { targetModel.runner.cancel() }
+                if hasRunningJob { cancelRunningBackgroundJobs(on: targetModel) }
                 return true
             default:
                 return false
             }
         } else {
-            alert.messageText = "Cancel running \(targetModel.runner.kind.rawValue) job and close?"
+            alert.messageText = "Cancel running \(runningJobLabel) job and close?"
             alert.informativeText = "A background processing job is still running. Closing this window will cancel it."
             alert.addButton(withTitle: "Stop Job & Close")
             alert.addButton(withTitle: "Cancel")
             let response = alert.runModal()
             switch response {
             case .alertFirstButtonReturn:
-                targetModel.runner.cancel()
+                cancelRunningBackgroundJobs(on: targetModel)
                 return true
             default:
                 return false
@@ -1133,19 +1380,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
+    private func presentSaveBeforeClose(
+        for targetModel: AppModel,
+        window sender: NSWindow,
+        hasRunningJob: Bool
+    ) {
+        let winTitle = sender.title.isEmpty ? (targetModel.bundle?.title ?? "Fieldglass") : sender.title
+        targetModel.presentSaveDatasetPanel(onSaved: { [weak self, weak sender, weak targetModel] in
+            guard let self, let sender, let targetModel else { return }
+            let stillDirty = (targetModel.isUnsavedCropWorkspace || !targetModel.dirtyMaskLayerIDs.isEmpty) && targetModel.bundle != nil
+            if stillDirty {
+                switch targetModel.promptRemainingUnsavedAfterPartialSave(
+                    documentTitle: winTitle,
+                    actionDescription: "closing this window",
+                    discardButtonTitle: hasRunningJob ? "Discard & Stop Job" : "Discard & Close"
+                ) {
+                case .saveAgain:
+                    self.presentSaveBeforeClose(for: targetModel, window: sender, hasRunningJob: hasRunningJob)
+                    return
+                case .discard:
+                    targetModel.isUnsavedCropWorkspace = false
+                    targetModel.dirtyMaskLayerIDs.removeAll()
+                    targetModel.cleanupStagedCropCacheDirectory()
+                    if hasRunningJob {
+                        self.cancelRunningBackgroundJobs(on: targetModel)
+                    }
+                    sender.close()
+                    return
+                case .cancel:
+                    return
+                }
+            }
+            if hasRunningJob {
+                self.cancelRunningBackgroundJobs(on: targetModel)
+            }
+            sender.close()
+        })
+    }
+
     /// ⌘W / red close button: drop the bundle, caches, dataset-bound subwindows and GPU textures at once,
     /// so memory returns to baseline and the old image can never reappear when the window is reopened.
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow else { return }
         if closing === window {
-            workbenchWindows.closeDataBoundWindows(keepRunningRunner: true)
+            workbenchWindows.closeDataBoundWindows(keepRunningRunner: !model.runner.wasCancelled)
             model.cleanupStagedCropCacheDirectory()
             model.clear(purgeCaches: true)
             WindowSyncManager.shared.unregister(model)
+            let fallbackVisibleExtra = extraDarkroomWindows.first(where: { $0.window.isVisible })?.model
+            if lastFocusedDarkroomModel === model {
+                lastFocusedDarkroomModel = fallbackVisibleExtra
+            }
+            if lastFocusedNonQuickViewModel === model {
+                lastFocusedNonQuickViewModel = fallbackVisibleExtra
+            }
             return
         }
         if let idx = extraDarkroomWindows.firstIndex(where: { $0.window === closing }) {
             let entry = extraDarkroomWindows.remove(at: idx)
+            let fallbackVisible: AppModel? = (window?.isVisible == true)
+                ? model
+                : extraDarkroomWindows.first(where: { $0.window.isVisible })?.model
+            if lastFocusedDarkroomModel === entry.model {
+                lastFocusedDarkroomModel = fallbackVisible
+            }
+            if lastFocusedNonQuickViewModel === entry.model {
+                lastFocusedNonQuickViewModel = fallbackVisible
+            }
             entry.workbench.closeAll()
             entry.model.cleanupStagedCropCacheDirectory()
             entry.model.clear(purgeCaches: true)
@@ -1158,6 +1459,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let owner = resolvedOwner(for: NSApp.keyWindow)
         if owner.kind != .preferences && owner.kind != .shortcuts {
             lastFocusedDarkroomModel = owner.model
+            if !owner.model.isQuickView {
+                lastFocusedNonQuickViewModel = owner.model
+            }
         }
         if let tab = preferencesTab {
             model.activePreferencesTab = tab
@@ -1220,6 +1524,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 sourceWindow: m?.window
             )
         }
+        m.onResetAllWindowPositions = { [weak self] in
+            self?.performResetAllWindowPositions()
+        }
         WindowSyncManager.shared.register(m)
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
@@ -1230,7 +1537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         win.title = "Fieldglass — Window \(extraDarkroomWindows.count + 2)"
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
-        win.backgroundColor = NSColor(srgbRed: 0x0B / 255, green: 0x0E / 255, blue: 0x13 / 255, alpha: 1)
+        win.backgroundColor = NSColor(srgbRed: 0x0D / 255.0, green: 0x0D / 255.0, blue: 0x0E / 255.0, alpha: 1)
         win.minSize = NSSize(width: 680, height: 480)
         win.isReleasedWhenClosed = false
         win.collectionBehavior = [.moveToActiveSpace, .fullScreenPrimary]
@@ -1239,13 +1546,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let anchorWin = Self.activeWindowModel?.window ?? window
         let targetScreen = anchorWin?.screen ?? NSScreen.main
         let offset = CGFloat((extraDarkroomWindows.count + 1) * 28)
+        let allExistingDarkroomWindows: [NSWindow] = {
+            var existing: [NSWindow] = []
+            if let mainWin = window, mainWin.isVisible, !mainWin.isMiniaturized {
+                existing.append(mainWin)
+            }
+            for extra in extraDarkroomWindows where extra.window.isVisible && !extra.window.isMiniaturized {
+                existing.append(extra.window)
+            }
+            return existing
+        }()
+        let proposed: NSRect
         if let base = anchorWin?.frame {
-            let proposed = NSRect(x: base.minX + offset, y: base.minY - offset, width: win.frame.width, height: win.frame.height)
-            win.setFrame(WindowPlacement.ensureOnScreen(proposed, preferredScreen: targetScreen), display: false)
+            proposed = NSRect(x: base.minX + offset, y: base.minY - offset, width: win.frame.width, height: win.frame.height)
         } else {
             win.center()
-            win.setFrame(WindowPlacement.ensureOnScreen(win.frame, preferredScreen: targetScreen), display: false)
+            proposed = win.frame
         }
+        let cascaded = WindowPlacement.cascadeAvoidingCollision(
+            WindowPlacement.ensureOnScreen(proposed, preferredScreen: targetScreen),
+            against: allExistingDarkroomWindows,
+            on: targetScreen
+        )
+        win.setFrame(WindowPlacement.ensureOnScreen(cascaded, preferredScreen: targetScreen), display: false)
         m.window = win
         extraDarkroomWindows.append((win, m, wm))
         NSApp.activate()
@@ -1282,6 +1605,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 sourceWindow: m?.window
             )
         }
+        m.onResetAllWindowPositions = { [weak self] in
+            self?.performResetAllWindowPositions()
+        }
         WindowSyncManager.shared.register(m)
 
         let anchorWin = sourceWindow ?? Self.activeWindowModel?.window ?? window
@@ -1312,7 +1638,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         win.title = windowTitle
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
-        win.backgroundColor = NSColor(srgbRed: 0x0B / 255, green: 0x0E / 255, blue: 0x13 / 255, alpha: 1)
+        win.backgroundColor = NSColor(srgbRed: 0x0D / 255.0, green: 0x0D / 255.0, blue: 0x0E / 255.0, alpha: 1)
         win.minSize = minSize
         win.isReleasedWhenClosed = false
         win.collectionBehavior = [.moveToActiveSpace, .fullScreenPrimary]
@@ -1403,11 +1729,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         activeModel.flashStatus("Tiled 2 darkroom windows side by side")
     }
 
-    @objc private func menuResetWindowPositions() {
-        workbenchWindows.clearSessionFrames()
-        for extra in extraDarkroomWindows {
-            extra.workbench.clearSessionFrames()
+    private func performResetAllWindowPositions() {
+        let ud = UserDefaults.standard
+        for key in ud.dictionaryRepresentation().keys where key.hasPrefix("NSWindow Frame FieldglassSubwindow_") {
+            ud.removeObject(forKey: key)
         }
+        workbenchWindows.repositionOpenWindows()
+        for extra in extraDarkroomWindows {
+            extra.workbench.repositionOpenWindows()
+        }
+    }
+
+    @objc private func menuResetWindowPositions() {
         activeModel.resetAllWindowPositions()
     }
 
@@ -1459,7 +1792,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
     @objc private func menuFindFilter() {
         let owner = resolvedOwner(for: NSApp.keyWindow)
-        owner.model.triggerFocusSearch(for: owner.kind)
+        if loadedQuickView?.hudPanel != nil && owner.effectiveWindow === loadedQuickView?.hudPanel {
+            return
+        }
+        if owner.kind == .shortcuts {
+            self.model.triggerFocusSearch(for: .shortcuts)
+        } else {
+            owner.model.triggerFocusSearch(for: owner.kind)
+        }
     }
     @objc private func menuDuplicateROI() {
         guard !isEditingText else { return }
@@ -1468,11 +1808,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             owner.model.duplicateSelectedManagedROIs()
         }
     }
+    private func isCommandPaletteBlockingKeyWindow() -> Bool {
+        let owner = resolvedOwner(for: NSApp.keyWindow)
+        guard owner.model.showCommandPalette else { return false }
+        if owner.model === model {
+            return owner.effectiveWindow === window
+        }
+        return extraDarkroomWindows.contains(where: { $0.model === owner.model && $0.window === owner.effectiveWindow })
+    }
+
     @objc private func menuUndo() {
         if isEditingText {
             NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
             return
         }
+        guard !isCommandPaletteBlockingKeyWindow() else { return }
         if activeModel.canUndo {
             activeModel.performUndo()
         }
@@ -1482,6 +1832,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
             return
         }
+        guard !isCommandPaletteBlockingKeyWindow() else { return }
         if activeModel.canRedo {
             activeModel.performRedo()
         }
@@ -1550,31 +1901,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             quickView.show(urls: paths)
         case "open-stack":
             showMainWindow()
-            model.pendingOpenWithSeams = wantsSeams
-            model.pendingSchemeDiffURL = diffURL
-            model.pendingSchemeRecipeURL = recipeURL
-            model.pendingSchemePanel = panelName
-            if paths.count == 1, paths[0].pathExtension.lowercased() == "fgproject" {
-                model.openProjectSession(from: paths[0])
-            } else if paths.count == 1 {
-                let first = paths[0]
-                let startLoadToken = model.loadToken
-                model.beginImmediateLoadingFeedback(
-                    title: first.lastPathComponent,
-                    stage: "Opening…",
-                    detail: "Scanning sibling channels…",
-                    isRemoteVolume: RecentItemsStore.looksRemote(first.path),
-                    keepMountedIfOpen: true
-                )
-                Task { [weak self] in
-                    let stack = await Task.detached(priority: .userInitiated) {
-                        ChannelLoader.findSiblingChannelURLs(for: first)
-                    }.value
-                    guard let self, self.model.loadToken == startLoadToken else { return }
-                    self.model.reload(urls: stack.isEmpty ? paths : stack)
+            model.confirmDiscardUnsavedWorkIfNeeded { [weak self] in
+                guard let self else { return }
+                self.model.pendingOpenWithSeams = wantsSeams
+                self.model.pendingSchemeDiffURL = diffURL
+                self.model.pendingSchemeRecipeURL = recipeURL
+                self.model.pendingSchemePanel = panelName
+                if paths.count == 1, paths[0].pathExtension.lowercased() == "fgproject" {
+                    self.model.openProjectSession(from: paths[0])
+                } else if paths.count == 1 {
+                    let first = paths[0]
+                    let startLoadToken = self.model.loadToken
+                    self.model.beginImmediateLoadingFeedback(
+                        title: first.lastPathComponent,
+                        stage: "Opening…",
+                        detail: "Scanning sibling channels…",
+                        isRemoteVolume: RecentItemsStore.looksRemote(first.path),
+                        keepMountedIfOpen: true
+                    )
+                    Task { [weak self] in
+                        let stack = await Task.detached(priority: .userInitiated) {
+                            ChannelLoader.findSiblingChannelURLs(for: first)
+                        }.value
+                        guard let self, self.model.loadToken == startLoadToken else { return }
+                        self.model.reload(urls: stack.isEmpty ? paths : stack)
+                    }
+                } else {
+                    self.model.reload(urls: paths)
                 }
-            } else {
-                model.reload(urls: paths)
             }
         case "fiji":
             Task { [weak self] in
@@ -1790,6 +2144,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         // View
         let view = NSMenu(title: "View")
+        add(view, "Command Palette…", #selector(menuCommandPalette), "p", [.command, .shift])
+        add(view, "Folder Lightbox…", #selector(menuFolderLightbox), "G", [.shift])
+        view.addItem(.separator())
         add(view, "Fit to Window", #selector(menuFit), "0", [])
         add(view, "Actual Size (1:1)", #selector(menuActualSize), "1")
         add(view, "Zoom In", #selector(menuZoomIn), "=", [])
@@ -1818,6 +2175,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(compareSub, "Residual / Difference", #selector(menuDiff), "d", [])
         add(compareSub, "Anaglyph (Cyan / Magenta)", #selector(menuAnaglyph), "", [])
         add(compareSub, "Partner Overlay", #selector(menuPartnerOverlay), "", [])
+        compareSub.addItem(.separator())
+        add(compareSub, "Previous 2-Up Partner FOV", #selector(menuPrevComparePartner), "[", [.command])
+        add(compareSub, "Next 2-Up Partner FOV", #selector(menuNextComparePartner), "]", [.command])
+        add(compareSub, "Swap 2-Up Primary & Partner", #selector(menuSwapTwoUpCompare), "", [])
         compareSub.addItem(.separator())
         add(compareSub, "Registration Error Heatmap", #selector(menuErrorHeatmap), "", [])
         add(compareSub, "Dual-Mask Disagreement", #selector(menuDualMask), "", [])
@@ -1862,6 +2223,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(analyze, "Import Spots CSV…", #selector(menuLoadSpotiflowCSV), "", [])
         add(analyze, "Analysis Studio (Threshold & Colocalization)…", #selector(menuAnalysisStudio), "t", [.command, .shift])
         add(analyze, "Spatial Compartments…", #selector(menuSpatialCompartments), "k", [.command, .option])
+        add(analyze, "Set Scale / Calibration…", #selector(menuSetCalibration), "k", [.command, .shift])
+        analyze.addItem(.separator())
+        add(analyze, "Jump to Best-Focus Z", #selector(menuJumpToBestFocusZ), "", [])
+        add(analyze, "Cell Counter Mode", #selector(menuToggleCellCounterMode), "", [])
         analyze.addItem(.separator())
         add(analyze, "Add Selection to ROI Manager", #selector(menuAddSelectionToROI), "t", [])
         add(analyze, "Measure ROIs", #selector(menuMeasureROIs), "m", [.command, .option])
@@ -2018,7 +2383,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             header.isEnabled = false
             menu.addItem(header)
             for item in projects.prefix(6) {
-                let mi = NSMenuItem(title: "📦 \(item.title)  (\(item.detailBadge))", action: #selector(menuOpenRecentProject(_:)), keyEquivalent: "")
+                let mi = NSMenuItem(title: "\(item.title)  (\(item.detailBadge))", action: #selector(menuOpenRecentProject(_:)), keyEquivalent: "")
+                if let img = NSImage(systemSymbolName: "shippingbox", accessibilityDescription: nil) {
+                    img.isTemplate = true
+                    mi.image = img
+                }
                 mi.target = self
                 mi.representedObject = item.id
                 menu.addItem(mi)
@@ -2037,7 +2406,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             header.isEnabled = false
             menu.addItem(header)
             for folder in folders.prefix(6) {
-                let mi = NSMenuItem(title: "📁 \(folder.name) — \(folder.parentPath)", action: #selector(menuOpenRecentFolder(_:)), keyEquivalent: "")
+                let mi = NSMenuItem(title: "\(folder.name) — \(folder.parentPath)", action: #selector(menuOpenRecentFolder(_:)), keyEquivalent: "")
+                if let img = NSImage(systemSymbolName: "folder", accessibilityDescription: nil) {
+                    img.isTemplate = true
+                    mi.image = img
+                }
                 mi.target = self
                 mi.representedObject = folder.path
                 menu.addItem(mi)
@@ -2103,10 +2476,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuActualSize() { activeModel.actualSize() }
 
     /// Floating workbench windows that forward universal canvas, view, channel & hyperstack shortcuts.
-    /// Excludes Preferences, Pipeline Runner, and Shortcuts (where users type filters or edit paths/commands;
-    /// `Esc`, `⌘Z`, `⇧⌘Z`, `⌘.`, `⌘↩` still work there).
+    /// Excludes Preferences, Pipeline Runner, Shortcuts, and Folder Lightbox (which owns its own star/pick/reject
+    /// and navigation shortcuts; `Esc`, `⌘Z`, `⇧⌘Z`, `⌘.`, `⌘↩` still work where applicable).
     private func supportsFloatingWorkbenchShortcuts(_ kind: WorkbenchWindowKind) -> Bool {
-        kind != .preferences && kind != .runner && kind != .shortcuts
+        kind != .preferences && kind != .runner && kind != .shortcuts && kind != .folderLightbox
     }
 
     private var activeWorkbenchWindowKind: WorkbenchWindowKind? {
@@ -2135,6 +2508,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         // Safe ⌘W: close topmost popover first, else close floating workbench window — never close Darkroom behind!
         if lowerChars == "w", mods == [.command] {
+            if ownerModel.showCommandPalette {
+                ownerModel.showCommandPalette = false
+                return nil
+            }
             if let rawKey = effectiveKey, dismissTopmostPopover(in: rawKey) {
                 return nil
             }
@@ -2146,6 +2523,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 return nil
             }
             return event
+        }
+
+        // Universal ⇧⌘P: toggle fuzzy Command Palette (works even while typing so ⇧⌘P dismisses cleanly).
+        if lowerChars == "p", mods == [.command, .shift], !isQuickViewKey {
+            if ownerModel.showCommandPalette {
+                ownerModel.showCommandPalette = false
+                if let canvas = ownerModel.canvas {
+                    ownerDarkroomWindow?.makeFirstResponder(canvas)
+                }
+            } else {
+                let targetModel = (ownerModel === model) ? ensureDarkroomWindowVisible() : ownerModel
+                if owner.kind != nil || targetModel.window?.isVisible != true {
+                    targetModel.bringMainWindowToFront()
+                }
+                targetModel.showCommandPalette = true
+            }
+            return nil
+        }
+
+        // ⌘[ / ⌘]: step right-pane Partner FOV in Synced 2-Up Folder Compare.
+        if mods == [.command], (rawChars == "[" || rawChars == "]"), !isQuickViewKey,
+           !(ownerModel.showCommandPalette && owner.effectiveWindow === ownerDarkroomWindow),
+           ownerModel.isSideBySideCompareActive {
+            ownerModel.stepComparePartnerInFolder(by: rawChars == "]" ? 1 : -1)
+            return nil
         }
 
         // ⌘. in DIPS Runner: stop running job cleanly (never close behind a running subprocess!);
@@ -2162,8 +2564,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
 
         // Universal ⌘F: focus the active window's search / filter field (Sidebar, ROI, Mask, Spot, Spatial, Shortcuts).
-        if lowerChars == "f", mods == [.command] {
-            ownerModel.triggerFocusSearch(for: owner.kind)
+        if lowerChars == "f", mods == [.command], !isQuickViewKey,
+           !(ownerModel.showCommandPalette && owner.effectiveWindow === ownerDarkroomWindow) {
+            if owner.kind == .shortcuts {
+                self.model.triggerFocusSearch(for: .shortcuts)
+            } else {
+                ownerModel.triggerFocusSearch(for: owner.kind)
+            }
             return nil
         }
 
@@ -2173,6 +2580,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if lowerChars == "z", (mods == [.command] || mods == [.command, .shift]) {
             if editing {
                 return event
+            }
+            guard !(ownerModel.showCommandPalette && owner.effectiveWindow === ownerDarkroomWindow) else {
+                return nil
             }
             let isRedo = mods.contains(.shift)
             if isRedo {
@@ -2189,9 +2599,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return event
         }
 
-        // Esc while editing text: dispatch cancelOperation so SwiftUI `.onExitCommand` fires cleanly,
-        // then restore the canvas responder on darkroom windows (or blur elsewhere) so ROI keys keep working.
+        // Esc while editing text: dismiss Command Palette first if open, else dispatch cancelOperation so
+        // SwiftUI `.onExitCommand` fires cleanly and restore canvas responder on darkroom windows.
         if event.keyCode == 53, editing {
+            if ownerModel.showCommandPalette {
+                ownerModel.showCommandPalette = false
+                if let canvas = ownerModel.canvas {
+                    ownerDarkroomWindow?.makeFirstResponder(canvas)
+                }
+                return nil
+            }
             NSApp.sendAction(#selector(NSResponder.cancelOperation(_:)), to: nil, from: nil)
             if effectiveKey === window {
                 effectiveKey?.makeFirstResponder(model.canvas)
@@ -2204,6 +2621,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         guard !editing else { return event }
         guard let key = effectiveKey else { return event }
+
+        // While Command Palette is open on the active darkroom window (and focus is outside its search field),
+        // Esc closes the palette, ↑/↓/Return pass through to CommandPaletteView, and all other darkroom keys
+        // are consumed so nothing deletes ROIs/masks or alters canvas state behind the open palette.
+        if ownerModel.showCommandPalette, owner.effectiveWindow === ownerDarkroomWindow, !isQuickViewKey {
+            switch event.keyCode {
+            case 53: // Esc
+                ownerModel.showCommandPalette = false
+                if let canvas = ownerModel.canvas {
+                    ownerDarkroomWindow?.makeFirstResponder(canvas)
+                }
+                return nil
+            case 125, 126, 36, 76: // ↓ / ↑ / Return / Enter
+                return event
+            default:
+                if mods.contains(.command) && (lowerChars == "q" || lowerChars == "h" || lowerChars == "m") {
+                    return event
+                }
+                return nil
+            }
+        }
+
+        // Multi-Class Cell Counter: plain 1–8 switches active counter class instead of toggling channels.
+        if mods.isEmpty, !isQuickViewKey, ownerModel.isCellCounterMode,
+           owner.kind != .exportStudio,
+           (owner.kind.map(supportsFloatingWorkbenchShortcuts) ?? true),
+           let n = Int(lowerChars), (1...8).contains(n) {
+            ownerModel.setActiveCounterClass(n)
+            return nil
+        }
+
+        // ⇧G: open Folder Lightbox / Contact Sheet.
+        if lowerChars == "g", mods == [.shift], !isQuickViewKey,
+           (ownerModel.bundle != nil || !ownerModel.folderTIFFs.isEmpty) {
+            let allowLightbox = owner.kind.map(supportsFloatingWorkbenchShortcuts) ?? true
+            if allowLightbox {
+                ownerModel.openFolderLightbox()
+                return nil
+            }
+        }
 
         // `?` toggles the app-wide singleton Shortcuts overlay.
         if rawChars == "?", nonShiftMods.isEmpty {
@@ -2297,8 +2754,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 return nil
             }
             if let wb = ownerWorkbench, let kind = owner.kind {
+                guard wb.window(for: kind)?.attachedSheet == nil else { return event }
                 let isDrawToolHost = (kind == .roiManager || kind == .maskManager || kind == .spotManager || kind == .analysisStudio || kind == .spatialCompanion)
                 if isDrawToolHost, ownerModel.cancelActiveDrawToolOnly() {
+                    return nil
+                }
+                if ownerModel.consumeSubwindowEscape(for: kind) {
                     return nil
                 }
                 wb.close(kind)
@@ -2431,10 +2892,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let isLabelMask = bundle?.isLabelMask == true
         let isRGB = bundle?.isStandardRGB == true
 
-        // ⌘⌫ in Spots Manager removes the active spot layer (session-only, undoable).
-        if kind == .spotManager, mods == [.command], (event.keyCode == 51 || event.keyCode == 117) {
+        // ⌘⌫ in Spots Manager (Layers & Table tab) removes the active spot layer (session-only, undoable).
+        if kind == .spotManager, ownerModel.activeSpotsTab == .layers, mods == [.command], (event.keyCode == 51 || event.keyCode == 117) {
+            if event.isARepeat { return true }
             if let activeID = ownerModel.activeSpotiflowRun?.id {
                 ownerModel.removeSpotLayer(activeID)
+                return true
+            }
+            return false
+        }
+
+        // ⌘⌫ in Masks Manager removes/trashes the selected mask layer(s) (undoable with ⌘Z; protected upstream files stay on disk).
+        if kind == .maskManager, mods == [.command], (event.keyCode == 51 || event.keyCode == 117) {
+            if event.isARepeat { return true }
+            if !ownerModel.maskLayers.isEmpty, ownerModel.bundle?.isLabelMask != true {
+                ownerModel.maskLayerDeleteKeySignal &+= 1
                 return true
             }
             return false
@@ -2549,6 +3021,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     ownerModel.spotStepRowSignal &+= 1
                     return true
                 }
+                if event.keyCode == 51 || event.keyCode == 117 {
+                    ownerModel.spotDeleteKeySignal &+= 1
+                    return true
+                }
                 if event.keyCode == 36 || event.keyCode == 76,
                    let spotID = ownerModel.selectedSpotID,
                    let targetRun = ownerModel.allSpotiflowRuns.first(where: { $0.id == ownerModel.selectedSpotRunID }) ?? ownerModel.activeSpotiflowRun,
@@ -2590,6 +3066,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             if lowerChars == "f" {
                 guard !isLabelMask else { return false }
                 ownerModel.toggleFullWindowAll(); return true
+            }
+            if lowerChars == "g" {
+                ownerModel.openFolderLightbox(); return true
             }
             if rawChars == "{" || rawChars == "[" {
                 if b.stackDimensions?.hasT == true {
@@ -2789,6 +3268,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuSpatialCompartments() {
         ensureDarkroomWindowVisible().openSpatialCompartments()
     }
+    @objc private func menuSetCalibration() {
+        ensureDarkroomWindowVisible().openCalibrationPopover()
+    }
     @objc private func menuToggleThreshold() { activeModel.toggleThresholdOverlay() }
     @objc private func menuPixelMatrix() { activeModel.togglePixelMatrix() }
     @objc private func menuOpenRegionInNewWindow() { activeModel.openActiveRegionInNewWindow() }
@@ -2812,9 +3294,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuRunSpotiflow() {
         ensureDarkroomWindowVisible().openRunner(.spots)
     }
+    @objc private func menuCommandPalette() {
+        let m = ensureDarkroomWindowVisible()
+        m.showCommandPalette.toggle()
+        if !m.showCommandPalette, let canvas = m.canvas {
+            m.window?.makeFirstResponder(canvas)
+        }
+    }
+    @objc private func menuFolderLightbox() {
+        ensureDarkroomWindowVisible().openFolderLightbox()
+    }
+    @objc private func menuPrevComparePartner() {
+        activeModel.stepComparePartnerInFolder(by: -1)
+    }
+    @objc private func menuNextComparePartner() {
+        activeModel.stepComparePartnerInFolder(by: 1)
+    }
+    @objc private func menuSwapTwoUpCompare() {
+        activeModel.swapTwoUpPrimaryAndPartner()
+    }
+    @objc private func menuJumpToBestFocusZ() {
+        activeModel.computeFocusCurveAndJumpToBestZ(jumpToBest: true)
+    }
+    @objc private func menuToggleCellCounterMode() {
+        let m = ensureDarkroomWindowVisible()
+        m.setCellCounterMode(!m.isCellCounterMode)
+    }
     @objc private func menuPixelGrid() { activeModel.togglePixelGrid() }
     @objc private func menuPeakMip() { activeModel.togglePeakPreservingMip() }
-    @objc private func menuToggleChannel(_ sender: NSMenuItem) { activeModel.toggleVisibility(sender.tag) }
+    @objc private func menuToggleChannel(_ sender: NSMenuItem) {
+        activeModel.toggleVisibility(sender.tag)
+    }
     @objc private func menuSoloChannel(_ sender: NSMenuItem) { activeModel.solo(sender.tag) }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
@@ -2839,6 +3349,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
 
         switch item.action {
+        case #selector(menuCommandPalette):
+            item.state = model.showCommandPalette ? .on : .off
+            return !inQuickView
+        case #selector(menuFolderLightbox):
+            item.state = model.showFolderLightbox ? .on : .off
+            return !inQuickView && (hasBundle || !model.folderTIFFs.isEmpty)
+        case #selector(menuPrevComparePartner), #selector(menuNextComparePartner):
+            return !inQuickView && model.isSideBySideCompareActive && model.folderTIFFs.count > 1
+        case #selector(menuSwapTwoUpCompare):
+            return !inQuickView && model.isSideBySideCompareActive
+        case #selector(menuJumpToBestFocusZ):
+            return !inQuickView && hasBundle && model.bundle?.stackDimensions?.hasZ == true && !model.isComputingFocusCurve
+        case #selector(menuToggleCellCounterMode):
+            item.state = model.isCellCounterMode ? .on : .off
+            return !inQuickView && hasBundle
         case #selector(menuWipe):
             item.state = model.activeCompare == .wipe ? .on : .off
             return !model.splitGrid && (model.canCompare || model.compareMode != .off)
@@ -2915,7 +3440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
             return hasBundle
         case #selector(menuFindFilter):
-            return true
+            return !inQuickView
         case #selector(menuDuplicateROI):
             guard !isEditingText, !inQuickView, hasBundle else { return false }
             if activeWorkbenchWindowKind == .roiManager {
@@ -2935,6 +3460,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 item.title = "Undo"
                 return false
             }
+            if isCommandPaletteBlockingKeyWindow() {
+                item.title = "Undo"
+                return false
+            }
             item.title = model.undoActionName.map { "Undo \($0)" } ?? "Undo"
             return model.canUndo
         case #selector(menuRedo):
@@ -2943,6 +3472,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     item.title = um.redoMenuItemTitle
                     return true
                 }
+                item.title = "Redo"
+                return false
+            }
+            if isCommandPaletteBlockingKeyWindow() {
                 item.title = "Redo"
                 return false
             }
@@ -2975,6 +3508,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return !inQuickView && hasBundle && !isLabelMask
         case #selector(menuSpatialCompartments):
             return !inQuickView && hasBundle && !isLabelMask
+        case #selector(menuSetCalibration):
+            return !inQuickView && hasBundle
         case #selector(menuToggleThreshold):
             item.state = (model.thresholdEnabled && !model.isDepthColorProjectionActive) ? .on : .off
             return !inQuickView && hasBundle && !isLabelMask && !model.isDepthColorProjectionActive

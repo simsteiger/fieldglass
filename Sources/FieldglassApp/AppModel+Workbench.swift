@@ -64,7 +64,19 @@ extension AppModel {
 
     func resetWorkbenchState(preserveReactiveManagers: Bool = false) {
         flushPendingAutoSaveSidecarIfNeeded()
+        enhanceTask?.cancel()
+        enhanceTask = nil
+        enhanceRequestToken &+= 1
+        isComputingEnhancePreview = false
+        enhanceConfig = .off
+        enhanceBeforeAfterHold = false
+        if !enhancedPlanesByChannel.isEmpty {
+            enhancedPlanesByChannel = [:]
+        }
+        enhanceTextureGeneration &+= 1
         compareToken += 1
+        compareTask?.cancel()
+        compareTask = nil
         compareMode = .off
         compareBundle = nil
         compareSource = nil
@@ -72,6 +84,9 @@ extension AppModel {
         compareGeneration += 1
         setSelectedCell(id32: nil)
         activeSignalProfileFilter = nil
+        if gatedCellHighlightIDs != nil {
+            setGatedCellHighlightIDs(nil)
+        }
         showPopulationPopover = false
         showProvenancePopover = false
         showStitchSeams = false
@@ -90,9 +105,18 @@ extension AppModel {
             hiddenSpotLayerIDs = []
             removedSpotLayerIDs = []
         }
+        excludedSpotIDsByRunID = [:]
+        manualAddedSpotsByRunID = [:]
+        showExcludedSpotsInTable = false
+        curatedSpotRunsCache = nil
+        spotCurationVersion &+= 1
         spotDetectionChannelIndices = []
         spotDetectionChannelsInitialized = false
         isRunningInstantSpots = false
+        fijiRSFISHBatchToken &+= 1
+        fijiRSFISHBatchTask?.cancel()
+        fijiRSFISHBatchTask = nil
+        fijiRSFISHQueueProgress = nil
         fijiRSFishWatchCleanup?()
         fijiRSFishWatchCleanup = nil
         fijiRSFishWatchTask?.cancel()
@@ -134,6 +158,8 @@ extension AppModel {
         roiMeasureTask?.cancel()
         roiMeasureTask = nil
         roiMeasureToken &+= 1
+        roiMeasureDebounceTask?.cancel()
+        roiMeasureDebounceTask = nil
         spotCellCountsCache = nil
         // Multi-ROI, Threshold, Colocalization, Pixel Matrix & Fiji Round-Trip state MUST reset on image switch
         // so ROIs and analyses from one image can NEVER leak or reappear on another image.
@@ -149,14 +175,24 @@ extension AppModel {
         draggingROIID = nil
         draggingROILastImagePt = nil
         resizingROICorner = nil
+        resetROIInteractionState()
+        roiInteraction.lockedDragTileIndex = nil
+        roiInteraction.lastHitTestedTileIndex = nil
+        canvas?.resetAllDragStates()
         roiMeasurements = []
         maskLayers = []
         activeMaskLayerID = nil
         bundleMaskSourceLayerID = nil
         dirtyMaskLayerIDs = []
+        maskLayerEditGenerations = [:]
+        pendingAutoSaveAfterCurrentWrite = false
+        roiSidecarLoadFailed = false
+        isRestoringSavedROIs = false
+        loadedOrWrittenFGMaskPaths = []
         removedMaskLayerPaths = []
         maskPlanes32ByID = [:]
         effectiveMask32Cache = [:]
+        effectiveMask16Cache = [:]
         lastMaskStats = nil
         isExtractingMaskStats = false
         maskStatsScope = .fullImage
@@ -194,12 +230,18 @@ extension AppModel {
 
     // MARK: Stage & Partner compare (W wipe · D residual · Anaglyph C/M)
 
-    /// A same-shape partner exists: external partner (⌘D / .fgspatial), cached stage, another stage on disk, or raw sibling planes.
-    var canCompare: Bool {
-        guard let b = bundle, !b.isLabelMask, !splitGrid else { return false }
+    /// True when any comparison partner exists (regardless of whether Split Grid is currently active).
+    var hasPartnerAvailable: Bool {
+        guard let b = bundle, !b.isLabelMask else { return false }
         if compareSource == .externalPartner && compareBundle != nil { return true }
         guard !b.isStandardRGB else { return false }
         return hasValidStageCache() || b.dipsStages.count > 1 || b.hasAnyRawSibling
+    }
+
+    /// A partner exists for single-viewport compare: external partner (⌘D / .fgspatial, ANY dimensions), cached stage, another stage on disk, or raw sibling planes.
+    var canCompare: Bool {
+        guard !splitGrid else { return false }
+        return hasPartnerAvailable
     }
 
     private var partnerReady: Bool {
@@ -238,6 +280,8 @@ extension AppModel {
         showPartnerBlink = false
         if mode == .off {
             compareToken += 1
+            compareTask?.cancel()
+            compareTask = nil
             compareMode = .off
             isCompareLoading = false
             // Keep an explicitly loaded external partner (.fgspatial / ⌘D) ready for instant re-toggling.
@@ -254,7 +298,7 @@ extension AppModel {
             return
         }
         guard canCompare else {
-            flashStatus("Compare needs a partner image (⌘D), a second DIPS stage, or a raw sibling")
+            flashStatus("Compare needs a partner image (⌃⌘D), a second DIPS stage, or a raw sibling")
             return
         }
         if mode == .wipe {
@@ -274,11 +318,13 @@ extension AppModel {
     /// Picks the partner: loaded external partner → cached stage (0 ms) → async-load the natural neighbour stage → raw sibling planes.
     func resolveCompare() {
         guard let b = bundle, compareMode != .off else { return }
-        if compareSource == .externalPartner, let cb = compareBundle, cb.width == b.width, cb.height == b.height {
+        if compareSource == .externalPartner, compareBundle != nil {
             compareGeneration += 1
             return
         }
         compareToken += 1
+        compareTask?.cancel()
+        compareTask = nil
         if hasValidStageCache(), let cached = stageCache?.bundle,
            cached.width == b.width, cached.height == b.height {
             compareBundle = cached
@@ -315,11 +361,30 @@ extension AppModel {
         let z = b.stackDimensions?.hasZ == true ? displayZ : nil
         let t = displayT
         let mip = isMIP
-        Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) { () -> Result<ChannelBundle, any Error> in
-                Result { try ChannelLoader.load(urls: urls, zIndex: z, tIndex: t, mip: mip) }
-            }.value
-            guard let self, token == self.compareToken else { return }
+        let projKind = zProjectionMode
+        let projRange = zProjectionRange
+        compareTask?.cancel()
+        compareTask = Task { [weak self] in
+            let workTask = Task.detached(priority: .userInitiated) { () -> Result<ChannelBundle, any Error> in
+                if Task.isCancelled { return .failure(CancellationError()) }
+                return Result {
+                    try AppModel.loadStageBundle(
+                        urls: urls,
+                        zIndex: z,
+                        tIndex: t,
+                        mip: mip,
+                        projectionKind: projKind,
+                        zRange: projRange
+                    ).bundle
+                }
+            }
+            let result = await withTaskCancellationHandler {
+                await workTask.value
+            } onCancel: {
+                workTask.cancel()
+            }
+            guard !Task.isCancelled, let self, token == self.compareToken else { return }
+            self.compareTask = nil
             self.isCompareLoading = false
             switch result {
             case .success(let loaded):
@@ -334,6 +399,7 @@ extension AppModel {
                 self.compareGeneration += 1
                 self.requestRedraw()
             case .failure(let error):
+                if error is CancellationError { return }
                 self.compareMode = .off
                 self.compareSource = nil
                 self.errorMessage = error.localizedDescription
@@ -343,10 +409,10 @@ extension AppModel {
     }
 
     /// Called after any same-FOV bundle install (slice, stage swap, blink): the partner must be re-resolved.
-    /// External partner bundles (`⌘D` / `.fgspatial`) are preserved across Z/T/MIP/Stage changes.
+    /// External partner bundles (`⌘D` / `.fgspatial`) are preserved untouched across Z/T/MIP/Stage changes
+    /// without bumping `compareGeneration` or forcing redundant GPU texture re-uploads.
     func refreshCompareAfterInstall() {
         if compareSource == .externalPartner, compareBundle != nil {
-            compareGeneration += 1
             return
         }
         guard compareMode != .off else { return }
@@ -369,9 +435,9 @@ extension AppModel {
                 return showRaw ? (match.rawPlane ?? match.plane) : match.plane
             }
         case .externalPartner?:
-            guard let cb = compareBundle, cb.width == b.width, cb.height == b.height else { return [] }
-            // Load ALL channels of multi-channel partner images (e.g. 4-channel confocal 405/488/561/637)
-            // rather than truncating to primary's channel count.
+            guard let cb = compareBundle else { return [] }
+            // Load ALL channels of multi-channel partner images (any dimensions: Metal samples against independent partnerWidth × partnerHeight!)
+            // rather than truncating to primary's channel count or rejecting mismatched FOV sizes.
             return Array(cb.channels.prefix(Self.maxChannels)).map { $0.plane }
         case .rawSibling?:
             return channels.map { ch in
@@ -433,17 +499,29 @@ extension AppModel {
         return b.hasMaskOverlay || b.isLabelMask || spatialMaskA != nil || spatialMaskB != nil
     }
 
+    /// Lossless 32-bit label under an image pixel, independent of the mask-overlay visibility toggle.
+    func cellLabel32(atPixel p: PixelCoord) -> UInt32? {
+        guard let b = bundle else { return nil }
+        if b.isLabelMask {
+            if let m32 = activeMask32Plane(for: b) ?? b.maskPlane32 {
+                let raw = m32.maskLabel32(atX: p.x, y: p.y)
+                return raw > 0 ? raw : nil
+            }
+            let raw = b.channels.first?.plane.maskLabel32(atX: p.x, y: p.y) ?? 0
+            return raw > 0 ? raw : nil
+        }
+        if let m32 = activeMask32Plane(for: b) {
+            let raw = m32.maskLabel32(atX: p.x, y: p.y)
+            return raw > 0 ? raw : nil
+        }
+        let raw = b.maskLabel32(atX: p.x, y: p.y)
+        return raw > 0 ? raw : nil
+    }
+
     /// Label under an image pixel, independent of the mask-overlay visibility toggle.
     func cellLabel(atPixel p: PixelCoord) -> UInt16? {
-        guard let b = bundle else { return nil }
-        let id: UInt16?
-        if b.isLabelMask {
-            id = b.channels.first?.plane.sample(x: p.x, y: p.y)
-        } else {
-            id = b.maskPlane?.sample(x: p.x, y: p.y)
-        }
-        guard let id, id > 0 else { return nil }
-        return id
+        guard let raw = cellLabel32(atPixel: p), raw <= UInt32(UInt16.max) else { return nil }
+        return UInt16(raw)
     }
 
     /// Returns true when the device point lies on a labelled cell (used to guard double-click Fit).
@@ -460,7 +538,7 @@ extension AppModel {
             if (m32.label(x: x, y: y) ?? 0) > 0 { return true }
             return false
         }
-        return cellLabel(atPixel: PixelCoord(x: x, y: y)) != nil
+        return cellLabel32(atPixel: PixelCoord(x: x, y: y)) != nil
     }
 
     /// Canvas click: labelled cell → select (supports 32-bit spatial cell IDs > 65,535); background → clear.
@@ -483,7 +561,7 @@ extension AppModel {
             selectCell32(id: lid > 0 ? lid : nil)
             return
         }
-        selectCell(id: cellLabel(atPixel: PixelCoord(x: x, y: y)))
+        selectCell32(id: cellLabel32(atPixel: PixelCoord(x: x, y: y)))
     }
 
     func selectCell(id: UInt16?) {
@@ -495,6 +573,9 @@ extension AppModel {
     }
 
     var selectedCellStats: DIPSCellStats? {
+        if let id32 = selectedCellID32, let hit = bundle?.cellTable?.cellsByID32[id32] {
+            return hit
+        }
         guard let id = selectedCellID else { return nil }
         return bundle?.cellTable?.cellsByID[id]
     }
@@ -515,8 +596,16 @@ extension AppModel {
             }
         }
         selectCell(id: id)
-        if let s = bundle?.cellTable?.cellsByID[id], let cx = s.centroidX, let cy = s.centroidY {
-            focus(onImage: CGPoint(x: cx, y: cy), atScale: 2.0)
+        if let b = bundle, let s = b.cellTable?.cellsByID[id], let cx = s.centroidX, let cy = s.centroidY {
+            var targetX = cx
+            var targetY = cy
+            if b.overviewDownsampleFactor > 1, b.width > 0, b.height > 0 {
+                let sx = b.originalWidth.map { Double($0) / Double(b.width) } ?? Double(b.overviewDownsampleFactor)
+                let sy = b.originalHeight.map { Double($0) / Double(b.height) } ?? Double(b.overviewDownsampleFactor)
+                if sx > 0 { targetX /= sx }
+                if sy > 0 { targetY /= sy }
+            }
+            focus(onImage: CGPoint(x: targetX, y: targetY), atScale: 2.0)
             return
         }
         if let mask = activeMaskLayer?.effectivePlane() ?? bundle?.maskPlane,
@@ -582,7 +671,9 @@ extension AppModel {
         let targetTileIndex = gridLayout != nil ? max(0, tiles.count - 1) : 0
         let tileRectPx = tiles.indices.contains(targetTileIndex) ? tiles[targetTileIndex].rect : CGRect(origin: .zero, size: viewportPixelSize)
         let tileRectPt = CGRect(x: tileRectPx.minX / s, y: tileRectPx.minY / s, width: tileRectPx.width / s, height: tileRectPx.height / s)
-        let pillBounds = tileRectPt.insetBy(dx: 76, dy: 52)
+        let pillInsetX = min(76, tileRectPt.width * 0.2)
+        let pillInsetY = min(52, tileRectPt.height * 0.2)
+        let pillBounds = tileRectPt.insetBy(dx: pillInsetX, dy: pillInsetY)
         let largeStitch = overlay.seams.count > 16
         let worstID = overlay.worstSeam?.id
 
@@ -682,6 +773,15 @@ extension AppModel {
                     }
                 }
             )
+        }
+        runner.onSpotiflowSucceeded = { [weak self] outURL, capturedToken in
+            guard let self else { return }
+            if capturedToken >= 0 && capturedToken != self.loadToken { return }
+            self.loadSpotiflowFromDirectory(outURL, onResult: { [weak self] attached in
+                if attached {
+                    self?.runner.lastSpotiflowDidAutoAttach = true
+                }
+            })
         }
         runner.prepare(kind: runnerKind, bundle: bundle)
         showRunnerSheet = true
@@ -835,7 +935,8 @@ extension AppModel {
 
     // MARK: Spotiflow Subpixel Spot Investigator & Multi-Run Comparison (O / ⌥⌘O)
 
-    var allSpotiflowRuns: [SpotiflowRun] {
+    /// Uncurated spot runs (raw detected layers before applying non-destructive exclusions and manual additions).
+    var rawSpotiflowRuns: [SpotiflowRun] {
         var seen = Set<String>()
         var combined: [SpotiflowRun] = []
         // Prefer custom/restored spot runs over auto-discovered bundle runs on ID collision.
@@ -848,6 +949,105 @@ extension AppModel {
         }
         if removedSpotLayerIDs.isEmpty { return combined }
         return combined.filter { !removedSpotLayerIDs.contains($0.id) }
+    }
+
+    var allSpotiflowRuns: [SpotiflowRun] {
+        let raw = rawSpotiflowRuns
+        let hasAnyCuration = !excludedSpotIDsByRunID.isEmpty || !manualAddedSpotsByRunID.isEmpty
+        if !hasAnyCuration {
+            return raw
+        }
+        let key = "\(spotCurationVersion)|\(raw.map { "\($0.id):\($0.dataset.totalCount)" }.joined(separator: ","))"
+        if let cached = curatedSpotRunsCache, cached.key == key {
+            return cached.runs
+        }
+        let curated = raw.map { Self.applySpotCuration(to: $0, excluded: excludedSpotIDsByRunID[$0.id] ?? [], manual: manualAddedSpotsByRunID[$0.id] ?? []) }
+        curatedSpotRunsCache = (key, curated)
+        return curated
+    }
+
+    nonisolated static func applySpotCuration(
+        to run: SpotiflowRun,
+        excluded: Set<Int>,
+        manual: [SpotiflowSpot]
+    ) -> SpotiflowRun {
+        guard !excluded.isEmpty || !manual.isEmpty else { return run }
+        let ds = run.dataset
+        var curatedSpots: [SpotiflowSpot] = []
+        curatedSpots.reserveCapacity(max(0, ds.spots.count - excluded.count) + manual.count)
+        for sp in ds.spots where !excluded.contains(sp.id) {
+            curatedSpots.append(sp)
+        }
+        for sp in manual where !excluded.contains(sp.id) {
+            curatedSpots.append(sp)
+        }
+
+        var spotsPerCell: [UInt32: [Int: Int]] = [:]
+        var totalSpotsPerCell: [UInt32: Int] = [:]
+        var probsByLabel: [String: [Double]] = [:]
+        var inCellByLabel: [String: Int] = [:]
+        var outCellByLabel: [String: Int] = [:]
+        var wavelengthByLabel: [String: Int] = [:]
+        var channelOrder: [String] = ds.channels.map(\.label)
+        var seenLabels = Set(channelOrder)
+
+        for sp in curatedSpots {
+            if seenLabels.insert(sp.channelLabel).inserted {
+                channelOrder.append(sp.channelLabel)
+            }
+            if let wl = sp.wavelengthNm, wavelengthByLabel[sp.channelLabel] == nil {
+                wavelengthByLabel[sp.channelLabel] = wl
+            }
+            probsByLabel[sp.channelLabel, default: []].append(sp.probability)
+            if let cid = sp.cellID, cid > 0 {
+                totalSpotsPerCell[cid, default: 0] += 1
+                spotsPerCell[cid, default: [:]][sp.wavelengthNm ?? 0, default: 0] += 1
+                inCellByLabel[sp.channelLabel, default: 0] += 1
+            } else {
+                outCellByLabel[sp.channelLabel, default: 0] += 1
+            }
+        }
+
+        let origByLabel = Dictionary(ds.channels.map { ($0.label, $0) }, uniquingKeysWith: { first, _ in first })
+        let updatedChannels: [SpotiflowChannelSummary] = channelOrder.compactMap { label in
+            var probs = probsByLabel[label] ?? []
+            let orig = origByLabel[label]
+            if probs.isEmpty && orig == nil { return nil }
+            probs.sort()
+            let medP = probs.isEmpty ? 0 : probs[probs.count / 2]
+            let meanP = probs.isEmpty ? 0 : probs.reduce(0, +) / Double(probs.count)
+            let wl = orig?.wavelengthNm ?? wavelengthByLabel[label]
+            return SpotiflowChannelSummary(
+                id: orig?.id ?? (wl.map { "nm-\($0)" } ?? "lbl-\(label)"),
+                wavelengthNm: wl,
+                label: label,
+                csvURL: orig?.csvURL ?? ds.sourceDirectory,
+                heatmapURL: orig?.heatmapURL,
+                totalSpots: probs.count,
+                medianProbability: medP,
+                meanProbability: meanP,
+                spotsInCells: inCellByLabel[label] ?? 0,
+                spotsOutsideCells: outCellByLabel[label] ?? 0
+            )
+        }
+
+        let curatedDS = SpotiflowDataset(
+            sourceDirectory: ds.sourceDirectory,
+            channels: updatedChannels,
+            spots: curatedSpots,
+            defaultThreshold: ds.defaultThreshold,
+            spotsPerCell: spotsPerCell,
+            totalSpotsPerCell: totalSpotsPerCell,
+            denseCluster: ds.denseCluster,
+            modelName: ds.modelName
+        )
+        return SpotiflowRun(
+            id: run.id,
+            name: run.name,
+            modelName: run.modelName,
+            directory: run.directory,
+            dataset: curatedDS
+        )
     }
 
     var activeSpotiflowRun: SpotiflowRun? {
@@ -899,12 +1099,16 @@ extension AppModel {
     func setSpotCompartmentHighlight(runID: String?, spotIDs: Set<Int>) {
         spotCompartmentHighlightIDs = spotIDs
         spotCompartmentHighlightRunID = spotIDs.isEmpty ? nil : runID
+        compartmentHighlightSpotsCache = nil
+        bumpDisplayRevision()
         requestRedraw()
     }
 
     func clearSpotCompartmentHighlight() {
         spotCompartmentHighlightIDs = []
         spotCompartmentHighlightRunID = nil
+        compartmentHighlightSpotsCache = nil
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -946,15 +1150,16 @@ extension AppModel {
     func openSpotiflowInvestigator(scope explicitScope: SpotInvestigationScope? = nil) {
         if let explicitScope {
             spotInvestigationScope = explicitScope
-        } else if let ctx = activeRegionContext, ctx.rect.width >= 4, ctx.rect.height >= 4 {
-            let r = ctx.rect
-            spotInvestigationScope = .region(minX: r.minX, minY: r.minY, maxX: r.maxX, maxY: r.maxY)
-        } else if let cid = selectedCellID, let ds = effectiveSpotiflow, (ds.totalSpotsPerCell[cid] ?? 0) > 0 {
-            spotInvestigationScope = .cell(cid)
         } else if let sid = selectedSpotID,
                   let targetDS = allSpotiflowRuns.first(where: { $0.id == selectedSpotRunID })?.dataset ?? effectiveSpotiflow,
                   let sp = targetDS.spots.first(where: { $0.id == sid }) {
             spotInvestigationScope = .spotNeighborhood(spotID: sp.id, centerX: sp.xPx, centerY: sp.yPx, radiusPx: 64)
+        } else if let ctx = activeRegionContext, ctx.rect.width >= 4, ctx.rect.height >= 4 {
+            let r = ctx.rect
+            spotInvestigationScope = .region(minX: r.minX, minY: r.minY, maxX: r.maxX, maxY: r.maxY)
+        } else if let cid = selectedCellID32 ?? selectedCellID.map(UInt32.init),
+                  let ds = effectiveSpotiflow, (ds.totalSpotsPerCell[cid] ?? 0) > 0 {
+            spotInvestigationScope = .cell(cid)
         } else if !isFitMode, let vp = currentViewportImageRect(), let b = bundle,
                   vp.width < Double(b.width) * 0.85 || vp.height < Double(b.height) * 0.85 {
             spotInvestigationScope = .viewport(minX: vp.minX, minY: vp.minY, maxX: vp.maxX, maxY: vp.maxY)
@@ -1068,7 +1273,10 @@ extension AppModel {
         flashStatus(spotSyncWithImageChannels ? "Spot channels synced with image channels" : "Independent spot channel controls")
     }
 
-    func invalidateSpotCaches(clearSpatialIndices: Bool = true) {
+    func invalidateSpotCaches(
+        clearSpatialIndices: Bool = true,
+        invalidateCompartmentAnalysis: Bool = false
+    ) {
         spotRevisionToken &+= 1
         spotFilterCache = nil
         spotGridFilterCache = nil
@@ -1081,7 +1289,7 @@ extension AppModel {
             spotSpatialIndexCache = nil
             perLayerSpotSpatialIndices.removeAll()
         }
-        if cachedCompartmentAnalysis != nil {
+        if invalidateCompartmentAnalysis, cachedCompartmentAnalysis != nil {
             invalidateOrRefreshCompartmentAnalysis(debounced: true)
         }
     }
@@ -1146,7 +1354,9 @@ extension AppModel {
     func spotROIBegin(device p: CGPoint) {
         guard spotROIMode, let b = bundle else { return }
         recordUndo("Draw Crop Box")
-        let ip = imagePoint(fromDevice: p)
+        let tile = localize(p).tile ?? 0
+        roiInteraction.lockedDragTileIndex = tile
+        let ip = imagePoint(fromDevice: p, lockedTile: tile)
         let clamped = CGPoint(x: min(max(ip.x, 0), Double(b.width)), y: min(max(ip.y, 0), Double(b.height)))
         spotROIDragStart = clamped
         spotROIRect = CGRect(origin: clamped, size: .zero)
@@ -1154,7 +1364,7 @@ extension AppModel {
 
     func spotROIDrag(device p: CGPoint) {
         guard spotROIMode, let start = spotROIDragStart, let b = bundle else { return }
-        let ip = imagePoint(fromDevice: p)
+        let ip = imagePoint(fromDevice: p, lockedTile: roiInteraction.lockedDragTileIndex)
         let cx = min(max(ip.x, 0), Double(b.width))
         let cy = min(max(ip.y, 0), Double(b.height))
         spotROIRect = CGRect(x: min(start.x, cx), y: min(start.y, cy), width: abs(cx - start.x), height: abs(cy - start.y))
@@ -1164,6 +1374,7 @@ extension AppModel {
         guard spotROIMode else { return }
         spotROIDrag(device: p)
         spotROIDragStart = nil
+        roiInteraction.lockedDragTileIndex = nil
         spotROIMode = false
         let autoSpot = spotROIOpensInvestigatorOnRelease
         spotROIOpensInvestigatorOnRelease = false
@@ -1180,7 +1391,7 @@ extension AppModel {
                     openSpotiflowInvestigator(scope: .spotNeighborhood(spotID: sp.id, centerX: sp.xPx, centerY: sp.yPx, radiusPx: 64))
                 } else {
                     selectCell(atDevice: p)
-                    if let cid = selectedCellID {
+                    if let cid = selectedCellID32 ?? selectedCellID.map(UInt32.init) {
                         openSpotiflowInvestigator(scope: .cell(cid))
                     }
                 }
@@ -1206,6 +1417,10 @@ extension AppModel {
         spotROIMode = false
         spotROIOpensInvestigatorOnRelease = false
         spotROIDragStart = nil
+        resetROIInteractionState()
+        roiInteraction.lockedDragTileIndex = nil
+        roiInteraction.lastHitTestedTileIndex = nil
+        canvas?.resetAllDragStates()
         if analysisScope == .quickCrop {
             setAnalysisScope(.fullImage)
         }
@@ -1217,7 +1432,7 @@ extension AppModel {
 
     /// Cached O(1) spatial hash index for any spot run (shared across canvas rendering and multi-layer hit-testing).
     func spotSpatialIndex(for run: SpotiflowRun) -> SpotiflowSpatialIndex {
-        let key = "\(textureGeneration)|\(run.id)|\(run.dataset.totalCount)"
+        let key = "\(textureGeneration)|\(spotCurationVersion)|\(run.id)|\(run.dataset.totalCount)"
         if let cached = perLayerSpotSpatialIndices[run.id], cached.key == key {
             return cached.index
         }
@@ -1298,6 +1513,8 @@ extension AppModel {
         guard tile.source == .primary || tile.source == .mergedComposite else { return nil }
 
         let ip = imagePoint(fromDevice: devicePoint)
+        let queryX = Double(ip.x) - 0.5
+        let queryY = Double(ip.y) - 0.5
         let s = max(backingScale, 0.5)
         let maxRadiusImg = max(4.5, 18.0 * s / max(scale, 0.05))
         let maxR2 = maxRadiusImg * maxRadiusImg
@@ -1325,7 +1542,7 @@ extension AppModel {
             let colocIDs = spotColocHighlightIDs
             let showConsensus = spotCompareFilter == .all || spotCompareFilter == .consensus
             let showOnlyA = spotCompareFilter == .all || spotCompareFilter == .onlyA
-            if let hit = index.nearestSpot(toX: Double(ip.x), y: Double(ip.y), maxRadiusPx: maxRadiusImg, matching: { spot in
+            if let hit = index.nearestSpot(toX: queryX, y: queryY, maxRadiusPx: maxRadiusImg, matching: { spot in
                 guard spot.probability >= effectiveSpotThreshold(for: spot.channelLabel) else { return false }
                 if colocOnly && !colocIDs.contains(spot.id) { return false }
                 if hidden.contains(spot.channelLabel) { return false }
@@ -1341,8 +1558,8 @@ extension AppModel {
                 case .outsideCell: return !spot.isInsideCell
                 }
             }) {
-                let dx = hit.xPx - Double(ip.x)
-                let dy = hit.yPx - Double(ip.y)
+                let dx = hit.xPx - queryX
+                let dy = hit.yPx - queryY
                 let d2 = dx * dx + dy * dy
                 if d2 <= bestD2 {
                     bestD2 = d2
@@ -1358,7 +1575,7 @@ extension AppModel {
             for layer in extraLayers {
                 let hidden = effectiveHiddenSpotChannelLabels(for: layer.dataset, ignoringImageSync: tileChannel != nil)
                 let layerIndex = spotSpatialIndex(for: layer)
-                if let hit = layerIndex.nearestSpot(toX: Double(ip.x), y: Double(ip.y), maxRadiusPx: maxRadiusImg, matching: { spot in
+                if let hit = layerIndex.nearestSpot(toX: queryX, y: queryY, maxRadiusPx: maxRadiusImg, matching: { spot in
                     guard spot.probability >= effectiveSpotThreshold(for: spot.channelLabel) else { return false }
                     if hidden.contains(spot.channelLabel) { return false }
                     if let tileChannel, !SpotiflowReader.spotMatchesChannel(spot, channel: tileChannel) { return false }
@@ -1368,8 +1585,8 @@ extension AppModel {
                     case .outsideCell: return !spot.isInsideCell
                     }
                 }) {
-                    let dx = hit.xPx - Double(ip.x)
-                    let dy = hit.yPx - Double(ip.y)
+                    let dx = hit.xPx - queryX
+                    let dy = hit.yPx - queryY
                     let d2 = dx * dx + dy * dy
                     if d2 < bestD2 {
                         bestD2 = d2
@@ -1389,7 +1606,7 @@ extension AppModel {
                 ? effectiveHiddenSpotChannelLabels(for: runB.dataset, ignoringImageSync: false)
                 : []
             let indexB = spotSpatialIndex(for: runB)
-            if let hit = indexB.nearestSpot(toX: Double(ip.x), y: Double(ip.y), maxRadiusPx: maxRadiusImg, matching: { spot in
+            if let hit = indexB.nearestSpot(toX: queryX, y: queryY, maxRadiusPx: maxRadiusImg, matching: { spot in
                 guard !cmp.sharedIDsB.contains(spot.id) else { return false }
                 guard spot.probability >= effectiveSpotThreshold(for: spot.channelLabel) else { return false }
                 if hiddenBForCmp.contains(spot.channelLabel) { return false }
@@ -1401,8 +1618,8 @@ extension AppModel {
                 case .outsideCell: return !spot.isInsideCell
                 }
             }) {
-                let dx = hit.xPx - Double(ip.x)
-                let dy = hit.yPx - Double(ip.y)
+                let dx = hit.xPx - queryX
+                let dy = hit.yPx - queryY
                 let d2 = dx * dx + dy * dy
                 if d2 < bestD2 {
                     bestD2 = d2
@@ -1476,15 +1693,15 @@ extension AppModel {
     }
 
     /// Filtered per-cell spot counts (matching active probability threshold & channel filters) for `CellInspectorCard`.
-    func filteredSpotCounts(forCell id: UInt16) -> (total: Int, perWavelength: [Int: Int]) {
+    func filteredSpotCounts(forCell id: UInt32) -> (total: Int, perWavelength: [Int: Int]) {
         guard let ds = effectiveSpotiflow else { return (0, [:]) }
         let key = spotFilterKey(for: ds)
         if let cached = spotCellCountsCache, cached.key == key {
             return (cached.totals[id] ?? 0, cached.counts[id] ?? [:])
         }
         let filtered = filteredSpotiflowSpots()
-        var byCell: [UInt16: [Int: Int]] = [:]
-        var totals: [UInt16: Int] = [:]
+        var byCell: [UInt32: [Int: Int]] = [:]
+        var totals: [UInt32: Int] = [:]
         for sp in filtered {
             guard let cid = sp.cellID, cid > 0 else { continue }
             byCell[cid, default: [:]][sp.wavelengthNm ?? 0, default: 0] += 1
@@ -1492,6 +1709,10 @@ extension AppModel {
         }
         spotCellCountsCache = (key, byCell, totals)
         return (totals[id] ?? 0, byCell[id] ?? [:])
+    }
+
+    func filteredSpotCounts(forCell id: UInt16) -> (total: Int, perWavelength: [Int: Int]) {
+        filteredSpotCounts(forCell: UInt32(id))
     }
 
     // MARK: 3D Orthogonal Z-View & Oblique Line-Z (Original .ims / _TIF_Stack / Stitched Tile .ims)
@@ -1505,7 +1726,7 @@ extension AppModel {
     /// Priority: Drawn ROI Box > Selected Cell > Ruler Line > View Center.
     var zOrthoTargetLabel: String {
         if let ctx = activeRegionContext { return "3D Z · \(ctx.title)" }
-        if let cid = selectedCellID { return "3D Z · Cell #\(cid)" }
+        if let cid = selectedCellID32 ?? selectedCellID.map(UInt32.init) { return "3D Z · Cell #\(cid)" }
         if let r = ruler, hypot(r.end.x - r.start.x, r.end.y - r.start.y) >= 2 { return "3D Z · Line" }
         return "3D Z-View"
     }
@@ -1522,22 +1743,74 @@ extension AppModel {
         openZOrtho(.cell(cellID: nil, rect: rect, title: label))
     }
 
-    func openZOrthoForSelectedCell(cellID explicitID: UInt16? = nil) {
+    func openZOrthoForSelectedCell(cellID explicitID: UInt16) {
+        openZOrthoForSelectedCell(cellID: UInt32(explicitID))
+    }
+
+    func openZOrthoForSelectedCell(cellID explicitID: UInt32? = nil) {
         guard let b = bundle else { return }
-        func openCell(_ cid: UInt16) {
-            if let mask = b.maskPlane, let rect = ZOrthoExtractor.cellBoundingRect(in: mask, cellID: cid, padPx: 40) {
-                // Smoothly center the main canvas on this cell so both the main view & 3D Z view stay locked on it!
+        func paddedSquareRect(from raw: CGRect, width w: Int, height h: Int, padPx: Int = 40) -> CGRect {
+            let minX = Int(raw.minX.rounded(.down))
+            let minY = Int(raw.minY.rounded(.down))
+            let maxX = max(minX, Int(raw.maxX.rounded(.up)) - 1)
+            let maxY = max(minY, Int(raw.maxY.rounded(.up)) - 1)
+            let cellW = maxX - minX + 1
+            let cellH = maxY - minY + 1
+            let dynamicPad = max(padPx, Int((Double(max(cellW, cellH)) * 0.45).rounded()))
+            let side = min(max(cellW, cellH) + dynamicPad * 2, max(w, h))
+            let cx = Double(minX + maxX + 1) * 0.5
+            let cy = Double(minY + maxY + 1) * 0.5
+            let half = Double(side) * 0.5
+            var x0 = Int(floor(cx - half))
+            var y0 = Int(floor(cy - half))
+            var x1 = x0 + side
+            var y1 = y0 + side
+            if x0 < 0 { x1 = min(w, x1 - x0); x0 = 0 }
+            if y0 < 0 { y1 = min(h, y1 - y0); y0 = 0 }
+            if x1 > w { x0 = max(0, x0 - (x1 - w)); x1 = w }
+            if y1 > h { y0 = max(0, y0 - (y1 - h)); y1 = h }
+            x0 = min(x0, minX); y0 = min(y0, minY)
+            x1 = max(x1, min(w, maxX + 1)); y1 = max(y1, min(h, maxY + 1))
+            return CGRect(x: x0, y: y0, width: max(1, x1 - x0), height: max(1, y1 - y0))
+        }
+        func openCell(_ cid: UInt32) {
+            let cid16: UInt16? = cid <= UInt32(UInt16.max) ? UInt16(cid) : nil
+            if let m32 = activeMask32Plane(for: b) ?? b.maskPlane32, let raw = m32.boundingRect(of: cid, padPx: 0) {
+                let rect = paddedSquareRect(from: raw, width: m32.width, height: m32.height, padPx: 40)
                 focus(onImage: CGPoint(x: rect.midX, y: rect.midY), atScale: max(scale, 1.0))
-                openZOrtho(.cell(cellID: cid, rect: rect, title: "Cell #\(cid)"))
+                openZOrtho(.cell(cellID: cid16, rect: rect, title: "Cell #\(cid)"))
                 return
             }
-            if let stats = b.cellTable?.cellsByID[cid], let cx = stats.centroidX, let cy = stats.centroidY {
+            if let cid16 {
+                let layerPlane = activeMaskLayer?.effectivePlane()
+                if let mask = layerPlane ?? b.maskPlane, let rect = ZOrthoExtractor.cellBoundingRect(in: mask, cellID: cid16, padPx: 40) {
+                    // Smoothly center the main canvas on this cell so both the main view & 3D Z view stay locked on it!
+                    focus(onImage: CGPoint(x: rect.midX, y: rect.midY), atScale: max(scale, 1.0))
+                    openZOrtho(.cell(cellID: cid16, rect: rect, title: "Cell #\(cid)"))
+                    return
+                }
+                if layerPlane != nil,
+                   let bundleMask = b.maskPlane,
+                   let rect = ZOrthoExtractor.cellBoundingRect(in: bundleMask, cellID: cid16, padPx: 40) {
+                    focus(onImage: CGPoint(x: rect.midX, y: rect.midY), atScale: max(scale, 1.0))
+                    openZOrtho(.cell(cellID: cid16, rect: rect, title: "Cell #\(cid)"))
+                    return
+                }
+                if let stats = b.cellTable?.cellsByID32[cid] ?? b.cellTable?.cellsByID[cid16], let cx = stats.centroidX, let cy = stats.centroidY {
+                    let half = 110.0
+                    let rect = CGRect(x: max(0, cx - half), y: max(0, cy - half), width: half * 2, height: half * 2)
+                    focus(onImage: CGPoint(x: cx, y: cy), atScale: max(scale, 1.0))
+                    openZOrtho(.cell(cellID: cid16, rect: rect, title: "Cell #\(cid)"))
+                    return
+                }
+            } else if let stats = b.cellTable?.cellsByID32[cid], let cx = stats.centroidX, let cy = stats.centroidY {
                 let half = 110.0
                 let rect = CGRect(x: max(0, cx - half), y: max(0, cy - half), width: half * 2, height: half * 2)
                 focus(onImage: CGPoint(x: cx, y: cy), atScale: max(scale, 1.0))
-                openZOrtho(.cell(cellID: cid, rect: rect, title: "Cell #\(cid)"))
+                openZOrtho(.cell(cellID: nil, rect: rect, title: "Cell #\(cid)"))
                 return
             }
+            flashStatus("No mask bounds found for cell #\(cid)")
         }
         if let explicitID {
             openCell(explicitID)
@@ -1548,7 +1821,7 @@ extension AppModel {
             openZOrtho(.cell(cellID: nil, rect: ctx.rect, title: "\(ctx.title) (\(Int(ctx.rect.width))×\(Int(ctx.rect.height)) px)"))
             return
         }
-        if let cid = selectedCellID {
+        if let cid = selectedCellID32 ?? selectedCellID.map(UInt32.init) {
             openCell(cid)
             return
         }
@@ -1699,7 +1972,7 @@ extension AppModel {
         let perChKey = spotChannelThresholds.isEmpty
             ? "u"
             : spotChannelThresholds.keys.sorted().map { "\($0)=\(String(format: "%.2f", spotChannelThresholds[$0] ?? spotProbThreshold))" }.joined(separator: ";")
-        return "\(textureGeneration)|\(runID)|\(ds.totalCount)|\(String(format: "%.4f", spotProbThreshold))|\(perChKey)|\(spotCellFilter.rawValue)|\(hiddenKey)|\(visMask)|\(colocKey)"
+        return "\(textureGeneration)|\(spotCurationVersion)|\(runID)|\(ds.totalCount)|\(String(format: "%.4f", spotProbThreshold))|\(perChKey)|\(spotCellFilter.rawValue)|\(hiddenKey)|\(visMask)|\(colocKey)"
     }
 
     func spotFilterKey(for ds: SpotiflowDataset, ignoringImageSync: Bool = false) -> String {
@@ -1814,7 +2087,7 @@ extension AppModel {
             showMasks: recipe.showMasks,
             showClipOverlay: recipe.showClipOverlay
         )
-        invalidateSpotCaches()
+        invalidateSpotCaches(invalidateCompartmentAnalysis: spotSyncWithImageChannels)
         if lock || isContrastLocked {
             lockedRecipe = currentDisplayRecipe()
         }
@@ -1869,6 +2142,120 @@ extension AppModel {
             flashStatus("Copied .fieldglass.json recipe to clipboard")
         } catch {
             errorMessage = "Could not encode recipe: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: Non-Destructive Display Enhance Preview (Accelerate vImage)
+
+    /// Updates the non-destructive display enhance configuration, clears any before/after hold,
+    /// and schedules a latest-wins background recompute (or clears enhanced planes immediately if turned off).
+    func updateEnhanceConfig(debounceMs: UInt64 = 0, _ mutate: (inout ImageEnhanceConfig) -> Void) {
+        var next = enhanceConfig
+        mutate(&next)
+        enhanceConfig = next
+        enhanceBeforeAfterHold = false
+        if !enhanceConfig.isActive {
+            enhanceTask?.cancel()
+            enhanceTask = nil
+            enhanceRequestToken &+= 1
+            isComputingEnhancePreview = false
+            if !enhancedPlanesByChannel.isEmpty {
+                enhancedPlanesByChannel = [:]
+                enhanceTextureGeneration &+= 1
+            }
+            requestRedraw()
+            return
+        }
+        scheduleEnhancePreviewRecompute(debounceMs: debounceMs)
+    }
+
+    /// Cancels any in-flight enhance computation and restores unmodified GPU display textures immediately.
+    func resetEnhancePreview() {
+        guard enhanceConfig.isActive || !enhancedPlanesByChannel.isEmpty || enhanceBeforeAfterHold else { return }
+        enhanceTask?.cancel()
+        enhanceTask = nil
+        enhanceRequestToken &+= 1
+        isComputingEnhancePreview = false
+        enhanceConfig = .off
+        enhanceBeforeAfterHold = false
+        enhancedPlanesByChannel = [:]
+        enhanceTextureGeneration &+= 1
+        requestRedraw()
+        flashStatus("Enhance preview off")
+    }
+
+    /// Toggles instant 60 fps before/after comparison against unmodified pixels without recomputing.
+    func setEnhanceBeforeAfterHold(_ hold: Bool) {
+        guard enhanceBeforeAfterHold != hold else { return }
+        enhanceBeforeAfterHold = hold
+        requestRedraw()
+    }
+
+    /// Cancellable, latest-wins Accelerate `vImage` recompute for active non-destructive display enhancements.
+    func scheduleEnhancePreviewRecompute(debounceMs: UInt64 = 0) {
+        enhanceTask?.cancel()
+        enhanceTask = nil
+        enhanceRequestToken &+= 1
+
+        guard enhanceConfig.isActive, !showRaw, let b = bundle, !b.isLabelMask, !b.isStandardRGB else {
+            isComputingEnhancePreview = false
+            if !enhancedPlanesByChannel.isEmpty {
+                enhancedPlanesByChannel = [:]
+                enhanceTextureGeneration &+= 1
+                requestRedraw()
+            }
+            return
+        }
+
+        let cfg = enhanceConfig
+        let reqToken = enhanceRequestToken
+        let capturedLoadToken = loadToken
+        let capturedPixelGen = imagePixelGeneration
+        let maxCount = min(b.channels.count, Self.maxChannels)
+        let targetIndices: [Int]
+        if cfg.applyToAllChannels {
+            targetIndices = Array(0..<maxCount)
+        } else {
+            let selIdx = resolvedEnhanceTargetChannelIndex(in: b)
+            targetIndices = selIdx < maxCount ? [selIdx] : (maxCount > 0 ? [0] : [])
+        }
+
+        let sourcePairs: [(Int, TIFFPlane)] = targetIndices.map { idx in
+            (idx, b.channels[idx].plane)
+        }
+
+        isComputingEnhancePreview = true
+        enhanceTask = Task { [weak self] in
+            if debounceMs > 0 {
+                try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
+                if Task.isCancelled { return }
+            }
+            let workTask = Task.detached(priority: .userInitiated) { () -> [Int: TIFFPlane] in
+                var computed: [Int: TIFFPlane] = [:]
+                computed.reserveCapacity(sourcePairs.count)
+                for (idx, plane) in sourcePairs {
+                    if Task.isCancelled { return [:] }
+                    computed[idx] = ImageEnhanceEngine.apply(cfg, to: plane)
+                }
+                return computed
+            }
+            let result = await withTaskCancellationHandler {
+                await workTask.value
+            } onCancel: {
+                workTask.cancel()
+            }
+            await MainActor.run {
+                guard let self,
+                      !Task.isCancelled,
+                      self.enhanceRequestToken == reqToken,
+                      self.loadToken == capturedLoadToken,
+                      self.imagePixelGeneration == capturedPixelGen else { return }
+                self.enhancedPlanesByChannel = result
+                self.isComputingEnhancePreview = false
+                self.enhanceTask = nil
+                self.enhanceTextureGeneration &+= 1
+                self.requestRedraw()
+            }
         }
     }
 }

@@ -23,12 +23,87 @@ public struct IMSIndex: Sendable {
     }
     let times: [Int]
     let channels: [Channel]
+    let resolutionLevel: Int
+    var rootPath: String { "/DataSet/ResolutionLevel \(resolutionLevel)" }
+}
+
+/// Raw 3D subvolume data returned by `IMSReader.readSubvolumeRaw` without per-subvolume Float32 rescaling.
+public enum IMSSubvolumeData: Sendable {
+    case uint16([UInt16], calibration: IntensityCalibration)
+    case float32([Float])
 }
 
 public enum IMSReader {
     private static let cache = StackIndexCache<IMSIndex>()
-    private static let root = "/DataSet/ResolutionLevel 0"
     static func invalidateCache() { cache.clear() }
+
+    private static func intensityCalibration(bits: Int, range: ClosedRange<Float>?) -> IntensityCalibration {
+        if bits == 32 {
+            if let range {
+                let lo = Double(range.lowerBound)
+                let hi = Double(range.upperBound)
+                let span = hi - lo
+                return IntensityCalibration(
+                    scale: span > 0 ? span / 65535.0 : 0.0,
+                    offset: lo,
+                    sourceType: "float32"
+                )
+            }
+            return IntensityCalibration(scale: 0.0, offset: 0.0, sourceType: "float32")
+        } else if bits == 8 {
+            return IntensityCalibration(scale: 1.0 / 257.0, offset: 0.0, sourceType: "uint8")
+        }
+        return .identity
+    }
+
+    private static func lowestResolutionLevel(_ h: HDF5Bindings, file: HDF5Bindings.ID) -> Int? {
+        h.indices(file, path: "/DataSet", prefix: "ResolutionLevel ").first
+    }
+
+    private static func logicalExtent(_ h: HDF5Bindings, group: HDF5Bindings.ID, axis: String, stored: Int) -> Int {
+        guard stored > 0 else { return 1 }
+        if group >= 0,
+           let text = h.attribute(group, "ImageSize" + axis),
+           let n = Int(text), n > 0, n <= stored {
+            return n
+        }
+        return stored
+    }
+
+    private static func downsamplePlaneUInt16(
+        _ pixels: [UInt16],
+        srcW: Int,
+        srcH: Int,
+        dstW: Int,
+        dstH: Int
+    ) -> [UInt16] {
+        guard srcW > 0, srcH > 0, dstW > 0, dstH > 0, pixels.count >= srcW * srcH else { return pixels }
+        return [UInt16](unsafeUninitializedCapacity: dstW * dstH) { dst, initialized in
+            pixels.withUnsafeBufferPointer { src in
+                guard let sBase = src.baseAddress, let dBase = dst.baseAddress else { return }
+                for dy in 0..<dstH {
+                    let sy0 = dy * srcH / dstH
+                    let sy1 = min(srcH, max(sy0 + 1, (dy + 1) * srcH / dstH))
+                    let dRow = dy * dstW
+                    for dx in 0..<dstW {
+                        let sx0 = dx * srcW / dstW
+                        let sx1 = min(srcW, max(sx0 + 1, (dx + 1) * srcW / dstW))
+                        var sum = 0
+                        var cnt = 0
+                        for sy in sy0..<sy1 {
+                            let sRow = sy * srcW
+                            for sx in sx0..<sx1 {
+                                sum &+= Int(sBase[sRow + sx])
+                                cnt &+= 1
+                            }
+                        }
+                        dBase[dRow + dx] = UInt16(clamping: (sum + (cnt >> 1)) / max(1, cnt))
+                    }
+                }
+                initialized = dstW * dstH
+            }
+        }
+    }
 
     private struct Storage {
         let dims: [Int]
@@ -71,9 +146,13 @@ public enum IMSReader {
                 let file = h.fileOpen(url.path, 0, 0)
                 guard file >= 0 else { throw FieldglassError.fileUnreadable(url, "Cannot open Imaris HDF5 file.") }
                 defer { _ = h.fileClose(file) }
-                let times = h.indices(file, path: root, prefix: "TimePoint ")
+                guard let baseLevel = Self.lowestResolutionLevel(h, file: file) else {
+                    throw FieldglassError.fileUnreadable(url, "Missing IMS resolution levels.")
+                }
+                let baseRoot = "/DataSet/ResolutionLevel \(baseLevel)"
+                let times = h.indices(file, path: baseRoot, prefix: "TimePoint ")
                 guard let first = times.first else { throw FieldglassError.fileUnreadable(url, "Missing IMS time points.") }
-                let timePath = "\(root)/TimePoint \(first)"
+                let timePath = "\(baseRoot)/TimePoint \(first)"
                 let ids = h.indices(file, path: timePath, prefix: "Channel ")
                 guard let c = ids.first else { throw FieldglassError.fileUnreadable(url, "Missing IMS channels.") }
                 let channel = h.groupOpen(file, "\(timePath)/Channel \(c)", 0)
@@ -85,16 +164,21 @@ public enum IMSReader {
                 let stored = try storage(h, dataset, url: url)
                 let image = h.linkExists(file, "/DataSetInfo/Image", 0) > 0 ? h.groupOpen(file, "/DataSetInfo/Image", 0) : -1
                 defer { if image >= 0 { _ = h.groupClose(image) } }
-                func logical(_ axis: String, _ extent: Int) throws -> Int {
-                    guard let text = h.attribute(channel, "ImageSize" + axis) ?? h.attribute(image, axis),
-                          let n = Int(text), n > 0, n <= extent else {
-                        throw FieldglassError.fileUnreadable(url, "Missing or invalid logical ImageSize\(axis).")
+                func logical(_ axis: String, _ extent: Int) -> Int {
+                    if let text = h.attribute(channel, "ImageSize" + axis),
+                       let n = Int(text), n > 0, n <= extent {
+                        return n
                     }
-                    return n
+                    if baseLevel == 0,
+                       let text = h.attribute(image, axis),
+                       let n = Int(text), n > 0, n <= extent {
+                        return n
+                    }
+                    return extent
                 }
-                let x = try logical("X", stored.dims[2]), y = try logical("Y", stored.dims[1])
-                let z = try logical("Z", stored.dims[0])
-                guard x <= Int.max / 4 / y, times.count <= Int.max / ids.count / z else {
+                let x = logical("X", stored.dims[2]), y = logical("Y", stored.dims[1])
+                let z = logical("Z", stored.dims[0])
+                guard x > 0, y > 0, z > 0, x <= Int.max / 4 / y, times.count <= Int.max / ids.count / z else {
                     throw FieldglassError.fileUnreadable(url, "IMS dimensions overflow.")
                 }
                 let unit = h.attribute(image, "Unit")?.lowercased() ?? "um"
@@ -147,19 +231,19 @@ public enum IMSReader {
                         emission: h.attribute(group, "LSMEmissionWavelength").flatMap(ChannelLoader.parseWavelengthNm),
                         color: rgba, colorRange: numbers("ColorRange"))
                 }
-                return IMSIndex(url: url, width: x, height: y, sizeZ: z, summary: summary, times: times, channels: channels)
+                return IMSIndex(url: url, width: x, height: y, sizeZ: z, summary: summary, times: times, channels: channels, resolutionLevel: baseLevel)
             }
         }
     }
 
-    public static func readPlane(index: IMSIndex, channel: Int, zIndex: Int, tIndex: Int = 0, mip: Bool = false) throws -> TIFFPlane {
+    public static func readPlane(index: IMSIndex, channel: Int, zIndex: Int, tIndex: Int = 0, mip: Bool = false, zRange: ClosedRange<Int>? = nil) throws -> TIFFPlane {
         let url = index.url
         guard index.times.indices.contains(tIndex), index.channels.indices.contains(channel),
               (0..<index.sizeZ).contains(zIndex) else {
             throw FieldglassError.fileUnreadable(url, "IMS coordinate out of bounds.")
         }
         let c = index.channels[channel]
-        let path = "\(root)/TimePoint \(index.times[tIndex])/Channel \(c.number)/Data"
+        let path = "\(index.rootPath)/TimePoint \(index.times[tIndex])/Channel \(c.number)/Data"
         let (file, dataset, storage) = try HDF5Bindings.withLibrary(url) { h -> (Int64, Int64, Storage) in
             let file = h.fileOpen(url.path, 0, 0)
             guard file >= 0 else { throw FieldglassError.fileUnreadable(url, "Cannot open IMS file.") }
@@ -183,7 +267,8 @@ public enum IMSReader {
         guard storage.dims[0] >= index.sizeZ, storage.dims[1] >= height, storage.dims[2] >= width else {
             throw FieldglassError.fileUnreadable(url, "Channel storage is smaller than the logical image.")
         }
-        let depth = mip ? index.sizeZ : 1
+        let activeRange = mip ? ZProjectionEngine.clampedRange(zRange, sliceCount: index.sizeZ) : (zIndex...zIndex)
+        let depth = mip ? activeRange.count : 1
         // Bound scratch even for unusually large chunks. Each read is clipped to logical XYZ.
         let strideZ = min(storage.chunkZ, depth, max(1, 67_108_864 / count / (storage.bits / 8)))
         func slab<T>(_ z: Int, _ depth: Int, _ type: T.Type) throws -> [T] {
@@ -208,7 +293,7 @@ public enum IMSReader {
         var pixels = [UInt16](), floats = [Float]()
         var range: ClosedRange<Float>?
         for offset in stride(from: 0, to: depth, by: strideZ) {
-            let n = min(strideZ, depth - offset), z = mip ? offset : zIndex
+            let n = min(strideZ, depth - offset), z = mip ? (activeRange.lowerBound + offset) : zIndex
             if storage.bits == 32 {
                 let samples = try slab(z, n, Float.self)
                 if depth == 1 { floats = samples }
@@ -221,6 +306,7 @@ public enum IMSReader {
             }
         }
         if storage.bits == 32 { (pixels, range) = PixelReduction.normalize(floats) }
+        let calibration = Self.intensityCalibration(bits: storage.bits, range: range)
         let metadata = TIFFMetadata(width: width, height: height, bitsPerSample: storage.bits,
             samplesPerPixel: 1, compression: 1, photometricInterpretation: 1, isBigEndian: false,
             ifdOffset: UInt64(0), imageDescription: nil,
@@ -228,14 +314,15 @@ public enum IMSReader {
             totalPages: index.sizeC * index.sizeZ * index.sizeT,
             channelName: c.excitation.map { "\($0) nm" } ?? c.name, omeColorRGBA: c.color,
             physicalSizeXUm: index.physicalSizeXUm, physicalSizeYUm: index.physicalSizeYUm,
-            fileFormat: "IMS", isFloat32Source: storage.bits == 32, floatMin: range?.lowerBound, floatMax: range?.upperBound)
+            fileFormat: "IMS", isFloat32Source: storage.bits == 32, floatMin: range?.lowerBound, floatMax: range?.upperBound,
+            intensityCalibration: calibration)
         return TIFFPlane(url: url, metadata: metadata, pixels: pixels)
     }
 
-    /// Reads a cropped 3D subvolume `[0..<sizeZ, y..<y+height, x..<x+width]` directly via HDF5 hyperslab
-    /// selection — reads only ~1–4 MB for a cell crop instead of decoding a 266 MB full volume!
+    /// Reads a cropped 3D subvolume `[0..<sizeZ, y..<y+height, x..<x+width]` preserving raw Float32
+    /// samples without per-subvolume normalization (and exact `uint8`/`uint16` `IntensityCalibration`).
     /// Layout: `z * (width * height) + row * width + col`.
-    public static func readSubvolume(
+    public static func readSubvolumeRaw(
         index: IMSIndex,
         channel: Int,
         x: Int,
@@ -243,16 +330,17 @@ public enum IMSReader {
         width: Int,
         height: Int,
         tIndex: Int = 0
-    ) throws -> [UInt16] {
+    ) throws -> IMSSubvolumeData {
         let url = index.url
         guard index.times.indices.contains(tIndex), index.channels.indices.contains(channel),
               x >= 0, y >= 0, width > 0, height > 0,
-              x + width <= index.width, y + height <= index.height else {
+              x <= index.width, width <= index.width - x,
+              y <= index.height, height <= index.height - y else {
             throw FieldglassError.fileUnreadable(url, "IMS subvolume out of bounds.")
         }
         let c = index.channels[channel]
-        let path = "\(root)/TimePoint \(index.times[tIndex])/Channel \(c.number)/Data"
-        return try HDF5Bindings.withLibrary(url) { h -> [UInt16] in
+        let path = "\(index.rootPath)/TimePoint \(index.times[tIndex])/Channel \(c.number)/Data"
+        return try HDF5Bindings.withLibrary(url) { h -> IMSSubvolumeData in
             let file = h.fileOpen(url.path, 0, 0)
             guard file >= 0 else { throw FieldglassError.fileUnreadable(url, "Cannot open IMS file.") }
             defer { _ = h.fileClose(file) }
@@ -264,6 +352,11 @@ public enum IMSReader {
                 throw FieldglassError.fileUnreadable(url, "IMS channel storage smaller than subvolume.")
             }
             let depth = index.sizeZ
+            guard depth > 0,
+                  width <= Int.max / max(1, height),
+                  depth <= Int.max / max(4, stored.bits / 8) / (width * height) else {
+                throw FieldglassError.fileUnreadable(url, "IMS subvolume size overflows.")
+            }
             let total = depth * width * height
             let space = h.datasetSpace(dataset)
             guard space >= 0 else { throw FieldglassError.fileUnreadable(url, "Missing IMS dataspace.") }
@@ -283,7 +376,7 @@ public enum IMSReader {
                     }
                     initCount = total
                 }
-                return PixelReduction.normalize(floats).0
+                return .float32(floats)
             } else if stored.bits == 8 {
                 let bytes = try [UInt8](unsafeUninitializedCapacity: total) { buf, initCount in
                     guard h.read(dataset, h.uint8, memory, space, 0, buf.baseAddress!) >= 0 else {
@@ -291,16 +384,61 @@ public enum IMSReader {
                     }
                     initCount = total
                 }
-                return bytes.map { UInt16($0) * 257 }
+                let promoted = bytes.map { UInt16($0) * 257 }
+                return .uint16(promoted, calibration: IntensityCalibration(scale: 1.0 / 257.0, offset: 0.0, sourceType: "uint8"))
             } else {
-                return try [UInt16](unsafeUninitializedCapacity: total) { buf, initCount in
+                let voxels = try [UInt16](unsafeUninitializedCapacity: total) { buf, initCount in
                     guard h.read(dataset, h.uint16, memory, space, 0, buf.baseAddress!) >= 0 else {
                         throw FieldglassError.fileUnreadable(url, "Cannot read uint16 IMS subvolume.")
                     }
                     initCount = total
                 }
+                return .uint16(voxels, calibration: .identity)
             }
         }
+    }
+
+    /// Reads a cropped 3D subvolume normalized to `UInt16` together with its exact `IntensityCalibration`.
+    /// Layout: `z * (width * height) + row * width + col`.
+    public static func readSubvolumeCalibrated(
+        index: IMSIndex,
+        channel: Int,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        tIndex: Int = 0
+    ) throws -> (voxels: [UInt16], calibration: IntensityCalibration) {
+        switch try readSubvolumeRaw(index: index, channel: channel, x: x, y: y, width: width, height: height, tIndex: tIndex) {
+        case let .uint16(voxels, calibration):
+            return (voxels, calibration)
+        case let .float32(floats):
+            let (voxels, range) = PixelReduction.normalize(floats)
+            return (voxels, Self.intensityCalibration(bits: 32, range: range))
+        }
+    }
+
+    /// Reads a cropped 3D subvolume `[0..<sizeZ, y..<y+height, x..<x+width]` directly via HDF5 hyperslab
+    /// selection — reads only ~1–4 MB for a cell crop instead of decoding a 266 MB full volume!
+    /// Layout: `z * (width * height) + row * width + col`.
+    public static func readSubvolume(
+        index: IMSIndex,
+        channel: Int,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        tIndex: Int = 0
+    ) throws -> [UInt16] {
+        try readSubvolumeCalibrated(
+            index: index,
+            channel: channel,
+            x: x,
+            y: y,
+            width: width,
+            height: height,
+            tIndex: tIndex
+        ).voxels
     }
 
     /// Reads the embedded `/Thumbnail/Data` RGBA image stored inside Imaris `.ims` files in a single
@@ -319,7 +457,8 @@ public enum IMSReader {
             defer { _ = h.spaceClose(space) }
             guard h.rank(space) == 2 else { return nil }
             var dims = [UInt64](repeating: 0, count: 2)
-            guard h.dimensions(space, &dims, nil) == 2 else { return nil }
+            guard h.dimensions(space, &dims, nil) == 2,
+                  dims.allSatisfy({ $0 > 0 && $0 <= UInt64(Int.max) }) else { return nil }
             let height = Int(dims[0])
             let rowBytes = Int(dims[1])
             guard height > 0, height <= 2048, rowBytes > 0, rowBytes % 4 == 0 else { return nil }
@@ -368,16 +507,22 @@ public enum IMSReader {
         url: URL,
         targetMaxEdge: Int,
         maxChannels: Int = 4,
-        remoteShare: Bool = false
+        remoteShare: Bool = false,
+        maxOutputEdge: Int? = nil
     ) throws -> (index: IMSIndex, planes: [TIFFPlane]) {
         try HDF5Bindings.withLibrary(url) { h in
             let file = h.fileOpen(url.path, 0, 0)
             guard file >= 0 else { throw FieldglassError.fileUnreadable(url, "Cannot open Imaris HDF5 file.") }
             defer { _ = h.fileClose(file) }
 
-            let times = h.indices(file, path: root, prefix: "TimePoint ")
+            let availableLevelsAsc = h.indices(file, path: "/DataSet", prefix: "ResolutionLevel ")
+            guard let baseLevel = availableLevelsAsc.first else {
+                throw FieldglassError.fileUnreadable(url, "Missing IMS resolution levels.")
+            }
+            let baseRoot = "/DataSet/ResolutionLevel \(baseLevel)"
+            let times = h.indices(file, path: baseRoot, prefix: "TimePoint ")
             guard let firstTime = times.first else { throw FieldglassError.fileUnreadable(url, "Missing IMS time points.") }
-            let timePath = "\(root)/TimePoint \(firstTime)"
+            let timePath = "\(baseRoot)/TimePoint \(firstTime)"
             let ids = h.indices(file, path: timePath, prefix: "Channel ")
             guard let firstCh = ids.first else { throw FieldglassError.fileUnreadable(url, "Missing IMS channels.") }
 
@@ -392,11 +537,17 @@ public enum IMSReader {
             let imageGroup = h.linkExists(file, "/DataSetInfo/Image", 0) > 0 ? h.groupOpen(file, "/DataSetInfo/Image", 0) : -1
             defer { if imageGroup >= 0 { _ = h.groupClose(imageGroup) } }
             func logical(_ axis: String, _ extent: Int) -> Int {
-                if let text = h.attribute(ch0Group, "ImageSize" + axis) ?? h.attribute(imageGroup, axis),
+                if let text = h.attribute(ch0Group, "ImageSize" + axis),
+                   let n = Int(text), n > 0, n <= extent { return n }
+                if baseLevel == 0,
+                   let text = h.attribute(imageGroup, axis),
                    let n = Int(text), n > 0, n <= extent { return n }
                 return extent
             }
             let x = logical("X", stored0.dims[2]), y = logical("Y", stored0.dims[1]), z = logical("Z", stored0.dims[0])
+            guard x > 0, y > 0, z > 0, x <= Int.max / 4 / max(1, y) else {
+                throw FieldglassError.fileUnreadable(url, "IMS dimensions overflow.")
+            }
             let unit = h.attribute(imageGroup, "Unit")?.lowercased() ?? "um"
             let unitScale: Double? = switch unit {
             case "nm": 0.001
@@ -434,44 +585,64 @@ public enum IMSReader {
                     emission: h.attribute(group, "LSMEmissionWavelength").flatMap(ChannelLoader.parseWavelengthNm),
                     color: rgba, colorRange: numbers("ColorRange"))
             }
-            let index = IMSIndex(url: url, width: x, height: y, sizeZ: z, summary: summary, times: times, channels: channels)
+            let index = IMSIndex(url: url, width: x, height: y, sizeZ: z, summary: summary, times: times, channels: channels, resolutionLevel: baseLevel)
 
-            // Discover available pyramid levels and pick the smallest level whose edge >= targetMaxEdge
-            // (on remote shares, cap desired edge at 512 px and avoid huge ResolutionLevel 0 pulls).
+            // Discover available pyramid levels and pick the smallest level whose logical edge >= targetMaxEdge
+            // (on remote shares, cap desired edge at 512 px and avoid huge base-level pulls).
             let effectiveTarget = remoteShare ? min(targetMaxEdge, 512) : targetMaxEdge
-            let availableLevels = h.indices(file, path: "/DataSet", prefix: "ResolutionLevel ").sorted(by: >)
+            let availableLevels = availableLevelsAsc.sorted(by: >)
             let fileBytes = VolumeProbe.fileSize(url) ?? 0
-            let allowLevel0 = !remoteShare || (x * y <= 2_200_000 && fileBytes <= 120_000_000)
+            let allowBaseLevel = !remoteShare || (x <= 2_200_000 / max(1, y) && fileBytes <= 120_000_000)
 
             var chosenLevel: Int?
             for lvl in availableLevels {
-                if lvl == 0 && !allowLevel0 { continue }
-                let probe = "/DataSet/ResolutionLevel \(lvl)/TimePoint \(firstTime)/Channel \(firstCh)/Data"
+                if lvl == baseLevel && !allowBaseLevel { continue }
+                let chPath = "/DataSet/ResolutionLevel \(lvl)/TimePoint \(firstTime)/Channel \(firstCh)"
+                let probe = "\(chPath)/Data"
                 guard h.linkExists(file, probe, 0) > 0 else { continue }
-                let ds = h.datasetOpen(file, probe, 0)
-                guard ds >= 0 else { continue }
+                let chGrp = h.groupOpen(file, chPath, 0)
+                guard chGrp >= 0 else { continue }
+                let ds = h.datasetOpen(chGrp, "Data", 0)
+                guard ds >= 0 else {
+                    _ = h.groupClose(chGrp)
+                    continue
+                }
                 let st = try? Self.storage(h, ds, url: url)
+                let probeH = st.map { Self.logicalExtent(h, group: chGrp, axis: "Y", stored: $0.dims[1]) }
+                let probeW = st.map { Self.logicalExtent(h, group: chGrp, axis: "X", stored: $0.dims[2]) }
                 _ = h.datasetClose(ds)
-                guard let st else { continue }
+                _ = h.groupClose(chGrp)
+                guard let lw = probeW, let lh = probeH else { continue }
                 chosenLevel = lvl
-                if max(st.dims[1], st.dims[2]) >= effectiveTarget { break }
+                if max(lh, lw) >= effectiveTarget { break }
             }
             guard let level = chosenLevel else {
                 throw FieldglassError.fileUnreadable(url, "IMS file too large for remote Quick Look without a pyramid level.")
             }
 
             let countToRead = min(channels.count, maxChannels)
+            let pixelBudget = remoteShare ? 2_500_000 : 9_500_000
             var planes: [TIFFPlane] = []
             planes.reserveCapacity(countToRead)
             for idx in 0..<countToRead {
                 let c = channels[idx]
-                let dsPath = "/DataSet/ResolutionLevel \(level)/TimePoint \(firstTime)/Channel \(c.number)/Data"
-                let dataset = h.datasetOpen(file, dsPath, 0)
-                guard dataset >= 0 else { throw FieldglassError.fileUnreadable(url, "Cannot open \(dsPath).") }
+                let chPath = "/DataSet/ResolutionLevel \(level)/TimePoint \(firstTime)/Channel \(c.number)"
+                let chGroup = h.groupOpen(file, chPath, 0)
+                guard chGroup >= 0 else { throw FieldglassError.fileUnreadable(url, "Cannot open \(chPath).") }
+                defer { _ = h.groupClose(chGroup) }
+                let dataset = h.datasetOpen(chGroup, "Data", 0)
+                guard dataset >= 0 else { throw FieldglassError.fileUnreadable(url, "Cannot open \(chPath)/Data.") }
                 defer { _ = h.datasetClose(dataset) }
                 let stored = try Self.storage(h, dataset, url: url)
-                let pZ = max(1, stored.dims[0]), pH = max(1, stored.dims[1]), pW = max(1, stored.dims[2])
-                guard pW * pH <= (remoteShare ? 2_500_000 : 9_500_000) else {
+                var pZ = Self.logicalExtent(h, group: chGroup, axis: "Z", stored: stored.dims[0])
+                var pH = Self.logicalExtent(h, group: chGroup, axis: "Y", stored: stored.dims[1])
+                var pW = Self.logicalExtent(h, group: chGroup, axis: "X", stored: stored.dims[2])
+                if level == baseLevel {
+                    pZ = min(pZ, z)
+                    pH = min(pH, y)
+                    pW = min(pW, x)
+                }
+                guard pW > 0, pH > 0, pW <= pixelBudget / max(1, pH) else {
                     throw FieldglassError.fileUnreadable(url, "IMS pyramid level exceeds Quick Look budget.")
                 }
                 let midZ = min(pZ - 1, max(0, min(pZ, z) / 2))
@@ -507,14 +678,27 @@ public enum IMSReader {
                     }
                     pixels = buf
                 }
+                var outW = pW
+                var outH = pH
+                if let maxOut = maxOutputEdge, maxOut > 0, max(pW, pH) > maxOut {
+                    let ratio = Double(maxOut) / Double(max(pW, pH))
+                    outW = max(1, min(maxOut, Int((Double(pW) * ratio).rounded())))
+                    outH = max(1, min(maxOut, Int((Double(pH) * ratio).rounded())))
+                    pixels = Self.downsamplePlaneUInt16(pixels, srcW: pW, srcH: pH, dstW: outW, dstH: outH)
+                }
+                let scaleX = (outW > 0 && x > 0) ? (Double(x) / Double(outW)) : 1.0
+                let scaleY = (outH > 0 && y > 0) ? (Double(y) / Double(outH)) : 1.0
+                let calibration = Self.intensityCalibration(bits: stored.bits, range: range)
                 let metadata = TIFFMetadata(
-                    width: pW, height: pH, bitsPerSample: stored.bits, samplesPerPixel: 1,
+                    width: outW, height: outH, bitsPerSample: stored.bits, samplesPerPixel: 1,
                     compression: 1, photometricInterpretation: 1, isBigEndian: false, ifdOffset: 0,
                     imageDescription: nil, pageIndex: idx, totalPages: channels.count,
                     channelName: c.excitation.map { "\($0) nm" } ?? c.name, omeColorRGBA: c.color,
-                    physicalSizeXUm: index.physicalSizeXUm, physicalSizeYUm: index.physicalSizeYUm,
+                    physicalSizeXUm: index.physicalSizeXUm.map { $0 * scaleX },
+                    physicalSizeYUm: index.physicalSizeYUm.map { $0 * scaleY },
                     fileFormat: "IMS", isFloat32Source: stored.bits == 32,
-                    floatMin: range?.lowerBound, floatMax: range?.upperBound
+                    floatMin: range?.lowerBound, floatMax: range?.upperBound,
+                    intensityCalibration: calibration
                 )
                 planes.append(TIFFPlane(url: url, metadata: metadata, pixels: pixels))
             }
@@ -523,7 +707,7 @@ public enum IMSReader {
     }
 
     /// Reads the smallest Imaris pyramid level whose edge is at least `targetMaxEdge` (or falls back to
-    /// `ResolutionLevel 0`) at mid-Z so Quick Look thumbnails & previews stay < 8 MB RAM and < 30 ms.
+    /// the base resolution level) at mid-Z so Quick Look thumbnails & previews stay < 8 MB RAM and < 30 ms.
     public static func readPyramidPreviewPlane(index: IMSIndex, channel: Int, targetMaxEdge: Int) throws -> TIFFPlane {
         let url = index.url
         guard let timeID = index.times.first, index.channels.indices.contains(channel) else {
@@ -535,25 +719,41 @@ public enum IMSReader {
             guard file >= 0 else { throw FieldglassError.fileUnreadable(url, "Cannot open IMS file.") }
             defer { _ = h.fileClose(file) }
 
-            let preferredLevels = targetMaxEdge <= 320 ? [2, 1, 0] : [1, 2, 0]
-            var chosenPath: String?
+            var preferredLevels = targetMaxEdge <= 320 ? [2, 1, 0] : [1, 2, 0]
+            if !preferredLevels.contains(index.resolutionLevel) {
+                preferredLevels.append(index.resolutionLevel)
+            }
+            var chosenChannelPath: String?
+            var chosenLevel = index.resolutionLevel
             for lvl in preferredLevels {
-                let candidate = "/DataSet/ResolutionLevel \(lvl)/TimePoint \(timeID)/Channel \(c.number)/Data"
-                if h.linkExists(file, candidate, 0) > 0 {
-                    chosenPath = candidate
+                let candidateGroup = "/DataSet/ResolutionLevel \(lvl)/TimePoint \(timeID)/Channel \(c.number)"
+                if h.linkExists(file, "\(candidateGroup)/Data", 0) > 0 {
+                    chosenChannelPath = candidateGroup
+                    chosenLevel = lvl
                     break
                 }
             }
-            guard let dsPath = chosenPath else {
+            guard let chPath = chosenChannelPath else {
                 throw FieldglassError.fileUnreadable(url, "Missing IMS pyramid dataset.")
             }
-            let dataset = h.datasetOpen(file, dsPath, 0)
-            guard dataset >= 0 else { throw FieldglassError.fileUnreadable(url, "Cannot open \(dsPath).") }
+            let chGroup = h.groupOpen(file, chPath, 0)
+            guard chGroup >= 0 else { throw FieldglassError.fileUnreadable(url, "Cannot open \(chPath).") }
+            defer { _ = h.groupClose(chGroup) }
+            let dataset = h.datasetOpen(chGroup, "Data", 0)
+            guard dataset >= 0 else { throw FieldglassError.fileUnreadable(url, "Cannot open \(chPath)/Data.") }
             defer { _ = h.datasetClose(dataset) }
             let stored = try Self.storage(h, dataset, url: url)
-            let pZ = max(1, stored.dims[0])
-            let pH = max(1, stored.dims[1])
-            let pW = max(1, stored.dims[2])
+            var pZ = Self.logicalExtent(h, group: chGroup, axis: "Z", stored: stored.dims[0])
+            var pH = Self.logicalExtent(h, group: chGroup, axis: "Y", stored: stored.dims[1])
+            var pW = Self.logicalExtent(h, group: chGroup, axis: "X", stored: stored.dims[2])
+            if chosenLevel == index.resolutionLevel {
+                pZ = min(pZ, index.sizeZ)
+                pH = min(pH, index.height)
+                pW = min(pW, index.width)
+            }
+            guard pW > 0, pH > 0, pW <= Int.max / 4 / max(1, pH) else {
+                throw FieldglassError.fileUnreadable(url, "IMS pyramid dimensions overflow.")
+            }
             let midZ = min(pZ - 1, max(0, min(pZ, index.sizeZ) / 2))
             let count = pW * pH
             let space = h.datasetSpace(dataset)
@@ -587,14 +787,19 @@ public enum IMSReader {
                 }
                 pixels = buf
             }
+            let scaleX = (pW > 0 && index.width > 0) ? (Double(index.width) / Double(pW)) : 1.0
+            let scaleY = (pH > 0 && index.height > 0) ? (Double(index.height) / Double(pH)) : 1.0
+            let calibration = Self.intensityCalibration(bits: stored.bits, range: range)
             let metadata = TIFFMetadata(
                 width: pW, height: pH, bitsPerSample: stored.bits, samplesPerPixel: 1,
                 compression: 1, photometricInterpretation: 1, isBigEndian: false, ifdOffset: 0,
                 imageDescription: nil, pageIndex: channel, totalPages: index.sizeC,
                 channelName: c.excitation.map { "\($0) nm" } ?? c.name, omeColorRGBA: c.color,
-                physicalSizeXUm: index.physicalSizeXUm, physicalSizeYUm: index.physicalSizeYUm,
+                physicalSizeXUm: index.physicalSizeXUm.map { $0 * scaleX },
+                physicalSizeYUm: index.physicalSizeYUm.map { $0 * scaleY },
                 fileFormat: "IMS", isFloat32Source: stored.bits == 32,
-                floatMin: range?.lowerBound, floatMax: range?.upperBound
+                floatMin: range?.lowerBound, floatMax: range?.upperBound,
+                intensityCalibration: calibration
             )
             return TIFFPlane(url: url, metadata: metadata, pixels: pixels)
         }

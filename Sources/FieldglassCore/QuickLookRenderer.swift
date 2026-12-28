@@ -7,37 +7,128 @@ import simd
 import zlib
 
 public enum QuickLookRenderer {
+    private final class RenderThrottle: @unchecked Sendable {
+        private let semaphore = DispatchSemaphore(value: 2)
+
+        func withPermit<T>(_ body: () throws -> T) rethrows -> T {
+            semaphore.wait()
+            defer { semaphore.signal() }
+            return try body()
+        }
+    }
+
+    private static let renderThrottle = RenderThrottle()
+
+    /// Pixel budgets protecting the Quick Look extension from massive 100+ MP flat TIFFs
+    /// and keeping peak RAM safely <= 64 MB (well below macOS's ~120 MB Quick Look jetsam ceiling).
+    private static func tiffPixelBudget(
+        isFloat32: Bool,
+        compression: UInt16,
+        isSingleStrip: Bool = false,
+        isRemote: Bool = false
+    ) -> Int {
+        if isRemote {
+            return isFloat32 ? 4_500_000 : 5_000_000
+        }
+        if compression == 1 {
+            return isFloat32 ? 5_000_000 : 18_000_000
+        }
+        if isSingleStrip {
+            // Single-strip (or huge-strip) Deflate/LZW holds output + compressed + decompressed strip
+            // simultaneously (~6 B/px for uint16, ~12 B/px for float32); cap to stay well below Quick Look jetsam.
+            return isFloat32 ? 5_000_000 : 8_000_000
+        }
+        return isFloat32 ? 5_000_000 : 17_000_000
+    }
+
+    private static func pyramidMaxDimensionWithinBudget(
+        levels: [TIFFPyramidLevel],
+        isFloat32: Bool,
+        targetLimit: Int
+    ) -> Int? {
+        func isWithinBudget(_ level: TIFFPyramidLevel) -> Bool {
+            let (px, overflow) = level.width.multipliedReportingOverflow(by: level.height)
+            guard !overflow, px > 0 else { return false }
+            return px <= tiffPixelBudget(
+                isFloat32: isFloat32,
+                compression: level.compression,
+                isSingleStrip: level.compression != 1
+            )
+        }
+        let inBudget = levels.filter(isWithinBudget)
+        guard !inBudget.isEmpty else { return nil }
+        let candidateMaxDim: Int
+        if let fit = inBudget.first(where: { max($0.width, $0.height) <= targetLimit }) {
+            candidateMaxDim = max(fit.width, fit.height)
+        } else if let smallest = inBudget.last {
+            candidateMaxDim = min(targetLimit, max(smallest.width, smallest.height))
+        } else {
+            return nil
+        }
+        // Verify the exact level `readOptimalPyramidLevel` will pick is strictly within budget.
+        guard let selected = levels.first(where: { max($0.width, $0.height) <= candidateMaxDim }) ?? levels.last,
+              isWithinBudget(selected) else {
+            return nil
+        }
+        return candidateMaxDim
+    }
+
     public static func renderPreviewPNG(
         url: URL, maxPixelDimension: Int = 1600, includeMetadataBar: Bool = true
     ) throws -> (pngData: Data, pixelSize: CGSize) {
-        if let bitmap = try scientificBitmap(url, limit: maxPixelDimension, metadata: includeMetadataBar) {
-            let size = CGSize(width: bitmap.width, height: bitmap.height)
-            return (try previewPNG(bitmap), size)
+        try renderThrottle.withPermit {
+            try autoreleasepool {
+                var compressedScientific: (compressed: Data, width: Int, height: Int)?
+                try autoreleasepool {
+                    if let bitmap = try scientificBitmap(url, limit: maxPixelDimension, metadata: includeMetadataBar) {
+                        compressedScientific = try compressPreviewScanlines(bitmap)
+                    }
+                }
+                if let encoded = compressedScientific {
+                    let png = wrapPreviewPNG(compressed: encoded.compressed, width: encoded.width, height: encoded.height)
+                    return (png, CGSize(width: encoded.width, height: encoded.height))
+                }
+                let image = try standardImage(url, limit: maxPixelDimension)
+                let size = CGSize(width: image.width, height: image.height)
+                let data = NSMutableData()
+                guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+                    throw FieldglassError.exportFailed("Cannot create the preview PNG.")
+                }
+                CGImageDestinationAddImage(destination, image, nil)
+                guard CGImageDestinationFinalize(destination) else {
+                    throw FieldglassError.exportFailed("Cannot encode the preview PNG.")
+                }
+                return (data as Data, size)
+            }
         }
-        let image = try standardImage(url, limit: maxPixelDimension)
-        let size = CGSize(width: image.width, height: image.height)
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
-            throw FieldglassError.exportFailed("Cannot create the preview PNG.")
-        }
-        CGImageDestinationAddImage(destination, image, nil)
-        guard CGImageDestinationFinalize(destination) else {
-            throw FieldglassError.exportFailed("Cannot encode the preview PNG.")
-        }
-        return (data as Data, size)
     }
 
     public static func renderThumbnailCGImage(url: URL, maxPixelDimension: Int = 512) throws -> CGImage {
-        let remote = VolumeProbe.isRemoteVolume(url)
-        // On remote SMB/NFS shares, prefer Imaris's built-in 256×256 `/Thumbnail/Data` (~256 KB single read)
-        // instead of transferring multi-MB 3D pyramid chunks for Finder icon thumbnails.
-        if remote, url.pathExtension.lowercased() == "ims",
-           let embedded = IMSReader.readEmbeddedThumbnail(url: url) {
-            return embedded
+        try renderThrottle.withPermit {
+            try autoreleasepool {
+                let remote = VolumeProbe.isRemoteVolume(url)
+                let isIMS = url.pathExtension.lowercased() == "ims"
+                // On remote SMB/NFS shares, prefer Imaris's built-in 256×256 `/Thumbnail/Data` (~256 KB single read)
+                // instead of transferring multi-MB 3D pyramid chunks for Finder icon thumbnails.
+                if remote, isIMS,
+                   let embedded = IMSReader.readEmbeddedThumbnail(url: url) {
+                    return embedded
+                }
+                do {
+                    if let bitmap = try scientificBitmap(url, limit: maxPixelDimension, metadata: false, remote: remote),
+                       let image = bitmap.makeImage() {
+                        return image
+                    }
+                } catch {
+                    // Fall back to Imaris's embedded `/Thumbnail/Data` when a local `.ims` exceeds Quick Look budget.
+                    if isIMS, let embedded = IMSReader.readEmbeddedThumbnail(url: url) {
+                        return embedded
+                    }
+                    throw error
+                }
+                return try standardImage(url, limit: maxPixelDimension)
+            }
         }
-        if let bitmap = try scientificBitmap(url, limit: maxPixelDimension, metadata: false, remote: remote),
-           let image = bitmap.makeImage() { return image }
-        return try standardImage(url, limit: maxPixelDimension)
     }
 
     private static func scientificBitmap(_ url: URL, limit: Int, metadata: Bool, remote: Bool? = nil) throws -> CGContext? {
@@ -50,38 +141,152 @@ public enum QuickLookRenderer {
             if isRemote {
                 // Network-share guard: never walk 500 IFDs over SMB and cap byte/pixel reads tightly
                 // so browsing huge `/Volumes/...` microscopy folders never stalls Finder.
-                let byteBudget: Int64 = metadata ? 250_000_000 : 64_000_000
+                let byteBudget: Int64 = metadata ? 128_000_000 : 48_000_000
                 if let fileBytes = VolumeProbe.fileSize(url), fileBytes > byteBudget {
-                    return nil
+                    throw FieldglassError.fileUnreadable(url, "Remote file exceeds Quick Look byte budget.")
                 }
-                let remotePixelBudget = metadata ? 12_000_000 : 4_500_000
-                if let plane = try TIFFReader.readFirstPageIfWithinBudget(url: url, pixelLimit: remotePixelBudget) {
+                let remotePixelBudget = tiffPixelBudget(isFloat32: false, compression: 1, isRemote: true)
+                let remoteFloat32Budget = tiffPixelBudget(isFloat32: true, compression: 1, isRemote: true)
+                if let plane = try TIFFReader.readFirstPageIfWithinBudget(
+                    url: url,
+                    pixelLimit: remotePixelBudget,
+                    float32PixelLimit: remoteFloat32Budget
+                ) {
                     return try rasterize(plane, limit: maximum, metadata: metadata)
                 }
-                return nil
+                throw FieldglassError.fileUnreadable(url, "Remote scientific TIFF exceeds Quick Look pixel budget.")
             }
-            // Local volume: full IFD index with Quick Look memory budget.
-            let index = try TIFFReader.inspectStack(url: url)
+            // Local volume: bypass persistent stack cache so Quick Look extensions never retain stale/heavy entries.
+            let index = try TIFFReader.inspectStack(url: url, bypassCache: true)
             let info = index.metadata
-            let pixelLimit = info.isFloat32Source ? 9_500_000 : (info.compression == 1 ? 28_000_000 : 18_000_000)
-            if info.width * info.height <= pixelLimit {
-                let page = index.pageIndex(c: 0, z: index.sizeZ / 2, t: 0)
+            let stripLayout = TIFFReader.readFirstPageStripLayout(url: url)
+            let isSingleStrip: Bool = {
+                guard let layout = stripLayout, !layout.isTiled else { return false }
+                return layout.stripCount <= 2 || layout.rowsPerStrip * 2 >= info.height
+            }()
+            let pixelLimit = tiffPixelBudget(
+                isFloat32: info.isFloat32Source,
+                compression: info.compression,
+                isSingleStrip: isSingleStrip
+            )
+            let (pixelCount, pixelOverflow) = info.width.multipliedReportingOverflow(by: info.height)
+            let page = index.pageIndex(c: 0, z: index.sizeZ / 2, t: 0)
+            if !pixelOverflow, pixelCount > 0, pixelCount <= pixelLimit {
                 let plane = try TIFFReader.readPlane(index: index, pageIndex: page)
                 return try rasterize(plane, limit: maximum, metadata: metadata)
             }
-        } catch FieldglassError.unsupportedTIFFFormat, FieldglassError.invalidTIFFHeader {
-            // RGB, unsupported encodings, and other ImageIO formats keep their own colors and orientation.
+            // Over-budget scientific TIFF: attempt an in-budget SubIFD/pyramid level instead of falling through
+            // to ImageIO full Level-0 decode (which would trigger a ~120 MB Quick Look jetsam kill).
+            let pyramidLevels = (try? TIFFReader.inspectPyramidLevels(url: url)) ?? []
+            if let pyramidMaxDim = pyramidMaxDimensionWithinBudget(
+                levels: pyramidLevels, isFloat32: info.isFloat32Source, targetLimit: maximum
+            ) {
+                let (plane, _, _) = try TIFFReader.readOptimalPyramidLevel(
+                    url: url, maxDimension: pyramidMaxDim, bypassCache: true
+                )
+                return try rasterize(
+                    plane,
+                    limit: maximum,
+                    metadata: metadata,
+                    displayDimensions: (info.width, info.height)
+                )
+            }
+            // Very large (>16,384 px / over-budget) uncompressed striped flat TIFF without pyramid:
+            // read every n-th row via positional pread (row-strided subsampling) so Quick Look renders fast without OOM.
+            if info.compression == 1,
+               let subsampled = try TIFFReader.readSubsampledUncompressedStripedPlane(
+                   index: index, pageIndex: page, maxDimension: maximum
+               ) {
+                return try rasterize(
+                    subsampled,
+                    limit: maximum,
+                    metadata: metadata,
+                    displayDimensions: (info.width, info.height)
+                )
+            }
+            throw FieldglassError.fileUnreadable(
+                url,
+                "Scientific TIFF (\(info.width)×\(info.height)) exceeds Quick Look memory budget (\(pixelLimit) px) with no pyramid level within budget."
+            )
+        } catch FieldglassError.invalidTIFFHeader {
+            // Non-TIFF formats (PNG, JPEG, WebP, HEIC, etc.) fall back to ImageIO.
+            return nil
+        } catch FieldglassError.unsupportedTIFFFormat {
+            // Decode & colorize 32-bit unsigned integer label mask TIFFs directly instead of failing in ImageIO.
+            if let colorInfo = TIFFReader.readFirstPageColorInfo(url: url),
+               colorInfo.samplesPerPixel == 1,
+               (colorInfo.photometric == 0 || colorInfo.photometric == 1),
+               let dims = try? TIFFReader.readFirstPageDimensions(url: url) {
+                let stripLayout = TIFFReader.readFirstPageStripLayout(url: url)
+                let compression = stripLayout?.compression ?? 1
+                let isSingleStrip: Bool = {
+                    guard let layout = stripLayout, !layout.isTiled else { return false }
+                    return layout.stripCount <= 2 || layout.rowsPerStrip * 2 >= dims.height
+                }()
+                let fallbackLimit = tiffPixelBudget(
+                    isFloat32: colorInfo.bitsPerSample >= 32,
+                    compression: compression,
+                    isSingleStrip: isSingleStrip,
+                    isRemote: isRemote
+                )
+                let (px, ov) = dims.width.multipliedReportingOverflow(by: dims.height)
+
+                if colorInfo.bitsPerSample == 32 && colorInfo.sampleFormat == 1 {
+                    if !ov && px > 0 && px <= fallbackLimit {
+                        let mask32 = try TIFFReader.readMaskUInt32(url: url)
+                        return try rasterizeMask32(mask32, limit: maximum, metadata: metadata)
+                    }
+                    if !isRemote, compression == 1, stripLayout?.isTiled == false,
+                       let sub = try TIFFReader.readSubsampledUncompressedStripedMaskUInt32(
+                           url: url, maxDimension: maximum
+                       ) {
+                        return try rasterizeMask32(
+                            sub.mask,
+                            limit: maximum,
+                            metadata: metadata,
+                            displayDimensions: (sub.fullWidth, sub.fullHeight)
+                        )
+                    }
+                    throw FieldglassError.fileUnreadable(
+                        url,
+                        "32-bit label mask TIFF (\(dims.width)×\(dims.height)) exceeds Quick Look memory budget (\(fallbackLimit) px)."
+                    )
+                }
+
+                if ov || px > fallbackLimit {
+                    throw FieldglassError.fileUnreadable(
+                        url,
+                        "Scientific TIFF (\(dims.width)×\(dims.height)) exceeds Quick Look memory budget."
+                    )
+                }
+            }
+            return nil
         }
-        return nil
     }
 
     /// Streams up to 4 channels in a **single HDF5 open** from the smallest matching Imaris pyramid level
     /// into a false-color composite, with strict network-share budgets so remote mounts stay fast.
     private static func imarisBitmap(_ url: URL, limit: Int, metadata: Bool, remote: Bool) throws -> CGContext? {
+        let maxPixelsPerChannel = 2_500_000
+        let imsOutputEdge = min(limit, 1580) // 1580×1580 = 2.496 MP <= 2.5 MP/ch ceiling
         let (index, planes) = try IMSReader.readQuickLookCompositePlanes(
-            url: url, targetMaxEdge: limit, maxChannels: 4, remoteShare: remote
+            url: url, targetMaxEdge: limit, maxChannels: 4, remoteShare: remote, maxOutputEdge: imsOutputEdge
         )
-        guard !planes.isEmpty else { return nil }
+        guard !planes.isEmpty else {
+            throw FieldglassError.fileUnreadable(url, "Imaris file contains no renderable channels.")
+        }
+        for plane in planes {
+            let (px, ov) = plane.width.multipliedReportingOverflow(by: plane.height)
+            guard !ov, px > 0, px <= maxPixelsPerChannel else {
+                throw FieldglassError.fileUnreadable(
+                    url,
+                    "IMS channel plane (\(plane.width)×\(plane.height)) exceeds Quick Look per-channel budget (\(maxPixelsPerChannel) px)."
+                )
+            }
+        }
+        guard index.width > 0, index.height > 0 else {
+            throw FieldglassError.fileUnreadable(url, "Imaris file has invalid image dimensions.")
+        }
         let ratio = min(1, Double(limit) / Double(max(index.width, index.height)))
         let width = max(1, Int((Double(index.width) * ratio).rounded()))
         let height = max(1, Int((Double(index.height) * ratio).rounded()))
@@ -160,7 +365,50 @@ public enum QuickLookRenderer {
         return image
     }
 
-    private static func rasterize(_ plane: TIFFPlane, limit: Int, metadata: Bool) throws -> CGContext {
+    private static func rasterizeMask32(
+        _ mask: MaskPlane,
+        limit: Int,
+        metadata: Bool,
+        displayDimensions: (width: Int, height: Int)? = nil
+    ) throws -> CGContext {
+        let ratio = min(1, Double(limit) / Double(max(mask.width, mask.height)))
+        let width = max(1, Int((Double(mask.width) * ratio).rounded()))
+        let height = max(1, Int((Double(mask.height) * ratio).rounded()))
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+              ), let data = context.data else {
+            throw FieldglassError.exportFailed("Cannot allocate the Quick Look 32-bit mask bitmap.")
+        }
+        let output = data.bindMemory(to: SIMD4<UInt8>.self, capacity: width * height)
+        let columns = (0..<width).map { min(mask.width - 1, (2 * $0 + 1) * mask.width / (2 * width)) }
+        for y in 0..<height {
+            let row = min(mask.height - 1, (2 * y + 1) * mask.height / (2 * height)) * mask.width
+            for x in 0..<width {
+                output[y * width + x] = HeadlessExporter.labelPixel32(mask.labels, at: row + columns[x], width: mask.width)
+            }
+        }
+        if metadata && width >= 320 && height >= 100 {
+            let dims = displayDimensions ?? (mask.width, mask.height)
+            let countNote = displayDimensions == nil ? "    \(mask.uniqueCellCount) cells" : "    sampled"
+            drawBar(
+                context,
+                label: "Cell labels",
+                details: "\(dims.width)×\(dims.height) uint32\(countNote)",
+                tint: .cyan,
+                clip: false
+            )
+        }
+        return context
+    }
+
+    private static func rasterize(
+        _ plane: TIFFPlane,
+        limit: Int,
+        metadata: Bool,
+        displayDimensions: (width: Int, height: Int)? = nil
+    ) throws -> CGContext {
         let ratio = min(1, Double(limit) / Double(max(plane.width, plane.height)))
         let width = max(1, Int((Double(plane.width) * ratio).rounded()))
         let height = max(1, Int((Double(plane.height) * ratio).rounded()))
@@ -172,17 +420,18 @@ public enum QuickLookRenderer {
             throw FieldglassError.exportFailed("Cannot allocate the Quick Look bitmap.")
         }
         let output = data.bindMemory(to: SIMD4<UInt8>.self, capacity: width * height)
-        let columns = (0..<width).map { (2 * $0 + 1) * plane.width / (2 * width) }
+        let columns = (0..<width).map { min(plane.width - 1, (2 * $0 + 1) * plane.width / (2 * width)) }
+        let dims = displayDimensions ?? (plane.width, plane.height)
         if DIPSInspector.isLabelMaskFilename(plane.url.path) {
             for y in 0..<height {
-                let row = ((2 * y + 1) * plane.height / (2 * height)) * plane.width
+                let row = min(plane.height - 1, (2 * y + 1) * plane.height / (2 * height)) * plane.width
                 for x in 0..<width {
                     output[y * width + x] = HeadlessExporter.labelPixel(plane.pixels, at: row + columns[x], width: plane.width)
                 }
             }
             if metadata && width >= 320 && height >= 100 {
                 let count = DIPSInspector.countUniqueLabels(in: plane.pixels)
-                drawBar(context, label: "Cell labels", details: "\(plane.width)×\(plane.height)    \(count) cells",
+                drawBar(context, label: "Cell labels", details: "\(dims.width)×\(dims.height)    \(count) cells",
                         tint: .cyan, clip: false)
             }
             return context
@@ -194,13 +443,13 @@ public enum QuickLookRenderer {
             ?? ChannelLoader.folderWavelength(plane.url.deletingLastPathComponent())
         let tint = wavelength.map { ChannelLoader.defaultTint(forWavelengthNm: $0, fallbackIndex: 0) }
             ?? plane.metadata.omeColorRGBA.map(ChannelLoader.metadataTint) ?? .gray
-        let scale = 255 / Float(window.white - window.black)
+        let scale = 255 / Float(max(1, Int(window.white) - Int(window.black)))
         let lut = (0...65535).map { level -> SIMD4<UInt8> in
             let value = min(255, max(0, Float(level - Int(window.black)) * scale))
             return SIMD4(UInt8(value * tint.r + 0.5), UInt8(value * tint.g + 0.5), UInt8(value * tint.b + 0.5), 255)
         }
         for y in 0..<height {
-            let row = ((2 * y + 1) * plane.height / (2 * height)) * plane.width
+            let row = min(plane.height - 1, (2 * y + 1) * plane.height / (2 * height)) * plane.width
             for x in 0..<width {
                 output[y * width + x] = lut[Int(plane.pixels[row + columns[x]])]
             }
@@ -210,7 +459,7 @@ public enum QuickLookRenderer {
             let bits = plane.metadata.bitsPerSample
             let divisor: UInt16 = bits == 8 ? 257 : 1
             let format = plane.metadata.isFloat32Source ? "float32→u16" : "uint\(bits)"
-            let details = "\(plane.width)×\(plane.height) \(format)    "
+            let details = "\(dims.width)×\(dims.height) \(format)    "
                 + "1–99%: \(window.black / divisor)–\(window.white / divisor)    "
                 + "med \(stats.median / divisor)    max \(stats.maxValue / divisor)"
             drawBar(context, label: label, details: details, tint: tint, clip: stats.hasClipWarning && !plane.metadata.isFloat32Source)
@@ -220,27 +469,39 @@ public enum QuickLookRenderer {
 
     // Quick Look consumes the preview in memory. Stored DEFLATE blocks avoid spending
     // most of the preview time compressing noisy fluorescence data for a transient reply.
-    private static func previewPNG(_ bitmap: CGContext) throws -> Data {
-        guard let pixels = bitmap.data else { throw FieldglassError.exportFailed("Missing preview pixels.") }
-        let rowBytes = bitmap.width * 4
-        var rows = Data(count: (rowBytes + 1) * bitmap.height)
-        rows.withUnsafeMutableBytes { bytes in
-            for y in 0..<bitmap.height {
-                // Filter zero is followed by opaque, unpremultiplied-equivalent RGBA.
-                let start = bytes.baseAddress! + y * (rowBytes + 1)
-                memcpy(start + 1, pixels + y * bitmap.bytesPerRow, rowBytes)
+    // Splitting scanline compression from PNG wrapping allows `rows` AND `bitmap` to be released
+    // inside `autoreleasepool` before allocating the final PNG container, keeping peak RAM well below jetsam.
+    private static func compressPreviewScanlines(_ bitmap: CGContext) throws -> (compressed: Data, width: Int, height: Int) {
+        let width = bitmap.width
+        let height = bitmap.height
+        let compressed: Data = try autoreleasepool {
+            guard let pixels = bitmap.data else { throw FieldglassError.exportFailed("Missing preview pixels.") }
+            let rowBytes = width * 4
+            var rows = Data(count: (rowBytes + 1) * height)
+            rows.withUnsafeMutableBytes { bytes in
+                for y in 0..<height {
+                    // Filter zero is followed by opaque, unpremultiplied-equivalent RGBA.
+                    let start = bytes.baseAddress! + y * (rowBytes + 1)
+                    memcpy(start + 1, pixels + y * bitmap.bytesPerRow, rowBytes)
+                }
             }
-        }
-        var length = compressBound(UInt(rows.count))
-        var compressed = Data(count: Int(length))
-        let status = compressed.withUnsafeMutableBytes { destination in
-            rows.withUnsafeBytes { source in
-                compress2(destination.bindMemory(to: UInt8.self).baseAddress, &length,
-                          source.bindMemory(to: UInt8.self).baseAddress, UInt(source.count), Z_NO_COMPRESSION)
+            var length = compressBound(UInt(rows.count))
+            var encoded = Data(count: Int(length))
+            let status = encoded.withUnsafeMutableBytes { destination in
+                rows.withUnsafeBytes { source in
+                    compress2(destination.bindMemory(to: UInt8.self).baseAddress, &length,
+                              source.bindMemory(to: UInt8.self).baseAddress, UInt(source.count), Z_NO_COMPRESSION)
+                }
             }
+            rows = Data()
+            guard status == Z_OK else { throw FieldglassError.exportFailed("Cannot encode the preview rows.") }
+            encoded.count = Int(length)
+            return encoded
         }
-        guard status == Z_OK else { throw FieldglassError.exportFailed("Cannot encode the preview rows.") }
-        compressed.count = Int(length)
+        return (compressed, width, height)
+    }
+
+    private static func wrapPreviewPNG(compressed: Data, width: Int, height: Int) -> Data {
         var png = Data([137, 80, 78, 71, 13, 10, 26, 10])
         png.reserveCapacity(compressed.count + 80)
         func bigEndian(_ number: Int) -> Data {
@@ -256,7 +517,7 @@ public enum QuickLookRenderer {
             }
             png.append(bigEndian(Int(checksum)))
         }
-        let header = bigEndian(bitmap.width) + bigEndian(bitmap.height) + Data([8, 6, 0, 0, 0])
+        let header = bigEndian(width) + bigEndian(height) + Data([8, 6, 0, 0, 0])
         chunk("IHDR", header)
         chunk("sRGB", Data([0]))
         chunk("IDAT", compressed)

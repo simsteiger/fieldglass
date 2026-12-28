@@ -17,6 +17,15 @@ struct MetalCompositorView: NSViewRepresentable {
 
     func updateNSView(_ nsView: CompositorMTKView, context: Context) {
         if model.canvas !== nsView { model.canvas = nsView }
+        // Observe texture, pixel, and display revisions so every image/Z/T/display/enhance/gate change triggers redraw.
+        let _ = model.imagePixelGeneration
+        let _ = model.displayRevision
+        let _ = model.enhanceTextureGeneration
+        let _ = model.enhanceBeforeAfterHold
+        let _ = model.thresholdEnabled
+        let _ = model.showClipOverlay
+        let _ = model.gatedCellFilterToken
+        let wasHidden = nsView.isHidden
         let hasBundle = model.bundle != nil
         if nsView.isHidden == hasBundle {
             nsView.isHidden = !hasBundle
@@ -25,7 +34,13 @@ struct MetalCompositorView: NSViewRepresentable {
         // QuickView promotion) re-reports the viewport so fit() uses this view's real bounds.
         nsView.noteTextureGeneration(model.textureGeneration)
         if hasBundle {
+            nsView.pendingDrawableRetries = 0
             nsView.needsDisplay = true
+            if wasHidden && !nsView.isHidden {
+                DispatchQueue.main.async { [weak nsView] in
+                    nsView?.needsDisplay = true
+                }
+            }
         }
     }
 }
@@ -153,6 +168,19 @@ enum CompositorShader {
         uint r = m.read(uint2(min(px.x + 1u, W - 1u), px.y)).r;
         uint t = m.read(uint2(px.x, px.y > 0u ? px.y - 1u : px.y)).r;
         uint b = m.read(uint2(px.x, min(px.y + 1u, H - 1u))).r;
+        return id != l || id != r || id != t || id != b;
+    }
+
+    bool fg_isBorderStep(texture2d<uint, access::read> m, uint2 px, uint id, uint W, uint H, uint step) {
+        uint s = max(1u, step);
+        uint lx = px.x >= s ? px.x - s : 0u;
+        uint rx = min(px.x + s, W - 1u);
+        uint ty = px.y >= s ? px.y - s : 0u;
+        uint by = min(px.y + s, H - 1u);
+        uint l = m.read(uint2(lx, px.y)).r;
+        uint r = m.read(uint2(rx, px.y)).r;
+        uint t = m.read(uint2(px.x, ty)).r;
+        uint b = m.read(uint2(px.x, by)).r;
         return id != l || id != r || id != t || id != b;
     }
 
@@ -351,19 +379,23 @@ enum CompositorShader {
     }
 
     // Spatial companion overlay uniform (buffer 3): dual-mask, registration error heatmap, exact 32-bit cell ID,
-    // multi-channel partner overlay controls, and 3x3 inverse-nudge matrix for 60 fps GPU registration adjustment.
+    // multi-channel partner overlay controls, 3x3 inverse-nudge matrix, independent partner dimensions, and GPU warp field toggle.
     struct SpatialOverlayUniform {
         uint dualMaskMode;          // 0 single mask, 1 dual mask (Cyan A, Gold B, Coral disagreement)
         uint showErrorHeatmap;      // 0 off, 1 on
         float errorHeatmapOpacity;
         float errorScaleMaxUm;
         uint selectedCellID32;      // exact 32-bit selected cell ID (>65,535 supported)
-        uint partnerChannelCount;   // number of partner channels in ptex[0..5]
+        uint partnerChannelCount;   // number of partner channels in ptex[0..11]
         float partnerOverlayAlpha;  // overall partner overlay opacity (0..1)
         uint partnerUseOwnUniforms; // 1 = use pch[] (external multi-channel partner), 0 = mirror primary ch[]
         float4 partnerNudgeRow0;    // 3x3 inverse-nudge row 0: (a00, a01, a02, 0)
         float4 partnerNudgeRow1;    // 3x3 inverse-nudge row 1: (a10, a11, a12, 0)
         float4 partnerNudgeRow2;    // 3x3 inverse-nudge row 2: (0,   0,   1,   0)
+        uint partnerWidth;          // independent partner width in px (0 => primary W)
+        uint partnerHeight;         // independent partner height in px (0 => primary H)
+        uint partnerWarpFieldOn;    // 1 = sample partnerWarpFieldTex (rg32Float), 0 = 3x3 affine/nudge matrix
+        uint filterBitCount;        // number of addressable cell-ID bits in matchBits[] (dynamic for 32-bit masks)
     };
 
     // Live GPU Interactive Thresholding uniform (buffer 5): 60 fps zero-copy mask preview over fluorescence.
@@ -381,7 +413,36 @@ enum CompositorShader {
         float4 roiBounds;   // (minX, minY, maxX, maxY); zero = full image
     };
 
-    float2 fg_nudgePartnerCoord(float2 img, constant SpatialOverlayUniform &sp) {
+    // Full-32-bit-precision clamp-to-edge bilinear sampler over the RG32Float partner warp field lattice
+    // mapping primary image pixel centers `img = (x + 0.5, y + 0.5)` cleanly onto normalized `[0, 1]`
+    // so pixel `(0, 0)` center `(0.5, 0.5)` -> `(0, 0)` and `(W-1, H-1)` center `(W-0.5, H-0.5)` -> `(1, 1)`,
+    // matching `WarpDisplacementField.sampleMovingCoord` bit-for-bit.
+    float2 fg_sampleWarpField(texture2d<float, access::sample> warpTex, float2 img, float W, float H) {
+        uint gw = warpTex.get_width();
+        uint gh = warpTex.get_height();
+        if (gw < 2u || gh < 2u) { return img - 0.5; }
+        float2 norm = clamp((img - 0.5) / max(float2(W - 1.0, H - 1.0), float2(1.0)), float2(0.0), float2(1.0));
+        float2 g = norm * float2(float(gw - 1u), float(gh - 1u));
+        float2 f0 = floor(g);
+        float2 fr = g - f0;
+        int2 maxc = int2(int(gw) - 1, int(gh) - 1);
+        int2 i0 = clamp(int2(f0), int2(0), maxc);
+        int2 i1 = clamp(int2(f0) + 1, int2(0), maxc);
+        float2 a = warpTex.read(uint2(i0.x, i0.y)).rg;
+        float2 b = warpTex.read(uint2(i1.x, i0.y)).rg;
+        float2 c = warpTex.read(uint2(i0.x, i1.y)).rg;
+        float2 d = warpTex.read(uint2(i1.x, i1.y)).rg;
+        return mix(mix(a, b, fr.x), mix(c, d, fr.x), fr.y);
+    }
+
+    float2 fg_nudgePartnerCoord(float2 img,
+                                constant SpatialOverlayUniform &sp,
+                                texture2d<float, access::sample> warpTex,
+                                float W,
+                                float H) {
+        if (sp.partnerWarpFieldOn != 0u) {
+            return fg_sampleWarpField(warpTex, img, W, H);
+        }
         float3 h = float3(img.x, img.y, 1.0);
         float px = dot(sp.partnerNudgeRow0.xyz, h);
         float py = dot(sp.partnerNudgeRow1.xyz, h);
@@ -394,14 +455,21 @@ enum CompositorShader {
     }
 
     // Subpixel-accurate partner sampler (exact at integer pixel centers when un-nudged, smooth bilinear when rotated/shifted/scaled).
-    float fg_sample_partner(texture2d<uint, access::read> t, float2 pImg, uint lod, uint W, uint H) {
-        if (pImg.x < 0.0 || pImg.y < 0.0 || pImg.x >= float(W) || pImg.y >= float(H)) {
-            return 0.0;
+    // When `isWarpField` is true, `pImg` is already a moving pixel-center index `(mx, my)` (no double `- 0.5` shift).
+    float fg_sample_partner(texture2d<uint, access::read> t, float2 pImg, uint lod, uint W, uint H, bool isWarpField) {
+        if (isWarpField) {
+            if (pImg.x < -0.5 || pImg.y < -0.5 || pImg.x > float(W) - 0.5 || pImg.y > float(H) - 0.5) {
+                return 0.0;
+            }
+        } else {
+            if (pImg.x < 0.0 || pImg.y < 0.0 || pImg.x >= float(W) || pImg.y >= float(H)) {
+                return 0.0;
+            }
         }
         uint levels = t.get_num_mip_levels();
         uint l = min(lod, levels > 0u ? levels - 1u : 0u);
         if (l == 0u) {
-            float2 p = pImg - 0.5;
+            float2 p = isWarpField ? pImg : (pImg - 0.5);
             float2 f0 = floor(p);
             float2 fr = p - f0;
             int2 maxc = int2(int(W) - 1, int(H) - 1);
@@ -415,7 +483,7 @@ enum CompositorShader {
         }
         uint lw = t.get_width(l);
         uint lh = t.get_height(l);
-        float2 p = pImg / float(1u << l) - 0.5;
+        float2 p = (isWarpField ? (pImg + 0.5) : pImg) / float(1u << l) - 0.5;
         float2 f0 = floor(p);
         float2 fr = p - f0;
         int2 maxc = int2(int(lw) - 1, int(lh) - 1);
@@ -433,9 +501,16 @@ enum CompositorShader {
                                 constant ChannelUniform *ch,
                                 int n, int only, float2 pImg, uint lod, uint availMask,
                                 uint W, uint H, bool useOpacity,
-                                texture2d<float, access::read> lutAtlas, uint lutRowOffset) {
-        if (pImg.x < 0.0 || pImg.y < 0.0 || pImg.x >= float(W) || pImg.y >= float(H)) {
-            return float3(0.0);
+                                texture2d<float, access::read> lutAtlas, uint lutRowOffset,
+                                bool isWarpField) {
+        if (isWarpField) {
+            if (pImg.x < -0.5 || pImg.y < -0.5 || pImg.x > float(W) - 0.5 || pImg.y > float(H) - 0.5) {
+                return float3(0.0);
+            }
+        } else {
+            if (pImg.x < 0.0 || pImg.y < 0.0 || pImg.x >= float(W) || pImg.y >= float(H)) {
+                return float3(0.0);
+            }
         }
         float3 sum = float3(0.0);
         float invSum = 0.0;
@@ -450,7 +525,7 @@ enum CompositorShader {
                 continue;
             }
             if (((availMask >> uint(i)) & 1u) == 0u) { continue; }
-            float v = fg_sample_partner(t[i], pImg, lod, W, H);
+            float v = fg_sample_partner(t[i], pImg, lod, W, H, isWarpField);
             float tt = clamp((v - c.black) / max(1.0, c.white - c.black), 0.0, 1.0);
             float g = pow(tt, c.gamma);
             float op = useOpacity ? clamp(c.tint.w, 0.0, 1.0) : 1.0;
@@ -481,6 +556,36 @@ enum CompositorShader {
             }
         }
         return clamp(sum, 0.0, 1.0);
+    }
+
+    bool fg_isPrimaryInvertedPaper(constant ChannelUniform *ch, int n, int only, uint availMask) {
+        int vis = 0;
+        int inv = 0;
+        for (int i = 0; i < 12; ++i) {
+            if (i >= n) { break; }
+            ChannelUniform c = ch[i];
+            if (only >= 0) {
+                if (i != only) { continue; }
+            } else if (c.visible == 0u) {
+                continue;
+            }
+            if (((availMask >> uint(i)) & 1u) == 0u) { continue; }
+            vis += 1;
+            if (c.lutMode == 3u) { inv += 1; }
+        }
+        return vis > 0 && inv == vis;
+    }
+
+    float3 fg_blendPartnerOverlay(float3 curRGB, float3 parRGB, float alpha, bool primaryInverted) {
+        float a = clamp(alpha, 0.0, 1.0);
+        float3 additive = clamp(curRGB + parRGB * a, 0.0, 1.0);
+        float parPeak = clamp(max(parRGB.r, max(parRGB.g, parRGB.b)), 0.0, 1.0);
+        float3 alphaOver = mix(curRGB, parRGB, clamp(parPeak * a, 0.0, 1.0));
+        if (primaryInverted) {
+            return alphaOver;
+        }
+        float brightFloor = smoothstep(0.65, 0.85, min(curRGB.r, min(curRGB.g, curRGB.b)));
+        return mix(additive, alphaOver, brightFloor);
     }
 
     // Frozen 32-byte GPU transcript record matching Python dips-spatial & Swift SpatialPointGPU bit-for-bit.
@@ -557,6 +662,7 @@ enum CompositorShader {
     // Texture 27: 256x24 RGBA8 custom Fiji .lut atlas (rows 0..11 primary, rows 12..23 partner).
     // Texture 28: RGBA8 premultiplied live multi-layer / custom-tinted mask overlay (maskMode == 3).
     // Texture 29: r8Unorm compact polygon/freehand ROI interior mask bounded to th.roiBounds (roiShapeType == 2).
+    // Texture 30: rg32Float dense live TPS / bUnwarpJ warp displacement field mapping fixed -> moving pixel coords.
     fragment float4 fg_fragment(VOut in [[stage_in]],
                                 constant float4 *u [[buffer(0)]],
                                 constant ChannelUniform *ch [[buffer(1)]],
@@ -571,7 +677,8 @@ enum CompositorShader {
                                 texture2d<float, access::read> errorTex [[texture(26)]],
                                 texture2d<float, access::read> lutAtlas [[texture(27)]],
                                 texture2d<float, access::read> multiMaskTex [[texture(28)]],
-                                texture2d<float, access::read> roiMaskTex [[texture(29)]]) {
+                                texture2d<float, access::read> roiMaskTex [[texture(29)]],
+                                texture2d<float, access::sample> partnerWarpFieldTex [[texture(30)]]) {
         float2 frag = in.position.xy - u[3].xy;
         float scale = u[1].x;
         float2 img = (frag - u[0].zw) / scale;
@@ -588,8 +695,8 @@ enum CompositorShader {
         uint maskStyle = uint(u[5].w + 0.5);
 
         if (img.x < 0.0 || img.y < 0.0 || img.x >= W || img.y >= H) {
-            // Darkroom surround #0B0E13 with a barely-there checker and a hairline frame.
-            float3 base = float3(0.0431, 0.0549, 0.0745);
+            // Optical graphite surround #0D0D0E with a barely-there checker and a hairline frame.
+            float3 base = float3(0.0510, 0.0510, 0.0549);
             float2 cell = floor(frag / 24.0);
             float checker = fmod(cell.x + cell.y, 2.0);
             float3 c = base + checker * 0.008;
@@ -605,6 +712,7 @@ enum CompositorShader {
         uint iW = uint(W);
         uint iH = uint(H);
         bool borders = scale >= 0.5;
+        uint borderStep = borders ? 1u : max(1u, uint(floor(1.0 / max(scale, 0.05))));
 
         // Standalone label mask: Glasbey-style cells with crisp bright 1-px borders on obsidian (always LOD 0).
         if (maskMode == 2u) {
@@ -613,6 +721,10 @@ enum CompositorShader {
             if (id != 0u) {
                 float3 col = labelColor(id);
                 c = (borders && fg_isBorder(maskTex, px, id, iW, iH)) ? mix(col, float3(1.0), 0.35) : col * 0.78;
+                if (filterOn) {
+                    bool match = (id < sp.filterBitCount) && (((matchBits[id >> 5u] >> (id & 31u)) & 1u) != 0u);
+                    if (!match) { c *= 0.22; }
+                }
             }
             if (selectedID > 0u && hasMask) { c = fg_cellHalo(c, maskTex, img, px, selectedID, scale, iW, iH); }
             return float4(fg_pixelGrid(c, img, scale, grid), 1.0);
@@ -621,7 +733,7 @@ enum CompositorShader {
         // Zoomed out: read the pre-filtered mip level matching the footprint (no aliasing / shimmer).
         uint lod = 0u;
         if (scale < 0.85) {
-            lod = uint(clamp(floor(log2(1.0 / scale)), 1.0, 15.0));
+            lod = uint(clamp(floor(log2(1.0 / scale)), 0.0, 15.0));
         }
 
         int n = int(u[1].y);
@@ -636,21 +748,38 @@ enum CompositorShader {
         uint partnerLutRow = usePartnerOwn ? 12u : 0u;
         int partnerN = usePartnerOwn ? int(sp.partnerChannelCount) : n;
         constant ChannelUniform *parCh = usePartnerOwn ? pch : ch;
-        float2 pImg = ((compareMode != 0u || tileSource != 0u) && usePartnerOwn) ? fg_nudgePartnerCoord(img, sp) : img;
+        uint pW = (usePartnerOwn && sp.partnerWidth > 0u) ? sp.partnerWidth : iW;
+        uint pH = (usePartnerOwn && sp.partnerHeight > 0u) ? sp.partnerHeight : iH;
+        uint pLod = lod;
+        if (usePartnerOwn) {
+            float pScale;
+            if (sp.partnerWarpFieldOn != 0u) {
+                pScale = scale * min(W / max(1.0, float(pW)), H / max(1.0, float(pH)));
+            } else {
+                float jac = max(length(sp.partnerNudgeRow0.xy), length(sp.partnerNudgeRow1.xy));
+                pScale = scale / max(0.05, jac);
+            }
+            pLod = (pScale < 0.85) ? uint(clamp(floor(log2(1.0 / pScale)), 0.0, 15.0)) : 0u;
+        }
+        bool isPartnerWarp = ((compareMode != 0u || tileSource != 0u) && usePartnerOwn && sp.partnerWarpFieldOn != 0u);
+        float2 pImg = ((compareMode != 0u || tileSource != 0u) && usePartnerOwn)
+            ? fg_nudgePartnerCoord(img, sp, partnerWarpFieldTex, W, H)
+            : img;
 
         if (tileSource == 1u) {
             // Cross-Modality Split Grid: dedicated Partner / Confocal channel (or partner composite) tile!
-            color = fg_composite_partner(ptex, parCh, partnerN, only, pImg, lod, partnerMask, iW, iH, only < 0 ? usePartnerOwn : false, lutAtlas, partnerLutRow);
+            color = fg_composite_partner(ptex, parCh, partnerN, only, pImg, pLod, partnerMask, pW, pH, only < 0 ? usePartnerOwn : false, lutAtlas, partnerLutRow, isPartnerWarp);
         } else if (tileSource == 2u) {
             // Cross-Modality Split Grid: Merged Primary + Partner Composite tile!
             float3 curRGB = fg_composite(tex, ch, n, -1, img, px, lod, fullMask, clipOverlay, clipKind, lutAtlas, 0u);
-            float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, usePartnerOwn, lutAtlas, partnerLutRow);
-            color = clamp(curRGB + parRGB * clamp(sp.partnerOverlayAlpha, 0.0, 1.0), 0.0, 1.0);
+            float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, pLod, partnerMask, pW, pH, usePartnerOwn, lutAtlas, partnerLutRow, isPartnerWarp);
+            bool primaryInverted = fg_isPrimaryInvertedPaper(ch, n, -1, fullMask);
+            color = fg_blendPartnerOverlay(curRGB, parRGB, sp.partnerOverlayAlpha, primaryInverted);
         } else if (compareMode == 2u) {
             if (usePartnerOwn) {
                 uint ignoredClip = 0u;
                 float3 curRGB = fg_composite(tex, ch, n, only, img, px, lod, fullMask, false, ignoredClip, lutAtlas, 0u);
-                float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, true, lutAtlas, 12u);
+                float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, pLod, partnerMask, pW, pH, true, lutAtlas, 12u, isPartnerWarp);
                 float lumCur = clamp(max(max(curRGB.r, curRGB.g), curRGB.b), 0.0, 1.0);
                 float lumPar = clamp(max(max(parRGB.r, parRGB.g), parRGB.b), 0.0, 1.0);
                 color = fg_diverge((lumCur - lumPar) * diffGain);
@@ -663,22 +792,23 @@ enum CompositorShader {
             uint ignoredClip = 0u;
             float3 curRGB = fg_composite(tex, ch, n, only, img, px, lod, fullMask, false, ignoredClip, lutAtlas, 0u);
             float3 parRGB = usePartnerOwn
-                ? fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, true, lutAtlas, 12u)
+                ? fg_composite_partner(ptex, parCh, partnerN, -1, pImg, pLod, partnerMask, pW, pH, true, lutAtlas, 12u, isPartnerWarp)
                 : fg_composite(ptex, ch, n, only, img, px, lod, partnerMask, false, ignoredClip, lutAtlas, 0u);
             float lumCur = clamp(max(max(curRGB.r, curRGB.g), curRGB.b), 0.0, 1.0);
             float lumPar = clamp(max(max(parRGB.r, parRGB.g), parRGB.b), 0.0, 1.0);
             color = float3(lumPar, lumCur, max(lumCur, lumPar));
         } else if (compareMode == 5u) {
-            // Spacebar full-frame Partner blink with independent partner contrast windowing & GPU nudge.
-            color = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, usePartnerOwn, lutAtlas, partnerLutRow);
+            // Spacebar full-frame Partner blink with independent partner contrast windowing & GPU nudge/warp.
+            color = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, pLod, partnerMask, pW, pH, usePartnerOwn, lutAtlas, partnerLutRow, isPartnerWarp);
         } else if (compareMode == 4u) {
             // Multi-channel Partner Composite Overlay (e.g. Dragonfly 405/488/561/637 on top of Xenium).
             float3 curRGB = fg_composite(tex, ch, n, only, img, px, lod, fullMask, clipOverlay, clipKind, lutAtlas, 0u);
-            float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, usePartnerOwn, lutAtlas, partnerLutRow);
-            color = clamp(curRGB + parRGB * clamp(sp.partnerOverlayAlpha, 0.0, 1.0), 0.0, 1.0);
+            float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, pLod, partnerMask, pW, pH, usePartnerOwn, lutAtlas, partnerLutRow, isPartnerWarp);
+            bool primaryInverted = fg_isPrimaryInvertedPaper(ch, n, only, fullMask);
+            color = fg_blendPartnerOverlay(curRGB, parRGB, sp.partnerOverlayAlpha, primaryInverted);
         } else if (compareMode == 1u && in.position.x < wipeX) {
             if (usePartnerOwn) {
-                color = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, lod, partnerMask, iW, iH, true, lutAtlas, 12u);
+                color = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, pLod, partnerMask, pW, pH, true, lutAtlas, 12u, isPartnerWarp);
             } else {
                 color = fg_composite(ptex, ch, n, only, img, px, lod, partnerMask, clipOverlay, clipKind, lutAtlas, 0u);
             }
@@ -709,11 +839,11 @@ enum CompositorShader {
             uint idA = maskTex.read(px).r;
             uint idB = maskBTex.read(px).r;
             float k = clamp(maskOpacity, 0.0, 1.0);
-            const float3 cyanA = float3(0.14, 0.92, 1.00);
+            const float3 cyanA = float3(0.34, 0.71, 0.83);
             const float3 goldB = float3(1.00, 0.82, 0.22);
             const float3 disagreeFill = float3(1.00, 0.28, 0.52);
-            bool bA = (idA > 0u) && borders && fg_isBorder(maskTex, px, idA, iW, iH);
-            bool bB = (idB > 0u) && borders && fg_isBorder(maskBTex, px, idB, iW, iH);
+            bool bA = (idA > 0u) && fg_isBorderStep(maskTex, px, idA, iW, iH, borderStep);
+            bool bB = (idB > 0u) && fg_isBorderStep(maskBTex, px, idB, iW, iH, borderStep);
             if (idA > 0u && idB == 0u) {
                 color = mix(color, cyanA, 0.22 * k);
             } else if (idA == 0u && idB > 0u) {
@@ -737,6 +867,11 @@ enum CompositorShader {
                 uint2 mpx = uint2(min(floor(img * float2(float(mw), float(mh)) / float2(max(1.0, W), max(1.0, H))),
                                       float2(float(mw - 1u), float(mh - 1u))));
                 float k = clamp(maskOpacity, 0.0, 1.0);
+                if (filterOn && hasMask) {
+                    uint id = maskTex.read(px).r;
+                    bool match = (id > 0u && id < sp.filterBitCount) && (((matchBits[id >> 5u] >> (id & 31u)) & 1u) != 0u);
+                    if (!match) { k *= 0.18; }
+                }
                 float4 ov = multiMaskTex.read(mpx) * k;
                 color = clamp(ov.rgb + color * (1.0 - ov.a), 0.0, 1.0);
             }
@@ -751,7 +886,7 @@ enum CompositorShader {
                     float baseOp = clamp(maskOpacity, 0.0, 1.0);
                     float k = baseOp;
                     if (filterOn) {
-                        bool match = (id < 65536u) && (((matchBits[id >> 5u] >> (id & 31u)) & 1u) != 0u);
+                        bool match = (id < sp.filterBitCount) && (((matchBits[id >> 5u] >> (id & 31u)) & 1u) != 0u);
                         if (match) {
                             k = (maskMode == 0u) ? 1.0 : k;
                             baseOp = (maskMode == 0u) ? 1.0 : baseOp;
@@ -760,7 +895,9 @@ enum CompositorShader {
                             baseOp = (maskMode == 0u) ? 0.0 : baseOp * 0.2;
                         }
                     }
-                    bool isEdge = borders && fg_isBorder(maskTex, px, id, iW, iH);
+                    bool isEdge = (maskStyle == 1u)
+                        ? fg_isBorderStep(maskTex, px, id, iW, iH, borderStep)
+                        : (borders && fg_isBorder(maskTex, px, id, iW, iH));
                     if (maskStyle == 1u) {
                         if (isEdge) {
                             color = mix(color, col, clamp(0.90 * k, 0.0, 1.0));
@@ -786,7 +923,7 @@ enum CompositorShader {
 
         // Live GPU Interactive Thresholding preview (Red fill / Over-Under / Cyan boundary outline).
         // Honors active ROI/Crop scope (Rect, exact Oval ellipse, or Polygon/Freehand mask texture) and never leaks onto Partner tiles!
-        if (th.enabled != 0u && tileSource != 1u && int(th.channelIndex) < n && (only < 0 || only == int(th.channelIndex))) {
+        if (th.enabled != 0u && tileSource != 1u && compareMode != 2u && compareMode != 5u && !(compareMode == 1u && in.position.x < wipeX) && int(th.channelIndex) < n && (only < 0 || only == int(th.channelIndex))) {
             bool hasROI = (th.roiBounds.z > th.roiBounds.x && th.roiBounds.w > th.roiBounds.y);
             bool inROI = true;
             if (hasROI) {
@@ -870,7 +1007,7 @@ enum CompositorShader {
         if (((geneMask[wordIdx] >> (gid & 31u)) & 1u) == 0u) { return out; }
         if (uint(p.qv100) < pu.minQV100) { return out; }
         if (uint(p.stability1000) < pu.minStability1000 || uint(p.stability1000) > pu.maxStability1000) { return out; }
-        bool reassigned = (p.cellA != p.cellB) || ((uint(p.flags) & 1u) != 0u);
+        bool reassigned = ((uint(p.flags) & 1u) != 0u);
         if (pu.onlyReassigned != 0u && !reassigned) { return out; }
         if (pu.filterFlagsMask != 0u && ((uint(p.flags) & pu.filterFlagsMask) != pu.filterFlagsMask)) { return out; }
 
@@ -895,10 +1032,12 @@ enum CompositorShader {
         if (colorMode == 1u) {
             rgb = fg_stabilityTraffic(float(p.stability1000) / 1000.0);
         } else if (colorMode == 2u) {
-            if (p.cellA == p.cellB && p.cellA > 0u) {
-                rgb = float3(0.20, 0.86, 0.56);       // invariant assignment
-            } else if (p.cellA == 0u && p.cellB == 0u) {
-                rgb = float3(0.55, 0.60, 0.68);       // unassigned in both
+            if (!reassigned) {
+                if (p.cellA == 0u && p.cellB == 0u) {
+                    rgb = float3(0.55, 0.60, 0.68);   // unassigned in both
+                } else {
+                    rgb = float3(0.20, 0.86, 0.56);   // invariant assignment
+                }
             } else if (p.cellA > 0u && p.cellB > 0u) {
                 rgb = float3(1.00, 0.76, 0.18);       // switched cell A -> B
             } else {
@@ -949,7 +1088,7 @@ struct ChannelUniform {
     var pad2: UInt32 = 0
 }
 
-/// Swift mirror of the MSL `SpatialOverlayUniform` (exact 80-byte stride, 16-byte aligned).
+/// Swift mirror of the MSL `SpatialOverlayUniform` (exact 96-byte stride, 16-byte aligned).
 struct SpatialOverlayUniform {
     var dualMaskMode: UInt32 = 0
     var showErrorHeatmap: UInt32 = 0
@@ -962,6 +1101,10 @@ struct SpatialOverlayUniform {
     var partnerNudgeRow0: SIMD4<Float> = SIMD4<Float>(1, 0, 0, 0)
     var partnerNudgeRow1: SIMD4<Float> = SIMD4<Float>(0, 1, 0, 0)
     var partnerNudgeRow2: SIMD4<Float> = SIMD4<Float>(0, 0, 1, 0)
+    var partnerWidth: UInt32 = 0
+    var partnerHeight: UInt32 = 0
+    var partnerWarpFieldOn: UInt32 = 0
+    var filterBitCount: UInt32 = 65536
 }
 
 /// Swift mirror of the MSL `ThresholdOverlayUniform` (48-byte stride, 16-byte aligned).
@@ -1005,6 +1148,10 @@ private struct MaskIdentity: Equatable {
     let spatialGen: Int
 }
 
+fileprivate struct SendableMTLDevice: @unchecked Sendable {
+    let device: MTLDevice
+}
+
 /// Compiled MSL compute + render PSOs shared by the main window, secondary windows, QuickView HUD, and offscreen self-test.
 struct CompositorPipelines: @unchecked Sendable {
     let library: MTLLibrary
@@ -1013,32 +1160,106 @@ struct CompositorPipelines: @unchecked Sendable {
     let pipeline: MTLRenderPipelineState
     let pointPipeline: MTLRenderPipelineState
 
+    enum AsyncAcquireResult: Sendable {
+        case ready(CompositorPipelines)
+        case compiling
+        case failed(String)
+    }
+
     private struct CacheKey: Hashable, Sendable {
         let deviceRegistryID: UInt64
         let pixelFormatRaw: UInt
     }
 
     private final class CacheStore: @unchecked Sendable {
-        private let lock = NSLock()
-        private var entries: [CacheKey: CompositorPipelines] = [:]
-        private var prewarmedKeys: Set<CacheKey> = []
-
-        func get(_ key: CacheKey) -> CompositorPipelines? {
-            lock.withLock { entries[key] }
+        enum RequestAction {
+            case ready(CompositorPipelines)
+            case waiting
+            case launchCompile
+            case failed(String)
         }
 
-        func store(_ value: CompositorPipelines, for key: CacheKey) {
-            lock.withLock {
-                entries[key] = value
-                prewarmedKeys.insert(key)
+        private let condition = NSCondition()
+        private var entries: [CacheKey: CompositorPipelines] = [:]
+        private var inFlight: Set<CacheKey> = []
+        private var attemptedPrewarmKeys: Set<CacheKey> = []
+        private var waiters: [CacheKey: [@Sendable () -> Void]] = [:]
+        private var failedErrors: [CacheKey: String] = [:]
+
+        func get(_ key: CacheKey) -> CompositorPipelines? {
+            condition.lock()
+            defer { condition.unlock() }
+            return entries[key]
+        }
+
+        func beginPrewarmIfNeeded(_ key: CacheKey) -> Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            if entries[key] != nil || inFlight.contains(key) || attemptedPrewarmKeys.contains(key) {
+                return false
+            }
+            attemptedPrewarmKeys.insert(key)
+            inFlight.insert(key)
+            return true
+        }
+
+        func requestAsync(
+            _ key: CacheKey,
+            registerWaiter: Bool,
+            onReady: @escaping @Sendable () -> Void
+        ) -> RequestAction {
+            condition.lock()
+            defer { condition.unlock() }
+            if let hit = entries[key] {
+                return .ready(hit)
+            }
+            if inFlight.contains(key) {
+                if registerWaiter {
+                    waiters[key, default: []].append(onReady)
+                }
+                return .waiting
+            }
+            if let err = failedErrors[key] {
+                return .failed(err)
+            }
+            inFlight.insert(key)
+            attemptedPrewarmKeys.insert(key)
+            if registerWaiter {
+                waiters[key, default: []].append(onReady)
+            }
+            return .launchCompile
+        }
+
+        func acquireOrClaim(_ key: CacheKey) -> CompositorPipelines? {
+            condition.lock()
+            defer { condition.unlock() }
+            while true {
+                if let hit = entries[key] {
+                    return hit
+                }
+                if !inFlight.contains(key) {
+                    inFlight.insert(key)
+                    return nil
+                }
+                condition.wait()
             }
         }
 
-        func markPrewarmStarted(_ key: CacheKey) -> Bool {
-            lock.withLock {
-                if entries[key] != nil || prewarmedKeys.contains(key) { return false }
-                prewarmedKeys.insert(key)
-                return true
+        func finish(_ key: CacheKey, result: CompositorPipelines?, error: (any Error)? = nil) {
+            condition.lock()
+            if let result {
+                entries[key] = result
+                failedErrors.removeValue(forKey: key)
+                attemptedPrewarmKeys.insert(key)
+            } else if let error {
+                failedErrors[key] = error.localizedDescription
+            }
+            inFlight.remove(key)
+            let callbacks = waiters.removeValue(forKey: key) ?? []
+            condition.broadcast()
+            condition.unlock()
+            for callback in callbacks {
+                callback()
             }
         }
     }
@@ -1091,21 +1312,66 @@ struct CompositorPipelines: @unchecked Sendable {
 
     static func cachedOrMake(device: MTLDevice, pixelFormat: MTLPixelFormat) throws -> CompositorPipelines {
         let key = CacheKey(deviceRegistryID: device.registryID, pixelFormatRaw: pixelFormat.rawValue)
-        if let hit = cacheStore.get(key) { return hit }
-        let built = try make(device: device, pixelFormat: pixelFormat)
-        cacheStore.store(built, for: key)
-        return built
+        if let hit = cacheStore.acquireOrClaim(key) { return hit }
+        var built: CompositorPipelines? = nil
+        var compileError: (any Error)? = nil
+        defer { cacheStore.finish(key, result: built, error: compileError) }
+        do {
+            let compiled = try make(device: device, pixelFormat: pixelFormat)
+            built = compiled
+            return compiled
+        } catch {
+            compileError = error
+            throw error
+        }
+    }
+
+    /// Non-blocking shader acquisition: returns `.ready` immediately when cached, or registers a one-shot
+    /// completion callback and ensures off-main compilation is running without ever stalling `@MainActor`.
+    static func requestAsync(
+        device: MTLDevice,
+        pixelFormat: MTLPixelFormat,
+        registerWaiter: Bool,
+        onReady: @escaping @Sendable () -> Void
+    ) -> AsyncAcquireResult {
+        let key = CacheKey(deviceRegistryID: device.registryID, pixelFormatRaw: pixelFormat.rawValue)
+        switch cacheStore.requestAsync(key, registerWaiter: registerWaiter, onReady: onReady) {
+        case .ready(let hit):
+            return .ready(hit)
+        case .waiting:
+            return .compiling
+        case .failed(let message):
+            return .failed(message)
+        case .launchCompile:
+            let deviceBox = SendableMTLDevice(device: device)
+            Task.detached(priority: .userInitiated) {
+                var built: CompositorPipelines? = nil
+                var compileError: (any Error)? = nil
+                defer { cacheStore.finish(key, result: built, error: compileError) }
+                do {
+                    built = try CompositorPipelines.make(device: deviceBox.device, pixelFormat: pixelFormat)
+                } catch {
+                    compileError = error
+                }
+            }
+            return .compiling
+        }
     }
 
     /// Pre-compiles the ~780-line MSL library and all compute + render PSOs off `@MainActor` on launch.
-    static func prewarmAsync(pixelFormat: MTLPixelFormat = .bgra8Unorm) {
-        guard let device = MTLCreateSystemDefaultDevice() else { return }
+    static func prewarmAsync(device explicitDevice: MTLDevice? = nil, pixelFormat: MTLPixelFormat = .bgra8Unorm) {
+        guard let device = explicitDevice ?? MTLCreateSystemDefaultDevice() else { return }
         let key = CacheKey(deviceRegistryID: device.registryID, pixelFormatRaw: pixelFormat.rawValue)
-        guard cacheStore.markPrewarmStarted(key) else { return }
-        Task.detached(priority: .utility) {
-            guard let dev = MTLCreateSystemDefaultDevice() else { return }
-            if let built = try? CompositorPipelines.make(device: dev, pixelFormat: pixelFormat) {
-                cacheStore.store(built, for: key)
+        guard cacheStore.beginPrewarmIfNeeded(key) else { return }
+        let deviceBox = SendableMTLDevice(device: device)
+        Task.detached(priority: .userInitiated) {
+            var built: CompositorPipelines? = nil
+            var compileError: (any Error)? = nil
+            defer { cacheStore.finish(key, result: built, error: compileError) }
+            do {
+                built = try CompositorPipelines.make(device: deviceBox.device, pixelFormat: pixelFormat)
+            } catch {
+                compileError = error
             }
         }
     }
@@ -1120,6 +1386,7 @@ final class MetalCompositor {
     private let placeholder: MTLTexture
     private let placeholderU32: MTLTexture
     private let placeholderF32: MTLTexture
+    private let placeholderRG32F: MTLTexture
     private let placeholderRGBA8: MTLTexture
     private let placeholderR8White: MTLTexture
 
@@ -1141,24 +1408,30 @@ final class MetalCompositor {
     /// GPU-instanced transcript point cloud buffer (`SpatialPointGPU` 32B records, zero-copy uploaded from mapped `.fgpts`).
     private var pointBuffer: MTLBuffer?
     private var pointCount: Int = 0
-    private let geneMaskBuffer: MTLBuffer
+    private var geneMaskBuffer: MTLBuffer
     private var genePaletteBuffer: MTLBuffer?
     private var genePaletteCount: UInt32 = 0
     private var uploadedSpatialGen = -1
     private var uploadedGeneFilterGen = -1
 
     private var uploadedGeneration = -1
+    private var uploadedEnhanceGen = -1
+    private var uploadedEnhanceActive = false
     private var rawUploadedGeneration = -1
     private var mipModeIsMax = false
-    /// Partner-stage textures (texture 7…12), only alive while a compare mode is active.
+    /// Partner-stage textures (texture 13…24), only alive while a compare mode or cross-modality split grid is active.
     private var partnerTextures: [MTLTexture?] = []
     private var partnerKey: PartnerKey?
-    /// 65536-bit matching-cell bitmap for the signal-profile filter (buffer 2).
-    private let filterBuffer: MTLBuffer
+    /// Live GPU TPS / bUnwarpJ dense warp field texture (`rg32Float`, texture 30), re-uploaded only on generation bump.
+    private var partnerWarpFieldTexture: MTLTexture?
+    private var uploadedWarpFieldGen = -1
+    /// Dynamic matching-cell bitmap for scatter gating & signal-profile filtering (buffer 2; >= 65536 bits).
+    private var filterBuffer: MTLBuffer
+    private var filterBitCount: UInt32 = 65536
     private var filterKey: String?
     /// 256×24 RGBA8 1D lookup-table atlas for native Fiji `.lut` rendering (`texture(27)`):
     /// rows `0..<12` = primary channels, rows `12..<24` = partner channels.
-    private let lutAtlasTexture: MTLTexture
+    private var lutAtlasTexture: MTLTexture
     private var uploadedLUTSignature: [String] = []
     /// Compact `.r8Unorm` ROI interior mask for polygon/freehand threshold clipping (`texture(29)`).
     private var thresholdROIMaskTexture: MTLTexture?
@@ -1174,9 +1447,14 @@ final class MetalCompositor {
     }
 
     private struct PartnerKey: Equatable {
+        let isExternal: Bool
         let compare: Int
         let texture: Int
         let raw: Bool
+        let externalChannelIDs: [UUID]
+        let externalWidth: Int
+        let externalHeight: Int
+        let allowMipmaps: Bool
     }
 
     private struct MultiMaskLayerKey: Equatable {
@@ -1188,12 +1466,55 @@ final class MetalCompositor {
     }
 
     private struct MultiMaskKey: Equatable {
-        let textureGeneration: Int
         let maskLayerVersion: Int
         let width: Int
         let height: Int
         let style: Int
         let layers: [MultiMaskLayerKey]
+    }
+
+    private struct ChannelUploadKey: Equatable, Sendable {
+        let textureGeneration: Int
+        let enhanceGeneration: Int
+        let useEnhanced: Bool
+        let allowMipmaps: Bool
+    }
+
+    private struct ChannelUploadResult: @unchecked Sendable {
+        let textures: [MTLTexture?]
+        let allUploaded: Bool
+    }
+
+    private final class UploadTokenGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: UInt64 = 0
+
+        @discardableResult
+        func advance() -> UInt64 {
+            lock.withLock {
+                current &+= 1
+                return current
+            }
+        }
+
+        func isCurrent(_ token: UInt64) -> Bool {
+            lock.withLock { current == token }
+        }
+    }
+
+    /// Channels totaling > 4 MP upload off `@MainActor` on a serial queue in interactive mode.
+    private static let asyncChannelUploadPixelThreshold = 4_000_000
+    private let channelUploadQueue = DispatchQueue(label: "com.fieldglass.metal.channelUpload", qos: .userInitiated)
+    private let channelUploadGate = UploadTokenGate()
+    private var inFlightChannelUploadKey: ChannelUploadKey?
+    private var failedChannelUploadKey: ChannelUploadKey?
+    private var uploadedSourceKey: String?
+    private var waitingForPipelineRedraw = false
+
+    static var isDeterministicSelfTestMode: Bool {
+        if AppDelegate.shared?.isRunningSelfTest == true { return true }
+        let args = ProcessInfo.processInfo.arguments
+        return args.contains("--gui-self-test") || args.contains("--capture-design-audit")
     }
 
     init(device: MTLDevice, pixelFormat: MTLPixelFormat, deferCompileIfUnwarmed: Bool = false) throws {
@@ -1208,7 +1529,7 @@ final class MetalCompositor {
             self.pipelines = ready
         } else if deferCompileIfUnwarmed {
             self.pipelines = nil
-            CompositorPipelines.prewarmAsync(pixelFormat: pixelFormat)
+            CompositorPipelines.prewarmAsync(device: device, pixelFormat: pixelFormat)
         } else {
             self.pipelines = try CompositorPipelines.cachedOrMake(device: device, pixelFormat: pixelFormat)
         }
@@ -1240,6 +1561,15 @@ final class MetalCompositor {
         phf32.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeroF, bytesPerRow: 4)
         placeholderF32 = phf32
 
+        let tdRG32F = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg32Float, width: 1, height: 1, mipmapped: false)
+        tdRG32F.usage = .shaderRead
+        guard let phRG32F = device.makeTexture(descriptor: tdRG32F) else {
+            throw FieldglassError.exportFailed("Metal: could not allocate rg32Float placeholder texture")
+        }
+        var zeroRG: [Float] = [0, 0]
+        phRG32F.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeroRG, bytesPerRow: 8)
+        placeholderRG32F = phRG32F
+
         let tdRGBA = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
         tdRGBA.usage = .shaderRead
         guard let phRGBA = device.makeTexture(descriptor: tdRGBA) else {
@@ -1267,35 +1597,51 @@ final class MetalCompositor {
         filterBuffer = fb
         geneMaskBuffer = gb
 
-        let lutDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: 256, height: AppModel.maxChannels * 2, mipmapped: false
-        )
-        lutDesc.usage = .shaderRead
-        lutDesc.storageMode = .shared
-        guard let lutTex = device.makeTexture(descriptor: lutDesc) else {
+        guard let lutTex = Self.makeLUTAtlasTexture(device: device) else {
             throw FieldglassError.exportFailed("Metal: could not allocate 256×24 LUT atlas texture")
-        }
-        var defaultRamp = [UInt8](repeating: 255, count: 256 * AppModel.maxChannels * 2 * 4)
-        for row in 0..<(AppModel.maxChannels * 2) {
-            for x in 0..<256 {
-                let off = (row * 256 + x) * 4
-                defaultRamp[off + 0] = UInt8(x)
-                defaultRamp[off + 1] = UInt8(x)
-                defaultRamp[off + 2] = UInt8(x)
-                defaultRamp[off + 3] = 255
-            }
-        }
-        defaultRamp.withUnsafeBytes { raw in
-            lutTex.replace(
-                region: MTLRegionMake2D(0, 0, 256, AppModel.maxChannels * 2),
-                mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: 256 * 4
-            )
         }
         lutAtlasTexture = lutTex
     }
 
+    private static func makeLUTAtlasTexture(device: MTLDevice, resolvedLUTs: [FijiLUT?] = []) -> MTLTexture? {
+        let rows = AppModel.maxChannels * 2
+        let lutDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: 256, height: rows, mipmapped: false
+        )
+        lutDesc.usage = .shaderRead
+        lutDesc.storageMode = .shared
+        guard let lutTex = device.makeTexture(descriptor: lutDesc) else { return nil }
+        var atlasBytes = [UInt8](repeating: 255, count: 256 * rows * 4)
+        for row in 0..<rows {
+            if row < resolvedLUTs.count, let lut = resolvedLUTs[row], lut.rgba256.count >= 256 * 4 {
+                let rowStart = row * 256 * 4
+                atlasBytes.replaceSubrange(rowStart..<(rowStart + 256 * 4), with: lut.rgba256.prefix(256 * 4))
+            } else {
+                for x in 0..<256 {
+                    let off = (row * 256 + x) * 4
+                    atlasBytes[off + 0] = UInt8(x)
+                    atlasBytes[off + 1] = UInt8(x)
+                    atlasBytes[off + 2] = UInt8(x)
+                    atlasBytes[off + 3] = 255
+                }
+            }
+        }
+        atlasBytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            lutTex.replace(
+                region: MTLRegionMake2D(0, 0, 256, rows),
+                mipmapLevel: 0, withBytes: base, bytesPerRow: 256 * 4
+            )
+        }
+        return lutTex
+    }
+
     /// Drops every GPU texture and point buffer immediately (window closed / new image opening): zero stale pixels remain.
     func purge() {
+        channelUploadGate.advance()
+        inFlightChannelUploadKey = nil
+        failedChannelUploadKey = nil
+        uploadedSourceKey = nil
         correctedTextures = []
         rawTextures = []
         maskTexture = nil
@@ -1314,11 +1660,22 @@ final class MetalCompositor {
         genePaletteCount = 0
         partnerTextures = []
         partnerKey = nil
+        partnerWarpFieldTexture = nil
+        uploadedWarpFieldGen = -1
         uploadedGeneration = -1
+        uploadedEnhanceGen = -1
+        uploadedEnhanceActive = false
         rawUploadedGeneration = -1
         uploadedSpatialGen = -1
         uploadedSpatialMaskGen = -1
         uploadedGeneFilterGen = -1
+        if filterKey != nil {
+            if let (freshBuf, freshBitCount) = makeFreshFilterBuffer(maxCellID: 65535) {
+                filterBuffer = freshBuf
+                filterBitCount = freshBitCount
+            }
+            filterKey = nil
+        }
     }
 
     var hasLiveTextures: Bool {
@@ -1340,9 +1697,14 @@ final class MetalCompositor {
         return true
     }
 
-    /// Uploads `plane` into `existing` when the size matches (no reallocation), else allocates a new texture.
+    /// Allocates and uploads `plane` into a Metal `.r16Uint` texture (thread-safe when `existing == nil`).
     /// Falls back cleanly to `mipmapped = false` if a huge mipmapped allocation fails.
-    private func upload(_ plane: TIFFPlane, reusing existing: MTLTexture?, mipmapped: Bool) -> MTLTexture? {
+    nonisolated private static func makeAndUploadTexture(
+        device: MTLDevice,
+        plane: TIFFPlane,
+        reusing existing: MTLTexture?,
+        mipmapped: Bool
+    ) -> MTLTexture? {
         let w = plane.width
         let h = plane.height
         guard w > 0, h > 0, w <= AppModel.maxTextureDimension, h <= AppModel.maxTextureDimension,
@@ -1370,6 +1732,12 @@ final class MetalCompositor {
             tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: base, bytesPerRow: w * 2)
         }
         return tex
+    }
+
+    /// Uploads `plane` into `existing` when the size matches (no reallocation), else allocates a new texture.
+    /// Falls back cleanly to `mipmapped = false` if a huge mipmapped allocation fails.
+    private func upload(_ plane: TIFFPlane, reusing existing: MTLTexture?, mipmapped: Bool) -> MTLTexture? {
+        Self.makeAndUploadTexture(device: device, plane: plane, reusing: existing, mipmapped: mipmapped)
     }
 
     /// Uploads a 32-bit `MaskPlane` into an `.r32Uint` texture (supports >65,535 cells cleanly).
@@ -1428,6 +1796,29 @@ final class MetalCompositor {
         return tex
     }
 
+    /// Uploads a dense `WarpDisplacementField` (`gridWidth × gridHeight` `(mx, my)` float pairs) into an `.rg32Float` texture.
+    private func uploadWarpField(_ field: WarpDisplacementField, reusing existing: MTLTexture?) -> MTLTexture? {
+        let w = field.gridWidth
+        let h = field.gridHeight
+        guard w >= 2, h >= 2, field.packedRG32.count >= w * h * 2 else { return nil }
+        var tex = existing
+        if let t = tex, t.width != w || t.height != h || t.pixelFormat != .rg32Float {
+            tex = nil
+        }
+        if tex == nil {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg32Float, width: w, height: h, mipmapped: false)
+            td.usage = .shaderRead
+            td.storageMode = device.hasUnifiedMemory ? .shared : .managed
+            tex = device.makeTexture(descriptor: td)
+        }
+        guard let tex else { return nil }
+        field.packedRG32.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress else { return }
+            tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: base, bytesPerRow: w * 8)
+        }
+        return tex
+    }
+
     /// Uploads a float32 `SpatialErrorMap` (`registration_error_um.f32bin`) into an `.r32Float` texture.
     private func uploadErrorMap(_ errorMap: SpatialErrorMap, reusing existing: MTLTexture?) -> MTLTexture? {
         let w = errorMap.width
@@ -1470,23 +1861,114 @@ final class MetalCompositor {
         enc.endEncoding()
     }
 
-    private func ensurePipelines() -> CompositorPipelines? {
+    private func ensurePipelines(
+        model: AppModel,
+        view: MTKView? = nil,
+        allowBlocking: Bool
+    ) -> CompositorPipelines? {
         if let pipelines { return pipelines }
         if let ready = CompositorPipelines.cachedIfReady(device: device, pixelFormat: pixelFormat) {
             pipelines = ready
+            waitingForPipelineRedraw = false
             return ready
         }
-        if let built = try? CompositorPipelines.cachedOrMake(device: device, pixelFormat: pixelFormat) {
-            pipelines = built
-            return built
+        if !allowBlocking {
+            let result = CompositorPipelines.requestAsync(
+                device: device,
+                pixelFormat: pixelFormat,
+                registerWaiter: !waitingForPipelineRedraw
+            ) { [weak self, weak view, weak model] in
+                Task { @MainActor [weak self, weak view, weak model] in
+                    guard let self else { return }
+                    self.waitingForPipelineRedraw = false
+                    if let ready = CompositorPipelines.cachedIfReady(device: self.device, pixelFormat: self.pixelFormat) {
+                        self.pipelines = ready
+                    }
+                    if let view {
+                        view.needsDisplay = true
+                    }
+                    model?.requestRedraw()
+                }
+            }
+            switch result {
+            case .ready(let built):
+                pipelines = built
+                waitingForPipelineRedraw = false
+                return built
+            case .compiling:
+                waitingForPipelineRedraw = true
+                return nil
+            case .failed(let message):
+                waitingForPipelineRedraw = false
+                if model.errorMessage == nil {
+                    model.errorMessage = "Metal compositor shader failed to compile: \(message)"
+                }
+                return nil
+            }
         }
-        return nil
+        do {
+            let built = try CompositorPipelines.cachedOrMake(device: device, pixelFormat: pixelFormat)
+            pipelines = built
+            waitingForPipelineRedraw = false
+            return built
+        } catch {
+            if model.errorMessage == nil {
+                model.errorMessage = "Metal compositor shader failed to compile: \(error.localizedDescription)"
+            }
+            return nil
+        }
     }
 
-    /// Uploads corrected planes once per bundle (reusing same-size textures), raw planes lazily while
-    /// raw blink is on, and the mask only when its identity changes. Mips are generated on the GPU in a
-    /// command buffer committed before the frame's render pass.
-    private func syncTextures(_ model: AppModel, _ bundle: ChannelBundle, pipelines: CompositorPipelines) {
+    private static func bundleSourceKey(for bundle: ChannelBundle) -> String {
+        let geometry = "\(bundle.width)x\(bundle.height)x\(bundle.channels.count)"
+        if bundle.dipsStages.count > 1 {
+            // Canonical FOV/geometry identity shared across Raw / Uncorrected / Corrected / Denoised
+            // stages of the exact same FOV so >4 MP stage toggles keep prior pixels bound during async
+            // upload instead of flashing blank, while switching to a different FOV clears immediately.
+            let stageFamilyPaths = Set(
+                bundle.dipsStages.flatMap { stage in
+                    stage.urls.map { $0.standardizedFileURL.path }
+                }
+            )
+            if !stageFamilyPaths.isEmpty {
+                return "fov-stages://\(geometry)/" + stageFamilyPaths.sorted().joined(separator: "\u{0}")
+            }
+        }
+        if !bundle.sourceURLs.isEmpty {
+            return "src://\(geometry)/" + bundle.sourceURLs
+                .map { $0.standardizedFileURL.path }
+                .joined(separator: "\u{0}")
+        }
+        if let firstChannelURL = bundle.channels.first?.plane.url {
+            return "ch0://\(geometry)/" + firstChannelURL.standardizedFileURL.path
+        }
+        return "memory://\(geometry)/\(bundle.sourceDirectory.standardizedFileURL.path)/\(bundle.title)"
+    }
+
+    /// Clears any latched channel-upload failure state and forces a fresh upload attempt on the next draw.
+    func retryFailedChannelUpload(view: MTKView? = nil, model: AppModel? = nil) {
+        channelUploadGate.advance()
+        inFlightChannelUploadKey = nil
+        failedChannelUploadKey = nil
+        uploadedGeneration = -1
+        uploadedEnhanceGen = -1
+        if let view {
+            view.needsDisplay = true
+        }
+        model?.requestRedraw()
+    }
+
+    /// Uploads corrected planes once per bundle (off `@MainActor` for large >4 MP images in interactive mode,
+    /// synchronously for small images / self-test / offscreen snapshots), raw planes lazily while raw blink is on,
+    /// and masks/partners only when their own keys change. Mips are generated on the GPU in a command buffer
+    /// committed before the frame's render pass.
+    private func syncTextures(
+        _ model: AppModel,
+        _ bundle: ChannelBundle,
+        pipelines: CompositorPipelines,
+        view: MTKView? = nil,
+        allowAsyncUpload: Bool = false
+    ) {
         // When Clip is on, build the peak-preserving max mip pyramid so saturated / >= W pixels
         // never get averaged away at zoomed-out Fit scale.
         let peak = model.peakPreservingMip || model.showClipOverlay
@@ -1494,7 +1976,16 @@ final class MetalCompositor {
         let allowMipmaps = shouldAllocateMipmaps(width: bundle.width, height: bundle.height, channelCount: channels.count)
         var needMips: [MTLTexture] = []
 
-        if uploadedGeneration != model.textureGeneration {
+        let useEnhanced = model.enhanceConfig.isActive
+            && !model.showRaw
+            && !model.enhanceBeforeAfterHold
+            && !model.thresholdEnabled
+            && !model.showClipOverlay
+            && !model.enhancedPlanesByChannel.isEmpty
+
+        if uploadedGeneration != model.textureGeneration
+            || uploadedEnhanceGen != model.enhanceTextureGeneration
+            || uploadedEnhanceActive != useEnhanced {
             if !allowMipmaps {
                 // Free inactive auxiliary textures before allocating a large multi-channel stack.
                 if !model.showRaw { rawTextures = [] }
@@ -1503,22 +1994,204 @@ final class MetalCompositor {
                     partnerKey = nil
                 }
             }
-            var next: [MTLTexture?] = []
-            for (i, ch) in channels.enumerated() {
-                let tex = upload(ch.plane, reusing: i < correctedTextures.count ? correctedTextures[i] : nil, mipmapped: allowMipmaps)
-                if let tex, tex.mipmapLevelCount > 1 { needMips.append(tex) }
-                next.append(tex)
+            let generationChanged = (uploadedGeneration != model.textureGeneration)
+            let targetSourceKey = Self.bundleSourceKey(for: bundle)
+            let sourcePlanes: [TIFFPlane] = channels.enumerated().map { i, ch in
+                guard useEnhanced,
+                      let enh = model.enhancedPlanesByChannel[i],
+                      enh.width == ch.plane.width,
+                      enh.height == ch.plane.height else {
+                    return ch.plane
+                }
+                return enh
             }
-            correctedTextures = next
-            uploadedGeneration = model.textureGeneration
-            rawUploadedGeneration = -1
-            if !model.showRaw { rawTextures = [] } // raw planes upload lazily; never hold a stale bundle's raws
-            mipModeIsMax = peak
-        } else if mipModeIsMax != peak {
-            needMips.append(contentsOf: correctedTextures.compactMap { $0 }.filter { $0.mipmapLevelCount > 1 })
-            needMips.append(contentsOf: rawTextures.compactMap { $0 }.filter { $0.mipmapLevelCount > 1 })
-            needMips.append(contentsOf: partnerTextures.compactMap { $0 }.filter { $0.mipmapLevelCount > 1 })
-            mipModeIsMax = peak
+            let totalPixels = sourcePlanes.reduce(0) { $0 + ($1.width * $1.height) }
+            let shouldUploadAsync = allowAsyncUpload
+                && !Self.isDeterministicSelfTestMode
+                && totalPixels > Self.asyncChannelUploadPixelThreshold
+            let targetKey = ChannelUploadKey(
+                textureGeneration: model.textureGeneration,
+                enhanceGeneration: model.enhanceTextureGeneration,
+                useEnhanced: useEnhanced,
+                allowMipmaps: allowMipmaps
+            )
+            if failedChannelUploadKey != targetKey {
+                failedChannelUploadKey = nil
+            }
+
+            if shouldUploadAsync {
+                if inFlightChannelUploadKey != targetKey && failedChannelUploadKey != targetKey {
+                    // Switching to a different source file clears stale FOV pixels immediately even when
+                    // dimensions & channel count match; only Z/T slices within the same source file keep
+                    // existing textures bound during async upload.
+                    let sameSourceFile = (uploadedSourceKey != nil && uploadedSourceKey == targetSourceKey)
+                    let existingMatchesShape = sameSourceFile
+                        && correctedTextures.count == sourcePlanes.count
+                        && correctedTextures.allSatisfy { tex in
+                            guard let tex else { return true }
+                            return tex.width == bundle.width && tex.height == bundle.height
+                        }
+                    if !existingMatchesShape {
+                        correctedTextures = []
+                        uploadedSourceKey = nil
+                    }
+                    if generationChanged {
+                        rawUploadedGeneration = -1
+                        if !model.showRaw { rawTextures = [] }
+                    }
+                    inFlightChannelUploadKey = targetKey
+                    let token = channelUploadGate.advance()
+                    let gate = channelUploadGate
+                    let deviceBox = SendableMTLDevice(device: device)
+                    let targetTextureGen = model.textureGeneration
+                    let targetEnhanceGen = model.enhanceTextureGeneration
+                    let bundleTitle = bundle.title
+                    let bundleW = bundle.width
+                    let bundleH = bundle.height
+
+                    channelUploadQueue.async { [weak self, weak view, weak model] in
+                        guard gate.isCurrent(token) else { return }
+                        var next: [MTLTexture?] = []
+                        next.reserveCapacity(sourcePlanes.count)
+                        var allUploaded = true
+                        for sourcePlane in sourcePlanes {
+                            guard gate.isCurrent(token) else { return }
+                            let hasValidPixels = sourcePlane.width > 0
+                                && sourcePlane.height > 0
+                                && sourcePlane.pixels.count >= sourcePlane.width * sourcePlane.height
+                            let tex = Self.makeAndUploadTexture(
+                                device: deviceBox.device,
+                                plane: sourcePlane,
+                                reusing: nil,
+                                mipmapped: allowMipmaps
+                            )
+                            if hasValidPixels && tex == nil {
+                                allUploaded = false
+                            }
+                            next.append(tex)
+                        }
+                        guard gate.isCurrent(token) else { return }
+                        let result = ChannelUploadResult(textures: next, allUploaded: allUploaded)
+                        Task { @MainActor [weak self, weak view, weak model] in
+                            guard let self, gate.isCurrent(token) else { return }
+                            self.inFlightChannelUploadKey = nil
+                            if result.allUploaded {
+                                self.correctedTextures = result.textures
+                                self.failedChannelUploadKey = nil
+                                self.uploadedGeneration = targetTextureGen
+                                self.uploadedEnhanceGen = targetEnhanceGen
+                                self.uploadedEnhanceActive = useEnhanced
+                                self.uploadedSourceKey = targetSourceKey
+                                if let activePipelines = self.pipelines {
+                                    let currentPeak = (model?.peakPreservingMip ?? false) || (model?.showClipOverlay ?? false)
+                                    var mipsToBuild = result.textures.compactMap { $0 }.filter { $0.mipmapLevelCount > 1 }
+                                    if self.mipModeIsMax != currentPeak {
+                                        mipsToBuild.append(contentsOf: self.rawTextures.compactMap { $0 }.filter { $0.mipmapLevelCount > 1 })
+                                        mipsToBuild.append(contentsOf: self.partnerTextures.compactMap { $0 }.filter { $0.mipmapLevelCount > 1 })
+                                    }
+                                    if !mipsToBuild.isEmpty, let cmd = self.queue.makeCommandBuffer() {
+                                        cmd.label = "Fieldglass mip pyramid (async)"
+                                        for tex in mipsToBuild {
+                                            Self.encodeMips(tex, peak: currentPeak, pipelines: activePipelines, into: cmd)
+                                        }
+                                        cmd.commit()
+                                    }
+                                    self.mipModeIsMax = currentPeak
+                                }
+                                if let view {
+                                    view.needsDisplay = true
+                                } else {
+                                    model?.requestRedraw()
+                                }
+                            } else {
+                                self.correctedTextures = []
+                                self.failedChannelUploadKey = targetKey
+                                self.uploadedGeneration = -1
+                                self.uploadedEnhanceGen = -1
+                                self.uploadedSourceKey = nil
+                                if let model, model.errorMessage == nil {
+                                    model.setError(
+                                        "Metal GPU texture allocation failed for \(bundleTitle) (\(bundleW)×\(bundleH)). Close other images or reduce memory pressure, then click Retry.",
+                                        actionTitle: "Retry"
+                                    ) { [weak self, weak view, weak model] in
+                                        model?.dismissError()
+                                        self?.retryFailedChannelUpload(view: view, model: model)
+                                    }
+                                }
+                                if let view {
+                                    view.needsDisplay = true
+                                } else {
+                                    model?.requestRedraw()
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Cancel any superseded async upload when fulfilling synchronously.
+                if inFlightChannelUploadKey != nil {
+                    channelUploadGate.advance()
+                    inFlightChannelUploadKey = nil
+                }
+                if failedChannelUploadKey != targetKey {
+                    var next: [MTLTexture?] = []
+                    var allUploaded = true
+                    for sourcePlane in sourcePlanes {
+                        let hasValidPixels = sourcePlane.width > 0
+                            && sourcePlane.height > 0
+                            && sourcePlane.pixels.count >= sourcePlane.width * sourcePlane.height
+                        // Allocate fresh MTLTexture on generation/enhance change so CPU uploads never race an in-flight GPU scanout on .shared memory.
+                        let tex = upload(sourcePlane, reusing: nil, mipmapped: allowMipmaps)
+                        if hasValidPixels && tex == nil {
+                            allUploaded = false
+                        }
+                        if let tex, tex.mipmapLevelCount > 1 { needMips.append(tex) }
+                        next.append(tex)
+                    }
+                    if allUploaded {
+                        correctedTextures = next
+                        failedChannelUploadKey = nil
+                        uploadedGeneration = model.textureGeneration
+                        uploadedEnhanceGen = model.enhanceTextureGeneration
+                        uploadedEnhanceActive = useEnhanced
+                        uploadedSourceKey = targetSourceKey
+                    } else {
+                        correctedTextures = []
+                        failedChannelUploadKey = targetKey
+                        uploadedGeneration = -1
+                        uploadedEnhanceGen = -1
+                        uploadedSourceKey = nil
+                        if model.errorMessage == nil {
+                            model.setError(
+                                "Metal GPU texture allocation failed for \(bundle.title) (\(bundle.width)×\(bundle.height)). Close other images or reduce memory pressure, then click Retry.",
+                                actionTitle: "Retry"
+                            ) { [weak self, weak view, weak model] in
+                                model?.dismissError()
+                                self?.retryFailedChannelUpload(view: view, model: model)
+                            }
+                        }
+                    }
+                    if generationChanged {
+                        rawUploadedGeneration = -1
+                        if !model.showRaw { rawTextures = [] } // raw planes upload lazily; never hold a stale bundle's raws
+                    }
+                    mipModeIsMax = peak
+                }
+            }
+        } else {
+            // Cancel any superseded async upload when live state reverted back to the already-uploaded
+            // textures (e.g. toggling Enhance off mid-upload) so the stale upload never overwrites them.
+            if inFlightChannelUploadKey != nil {
+                channelUploadGate.advance()
+                inFlightChannelUploadKey = nil
+            }
+            failedChannelUploadKey = nil
+            if mipModeIsMax != peak {
+                needMips.append(contentsOf: correctedTextures.compactMap { $0 }.filter { $0.mipmapLevelCount > 1 })
+                needMips.append(contentsOf: rawTextures.compactMap { $0 }.filter { $0.mipmapLevelCount > 1 })
+                needMips.append(contentsOf: partnerTextures.compactMap { $0 }.filter { $0.mipmapLevelCount > 1 })
+                mipModeIsMax = peak
+            }
         }
 
         // Primary label mask texture sync: respects active mask layer (Cellpose, Threshold, Clean, Merged,
@@ -1540,7 +2213,7 @@ final class MetalCompositor {
                 spatialGen: model.spatialMaskGeneration
             )
             if maskIdentity != id || maskTexture == nil {
-                maskTexture = uploadMaskUInt32(mA, reusing: maskTexture)
+                maskTexture = uploadMaskUInt32(mA, reusing: nil)
                 maskIdentity = id
             }
         } else if let m32 = model.activeMask32Plane(for: bundle),
@@ -1558,7 +2231,7 @@ final class MetalCompositor {
                 spatialGen: model.spatialMaskGeneration
             )
             if maskIdentity != id || maskTexture == nil {
-                maskTexture = uploadMaskUInt32(m32, reusing: maskTexture)
+                maskTexture = uploadMaskUInt32(m32, reusing: nil)
                 maskIdentity = id
             }
         } else if bundle.isLabelMask, let first = bundle.channels.first {
@@ -1575,7 +2248,7 @@ final class MetalCompositor {
                 spatialGen: model.textureGeneration
             )
             if maskIdentity != id || maskTexture == nil {
-                maskTexture = uploadMaskFromUInt16(first.plane, reusing: maskTexture)
+                maskTexture = uploadMaskFromUInt16(first.plane, reusing: nil)
                 maskIdentity = id
             }
         } else if let mask = bundle.maskPlane, mask.width == bundle.width, mask.height == bundle.height {
@@ -1592,7 +2265,7 @@ final class MetalCompositor {
                 spatialGen: model.spatialMaskGeneration
             )
             if maskIdentity != id || maskTexture == nil {
-                maskTexture = uploadMaskFromUInt16(mask, reusing: maskTexture)
+                maskTexture = uploadMaskFromUInt16(mask, reusing: nil)
                 maskIdentity = id
             }
         } else if maskTexture != nil || maskIdentity != nil {
@@ -1600,10 +2273,11 @@ final class MetalCompositor {
             maskIdentity = nil
         }
 
-        // Spatial companion 32-bit Mask B texture for Dual-Mask Bleed-Through overlay.
+        // Spatial companion 32-bit Mask B texture for Dual-Mask Bleed-Through overlay (identity-harmonized onto Mask A).
         if uploadedSpatialMaskGen != model.spatialMaskGeneration {
-            if let mB = model.spatialMaskB, mB.width == bundle.width, mB.height == bundle.height {
-                maskBTexture = uploadMaskUInt32(mB, reusing: maskBTexture)
+            if let mB = model.effectiveHarmonizedSpatialMaskB() ?? model.spatialMaskB,
+               mB.width == bundle.width, mB.height == bundle.height {
+                maskBTexture = uploadMaskUInt32(mB, reusing: nil)
             } else {
                 maskBTexture = nil
             }
@@ -1612,8 +2286,8 @@ final class MetalCompositor {
 
         // Spatial companion error map, mapped FGPTS001 point cloud buffer & gene palette.
         if uploadedSpatialGen != model.spatialGeneration {
-            if let errMap = model.spatialBundle?.errorMap {
-                errorMapTexture = uploadErrorMap(errMap, reusing: errorMapTexture)
+            if let errMap = model.activeErrorMap {
+                errorMapTexture = uploadErrorMap(errMap, reusing: nil)
             } else {
                 errorMapTexture = nil
             }
@@ -1651,28 +2325,60 @@ final class MetalCompositor {
         }
 
         if uploadedGeneFilterGen != model.spatialGeneFilterGeneration {
-            let bits = geneMaskBuffer.contents().bindMemory(to: UInt32.self, capacity: 2048)
-            memset(bits, 0xFF, 8192)
-            for hiddenID in model.spatialHiddenGeneIDs {
-                let idx = Int(hiddenID)
-                bits[idx >> 5] &= ~(UInt32(1) << UInt32(idx & 31))
+            if let fresh = device.makeBuffer(length: 8192, options: .storageModeShared) {
+                let bits = fresh.contents().bindMemory(to: UInt32.self, capacity: 2048)
+                memset(bits, 0xFF, 8192)
+                for hiddenID in model.spatialHiddenGeneIDs {
+                    let idx = Int(hiddenID)
+                    if idx >= 0 && (idx >> 5) < 2048 {
+                        bits[idx >> 5] &= ~(UInt32(1) << UInt32(idx & 31))
+                    }
+                }
+                geneMaskBuffer = fresh
+                uploadedGeneFilterGen = model.spatialGeneFilterGeneration
             }
-            uploadedGeneFilterGen = model.spatialGeneFilterGeneration
         }
 
         // Partner stage for W / D compare or Cross-Modality Split Grid: kept alive while either needs it, freed once idle.
+        // External partners are keyed on their own channel identities + dimensions so stepping primary Z/T never re-uploads them.
         let wantsPartnerTextures = model.gpuCompareCode != 0 || (model.splitGrid && model.hasExternalPartnerChannels)
         if wantsPartnerTextures {
-            let key = PartnerKey(compare: model.compareGeneration, texture: model.textureGeneration, raw: model.showRaw)
+            let isExternal = (model.compareSource == .externalPartner)
+            let key: PartnerKey = {
+                if isExternal {
+                    let cb = model.compareBundle
+                    return PartnerKey(
+                        isExternal: true,
+                        compare: 0,
+                        texture: 0,
+                        raw: false,
+                        externalChannelIDs: cb?.channels.prefix(AppModel.maxChannels).map(\.id) ?? [],
+                        externalWidth: cb?.width ?? 0,
+                        externalHeight: cb?.height ?? 0,
+                        allowMipmaps: allowMipmaps
+                    )
+                }
+                return PartnerKey(
+                    isExternal: false,
+                    compare: model.compareGeneration,
+                    texture: model.textureGeneration,
+                    raw: model.showRaw,
+                    externalChannelIDs: [],
+                    externalWidth: 0,
+                    externalHeight: 0,
+                    allowMipmaps: allowMipmaps
+                )
+            }()
             if key != partnerKey {
                 let planes = model.partnerPlanes()
                 var next: [MTLTexture?] = []
                 for i in 0..<AppModel.maxChannels {
-                    guard i < planes.count, let plane = planes[i], plane.width == bundle.width, plane.height == bundle.height else {
+                    guard i < planes.count, let plane = planes[i],
+                          (isExternal ? (plane.width > 0 && plane.height > 0) : (plane.width == bundle.width && plane.height == bundle.height)) else {
                         next.append(nil)
                         continue
                     }
-                    let tex = upload(plane, reusing: i < partnerTextures.count ? partnerTextures[i] : nil, mipmapped: allowMipmaps)
+                    let tex = upload(plane, reusing: nil, mipmapped: allowMipmaps)
                     if let tex, tex.mipmapLevelCount > 1 { needMips.append(tex) }
                     next.append(tex)
                 }
@@ -1684,17 +2390,27 @@ final class MetalCompositor {
             partnerKey = nil
         }
 
+        // Dense live GPU warp field (TPS / bUnwarpJ): upload only on generation change (zero per-frame overhead).
+        if uploadedWarpFieldGen != model.warpFieldGeneration {
+            if model.isPartnerWarpFieldActive, let field = model.activeWarpField {
+                partnerWarpFieldTexture = uploadWarpField(field, reusing: nil)
+            } else {
+                partnerWarpFieldTexture = nil
+            }
+            uploadedWarpFieldGen = model.warpFieldGeneration
+        }
+
         syncFilterBuffer(model)
         syncMultiMaskTexture(model, bundle)
 
         if model.showRaw, bundle.hasAnyRawSibling, rawUploadedGeneration != model.textureGeneration {
             var next: [MTLTexture?] = []
-            for (i, ch) in channels.enumerated() {
+            for ch in channels {
                 guard let raw = ch.rawPlane, raw.width == bundle.width, raw.height == bundle.height else {
                     next.append(nil)
                     continue
                 }
-                let tex = upload(raw, reusing: i < rawTextures.count ? rawTextures[i] : nil, mipmapped: allowMipmaps)
+                let tex = upload(raw, reusing: nil, mipmapped: allowMipmaps)
                 if let tex, tex.mipmapLevelCount > 1 { needMips.append(tex) }
                 next.append(tex)
             }
@@ -1721,7 +2437,6 @@ final class MetalCompositor {
         }
         let layers = model.visibleMaskLayersForLiveComposite
         let key = MultiMaskKey(
-            textureGeneration: model.textureGeneration,
             maskLayerVersion: model.maskLayerVersionToken,
             width: bundle.width,
             height: bundle.height,
@@ -1952,17 +2667,10 @@ final class MetalCompositor {
             }
         }
 
-        var tex = multiMaskTexture
-        if let existing = tex, existing.width != dstW || existing.height != dstH {
-            tex = nil
-        }
-        if tex == nil {
-            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: dstW, height: dstH, mipmapped: false)
-            td.usage = .shaderRead
-            td.storageMode = device.hasUnifiedMemory ? .shared : .managed
-            tex = device.makeTexture(descriptor: td)
-        }
-        guard let tex else { return }
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: dstW, height: dstH, mipmapped: false)
+        td.usage = .shaderRead
+        td.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        guard let tex = device.makeTexture(descriptor: td) else { return }
         rgba.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             tex.replace(region: MTLRegionMake2D(0, 0, dstW, dstH), mipmapLevel: 0, withBytes: base, bytesPerRow: dstW * 4)
@@ -2099,22 +2807,66 @@ final class MetalCompositor {
         return (tex, bounds)
     }
 
-    /// Rebuilds the 65536-bit "matches the active signal profile" bitmap only when the filter changes.
+    /// Allocates a fresh zeroed `.storageModeShared` filter bitmap buffer capable of indexing `maxCellID`
+    /// (minimum 8192 bytes / 65,536 bits; safe 8 MB cap) so CPU writes never race an in-flight GPU frame.
+    private func makeFreshFilterBuffer(maxCellID: UInt32) -> (buffer: MTLBuffer, bitCount: UInt32)? {
+        let maxSupportedBits: UInt64 = 67_108_864
+        let neededBits = min(maxSupportedBits, max(65536, UInt64(maxCellID) + 1))
+        let wordCount = Int((neededBits + 31) / 32)
+        let requiredBytes = max(8192, wordCount * 4)
+        guard let buf = device.makeBuffer(length: requiredBytes, options: .storageModeShared) else {
+            return nil
+        }
+        memset(buf.contents(), 0, requiredBytes)
+        let bitCount = UInt32(min(UInt64(buf.length) * 8, UInt64(UInt32.max)))
+        return (buf, bitCount)
+    }
+
+    /// Rebuilds the dynamic matching-cell bitmap only when the live scatter gate or signal-profile filter changes.
     private func syncFilterBuffer(_ model: AppModel) {
+        if let gated = model.gatedCellHighlightIDs {
+            let key = "gate|\(model.gatedCellFilterToken)|\(gated.count)"
+            guard key != filterKey else { return }
+            let maxSupportedID: UInt32 = 67_108_863
+            var maxID: UInt32 = 0
+            for id in gated where id <= maxSupportedID {
+                if id > maxID { maxID = id }
+            }
+            guard let (freshBuf, freshBitCount) = makeFreshFilterBuffer(maxCellID: maxID) else { return }
+            let wordCapacity = freshBuf.length / 4
+            let bits = freshBuf.contents().bindMemory(to: UInt32.self, capacity: wordCapacity)
+            for id in gated where id < freshBitCount {
+                let idx = Int(id)
+                bits[idx >> 5] |= UInt32(1) << UInt32(idx & 31)
+            }
+            filterBuffer = freshBuf
+            filterBitCount = freshBitCount
+            filterKey = key
+            return
+        }
         guard let filter = model.activeSignalProfileFilter, let table = model.bundle?.cellTable else {
             if filterKey != nil {
-                memset(filterBuffer.contents(), 0, 8192)
+                if let (freshBuf, freshBitCount) = makeFreshFilterBuffer(maxCellID: 65535) {
+                    filterBuffer = freshBuf
+                    filterBitCount = freshBitCount
+                }
                 filterKey = nil
             }
             return
         }
         let key = "\(filter)|\(table.csvURL.path)|\(table.cellCount)"
         guard key != filterKey else { return }
-        let bits = filterBuffer.contents().bindMemory(to: UInt32.self, capacity: 2048)
-        memset(bits, 0, 8192)
+        guard let (freshBuf, freshBitCount) = makeFreshFilterBuffer(maxCellID: 65535) else { return }
+        let wordCapacity = freshBuf.length / 4
+        let bits = freshBuf.contents().bindMemory(to: UInt32.self, capacity: wordCapacity)
         for id in model.matchingCellIDs() {
-            bits[Int(id) >> 5] |= UInt32(1) << UInt32(id & 31)
+            let idx = Int(id)
+            if idx >= 0 && UInt32(idx) < freshBitCount {
+                bits[idx >> 5] |= UInt32(1) << UInt32(idx & 31)
+            }
         }
+        filterBuffer = freshBuf
+        filterBitCount = freshBitCount
         filterKey = key
     }
 
@@ -2122,16 +2874,38 @@ final class MetalCompositor {
 
     func draw(in view: MTKView, model: AppModel) {
         guard let rpd = view.currentRenderPassDescriptor,
-              let drawable = view.currentDrawable else { return }
+              let drawable = view.currentDrawable else {
+            if let cv = view as? CompositorMTKView, !cv.isHidden, cv.pendingDrawableRetries < 12 {
+                cv.pendingDrawableRetries += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak cv] in
+                    cv?.needsDisplay = true
+                }
+            }
+            return
+        }
         let activeBundle = model.bundle
-        let activePipelines: CompositorPipelines? = activeBundle != nil ? ensurePipelines() : nil
+        let allowBlockingPipelines = Self.isDeterministicSelfTestMode
+        let activePipelines: CompositorPipelines? = activeBundle != nil
+            ? ensurePipelines(model: model, view: view, allowBlocking: allowBlockingPipelines)
+            : nil
         if let bundle = activeBundle, let activePipelines {
-            syncTextures(model, bundle, pipelines: activePipelines)
+            syncTextures(model, bundle, pipelines: activePipelines, view: view, allowAsyncUpload: !allowBlockingPipelines)
         }
         guard let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return }
+              let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
+            if let cv = view as? CompositorMTKView, !cv.isHidden, cv.pendingDrawableRetries < 12 {
+                cv.pendingDrawableRetries += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak cv] in
+                    cv?.needsDisplay = true
+                }
+            }
+            return
+        }
         defer {
             enc.endEncoding()
+            if let cv = view as? CompositorMTKView {
+                cv.pendingDrawableRetries = 0
+            }
             cmd.present(drawable)
             cmd.commit()
         }
@@ -2150,9 +2924,11 @@ final class MetalCompositor {
         let targetW = max(1, Int(size.width.rounded()))
         let targetH = max(1, Int(size.height.rounded()))
         let activeBundle = model.bundle
-        let activePipelines: CompositorPipelines? = activeBundle != nil ? ensurePipelines() : nil
+        let activePipelines: CompositorPipelines? = activeBundle != nil
+            ? ensurePipelines(model: model, allowBlocking: true)
+            : nil
         if let bundle = activeBundle, let activePipelines {
-            syncTextures(model, bundle, pipelines: activePipelines)
+            syncTextures(model, bundle, pipelines: activePipelines, allowAsyncUpload: false)
         }
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: targetW, height: targetH, mipmapped: false)
         td.usage = [.renderTarget, .shaderRead]
@@ -2163,7 +2939,7 @@ final class MetalCompositor {
         rpd.colorAttachments[0].texture = target
         rpd.colorAttachments[0].loadAction = .clear
         rpd.colorAttachments[0].storeAction = .store
-        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0.0431, green: 0.0549, blue: 0.0745, alpha: 1)
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0x0D / 255.0, green: 0x0D / 255.0, blue: 0x0E / 255.0, alpha: 1)
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return nil }
         if let bundle = activeBundle, let activePipelines {
             enc.setRenderPipelineState(activePipelines.pipeline)
@@ -2249,12 +3025,41 @@ final class MetalCompositor {
         enc.setFragmentTexture(maskBTexture ?? placeholderU32, index: 2 * AppModel.maxChannels + 1)
         enc.setFragmentTexture(errorMapTexture ?? placeholderF32, index: 2 * AppModel.maxChannels + 2)
 
-        // Partner channel uniforms (buffer 4): independent B/W, tint, LUT, visibility, opacity for multi-channel partner.
+        // Partner channel uniforms (buffer 4): independent B/W, tint, LUT, visibility, opacity for multi-channel partner,
+        // or 60 fps locked mirror of matched primary channels during Synced 2-Up Folder Compare.
         var partnerParams = [ChannelUniform](repeating: ChannelUniform(), count: AppModel.maxChannels)
         let partnerStates = Array(model.partnerChannelStates.prefix(AppModel.maxChannels))
         let usePartnerOwnUniforms = (model.compareSource == .externalPartner && !partnerStates.isEmpty)
+        let lockPartnerToPrimary = model.isSideBySideCompareActive && model.syncPartnerContrastWithPrimary
         for (i, st) in partnerStates.enumerated() {
             let hasTex = i < partnerTextures.count && partnerTextures[i] != nil
+            if lockPartnerToPrimary, !channels.isEmpty {
+                let matchedPrimaryIndex: Int? = {
+                    if let nm = st.wavelengthNm,
+                       let wlMatch = channels.firstIndex(where: { $0.wavelengthNm == nm }) {
+                        return wlMatch
+                    }
+                    if channels.indices.contains(i) { return i }
+                    return nil
+                }()
+                if let pIdx = matchedPrimaryIndex {
+                    let pd = channels[pIdx].display
+                    let primaryCustomLUT = resolvedLUTs[pIdx]
+                    if let primaryCustomLUT {
+                        nextLUTSig[AppModel.maxChannels + i] = nextLUTSig[pIdx]
+                        resolvedLUTs[AppModel.maxChannels + i] = primaryCustomLUT
+                    }
+                    partnerParams[i] = ChannelUniform(
+                        black: Float(pd.blackPoint),
+                        white: Float(pd.whitePoint),
+                        gamma: max(0.01, pd.gamma),
+                        visible: (pd.isVisible && hasTex) ? 1 : 0,
+                        tint: SIMD4(pd.tint.r, pd.tint.g, pd.tint.b, 1.0),
+                        lutMode: primaryCustomLUT != nil ? 6 : pd.lut.gpuCode
+                    )
+                    continue
+                }
+            }
             let customLUT = FijiLUTLibrary.lookup(name: st.customLUTName, path: st.customLUTPath)
             if let customLUT {
                 nextLUTSig[AppModel.maxChannels + i] = Self.lutSignature(for: customLUT)
@@ -2272,23 +3077,17 @@ final class MetalCompositor {
         partnerParams.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 4) }
 
         if nextLUTSig != uploadedLUTSignature {
-            for row in 0..<(AppModel.maxChannels * 2) {
-                if let lut = resolvedLUTs[row], (uploadedLUTSignature.indices.contains(row) ? uploadedLUTSignature[row] : "") != nextLUTSig[row] {
-                    lut.rgba256.withUnsafeBytes { raw in
-                        lutAtlasTexture.replace(
-                            region: MTLRegionMake2D(0, row, 256, 1),
-                            mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: 256 * 4
-                        )
-                    }
-                }
+            if let freshAtlas = Self.makeLUTAtlasTexture(device: device, resolvedLUTs: resolvedLUTs) {
+                lutAtlasTexture = freshAtlas
+                uploadedLUTSignature = nextLUTSig
             }
-            uploadedLUTSignature = nextLUTSig
         }
         enc.setFragmentTexture(lutAtlasTexture, index: 2 * AppModel.maxChannels + 3)
         enc.setFragmentTexture(multiMaskTexture ?? placeholderRGBA8, index: 2 * AppModel.maxChannels + 4)
 
         let thROI = resolveThresholdROI(model: model, bundle: bundle)
         enc.setFragmentTexture(thROI.maskTexture, index: 2 * AppModel.maxChannels + 5)
+        enc.setFragmentTexture(partnerWarpFieldTexture ?? placeholderRG32F, index: 2 * AppModel.maxChannels + 6)
         let threshActive = model.thresholdEnabled && !model.isDepthColorProjectionActive
         var threshU = ThresholdOverlayUniform(
             enabled: threshActive ? 1 : 0,
@@ -2302,13 +3101,18 @@ final class MetalCompositor {
         )
         withUnsafeBytes(of: &threshU) { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 5) }
 
-        let dualMaskOn: UInt32 = (model.showMasks && model.showDualMaskOverlay && maskTexture != nil && maskBTexture != nil) ? 1 : 0
+        let dualMaskOn: UInt32 = (model.showMasks && model.showDualMaskOverlay && !model.splitGrid && maskTexture != nil && maskBTexture != nil) ? 1 : 0
         let allowCellHalo = maskTexture != nil && (model.showMasks || bundle.isLabelMask || (dualMaskOn != 0))
         let selected32: UInt32 = allowCellHalo ? model.activeSelectedCellID32 : 0
         let selected: Float = allowCellHalo ? Float(model.selectedCellID ?? 0) : 0
-        let filterOn: Float = (model.activeSignalProfileFilter != nil && maskTexture != nil && filterKey != nil) ? 1 : 0
+        let activeMaskLayerVisible = bundle.isLabelMask || model.maskLayers.isEmpty || (model.activeMaskLayer?.isVisible == true)
+        let filterVisible = (model.showMasks || bundle.isLabelMask) && activeMaskLayerVisible
+        let filterOn: Float = (filterVisible && (model.gatedCellHighlightIDs != nil || model.activeSignalProfileFilter != nil) && maskTexture != nil && filterKey != nil) ? 1 : 0
         let errHeatmapOn: UInt32 = (model.showRegistrationErrorHeatmap && errorMapTexture != nil) ? 1 : 0
         let nudgeRows = model.partnerNudgeMatrix3x3()
+        let partnerW: UInt32 = UInt32(max(0, usePartnerOwnUniforms ? (model.compareBundle?.width ?? bundle.width) : bundle.width))
+        let partnerH: UInt32 = UInt32(max(0, usePartnerOwnUniforms ? (model.compareBundle?.height ?? bundle.height) : bundle.height))
+        let warpFieldOn: UInt32 = (usePartnerOwnUniforms && model.isPartnerWarpFieldActive && partnerWarpFieldTexture != nil) ? 1 : 0
 
         var spatialU = SpatialOverlayUniform(
             dualMaskMode: dualMaskOn,
@@ -2321,7 +3125,11 @@ final class MetalCompositor {
             partnerUseOwnUniforms: usePartnerOwnUniforms ? 1 : 0,
             partnerNudgeRow0: nudgeRows.0,
             partnerNudgeRow1: nudgeRows.1,
-            partnerNudgeRow2: nudgeRows.2
+            partnerNudgeRow2: nudgeRows.2,
+            partnerWidth: partnerW,
+            partnerHeight: partnerH,
+            partnerWarpFieldOn: warpFieldOn,
+            filterBitCount: filterBitCount
         )
         withUnsafeBytes(of: &spatialU) { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 3) }
 
@@ -2406,8 +3214,18 @@ final class CompositorMTKView: MTKView {
     private var isMovingManagedROI = false
     private var isResizingManagedROI = false
     private var lockedScrollMode: ScrollGestureMode?
+    private var lastEndedScrollMode: (mode: ScrollGestureMode, timestamp: CFAbsoluteTime)?
     /// Device point of a mouse-down that may still turn into a click (cell/spot selection) if it never drags.
     private var pendingClickDevice: CGPoint?
+    /// Bounded retry counter so transient nil drawables after `isHidden` flip, Space switch, or resize never stick stale.
+    var pendingDrawableRetries: Int = 0
+    private nonisolated(unsafe) var windowObservers: [any NSObjectProtocol] = []
+
+    deinit {
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
 
     init(model: AppModel) {
         self.model = model
@@ -2415,7 +3233,7 @@ final class CompositorMTKView: MTKView {
         colorPixelFormat = .bgra8Unorm
         colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         framebufferOnly = true
-        clearColor = MTLClearColor(red: 0.0431, green: 0.0549, blue: 0.0745, alpha: 1)
+        clearColor = MTLClearColor(red: 0x0D / 255.0, green: 0x0D / 255.0, blue: 0x0E / 255.0, alpha: 1)
         enableSetNeedsDisplay = true
         isPaused = true
         autoResizeDrawable = true
@@ -2427,7 +3245,7 @@ final class CompositorMTKView: MTKView {
                 renderer = try MetalCompositor(
                     device: device,
                     pixelFormat: colorPixelFormat,
-                    deferCompileIfUnwarmed: model.bundle == nil
+                    deferCompileIfUnwarmed: !MetalCompositor.isDeterministicSelfTestMode
                 )
             } catch {
                 model.errorMessage = "Metal compositor failed to initialise: \(error.localizedDescription)"
@@ -2449,13 +3267,23 @@ final class CompositorMTKView: MTKView {
     }
 
     /// Drops every GPU texture and schedules a clean clear-colour redraw without blocking `@MainActor`.
+    /// NEVER assign `layer?.contents = nil` on a `CAMetalLayer` — CoreAnimation flags that as
+    /// undefined behavior and can permanently detach the Metal drawable swapchain (black canvas).
     func purgeGPUBuffers() {
+        resetAllDragStates()
         renderer?.purge()
         lastSeenGeneration = -1
-        needsDisplay = true
+        pendingDrawableRetries = 0
+        if !isHidden && window != nil && bounds.width > 0 && bounds.height > 0 {
+            needsDisplay = true
+        }
     }
 
     var hasLiveTextures: Bool { renderer?.hasLiveTextures == true }
+
+    func retryFailedChannelUpload() {
+        renderer?.retryFailedChannelUpload(view: self, model: model)
+    }
 
     func snapshotOffscreenMetalCGImage() -> CGImage? {
         guard let model, let renderer else { return nil }
@@ -2490,7 +3318,12 @@ final class CompositorMTKView: MTKView {
     func noteTextureGeneration(_ generation: Int) {
         guard generation != lastSeenGeneration else { return }
         lastSeenGeneration = generation
-        if bounds.width > 0, bounds.height > 0 { reportViewport(force: true) }
+        if bounds.width > 0, bounds.height > 0 {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.bounds.width > 0, self.bounds.height > 0 else { return }
+                self.reportViewport(force: true)
+            }
+        }
     }
 
     override func layout() {
@@ -2516,8 +3349,69 @@ final class CompositorMTKView: MTKView {
         }
     }
 
+    private func teardownWindowObservers() {
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        windowObservers.removeAll()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        teardownWindowObservers()
+        if let win = window {
+            let occObs = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          let currentWin = self.window,
+                          currentWin.occlusionState.contains(.visible),
+                          !self.isHidden,
+                          self.hasModelBundle else { return }
+                    self.pendingDrawableRetries = 0
+                    self.needsDisplay = true
+                }
+            }
+            let deminObs = NotificationCenter.default.addObserver(
+                forName: NSWindow.didDeminiaturizeNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          !self.isHidden,
+                          self.hasModelBundle else { return }
+                    self.pendingDrawableRetries = 0
+                    self.needsDisplay = true
+                }
+            }
+            let screenObs = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeScreenNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isHidden else { return }
+                    self.pendingDrawableRetries = 0
+                    self.needsDisplay = true
+                }
+            }
+            let exposeObs = NotificationCenter.default.addObserver(
+                forName: NSWindow.didExposeNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isHidden else { return }
+                    self.pendingDrawableRetries = 0
+                    self.needsDisplay = true
+                }
+            }
+            windowObservers = [occObs, deminObs, screenObs, exposeObs]
+        }
         reportViewport()
         window?.makeFirstResponder(self)
     }
@@ -2560,15 +3454,28 @@ final class CompositorMTKView: MTKView {
         trackingAreaRef = area
     }
 
-    /// Resets all transient ROI/Crop drag & resize flags on the MTKView when `Esc` rolls back a live gesture.
-    func clearActiveROIDragFlags() {
+    /// Resets every transient drag, resize, pan, measurement, and scroll-lock flag on the MTKView
+    /// so interrupted gestures (window resign, `Esc`, buffer purge, mode switch) never stick.
+    func resetAllDragStates() {
+        isPanning = false
+        isMeasuring = false
+        isDraggingRulerEndpoint = false
         isDrawingSpotROI = false
         isMovingSpotROI = false
         isResizingSpotROI = false
         isDrawingManagedROI = false
         isMovingManagedROI = false
         isResizingManagedROI = false
+        lastDragPoint = nil
+        pendingClickDevice = nil
+        lockedScrollMode = nil
+        lastEndedScrollMode = nil
         refreshCanvasCursor()
+    }
+
+    /// Forwarding alias preserved for ROI rollback callers.
+    func clearActiveROIDragFlags() {
+        resetAllDragStates()
     }
 
     private func resizeCursor(for handle: ROICornerHandle?) -> NSCursor {
@@ -2692,6 +3599,7 @@ final class CompositorMTKView: MTKView {
         window?.makeFirstResponder(self)
         let dp = devicePoint(event)
         lastMouseDevicePoint = dp
+        resetAllDragStates()
         let panMod = wantsPan(event)
         if let model, model.roiDrawTool != .none, !panMod {
             isDrawingManagedROI = true
@@ -2743,7 +3651,7 @@ final class CompositorMTKView: MTKView {
         let cmdDown = event.modifierFlags.contains(.command)
         let shiftDown = event.modifierFlags.contains(.shift)
         if let model, !panMod, !model.isPlacingLandmark, model.showManagedROIs, !model.managedROIs.isEmpty,
-           let hitID = model.hitTestManagedROI(atDevice: dp, includeLargeUnselectedInterior: cmdDown) {
+           let hitID = model.hitTestManagedROI(atDevice: dp, includeLargeUnselectedInterior: cmdDown || shiftDown) {
             if cmdDown || shiftDown {
                 model.selectManagedROI(hitID, toggle: cmdDown, extend: shiftDown && !cmdDown)
                 return
@@ -2968,6 +3876,8 @@ final class CompositorMTKView: MTKView {
         let zoomModifier = !event.modifierFlags.intersection([.command, .option]).isEmpty
         if !event.hasPreciseScrollingDeltas {
             // Classic mouse wheel: notch-based zoom anchored at the cursor.
+            lockedScrollMode = nil
+            lastEndedScrollMode = nil
             let dy = Double(event.scrollingDeltaY)
             guard dy != 0 else { return }
             model.zoom(by: exp(dy * 0.12), anchor: dp)
@@ -2975,11 +3885,27 @@ final class CompositorMTKView: MTKView {
             return
         }
 
-        // Lock trackpad gesture mode at `.began` so momentum coasting never flips mid-scroll between pan and zoom!
-        if event.phase == .began || (event.phase != [] && lockedScrollMode == nil) {
-            lockedScrollMode = zoomModifier ? .zoom : .pan
+        // Lock trackpad gesture mode on `.mayBegin`/`.began` so momentum coasting never flips mid-scroll
+        // between pan and zoom; unphased precise events resolve fresh from `zoomModifier` without sticking.
+        let mode: ScrollGestureMode
+        if event.phase == [] && event.momentumPhase == [] {
+            lockedScrollMode = nil
+            lastEndedScrollMode = nil
+            mode = zoomModifier ? .zoom : .pan
+        } else {
+            if event.phase == .mayBegin || event.phase == .began {
+                lastEndedScrollMode = nil
+                lockedScrollMode = zoomModifier ? .zoom : .pan
+            } else if event.phase != [] && lockedScrollMode == nil {
+                lockedScrollMode = zoomModifier ? .zoom : .pan
+            } else if event.momentumPhase == .began && lockedScrollMode == nil {
+                if let ended = lastEndedScrollMode, CFAbsoluteTimeGetCurrent() - ended.timestamp <= 0.2 {
+                    lockedScrollMode = ended.mode
+                }
+                lastEndedScrollMode = nil
+            }
+            mode = lockedScrollMode ?? (zoomModifier ? .zoom : .pan)
         }
-        let mode: ScrollGestureMode = lockedScrollMode ?? (zoomModifier ? .zoom : .pan)
         if mode == .zoom {
             let dy = Double(event.scrollingDeltaY)
             if dy != 0 {
@@ -2992,8 +3918,12 @@ final class CompositorMTKView: MTKView {
             model.pan(deviceDelta: CGPoint(x: event.scrollingDeltaX * s, y: event.scrollingDeltaY * s))
             model.updateCursor(device: dp, skipHitTest: true)
         }
-        if event.phase == .cancelled || event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+        if event.phase == .ended && event.momentumPhase == [] {
+            lastEndedScrollMode = (mode, CFAbsoluteTimeGetCurrent())
             lockedScrollMode = nil
+        } else if event.phase == .cancelled || event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+            lockedScrollMode = nil
+            lastEndedScrollMode = nil
         }
     }
 

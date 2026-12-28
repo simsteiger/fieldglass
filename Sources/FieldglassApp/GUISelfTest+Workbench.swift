@@ -42,6 +42,7 @@ extension GUISelfTest {
             let loadedT21 = await waitUntil(timeoutSec: 15.0) {
                 !delegate.model.isLoading
                     && delegate.model.bundle != nil
+                    && delegate.model.bundle?.maskPlane != nil
                     && delegate.model.folderTIFFs.count == 2
             }
             let sampleBundle = delegate.model.bundle
@@ -728,7 +729,7 @@ extension GUISelfTest {
             var multiSpots: [SpotiflowSpot] = []
             var sid = 1
             for (x, y) in pts488 {
-                let cid: UInt16 = x < 120 ? 1 : 2
+                let cid: UInt32 = x < 120 ? 1 : 2
                 multiSpots.append(SpotiflowSpot(
                     id: sid, xPx: x, yPx: y, zPx: nil, probability: 0.94,
                     wavelengthNm: 488, channelLabel: "488 nm", cellID: cid, peakIntensity: 32_000
@@ -852,7 +853,7 @@ extension GUISelfTest {
             // 5) 2-color (561+637) cluster in Cell #2 Cytoplasm interior (at x=204, y=180)
             // 6) Singleton 488 inside Cell #2 Nucleus (180, 180)
             // 7) Singleton 561 outside cells (20, 224)
-            struct SpotSeed { let x: Double; let y: Double; let nm: Int; let label: String; let prob: Double; let cellID: UInt16? }
+            struct SpotSeed { let x: Double; let y: Double; let nm: Int; let label: String; let prob: Double; let cellID: UInt32? }
             let seeds: [SpotSeed] = [
                 // 3-color #1 (Nucleus of Cell #1)
                 SpotSeed(x: 70.0, y: 72.0, nm: 488, label: "488 nm", prob: 0.96, cellID: 1),
@@ -1719,12 +1720,11 @@ extension GUISelfTest {
 
         // 31c: DataStatsExporter.buildCustomSummaryResult includes Compartments + Multi-Color Spot Overlaps
         //      and selectedMaskLayerIDs == [] yields 0 masks
-        let cellU16ID = UInt16(clamping: mooreCellID)
         let overlapSpots: [SpotiflowSpot] = [
-            SpotiflowSpot(id: 101, xPx: cellSamplePt.x, yPx: cellSamplePt.y, zPx: nil, probability: 0.96, wavelengthNm: 561, channelLabel: "561 nm · RNA A", cellID: cellU16ID, peakIntensity: 11_200),
-            SpotiflowSpot(id: 102, xPx: cellSamplePt.x + 1.0, yPx: cellSamplePt.y + 0.5, zPx: nil, probability: 0.94, wavelengthNm: 637, channelLabel: "637 nm · RNA B", cellID: cellU16ID, peakIntensity: 10_800),
-            SpotiflowSpot(id: 103, xPx: cellSamplePt.x + 18.0, yPx: cellSamplePt.y + 12.0, zPx: nil, probability: 0.91, wavelengthNm: 561, channelLabel: "561 nm · RNA A", cellID: cellU16ID, peakIntensity: 9_900),
-            SpotiflowSpot(id: 104, xPx: cellSamplePt.x + 18.6, yPx: cellSamplePt.y + 12.4, zPx: nil, probability: 0.90, wavelengthNm: 637, channelLabel: "637 nm · RNA B", cellID: cellU16ID, peakIntensity: 9_600),
+            SpotiflowSpot(id: 101, xPx: cellSamplePt.x, yPx: cellSamplePt.y, zPx: nil, probability: 0.96, wavelengthNm: 561, channelLabel: "561 nm · RNA A", cellID: mooreCellID, peakIntensity: 11_200),
+            SpotiflowSpot(id: 102, xPx: cellSamplePt.x + 1.0, yPx: cellSamplePt.y + 0.5, zPx: nil, probability: 0.94, wavelengthNm: 637, channelLabel: "637 nm · RNA B", cellID: mooreCellID, peakIntensity: 10_800),
+            SpotiflowSpot(id: 103, xPx: cellSamplePt.x + 18.0, yPx: cellSamplePt.y + 12.0, zPx: nil, probability: 0.91, wavelengthNm: 561, channelLabel: "561 nm · RNA A", cellID: mooreCellID, peakIntensity: 9_900),
+            SpotiflowSpot(id: 104, xPx: cellSamplePt.x + 18.6, yPx: cellSamplePt.y + 12.4, zPx: nil, probability: 0.90, wavelengthNm: 637, channelLabel: "637 nm · RNA B", cellID: mooreCellID, peakIntensity: 9_600),
         ]
         let overlapChSums: [SpotiflowChannelSummary] = [
             SpotiflowChannelSummary(id: "561", wavelengthNm: 561, label: "561 nm · RNA A", csvURL: t31Dir, heatmapURL: nil, totalSpots: 2, medianProbability: 0.935, meanProbability: 0.935, spotsInCells: 2, spotsOutsideCells: 0),

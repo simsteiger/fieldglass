@@ -6,6 +6,145 @@ import FieldglassCore
 // MARK: - Shared AppModel -> DataStatsExporter Bridge
 
 enum ExportDataBridge {
+    struct MaskPositivePixelsKey: Hashable, Sendable {
+        let imagePixelGeneration: Int
+        let maskLayerVersionToken: Int
+        let activeMaskLayerID: UUID?
+        let maskURL: URL?
+        let width: Int
+        let height: Int
+    }
+
+    struct ActiveMaskPixelScanSource: Sendable {
+        let key: MaskPositivePixelsKey
+        let width: Int
+        let height: Int
+        let mask32Raw: MaskPlane?
+        let mask16Raw: TIFFPlane?
+        let excludedCellIDs: Set<UInt32>
+    }
+
+    @MainActor
+    private static var activeMaskPositivePixelsCache: [MaskPositivePixelsKey: Int] = [:]
+
+    @MainActor
+    static func maskPositivePixelsKey(for model: AppModel, bundle: ChannelBundle) -> MaskPositivePixelsKey {
+        MaskPositivePixelsKey(
+            imagePixelGeneration: model.imagePixelGeneration,
+            maskLayerVersionToken: model.maskLayerVersionToken,
+            activeMaskLayerID: model.activeMaskLayer?.id,
+            maskURL: model.activeMaskLayer?.url ?? bundle.maskURL,
+            width: bundle.width,
+            height: bundle.height
+        )
+    }
+
+    @MainActor
+    static func cachedActiveMaskPositivePixels(for model: AppModel, bundle: ChannelBundle) -> Int? {
+        guard model.spotCellFilter != .all else { return nil }
+        if model.maskStatsScope == .fullImage,
+           let stats = model.lastMaskStats,
+           stats.scopeLabel == "Full Image",
+           stats.totalAreaPx > 0,
+           (model.activeMaskLayer == nil || (stats.layerName == model.activeMaskLayer?.name && stats.objectCount == model.activeMaskLayer?.activeObjectCount)) {
+            return stats.totalAreaPx
+        }
+        let key = maskPositivePixelsKey(for: model, bundle: bundle)
+        return activeMaskPositivePixelsCache[key]
+    }
+
+    @MainActor
+    static func storeCachedActiveMaskPositivePixels(_ count: Int, for key: MaskPositivePixelsKey) {
+        if activeMaskPositivePixelsCache.count >= 32 {
+            activeMaskPositivePixelsCache.removeAll(keepingCapacity: true)
+        }
+        activeMaskPositivePixelsCache[key] = max(0, count)
+    }
+
+    @MainActor
+    static func activeMaskPixelScanSource(for model: AppModel, bundle: ChannelBundle) -> ActiveMaskPixelScanSource? {
+        guard model.spotCellFilter != .all else { return nil }
+        let key = maskPositivePixelsKey(for: model, bundle: bundle)
+        let mask32Raw: MaskPlane?
+        let mask16Raw: TIFFPlane?
+        let excluded: Set<UInt32>
+        if model.maskLayers.isEmpty {
+            mask32Raw = (model.spatialMaskA?.width == bundle.width && model.spatialMaskA?.height == bundle.height)
+                ? model.spatialMaskA
+                : nil
+            mask16Raw = (bundle.maskPlane?.width == bundle.width && bundle.maskPlane?.height == bundle.height)
+                ? bundle.maskPlane
+                : nil
+            excluded = []
+        } else if let active = model.activeMaskLayer {
+            let raw32 = model.rawMask32Plane(for: active)
+            mask32Raw = (raw32?.width == bundle.width && raw32?.height == bundle.height) ? raw32 : nil
+            mask16Raw = (active.plane.width == bundle.width && active.plane.height == bundle.height)
+                ? active.plane
+                : ((bundle.maskPlane?.width == bundle.width && bundle.maskPlane?.height == bundle.height) ? bundle.maskPlane : nil)
+            excluded = active.excludedCellIDs
+        } else {
+            mask32Raw = nil
+            mask16Raw = (bundle.maskPlane?.width == bundle.width && bundle.maskPlane?.height == bundle.height)
+                ? bundle.maskPlane
+                : nil
+            excluded = []
+        }
+        guard mask32Raw != nil || mask16Raw != nil else { return nil }
+        return ActiveMaskPixelScanSource(
+            key: key,
+            width: bundle.width,
+            height: bundle.height,
+            mask32Raw: mask32Raw,
+            mask16Raw: mask16Raw,
+            excludedCellIDs: excluded
+        )
+    }
+
+    nonisolated static func computeActiveMaskPositivePixels(from source: ActiveMaskPixelScanSource) -> Int {
+        let excluded = source.excludedCellIDs
+        if let m32 = source.mask32Raw,
+           m32.width == source.width, m32.height == source.height {
+            var pos = 0
+            if excluded.isEmpty {
+                for lbl in m32.labels where lbl > 0 { pos += 1 }
+            } else {
+                for lbl in m32.labels where lbl > 0 && !excluded.contains(lbl) { pos += 1 }
+            }
+            return pos
+        }
+        if let m16 = source.mask16Raw,
+           m16.width == source.width, m16.height == source.height {
+            var pos = 0
+            if excluded.isEmpty {
+                for v in m16.pixels where v > 0 { pos += 1 }
+            } else {
+                let excluded16 = Set(excluded.compactMap { $0 <= UInt32(UInt16.max) ? UInt16($0) : nil })
+                if excluded16.isEmpty {
+                    for v in m16.pixels where v > 0 { pos += 1 }
+                } else {
+                    for v in m16.pixels where v > 0 && !excluded16.contains(v) { pos += 1 }
+                }
+            }
+            return pos
+        }
+        return 0
+    }
+
+    @MainActor
+    static func resolveActiveMaskPositivePixelsAsync(for model: AppModel) async -> Int? {
+        guard let bundle = model.bundle, model.spotCellFilter != .all else { return nil }
+        if let cached = cachedActiveMaskPositivePixels(for: model, bundle: bundle) {
+            return cached > 0 ? cached : nil
+        }
+        guard let source = activeMaskPixelScanSource(for: model, bundle: bundle) else { return nil }
+        let count = await Task.detached(priority: .userInitiated) {
+            computeActiveMaskPositivePixels(from: source)
+        }.value
+        storeCachedActiveMaskPositivePixels(count, for: source.key)
+        return count > 0 ? count : nil
+    }
+
     nonisolated static func buildSpotCompartmentByKey(
         from comp: CompartmentAnalysisResult?
     ) -> [String: String] {
@@ -98,7 +237,8 @@ enum ExportDataBridge {
     @MainActor
     static func buildInput(
         from model: AppModel,
-        colocalizationsOverride: [ColocalizationResult]? = nil
+        colocalizationsOverride: [ColocalizationResult]? = nil,
+        precomputedMaskPositivePixels: Int? = nil
     ) -> DataExportInput? {
         guard let bundle = model.bundle else { return nil }
         let lineProfile: DataExportLineProfile? = model.lineProfile.map { lp in
@@ -108,7 +248,8 @@ enum ExportDataBridge {
                 pointsX: lp.points.map(\.x),
                 pointsY: lp.points.map(\.y),
                 values: lp.values,
-                physicalSizeXUm: bundle.hasValidCalibration ? bundle.physicalSizeXUm : nil
+                physicalSizeXUm: bundle.hasValidCalibration ? bundle.physicalSizeXUm : nil,
+                physicalSizeYUm: bundle.hasValidCalibration ? bundle.effectivePhysicalSizeYUm : nil
             )
         }
         // [P1 4.5]: Exclude hidden ROIs from export inputs and measurements
@@ -124,9 +265,8 @@ enum ExportDataBridge {
             return stats
         }()
 
-        // Default to visible spot layers (falling back to all runs only if all hidden)
-        // so hidden spot layers never silently leak into spots.csv.
-        let sourceRuns = model.visibleSpotLayers.isEmpty ? model.allSpotiflowRuns : model.visibleSpotLayers
+        // Honor visible spot layers directly so hiding all spot layers omits spots.csv cleanly.
+        let sourceRuns = model.visibleSpotLayers
         let activeRunID = model.activeSpotiflowRun?.id
         let activeFilteredSpots: [SpotiflowSpot] = model.effectiveSpotiflow != nil
             ? model.filteredSpotiflowSpots(ignoringImageSync: false)
@@ -153,30 +293,55 @@ enum ExportDataBridge {
                 dataset: ds
             )
         }
-        let spots: [SpotiflowSpot] = !spotRuns.isEmpty
+        let spots: [SpotiflowSpot] = !model.allSpotiflowRuns.isEmpty
             ? spotRuns.flatMap(\.dataset.spots)
             : activeFilteredSpots
 
         let cachedMaskStatsFingerprint: String? = validCachedMaskStats != nil
             ? model.lastMaskStatsFingerprint
             : nil
-        let activeMaskFP: String = model.activeMaskLayer.map {
-            DataStatsExporter.maskStatsFingerprint(
-                for: $0,
-                bundle: bundle,
-                showRaw: model.showRaw,
-                spots: spots,
-                imagePixelGeneration: model.imagePixelGeneration
-            )
-        } ?? ""
-        let roiFP = DataStatsExporter.roiMeasurementsFingerprint(
-            rois: visibleROIs,
-            imagePixelGeneration: model.imagePixelGeneration,
-            showRaw: model.showRaw,
-            maskFingerprint: activeMaskFP,
-            spotCount: spots.count,
-            spotThreshold: model.spotProbThreshold
-        )
+        let partnerTransform = model.activePartnerSamplingTransform
+        let partnerTransformSummary: String? = model.compareBundle != nil
+            ? partnerTransform.summaryDescription
+            : nil
+        let inCellsOnly = (model.spotCellFilter == .inCell)
+        let activeMaskPositivePixels: Int? = {
+            guard model.spotCellFilter != .all else { return nil }
+            if let precomputed = precomputedMaskPositivePixels {
+                return precomputed > 0 ? precomputed : nil
+            }
+            if let cached = cachedActiveMaskPositivePixels(for: model, bundle: bundle) {
+                return cached > 0 ? cached : nil
+            }
+            return nil
+        }()
+        let inlineCSRAreaPx: Double? = {
+            let full = bundle.width * bundle.height
+            guard full > 0 else { return nil }
+            switch model.spotCellFilter {
+            case .all:
+                return Double(full)
+            case .inCell:
+                return activeMaskPositivePixels.map(Double.init)
+            case .outsideCell:
+                guard let pos = activeMaskPositivePixels else { return nil }
+                let outside = max(0, full - pos)
+                return outside > 0 ? Double(outside) : nil
+            }
+        }()
+        let exportCSRDomainAreaPx: Double? = {
+            switch model.spotCellFilter {
+            case .all:
+                return nil
+            case .inCell:
+                if model.compartmentConfig.selectedROIIDs == nil && !model.compartmentConfig.restrictToROIs {
+                    return inlineCSRAreaPx
+                }
+                return nil
+            case .outsideCell:
+                return inlineCSRAreaPx
+            }
+        }()
         let spotCompartmentByKey = buildSpotCompartmentByKey(from: model.cachedCompartmentAnalysis)
         let spotOverlapByKey: [String: String] = {
             if spots.count >= 2 && spots.count <= 10_000 {
@@ -194,7 +359,8 @@ enum ExportDataBridge {
                         spots: spots,
                         maxDistancePx: model.spotOverlapRadiusPx,
                         physicalSizeXUm: bundle.hasValidCalibration ? bundle.physicalSizeXUm : nil,
-                        scopeAreaPx2: Double(max(1, bundle.width * bundle.height)),
+                        physicalSizeYUm: bundle.hasValidCalibration ? bundle.effectivePhysicalSizeYUm : nil,
+                        scopeAreaPx2: inlineCSRAreaPx,
                         channelOrder: bundle.channels.map(\.label)
                     )
                     return buildSpotOverlapByKey(from: overlap, spotRuns: spotRuns)
@@ -261,11 +427,17 @@ enum ExportDataBridge {
             cachedMaskStatsFingerprint: cachedMaskStatsFingerprint,
             maskPlanes32ByID: model.resolvedMaskPlanes32ByID(),
             imagePixelGeneration: model.imagePixelGeneration,
-            roiMeasurementsFingerprint: roiFP,
+            roiMeasurementsFingerprint: model.lastROIMeasurementsFingerprint,
             spotCompartmentByKey: spotCompartmentByKey,
             spotOverlapByKey: spotOverlapByKey,
             exportProvenanceNote: provenanceNote.isEmpty ? nil : provenanceNote,
-            colocalizations: resolvedMultiColocs
+            colocalizations: resolvedMultiColocs,
+            csrDomainAreaPx: exportCSRDomainAreaPx,
+            inCellsOnly: inCellsOnly,
+            spotCurationVersion: model.spotCurationVersion,
+            spotChannelThresholds: model.spotChannelThresholds,
+            partnerTransform: partnerTransform,
+            partnerTransformSummary: partnerTransformSummary
         )
     }
 
@@ -277,21 +449,21 @@ enum ExportDataBridge {
         onComplete: ((String) -> Void)? = nil,
         onError: ((String) -> Void)? = nil
     ) {
-        guard let input = buildInput(from: model, colocalizationsOverride: colocalizationsOverride) else { return }
+        guard let previewInput = buildInput(from: model, colocalizationsOverride: colocalizationsOverride) else { return }
         let panel = NSOpenPanel()
         panel.title = "Export Measurements"
         panel.prompt = "Export Here"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
-        panel.directoryURL = input.bundle.sourceDirectory
+        panel.directoryURL = previewInput.bundle.sourceDirectory
         guard panel.runModal() == .OK, let parentDir = panel.url else { return }
 
-        let safeTitle = FilenameSlugifier.slug(from: input.bundle.title, fallback: "Fieldglass", maxLength: 64)
+        let safeTitle = ExportStudioView.bundleStemSlug(from: previewInput.bundle.title, maxLength: 64)
         let bundleFolder = parentDir.appendingPathComponent("\(safeTitle)_data_bundle", isDirectory: true)
         let defaultCompCfg: CompartmentSelectionConfig? = model.maskLayers.isEmpty ? nil : model.compartmentConfig
         let selection = explicitSelection ?? DataExportSelection(
-            includedKinds: Set(DataStatsExporter.availability(for: input).filter(\.isAvailable).map(\.kind)),
+            includedKinds: Set(DataStatsExporter.availability(for: previewInput).filter(\.isAvailable).map(\.kind)),
             includeTidyLongFormROI: false,
             includeManifest: true,
             selectedMaskLayerIDs: model.compartmentConfig.selectedMaskLayerIDs,
@@ -301,25 +473,15 @@ enum ExportDataBridge {
             compartmentConfig: defaultCompCfg
         )
 
-        Task {
+        Task { @MainActor in
             do {
+                let precomputedMaskPx = await resolveActiveMaskPositivePixelsAsync(for: model)
+                let input = buildInput(
+                    from: model,
+                    colocalizationsOverride: colocalizationsOverride,
+                    precomputedMaskPositivePixels: precomputedMaskPx
+                ) ?? previewInput
                 let written = try await Task.detached(priority: .userInitiated) { () throws -> [URL] in
-                    let fm = FileManager.default
-                    let staleExtensions: Set<String> = ["csv", "tsv", "md", "json"]
-                    if fm.fileExists(atPath: bundleFolder.path),
-                       let existing = try? fm.contentsOfDirectory(
-                           at: bundleFolder,
-                           includingPropertiesForKeys: [.isRegularFileKey],
-                           options: [.skipsHiddenFiles]
-                       ) {
-                        for fileURL in existing {
-                            let isRegular = (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
-                            if isRegular && staleExtensions.contains(fileURL.pathExtension.lowercased()) {
-                                try? fm.removeItem(at: fileURL)
-                            }
-                        }
-                    }
-
                     // Ensure spot compartment / overlap annotations are populated even for large spot clouds
                     let exportInput: DataExportInput = {
                         let resolvedComp = input.precomputedCompartmentAnalysis
@@ -366,11 +528,17 @@ enum ExportDataBridge {
                             spotCompartmentByKey: compMap,
                             spotOverlapByKey: overlapMap,
                             exportProvenanceNote: input.exportProvenanceNote,
-                            colocalizations: input.colocalizations
+                            colocalizations: input.colocalizations,
+                            csrDomainAreaPx: input.csrDomainAreaPx,
+                            inCellsOnly: input.inCellsOnly,
+                            spotCurationVersion: input.spotCurationVersion,
+                            spotChannelThresholds: input.spotChannelThresholds,
+                            partnerTransform: input.partnerTransform,
+                            partnerTransformSummary: input.partnerTransformSummary
                         )
                     }()
 
-                    return try DataStatsExporter.exportBundle(input: exportInput, selection: selection, to: bundleFolder)
+                    return try writeDataBundleSafely(input: exportInput, selection: selection, to: bundleFolder)
                 }.value
                 await MainActor.run {
                     let msg = "Exported \(written.count) file\(written.count == 1 ? "" : "s") → \(bundleFolder.lastPathComponent)/"
@@ -384,6 +552,127 @@ enum ExportDataBridge {
                 }
             }
         }
+    }
+
+    private struct PreviousBundleManifest: Decodable {
+        struct FileEntry: Decodable {
+            let relativePath: String
+        }
+        let software: String?
+        let files: [FileEntry]
+    }
+
+    /// Stages all new data-bundle files into a sibling temporary directory first and only commits them into
+    /// `bundleFolder` once every write has succeeded. When updating an existing directory, only files recorded
+    /// by a prior Fieldglass manifest (or explicitly replaced by the new export) are touched — unrelated
+    /// user-authored files (such as `notes.md`) are preserved intact.
+    nonisolated static func writeDataBundleSafely(
+        input: DataExportInput,
+        selection: DataExportSelection,
+        to bundleFolder: URL
+    ) throws -> [URL] {
+        let fm = FileManager.default
+        let parentDir = bundleFolder.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+
+        let stagingDir = parentDir.appendingPathComponent(
+            ".\(bundleFolder.lastPathComponent).staging-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: stagingDir)
+        }
+
+        let stagedURLs = try DataStatsExporter.exportBundle(
+            input: input,
+            selection: selection,
+            to: stagingDir
+        )
+
+        let stagingBaseComps = stagingDir.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        var stagedRelPaths: [String] = []
+        stagedRelPaths.reserveCapacity(stagedURLs.count)
+        for url in stagedURLs {
+            let comps = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+            if comps.count > stagingBaseComps.count,
+               Array(comps.prefix(stagingBaseComps.count)) == stagingBaseComps {
+                stagedRelPaths.append(comps.dropFirst(stagingBaseComps.count).joined(separator: "/"))
+            }
+        }
+        let stagedRelSet = Set(stagedRelPaths)
+
+        if !fm.fileExists(atPath: bundleFolder.path) {
+            try fm.moveItem(at: stagingDir, to: bundleFolder)
+            return stagedRelPaths.map { bundleFolder.appendingPathComponent($0) }
+        }
+
+        let previousOwnedRelPaths = previouslyOwnedBundlePaths(in: bundleFolder)
+
+        var finalWrittenURLs: [URL] = []
+        finalWrittenURLs.reserveCapacity(stagedRelPaths.count)
+        for relPath in stagedRelPaths {
+            let srcURL = stagingDir.appendingPathComponent(relPath)
+            let dstURL = bundleFolder.appendingPathComponent(relPath)
+            try fm.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: dstURL.path) {
+                _ = try fm.replaceItemAt(dstURL, withItemAt: srcURL)
+            } else {
+                try fm.moveItem(at: srcURL, to: dstURL)
+            }
+            finalWrittenURLs.append(dstURL)
+        }
+
+        let staleRelPaths = previousOwnedRelPaths.subtracting(stagedRelSet)
+        let bundleBaseComps = bundleFolder.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        for staleRel in staleRelPaths {
+            let staleURL = bundleFolder.appendingPathComponent(staleRel)
+            let resolvedComps = staleURL.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+            guard resolvedComps.count > bundleBaseComps.count,
+                  Array(resolvedComps.prefix(bundleBaseComps.count)) == bundleBaseComps else {
+                continue
+            }
+            let vals = try? staleURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            if vals?.isRegularFile == true && vals?.isSymbolicLink != true {
+                try? fm.removeItem(at: staleURL)
+            }
+        }
+
+        let masksDir = bundleFolder.appendingPathComponent("masks", isDirectory: true)
+        if staleRelPaths.contains(where: { $0.hasPrefix("masks/") }),
+           let remaining = try? fm.contentsOfDirectory(atPath: masksDir.path),
+           remaining.isEmpty {
+            try? fm.removeItem(at: masksDir)
+        }
+
+        return finalWrittenURLs
+    }
+
+    nonisolated private static func previouslyOwnedBundlePaths(in bundleFolder: URL) -> Set<String> {
+        let fm = FileManager.default
+        let candidateNames = ["dataset_manifest.json", "manifest.json"]
+        for name in candidateNames {
+            let manifestURL = bundleFolder.appendingPathComponent(name)
+            guard fm.fileExists(atPath: manifestURL.path),
+                  let data = try? Data(contentsOf: manifestURL),
+                  let manifest = try? JSONDecoder().decode(PreviousBundleManifest.self, from: data),
+                  manifest.software?.hasPrefix("Fieldglass") == true else {
+                continue
+            }
+            var owned = Set<String>()
+            owned.insert(name)
+            for entry in manifest.files {
+                let rel = entry.relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rel.isEmpty,
+                      !rel.hasPrefix("/"),
+                      !rel.split(separator: "/").contains("..") else {
+                    continue
+                }
+                owned.insert(rel)
+            }
+            return owned
+        }
+        return []
     }
 }
 
@@ -445,6 +734,7 @@ struct ExportStudioView: View {
 
     @ViewState private var layout: ExportLayout = .composite
     @ViewState private var format: ExportFormat = .png
+    @ViewState private var figureBackground: ExportFigureBackground = .black
     @ViewState private var labelSize: ExportLabelSize = .standard
     @ViewState private var showScaleBar = true
     @ViewState private var scaleBarCorner: ExportScaleBarCorner = .bottomRight
@@ -492,6 +782,7 @@ struct ExportStudioView: View {
     @ViewState private var isBuildingDataPreview = false
     @ViewState private var showROISnapPopover = false
     @ViewState private var showPlannedFilesPopover = false
+    @ViewState private var showMeasurementsExportPopover = false
     @ViewState private var cachedPlannedFiles: [String] = []
 
     // Inline 2D Colocalization Export Config state (transparent user-controlled All Visible Pairs vs Single Pair)
@@ -521,9 +812,22 @@ struct ExportStudioView: View {
     @ViewState private var outputPreviewImage: CGImage?
     @ViewState private var isRenderingPreview = false
     @ViewState private var isExporting = false
+    @ViewState private var isExportingLabReport = false
+    @ViewState private var lastExportedLabReportURL: URL? = nil
     @ViewState private var isTrimmingBorders = false
     @ViewState private var statusBanner: String?
     @ViewState private var errorBanner: String?
+    // Batch Folder Export state
+    @ViewState private var showBatchExportPopover = false
+    @ViewState private var batchUseLockedContrast = false
+    @ViewState private var batchContrastUserOverridden = false
+    @ViewState private var batch3DStackUseMIP = true
+    @ViewState private var isBatchExporting = false
+    @ViewState private var batchCurrentIndex = 0
+    @ViewState private var batchCompleted = 0
+    @ViewState private var batchTotal = 0
+    @ViewState private var batchCurrentFilename = ""
+    @ViewState private var batchExportTask: Task<Void, Never>? = nil
     @ViewState private var previewToken = 0
     @ViewState private var basePreviewToken = 0
     @ViewState private var dataPreviewToken = 0
@@ -546,7 +850,7 @@ struct ExportStudioView: View {
     @ViewState private var dragStartCrop: ExportCropRect?
 
     private var previewOptionsTrigger: String {
-        "\(stageTab.rawValue)|\(layout.rawValue)|\(format.rawValue)|\(labelSize.rawValue)|\(showScaleBar)|\(scaleBarCorner.rawValue)|\(showScaleBarLabel)|\(scaleBarInExternalStrip)|\(showChannelLegend)|\(channelLegendCorner.rawValue)|\(channelLegendPlacement.rawValue)|\(customChannelNames)|\(showChannelLabels)|\(externalTileHeaders)|\(showColorbarLegend)|\(insetZoomConnectors)|\(splitGridVisibleOnly)|\(splitGridIncludePartner)|\(raw16PreserveAllChannels)|\(showMasks)|\(selectedMaskLayerID?.uuidString ?? "all")|\(maskRenderStyle)|\(showManagedROIs)|\(showROILabels)|\(showThreshold)|\(showRuler)|\(showSpotiflow)|\(showStitchSeams)|\(showClipOverlay)|\(outputScale)|\(maxOutputEdge ?? -1)"
+        "\(stageTab.rawValue)|\(layout.rawValue)|\(format.rawValue)|\(figureBackground.rawValue)|\(labelSize.rawValue)|\(showScaleBar)|\(scaleBarCorner.rawValue)|\(showScaleBarLabel)|\(scaleBarInExternalStrip)|\(showChannelLegend)|\(channelLegendCorner.rawValue)|\(channelLegendPlacement.rawValue)|\(customChannelNames)|\(showChannelLabels)|\(externalTileHeaders)|\(showColorbarLegend)|\(insetZoomConnectors)|\(splitGridVisibleOnly)|\(splitGridIncludePartner)|\(raw16PreserveAllChannels)|\(showMasks)|\(selectedMaskLayerID?.uuidString ?? "all")|\(maskRenderStyle)|\(showManagedROIs)|\(showROILabels)|\(showThreshold)|\(showRuler)|\(showSpotiflow)|\(showStitchSeams)|\(showClipOverlay)|\(outputScale)|\(maxOutputEdge ?? -1)"
     }
 
     private var liveOverlayModelTrigger: String {
@@ -628,12 +932,20 @@ struct ExportStudioView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.sidebar)
         .preferredColorScheme(.dark)
+        .sheet(isPresented: Binding(
+            get: { model.showFigureComposer },
+            set: { model.showFigureComposer = $0 }
+        )) {
+            FigureComposerSheetView(model: model)
+        }
         .onAppear { bootstrap() }
         .onDisappear {
             availabilitySyncTask?.cancel()
             availabilitySyncTask = nil
             exportColocTask?.cancel()
             exportColocTask = nil
+            batchExportTask?.cancel()
+            batchExportTask = nil
         }
     }
 
@@ -684,6 +996,13 @@ struct ExportStudioView: View {
                 if studioMode == .imageFigure { scheduleOutputPreview() } else { refreshDataPreview() }
             }
             .onChange(of: model.roiGeometryRevision) { _, _ in
+                if model.analysisScope != .fullImage {
+                    invalidateExportColocForSourceOrScopeChange()
+                    if studioMode == .imageFigure && showManagedROIs {
+                        scheduleOutputPreview()
+                    }
+                    return
+                }
                 syncNewlyAvailableDataKinds()
                 if studioMode == .imageFigure {
                     if showManagedROIs { scheduleOutputPreview() }
@@ -759,6 +1078,39 @@ struct ExportStudioView: View {
             .onChange(of: plannedFilesTrigger) { _, _ in
                 updatePlannedBundleFiles()
             }
+            .onChange(of: model.showRaw) { _, _ in
+                invalidateExportColocForSourceOrScopeChange()
+            }
+            .onChange(of: model.analysisScopeDisplayLabel) { _, _ in
+                invalidateExportColocForSourceOrScopeChange()
+            }
+            .onChange(of: model.activePartnerSamplingTransform) { _, _ in
+                invalidateExportColocForSourceOrScopeChange()
+            }
+            .onChange(of: model.loadToken) { _, _ in
+                customChannelNames = [:]
+                showRenameChannelsPopover = false
+            }
+    }
+
+    private func invalidateExportColocForSourceOrScopeChange() {
+        exportColocTask?.cancel()
+        exportColocTask = nil
+        isComputingExportColoc = false
+        exportAllPairsColoc = []
+        exportSinglePairColoc = nil
+        guard model.bundle != nil else { return }
+        if studioMode == .dataStats {
+            if !colocExcludedFromExport && canConfigureExportColocalization
+                && (previewDataKind == .colocalization || selectedDataKinds.contains(.colocalization)) {
+                computeExportColocalization()
+            } else {
+                syncNewlyAvailableDataKinds()
+                refreshDataPreview()
+            }
+        } else {
+            syncNewlyAvailableDataKinds()
+        }
     }
 
     private func handleDisplayRevisionChange() {
@@ -807,37 +1159,94 @@ struct ExportStudioView: View {
 
     // MARK: - Header with Mode Switcher
 
+    nonisolated static func bundleStemSlug(from rawTitle: String, maxLength: Int = 48) -> String {
+        var stem = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let compoundExtensions = [".ome.tiff", ".ome.tif"]
+        let simpleExtensions = [".tiff", ".tif", ".czi", ".nd2", ".lif", ".lsm", ".png", ".jpg", ".jpeg", ".npy", ".zarr"]
+        var strippedAny = true
+        while strippedAny {
+            strippedAny = false
+            let lower = stem.lowercased()
+            for ext in compoundExtensions where lower.hasSuffix(ext) {
+                stem = String(stem.dropLast(ext.count))
+                strippedAny = true
+                break
+            }
+            if strippedAny { continue }
+            for ext in simpleExtensions where lower.hasSuffix(ext) {
+                stem = String(stem.dropLast(ext.count))
+                strippedAny = true
+                break
+            }
+        }
+        return FilenameSlugifier.slug(from: stem, fallback: "fieldglass", maxLength: maxLength)
+    }
+
     private var availableTabularDatasetCount: Int {
         if !cachedAvailability.isEmpty {
             return cachedAvailability.filter { $0.isAvailable && $0.kind.isTabular }.count
         }
         guard let b = model.bundle else { return 0 }
         var count = 0
-        let hasROIs = !model.effectiveExportROIs().filter(\.isVisible).isEmpty || !model.roiMeasurements.isEmpty
-        let hasMasks = !model.maskLayers.isEmpty || b.hasMaskOverlay || b.isLabelMask
-        let hasSpots = !(model.effectiveSpotiflow?.spots.isEmpty ?? true) || !model.allSpotiflowRuns.isEmpty
+        let visibleROIs = model.effectiveExportROIs().filter(\.isVisible)
+        let hasROIs = !visibleROIs.isEmpty || !model.roiMeasurements.isEmpty
+        let hasExportableROIs = !visibleROIs.isEmpty
+        let masks = effectiveMaskLayersForUI(bundle: b)
+        let hasMasks = masks.contains { $0.activeObjectCount > 0 }
+        let spotRuns = model.allSpotiflowRuns
+        let activeSpots = model.effectiveSpotiflow?.spots ?? []
+        let hasSpots = !activeSpots.isEmpty || spotRuns.contains { !$0.dataset.spots.isEmpty }
+        let hasCompartments = !masks.isEmpty && (hasSpots || masks.count >= 2)
+        let uniqueSpotChannels: Int = {
+            var chSet = Set<String>()
+            for run in spotRuns {
+                for ch in run.dataset.channels where ch.totalSpots > 0 { chSet.insert(ch.label) }
+            }
+            if chSet.isEmpty {
+                for sp in activeSpots { chSet.insert(sp.channelLabel) }
+            }
+            return chSet.count
+        }()
+        let hasOverlapClusters = uniqueSpotChannels >= 2
+        let hasColoc = !effectiveExportColocalizations.isEmpty
+        let hasLine = (model.lineProfile?.points.count ?? 0) > 0
+        let hasTimeSeries = (model.timeSeriesProfile?.frameCount ?? 0) >= 2
+        let hasParticles = (model.lastParticleSummary?.particleCount ?? 0) > 0
+        let hasSummary = hasROIs || hasMasks || hasSpots || hasParticles || hasCompartments || hasOverlapClusters || hasColoc
+
+        if hasSummary { count += 1 }
         if hasROIs { count += 1 }
         if hasMasks { count += 1 }
         if hasSpots { count += 1 }
-        if hasROIs || hasMasks || hasSpots || (model.lastParticleSummary?.particleCount ?? 0) > 0 { count += 1 } // custom summary
-        if model.lastColocalization != nil { count += 1 }
-        if (model.lineProfile?.points.count ?? 0) > 0 { count += 1 }
-        if (model.timeSeriesProfile?.frameCount ?? 0) >= 2 { count += 1 }
-        if (model.lastParticleSummary?.particleCount ?? 0) > 0 { count += 1 }
+        if hasCompartments { count += 1 }
+        if hasOverlapClusters { count += 1 }
+        if hasColoc { count += 1 }
+        if hasLine { count += 1 }
+        if hasTimeSeries { count += 1 }
+        if hasParticles { count += 1 }
+        if hasExportableROIs { count += 1 }
         return count
     }
 
     private var headerBar: some View {
-        HStack(spacing: 10) {
+        let nAvail = availableTabularDatasetCount
+        return HStack(spacing: 10) {
             Image(systemName: studioMode == .imageFigure ? "crop.rotate" : "tablecells.badge.ellipsis")
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(WorkbenchPalette.emerald)
+                .foregroundStyle(Darkroom.secondary)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Export")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
                 if let b = model.bundle {
-                    Text(verbatim: "\(b.title) · \(b.width) × \(b.height) px\(b.hasValidCalibration ? String(format: " · %.3f µm/px", b.physicalSizeXUm ?? 0) : "")")
+                    let calSuffix: String = {
+                        guard b.hasValidCalibration, let pxX = b.physicalSizeXUm else { return "" }
+                        if let pxY = b.physicalSizeYUm, pxY.isFinite, pxY > 0, abs(pxY - pxX) > pxX * 0.001 {
+                            return String(format: " · %.3f×%.3f µm/px", pxX, pxY)
+                        }
+                        return String(format: " · %.3f µm/px", pxX)
+                    }()
+                    Text(verbatim: "\(b.title) · \(b.width) × \(b.height) px\(calSuffix)")
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(Darkroom.tertiary)
                         .lineLimit(1)
@@ -849,39 +1258,36 @@ struct ExportStudioView: View {
             Divider().frame(height: 18).overlay(Darkroom.hairline)
 
             // Mode Switcher: Image | Measurements (N)
-            HStack(spacing: 4) {
-                Button {
-                    studioMode = .imageFigure
-                } label: {
-                    Label("Image", systemImage: "photo")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: studioMode == .imageFigure))
-
-                let nAvail = availableTabularDatasetCount
-                Button {
-                    studioMode = .dataStats
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "tablecells")
-                        Text("Measurements")
-                        Text(verbatim: "\(nAvail)")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .monospacedDigit()
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Capsule().fill(nAvail > 0 ? WorkbenchPalette.emerald.opacity(0.20) : Color.white.opacity(0.08)))
-                    }
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: studioMode == .dataStats))
+            DarkroomSegmentedSwitch(
+                richOptions: [
+                    (value: ExportStudioMode.imageFigure, title: "Image", systemImage: "photo", dotColor: nil),
+                    (value: ExportStudioMode.dataStats, title: nAvail > 0 ? "Measurements (\(nAvail))" : "Measurements", systemImage: "tablecells", dotColor: nil),
+                ],
+                selection: studioMode,
+                compact: true
+            ) { next in
+                studioMode = next
             }
+            .fixedSize()
 
             Spacer()
             if let msg = statusBanner {
                 Text(verbatim: msg)
                     .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(WorkbenchPalette.emerald)
+                    .foregroundStyle(Darkroom.text)
                     .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
+                    .background(Capsule().fill(Color.white.opacity(0.10)))
                     .lineLimit(1)
+            }
+            if let reportURL = lastExportedLabReportURL {
+                Button {
+                    NSWorkspace.shared.open(reportURL)
+                } label: {
+                    Label("Open Report", systemImage: "safari")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .fixedSize()
+                .help("Open \(reportURL.lastPathComponent) in your default web browser")
             }
             if let err = errorBanner {
                 Text(verbatim: err)
@@ -916,105 +1322,112 @@ struct ExportStudioView: View {
 
     private func leftStage(bundle: ChannelBundle) -> some View {
         VStack(spacing: 0) {
-            // Top stage toolbar: Crop Scope + Managed ROI snap popover + 3D Z shortcut + Stage Mode
-            HStack(spacing: 6) {
-                HStack(spacing: 3) {
+            // Top stage toolbar: Unified recessed Crop + ROI + Trim cluster + 3D Z shortcut + Stage Mode
+            HStack(spacing: 8) {
+                DarkroomControlCluster {
                     ForEach(ExportCropScope.allCases) { s in
                         let enabled = isScopeEnabled(s, bundle: bundle)
                         Button(compactScopeLabel(s)) {
                             applyScope(s, bundle: bundle)
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: scope == s))
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: scope == s, ghost: true))
                         .disabled(!enabled)
                         .help("Crop scope: \(s.rawValue)")
                     }
-                }
 
-                if !model.managedROIs.isEmpty {
-                    Button {
-                        showROISnapPopover.toggle()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text("ROI")
-                            Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold))
-                        }
+                    if !model.managedROIs.isEmpty || !bundle.isLabelMask {
+                        Rectangle()
+                            .fill(Darkroom.hairlineStrong)
+                            .frame(width: 1, height: 14)
+                            .padding(.horizontal, 2)
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: showROISnapPopover))
-                    .help("Snap crop box directly to any Managed ROI's exact bounding box")
-                    .popover(isPresented: $showROISnapPopover, arrowEdge: .bottom) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("SNAP TO MANAGED ROI")
-                                .font(.system(size: 10, weight: .bold, design: .rounded))
-                                .tracking(0.6)
-                                .foregroundStyle(Darkroom.tertiary)
-                                .padding(.bottom, 2)
-                            ScrollView {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    ForEach(model.managedROIs) { roi in
-                                        Button {
-                                            snapCrop(to: roi.bounds, bundle: bundle)
-                                            showROISnapPopover = false
-                                        } label: {
-                                            HStack(spacing: 6) {
-                                                Text(verbatim: roi.name)
-                                                    .font(.system(size: 11, weight: .medium))
-                                                    .foregroundStyle(Darkroom.text)
-                                                    .lineLimit(1)
-                                                Spacer(minLength: 8)
-                                                Text(verbatim: "\(Int(roi.bounds.width.rounded()))×\(Int(roi.bounds.height.rounded())) px")
-                                                    .font(.system(size: 10, design: .monospaced))
-                                                    .monospacedDigit()
-                                                    .foregroundStyle(Darkroom.tertiary)
+
+                    if !model.managedROIs.isEmpty {
+                        Button {
+                            showROISnapPopover.toggle()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("ROI")
+                                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                            }
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: showROISnapPopover, ghost: true))
+                        .help("Snap crop box directly to any Managed ROI's exact bounding box")
+                        .popover(isPresented: $showROISnapPopover, arrowEdge: .bottom) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Snap to Managed ROI")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(Darkroom.tertiary)
+                                    .padding(.bottom, 2)
+                                ScrollView {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        ForEach(model.managedROIs) { roi in
+                                            Button {
+                                                snapCrop(to: roi.bounds, bundle: bundle)
+                                                showROISnapPopover = false
+                                            } label: {
+                                                HStack(spacing: 6) {
+                                                    Text(verbatim: roi.name)
+                                                        .font(.system(size: 11, weight: .medium))
+                                                        .foregroundStyle(Darkroom.text)
+                                                        .lineLimit(1)
+                                                    Spacer(minLength: 8)
+                                                    Text(verbatim: "\(Int(roi.bounds.width.rounded()))×\(Int(roi.bounds.height.rounded())) px")
+                                                        .font(.system(size: 10, design: .monospaced))
+                                                        .monospacedDigit()
+                                                        .foregroundStyle(Darkroom.tertiary)
+                                                }
+                                                .padding(.horizontal, 7).padding(.vertical, 4)
+                                                .contentShape(Rectangle())
                                             }
-                                            .padding(.horizontal, 7).padding(.vertical, 4)
-                                            .contentShape(Rectangle())
+                                            .buttonStyle(.plain)
                                         }
-                                        .buttonStyle(.plain)
                                     }
                                 }
+                                .frame(maxHeight: 220)
                             }
-                            .frame(maxHeight: 220)
+                            .padding(10)
+                            .frame(width: 240)
+                            .background(Darkroom.card)
+                            .preferredColorScheme(.dark)
                         }
-                        .padding(10)
-                        .frame(width: 240)
-                        .background(Darkroom.card)
                     }
-                }
 
-                if !bundle.isLabelMask {
-                    Button {
-                        guard !isTrimmingBorders else { return }
-                        isTrimmingBorders = true
-                        let expectedWidth = bundle.width
-                        let expectedHeight = bundle.height
-                        model.computeBlackBorderCrop { analysis in
-                            isTrimmingBorders = false
-                            guard let analysis,
-                                  let latest = model.bundle,
-                                  latest.width == expectedWidth, latest.height == expectedHeight else { return }
-                            if analysis.hasBlackBorders {
-                                let r = analysis.cropRect
-                                snapCrop(to: CGRect(x: r.x, y: r.y, width: r.width, height: r.height), bundle: latest)
-                                let msg = "Trimmed black borders: \(analysis.summaryText)"
-                                statusBanner = msg
-                                model.flashStatus(msg)
+                    if !bundle.isLabelMask {
+                        Button {
+                            guard !isTrimmingBorders else { return }
+                            isTrimmingBorders = true
+                            let expectedWidth = bundle.width
+                            let expectedHeight = bundle.height
+                            model.computeBlackBorderCrop { analysis in
+                                isTrimmingBorders = false
+                                guard let analysis,
+                                      let latest = model.bundle,
+                                      latest.width == expectedWidth, latest.height == expectedHeight else { return }
+                                if analysis.hasBlackBorders {
+                                    let r = analysis.cropRect
+                                    snapCrop(to: CGRect(x: r.x, y: r.y, width: r.width, height: r.height), bundle: latest)
+                                    let msg = "Trimmed black borders: \(analysis.summaryText)"
+                                    statusBanner = msg
+                                    model.flashStatus(msg)
+                                } else {
+                                    let msg = "No black stitch borders detected"
+                                    statusBanner = msg
+                                    model.flashStatus(msg)
+                                }
+                            }
+                        } label: {
+                            if isTrimmingBorders {
+                                ProgressView().controlSize(.mini)
                             } else {
-                                let msg = "No black stitch borders detected"
-                                statusBanner = msg
-                                model.flashStatus(msg)
+                                Label("Trim", systemImage: "crop.rotate")
                             }
                         }
-                    } label: {
-                        if isTrimmingBorders {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Label("Trim", systemImage: "crop.rotate")
-                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                        .fixedSize()
+                        .disabled(isTrimmingBorders)
+                        .help("Detect and snap export crop to the largest interior rectangle with no black stitched border pixels")
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .fixedSize()
-                    .disabled(isTrimmingBorders)
-                    .help("Detect and snap export crop to the largest interior rectangle with no black stitched border pixels")
                 }
 
                 if model.canOpenZOrtho {
@@ -1035,19 +1448,18 @@ struct ExportStudioView: View {
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .help("Inspect this exact cropped region (or image center) in 3D orthogonal XY/XZ/YZ")
                 }
+
                 Spacer(minLength: 4)
-                HStack(spacing: 3) {
-                    ForEach(ExportStageTab.allCases) { tab in
-                        Button(compactStageTabLabel(tab)) {
-                            stageTab = tab
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: stageTab == tab))
-                        .help(tab.rawValue)
-                    }
-                }
+
+                DarkroomSegmentedSwitch(
+                    options: ExportStageTab.allCases.map { (value: $0, title: compactStageTabLabel($0)) },
+                    selection: $stageTab,
+                    compact: true
+                )
+                .fixedSize()
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(Color.black.opacity(0.24))
+            .background(Darkroom.sidebar)
 
             // Main Canvas
             ZStack {
@@ -1066,17 +1478,17 @@ struct ExportStudioView: View {
             HStack(spacing: 10) {
                 if stageTab == .crop {
                     Text("Aspect")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Darkroom.tertiary)
-                    HStack(spacing: 3) {
-                        ForEach(ExportAspectPreset.allCases) { preset in
-                            Button(preset.rawValue) {
-                                aspectPreset = preset
-                                enforceAspect(preset, bundle: bundle)
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: aspectPreset == preset))
-                        }
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Darkroom.secondary)
+                    DarkroomSegmentedSwitch(
+                        options: ExportAspectPreset.allCases.map { (value: $0, title: $0.rawValue) },
+                        selection: aspectPreset,
+                        compact: true
+                    ) { preset in
+                        aspectPreset = preset
+                        enforceAspect(preset, bundle: bundle)
                     }
+                    .fixedSize()
                     Button("Center") {
                         cropX = max(0, (bundle.width - cropW) / 2)
                         cropY = max(0, (bundle.height - cropH) / 2)
@@ -1096,7 +1508,7 @@ struct ExportStudioView: View {
                 Text(verbatim: cropDimensionReadout(bundle: bundle))
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(isCropped(bundle: bundle) ? WorkbenchPalette.emerald : Darkroom.secondary)
+                    .foregroundStyle(isCropped(bundle: bundle) ? Darkroom.text : Darkroom.secondary)
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(Darkroom.sidebar)
@@ -1201,10 +1613,7 @@ struct ExportStudioView: View {
     }
 
     private func outputPreviewCanvas(bundle: ChannelBundle) -> some View {
-        let predicted = predictedExportLayout(for: bundle)
-        let previewCapped = outputPreviewImage != nil && max(predicted.width, predicted.height) > 1200
-
-        return ZStack {
+        ZStack {
             if let out = outputPreviewImage {
                 GeometryReader { geo in
                     let aspect = CGFloat(out.width) / max(1, CGFloat(out.height))
@@ -1231,30 +1640,29 @@ struct ExportStudioView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.76)))
             }
         }
-        .overlay(alignment: .bottomTrailing) {
-            if previewCapped {
-                Text(verbatim: "Preview 1200 px · Export writes \(predicted.width) × \(predicted.height) px")
-                    .font(.system(size: 10, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(Darkroom.text.opacity(0.88))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(Color.black.opacity(0.72)))
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
-                    .padding(10)
-                    .allowsHitTesting(false)
-            }
-        }
     }
 
     private func previewStageStatusNote(bundle: ChannelBundle) -> String {
+        let predicted = predictedExportLayout(for: bundle)
+        let previewCapped = outputPreviewImage != nil && max(predicted.width, predicted.height) > 1200
+
         if format == .rawTIFF16 {
-            return layout == .individualChannels
-                ? "Per-Channel preview · exports lossless 16-bit TIFF per channel (overlays omitted)"
+            if layout == .individualChannels {
+                return previewCapped
+                    ? "Preview 1200 px · Export writes \(predicted.width) × \(predicted.height) px 16-bit TIFF per channel"
+                    : "Per-Channel preview · exports lossless 16-bit TIFF per channel (overlays omitted)"
+            }
+            return previewCapped
+                ? "Preview 1200 px · Export writes \(predicted.width) × \(predicted.height) px 16-bit TIFF (overlays omitted)"
                 : "Raw 16-bit preview · visual overlays omitted from 16-bit TIFF"
         }
         if layout == .individualChannels {
-            return "Per-Channel preview · tile headers show exported file suffixes + merged composite"
+            return previewCapped
+                ? "Preview 1200 px · Export writes \(predicted.width) × \(predicted.height) px per file"
+                : "Preview grid · Export writes \(predicted.width) × \(predicted.height) px per file"
+        }
+        if previewCapped {
+            return "Preview 1200 px · Export writes \(predicted.width) × \(predicted.height) px"
         }
         if layout == .figureInset {
             return "Overview + Zoom Inset live preview"
@@ -1270,34 +1678,42 @@ struct ExportStudioView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     presetsSection(bundle: bundle)
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
+                        .padding(.vertical, 8)
 
                     Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
                     layoutAndFormatSection(bundle: bundle)
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
+                        .padding(.vertical, 8)
 
                     Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
                     if format != .rawTIFF16 {
                         annotationsAndOverlaysSection(bundle: bundle)
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
+                            .padding(.vertical, 8)
                     } else {
                         raw16NoticeSection(bundle: bundle)
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
+                            .padding(.vertical, 8)
                     }
 
                     Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
                     cropCoordinatesSection(bundle: bundle)
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
+                        .padding(.vertical, 8)
+                }
+                .padding(.bottom, 16)
+            }
+            .scrollIndicators(.visible)
+            .mask {
+                VStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 18)
                 }
             }
-            .scrollIndicators(.automatic)
 
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
@@ -1321,7 +1737,7 @@ struct ExportStudioView: View {
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: false, active: copied, fill: true))
                     .keyboardShortcut("c", modifiers: [.command, .shift])
-                    .disabled(isExporting)
+                    .disabled(isExporting || isBatchExporting)
                     .help(format == .rawTIFF16
                           ? "Copy 8-bit rendered PNG (\(dpi) DPI) to clipboard (⇧⌘C); use Export for raw 16-bit TIFF"
                           : "Copy rendered PNG (\(dpi) DPI) to clipboard (⇧⌘C)")
@@ -1339,7 +1755,73 @@ struct ExportStudioView: View {
                         }
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true, fill: true))
-                    .disabled(isExporting)
+                    .disabled(isExporting || isBatchExporting)
+                }
+
+                if isBatchExporting {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Text(verbatim: batchCurrentFilename.isEmpty
+                                 ? "Exporting \(batchCurrentIndex) / \(batchTotal)…"
+                                 : "Exporting \(batchCurrentIndex) / \(batchTotal) · \(batchCurrentFilename)")
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(Darkroom.text)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Button("Cancel") {
+                                batchExportTask?.cancel()
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                        }
+                        ProgressView(
+                            value: Double(min(batchCompleted, max(1, batchTotal))),
+                            total: Double(max(1, batchTotal))
+                        )
+                        .progressViewStyle(.linear)
+                        .tint(WorkbenchPalette.emerald)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Color.black.opacity(0.28)))
+                    .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).strokeBorder(WorkbenchPalette.emerald.opacity(0.35)))
+                } else if model.folderTIFFs.count > 1 {
+                    HStack(spacing: 8) {
+                        Button {
+                            if !batchContrastUserOverridden {
+                                batchUseLockedContrast = model.isContrastLocked
+                            }
+                            showBatchExportPopover.toggle()
+                        } label: {
+                            Label("Batch Export (\(model.folderTIFFs.count))…", systemImage: "square.stack.3d.down.right")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: showBatchExportPopover, fill: true))
+                        .disabled(isExporting || isExportingLabReport)
+                        .help("Batch export all \(model.folderTIFFs.count) images in this folder using the active Layout, Format, Legend, Scale Bar & DPI")
+                        .popover(isPresented: $showBatchExportPopover, arrowEdge: .leading) {
+                            batchExportPopoverContent(bundle: bundle)
+                        }
+
+                        Button {
+                            openFigureComposerFromStudio(bundle: bundle)
+                        } label: {
+                            Label("Figure Panel…", systemImage: "rectangle.3.group")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showFigureComposer))
+                        .fixedSize()
+                        .disabled(isExporting || isExportingLabReport)
+                        .help("Open Multi-FOV Publication Figure Composer (1×N, 2×N Grid, or FOV × Channels + Merge with locked B/W/γ & Vector PDF)")
+                    }
+                } else {
+                    Button {
+                        openFigureComposerFromStudio(bundle: bundle)
+                    } label: {
+                        Label("Figure Panel…", systemImage: "rectangle.3.group")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showFigureComposer, fill: true))
+                    .disabled(isExporting || isExportingLabReport)
+                    .help("Open Multi-FOV Publication Figure Composer (1×N, 2×N Grid, or FOV × Channels + Merge with locked B/W/γ & Vector PDF)")
                 }
             }
             .padding(12)
@@ -1352,7 +1834,7 @@ struct ExportStudioView: View {
             Text("Presets")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Darkroom.secondary)
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Button {
                     applyPublicationFigurePreset(bundle: bundle)
                 } label: {
@@ -1378,18 +1860,8 @@ struct ExportStudioView: View {
                         .font(.system(size: 10.5, weight: .medium))
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
-                .disabled(isExporting)
+                .disabled(isExporting || isBatchExporting)
                 .help("Export calibrated Raw 16-bit TIFF + RoiSet.zip + ROI Coordinates (CSV/GeoJSON) + lossless Mask TIFFs + Spots CSV into <name>_fiji_pack/")
-
-                Button {
-                    copyConfiguredToClipboard(bundle: bundle)
-                } label: {
-                    Text("Copy PNG")
-                        .font(.system(size: 10.5, weight: .medium))
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
-                .disabled(isExporting)
-                .help("Instant WYSIWYG PNG copy at \(dpi) DPI (⇧⌘C)")
             }
         }
     }
@@ -1408,37 +1880,65 @@ struct ExportStudioView: View {
             return list
         }()
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 7) {
             Text("Layout & Format")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Darkroom.secondary)
 
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)], spacing: 5) {
+            // Layout 2×2 recessed track
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 2), GridItem(.flexible(), spacing: 2)], spacing: 2) {
                 ForEach(layouts) { l in
                     let disabled = format == .rawTIFF16 && (l == .splitGrid || l == .figureInset || l == .stageDifference)
-                    Button(l.rawValue) {
+                    ExportRecessedGridTile(
+                        title: l.rawValue,
+                        isSelected: layout == l,
+                        isDisabled: disabled,
+                        helpText: l == .figureInset ? "Overview + Zoom Inset figure (auto-centers a 35% inset if full image)" : nil
+                    ) {
                         if l == .figureInset {
                             activateFigureInsetLayout(bundle: bundle)
                         } else {
+                            if l == .splitGrid && bundle.channels.count < 2 && model.compareBundle != nil {
+                                splitGridIncludePartner = true
+                            }
+                            if l == .splitGrid && layout != .splitGrid && showChannelLabels {
+                                showChannelLegend = false
+                            }
                             layout = l
                             if stageTab == .crop && l != .composite { stageTab = .preview }
                         }
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: layout == l, fill: true))
-                    .disabled(disabled)
-                    .help(l == .figureInset ? "Overview + Zoom Inset figure (auto-centers a 35% inset if full image)" : "")
                 }
             }
+            .padding(2.5)
+            .background(
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                    .fill(Darkroom.well)
+            )
 
             if (layout == .splitGrid || layout == .individualChannels) && format != .rawTIFF16 {
-                HStack(spacing: 12) {
-                    Toggle("Visible Channels Only", isOn: $splitGridVisibleOnly)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 10.5))
+                VStack(alignment: .leading, spacing: 2) {
+                    DarkroomSwitchToggle("Visible Channels Only", isOn: $splitGridVisibleOnly, compact: true, fill: true)
                     if layout == .splitGrid && model.compareBundle != nil {
-                        Toggle("Partner Channels", isOn: $splitGridIncludePartner)
-                            .toggleStyle(.checkbox)
-                            .font(.system(size: 10.5))
+                        let partnerRequiredForSplit = (bundle.channels.count < 2)
+                        DarkroomSwitchToggle(
+                            "Partner Channels",
+                            isOn: Binding(
+                                get: { splitGridIncludePartner },
+                                set: { next in
+                                    splitGridIncludePartner = next
+                                    if !next && partnerRequiredForSplit && layout == .splitGrid {
+                                        layout = .composite
+                                    }
+                                }
+                            ),
+                            compact: true,
+                            helpText: partnerRequiredForSplit
+                                ? "Required for Split Grid on single-channel primary images"
+                                : "Include partner channels in Split Grid",
+                            fill: true
+                        )
+                        .disabled(partnerRequiredForSplit && splitGridIncludePartner)
                     }
                 }
             }
@@ -1455,17 +1955,26 @@ struct ExportStudioView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)], spacing: 5) {
+            // Format 2×2 recessed track
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 2), GridItem(.flexible(), spacing: 2)], spacing: 2) {
                 ForEach(ExportFormat.allCases) { f in
-                    Button(f.rawValue) {
+                    ExportRecessedGridTile(
+                        title: f.rawValue,
+                        isSelected: format == f,
+                        isDisabled: false
+                    ) {
                         format = f
                         if f == .rawTIFF16 && (layout == .splitGrid || layout == .figureInset || layout == .stageDifference) {
                             layout = .composite
                         }
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: format == f, fill: true))
                 }
             }
+            .padding(2.5)
+            .background(
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                    .fill(Darkroom.well)
+            )
 
             Text(verbatim: format.subtitle)
                 .font(.system(size: 10))
@@ -1474,59 +1983,82 @@ struct ExportStudioView: View {
 
             if format != .rawTIFF16 {
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text("Background")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Darkroom.secondary)
+                            .frame(width: 64, alignment: .leading)
+                        DarkroomSegmentedSwitch(
+                            options: [
+                                (value: ExportFigureBackground.black, title: "Black"),
+                                (value: ExportFigureBackground.white, title: "White"),
+                            ],
+                            selection: figureBackground,
+                            compact: true,
+                            fill: true,
+                            helpText: "Figure gutter and margin background: Black for slides/darkroom or White for print journals"
+                        ) { bg in
+                            figureBackground = bg
+                        }
+                    }
+
+                    HStack(spacing: 8) {
                         Text("Scale")
                             .font(.system(size: 10.5))
                             .foregroundStyle(Darkroom.secondary)
-                            .frame(width: 58, alignment: .leading)
-                        HStack(spacing: 4) {
-                            ForEach([1, 2, 3], id: \.self) { s in
-                                Button("\(s)×") {
-                                    outputScale = s
-                                    if s > 1 { maxOutputEdge = nil }
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: outputScale == s, fill: true))
-                            }
+                            .frame(width: 64, alignment: .leading)
+                        DarkroomSegmentedSwitch(
+                            options: [1, 2, 3].map { (value: $0, title: "\($0)×") },
+                            selection: outputScale,
+                            compact: true,
+                            fill: true
+                        ) { s in
+                            outputScale = s
+                            if s > 1 { maxOutputEdge = nil }
                         }
                     }
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Text("Max Edge")
                             .font(.system(size: 10.5))
                             .foregroundStyle(Darkroom.secondary)
-                            .frame(width: 58, alignment: .leading)
-                        HStack(spacing: 4) {
-                            ForEach([(nil as Int?, "Native"), (2048, "2048"), (1024, "1024")], id: \.1) { opt in
-                                Button(opt.1) {
-                                    maxOutputEdge = opt.0
-                                    if opt.0 != nil { outputScale = 1 }
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: maxOutputEdge == opt.0, fill: true))
-                            }
+                            .frame(width: 64, alignment: .leading)
+                        DarkroomSegmentedSwitch(
+                            options: [(value: Int?.none, title: "Native"), (value: Optional(2048), title: "2048"), (value: Optional(1024), title: "1024")],
+                            selection: maxOutputEdge,
+                            compact: true,
+                            fill: true
+                        ) { opt in
+                            maxOutputEdge = opt
+                            if opt != nil { outputScale = 1 }
                         }
                     }
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Text("Print DPI")
                             .font(.system(size: 10.5))
                             .foregroundStyle(Darkroom.secondary)
-                            .frame(width: 58, alignment: .leading)
-                        HStack(spacing: 4) {
-                            ForEach([72, 300, 600], id: \.self) { d in
-                                Button("\(d)") { dpi = d }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true, active: dpi == d, fill: true))
-                            }
+                            .frame(width: 64, alignment: .leading)
+                        DarkroomSegmentedSwitch(
+                            options: [72, 300, 600].map { (value: $0, title: "\($0)") },
+                            selection: dpi,
+                            compact: true,
+                            fill: true
+                        ) { d in
+                            dpi = d
                         }
                     }
                 }
             }
 
-            Toggle("Save Display Recipe (.fieldglass.json)", isOn: $saveRecipeSidecar)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 10.5))
-                .foregroundStyle(Darkroom.secondary)
-                .help("Saves B/W, γ, and LUT settings beside the exported image.")
-                .padding(.top, 2)
+            DarkroomSwitchToggle(
+                "Save Display Recipe (.fieldglass.json)",
+                isOn: $saveRecipeSidecar,
+                compact: true,
+                helpText: "Saves B/W, γ, and LUT settings beside the exported image.",
+                fill: true
+            )
+            .padding(.top, 1)
         }
     }
 
@@ -1550,10 +2082,13 @@ struct ExportStudioView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Toggle("Include Hidden Channels", isOn: $raw16PreserveAllChannels)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11))
-                .padding(.top, 2)
+            DarkroomSwitchToggle(
+                "Include Hidden Channels",
+                isOn: $raw16PreserveAllChannels,
+                compact: true,
+                fill: true
+            )
+            .padding(.top, 2)
         }
     }
 
@@ -1590,60 +2125,96 @@ struct ExportStudioView: View {
             || (bundle.stitchOverlay != nil && (!isCropped(bundle: bundle) || layout == .figureInset))
             || !bundle.isLabelMask
 
-        return VStack(alignment: .leading, spacing: 7) {
+        return VStack(alignment: .leading, spacing: 5) {
             Text("Annotations & Overlays")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Darkroom.secondary)
 
             // Label & Scale Size selector (Compact | Standard | Large)
-            HStack(spacing: 5) {
+            HStack(spacing: 8) {
                 Text("Label Size")
                     .font(.system(size: 10.5))
                     .foregroundStyle(Darkroom.secondary)
-                Spacer()
-                ForEach(ExportLabelSize.allCases) { sz in
-                    let short = sz == .large ? "Large" : sz.rawValue
-                    Button(short) {
-                        labelSize = sz
-                        overlayControlToggled(bundle: bundle)
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: labelSize == sz))
-                    .help("Proportional scale for scale bar, channel legend, badges & ROI labels (\(sz.rawValue))")
+                    .frame(width: 58, alignment: .leading)
+                DarkroomSegmentedSwitch(
+                    options: ExportLabelSize.allCases.map { sz in
+                        (value: sz, title: sz == .large ? "Large" : sz.rawValue)
+                    },
+                    selection: labelSize,
+                    compact: true,
+                    fill: true,
+                    helpText: "Proportional scale for scale bar, channel legend, badges & ROI labels"
+                ) { sz in
+                    labelSize = sz
+                    overlayControlToggled(bundle: bundle)
                 }
             }
 
             if bundle.hasValidCalibration {
-                Toggle("Calibrated Scale Bar", isOn: Binding(
-                    get: { showScaleBar },
-                    set: { showScaleBar = $0; overlayControlToggled(bundle: bundle) }
-                ))
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11))
+                DarkroomSwitchToggle(
+                    "Calibrated Scale Bar",
+                    isOn: Binding(
+                        get: { showScaleBar },
+                        set: { showScaleBar = $0; overlayControlToggled(bundle: bundle) }
+                    ),
+                    compact: true,
+                    fill: true
+                )
                 if showScaleBar {
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 4) {
-                            ForEach(ExportScaleBarCorner.allCases) { c in
-                                let short: String = switch c {
-                                case .bottomRight: "BR"
-                                case .bottomLeft: "BL"
-                                case .topRight: "TR"
-                                case .topLeft: "TL"
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text("Position")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Darkroom.secondary)
+                                .frame(width: 46, alignment: .leading)
+                            HStack(spacing: 2) {
+                                ForEach([
+                                    (corner: ExportScaleBarCorner.bottomRight, code: "BR", tip: "Bottom Right corner"),
+                                    (corner: ExportScaleBarCorner.bottomLeft, code: "BL", tip: "Bottom Left corner"),
+                                    (corner: ExportScaleBarCorner.topRight, code: "TR", tip: "Top Right corner"),
+                                    (corner: ExportScaleBarCorner.topLeft, code: "TL", tip: "Top Left corner"),
+                                ], id: \.code) { opt in
+                                    let isSelected = (scaleBarCorner == opt.corner)
+                                    Button {
+                                        if !isSelected {
+                                            scaleBarCorner = opt.corner
+                                            overlayControlToggled(bundle: bundle)
+                                        }
+                                    } label: {
+                                        Text(verbatim: opt.code)
+                                            .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                                            .foregroundStyle(isSelected ? Color.white.opacity(0.95) : Darkroom.secondary)
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: max(3, DarkroomMetrics.radiusControl - 1.5))
+                                                    .fill(isSelected ? Color.white.opacity(0.16) : Color.clear)
+                                            )
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(opt.tip)
                                 }
-                                Button(short) {
-                                    scaleBarCorner = c
-                                    overlayControlToggled(bundle: bundle)
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: !scaleBarInExternalStrip && scaleBarCorner == c))
-                                .disabled(scaleBarInExternalStrip)
                             }
-                            Spacer()
-                            Toggle("Label", isOn: Binding(
+                            .padding(2)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                                    .fill(Darkroom.well)
+                            )
+                            .opacity(scaleBarInExternalStrip ? 0.36 : 1.0)
+                            .disabled(scaleBarInExternalStrip)
+                        }
+
+                        DarkroomSwitchToggle(
+                            "Show Scale Label",
+                            isOn: Binding(
                                 get: { showScaleBarLabel },
                                 set: { showScaleBarLabel = $0; overlayControlToggled(bundle: bundle) }
-                            ))
-                            .toggleStyle(.checkbox)
-                            .font(.system(size: 10.5))
-                        }
+                            ),
+                            compact: true,
+                            fill: true
+                        )
 
                         DarkroomSwitchToggle(
                             "Scale Bar in Footer Strip",
@@ -1659,109 +2230,134 @@ struct ExportStudioView: View {
                             fill: true
                         )
                     }
-                    .padding(.leading, 18)
+                    .padding(.leading, 12)
                 }
             }
 
             if !bundle.isLabelMask && !bundle.isStandardRGB {
-                HStack(spacing: 6) {
-                    Toggle("Channel Legend", isOn: Binding(
+                let showRenameControl = showChannelLegend || layout == .splitGrid || layout == .individualChannels
+                DarkroomSwitchToggle(
+                    "Channel Legend",
+                    isOn: Binding(
                         get: { showChannelLegend },
                         set: { showChannelLegend = $0; overlayControlToggled(bundle: bundle) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
-                    Spacer(minLength: 4)
-                    Button {
-                        showRenameChannelsPopover.toggle()
-                    } label: {
-                        Text(verbatim: customChannelNames.isEmpty
-                             ? "Rename Channels…"
-                             : "Rename (\(customChannelNames.count))…")
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: showRenameChannelsPopover || !customChannelNames.isEmpty))
-                    .help("Customize publication channel labels shown in the legend, panel headers, and per-channel filenames")
-                    .popover(isPresented: $showRenameChannelsPopover, arrowEdge: .leading) {
-                        renameChannelsPopoverContent(bundle: bundle)
-                    }
-                }
+                    ),
+                    compact: true,
+                    fill: true
+                )
 
                 if showChannelLegend {
-                    let stripPlacements = ExportLegendPlacement.allCases.filter(\.isExternalStrip)
-                    let cornerPlacements = ExportLegendPlacement.allCases.filter { !$0.isExternalStrip }
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 4) {
-                            ForEach(stripPlacements) { placement in
-                                Button(placement.shortLabel) {
-                                    channelLegendPlacement = placement
-                                    overlayControlToggled(bundle: bundle)
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: channelLegendPlacement == placement, fill: true))
-                                .help("External darkroom margin strip (\(placement.rawValue)) — zero image occlusion")
-                            }
+                    HStack(spacing: 6) {
+                        DarkroomPopUp(
+                            options: ExportLegendPlacement.allCases.map { (value: $0, title: $0.rawValue) },
+                            selection: channelLegendPlacement,
+                            prefix: "Position",
+                            compact: true,
+                            fill: true,
+                            helpText: "Place Channel Legend in an external strip (zero occlusion) or an in-image corner"
+                        ) { placement in
+                            channelLegendPlacement = placement
+                            if let c = placement.corner { channelLegendCorner = c }
+                            overlayControlToggled(bundle: bundle)
                         }
-                        HStack(spacing: 4) {
-                            ForEach(cornerPlacements) { placement in
-                                Button(placement.shortLabel) {
-                                    channelLegendPlacement = placement
-                                    if let c = placement.corner { channelLegendCorner = c }
-                                    overlayControlToggled(bundle: bundle)
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: channelLegendPlacement == placement, fill: true))
-                                .help("In-image frosted legend pill (\(placement.rawValue))")
-                            }
+
+                        Button {
+                            showRenameChannelsPopover.toggle()
+                        } label: {
+                            Text(verbatim: customChannelNames.isEmpty
+                                 ? "Rename…"
+                                 : "Rename (\(customChannelNames.count))…")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: showRenameChannelsPopover || !customChannelNames.isEmpty))
+                        .fixedSize()
+                        .help("Customize publication channel labels shown in the legend, panel headers, and per-channel filenames")
+                        .popover(isPresented: $showRenameChannelsPopover, arrowEdge: .leading) {
+                            renameChannelsPopoverContent(bundle: bundle)
                         }
                     }
-                    .padding(.leading, 18)
+                    .padding(.leading, 12)
+                } else if showRenameControl {
+                    HStack(spacing: 6) {
+                        Text("Channel Names")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Darkroom.secondary)
+                        Spacer(minLength: 4)
+                        Button {
+                            showRenameChannelsPopover.toggle()
+                        } label: {
+                            Text(verbatim: customChannelNames.isEmpty
+                                 ? "Rename…"
+                                 : "Rename (\(customChannelNames.count))…")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: showRenameChannelsPopover || !customChannelNames.isEmpty))
+                        .fixedSize()
+                        .help("Customize publication channel labels shown in panel headers and per-channel filenames")
+                        .popover(isPresented: $showRenameChannelsPopover, arrowEdge: .leading) {
+                            renameChannelsPopoverContent(bundle: bundle)
+                        }
+                    }
+                    .padding(.leading, 12)
                 }
             }
 
             if layout == .splitGrid || layout == .figureInset {
-                Toggle("Panel / Channel Labels", isOn: Binding(
-                    get: { showChannelLabels },
-                    set: { showChannelLabels = $0; overlayControlToggled(bundle: bundle) }
-                ))
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11))
+                DarkroomSwitchToggle(
+                    "Panel / Channel Labels",
+                    isOn: Binding(
+                        get: { showChannelLabels },
+                        set: { showChannelLabels = $0; overlayControlToggled(bundle: bundle) }
+                    ),
+                    compact: true,
+                    fill: true
+                )
 
                 if showChannelLabels {
-                    Toggle("External Panel Headers", isOn: Binding(
-                        get: { externalTileHeaders },
-                        set: { externalTileHeaders = $0; overlayControlToggled(bundle: bundle) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 10.5))
-                    .padding(.leading, 18)
-                    .help("Place panel titles in clean external header bars above each tile so top-left image corners stay unobstructed")
+                    DarkroomSwitchToggle(
+                        "External Panel Headers",
+                        isOn: Binding(
+                            get: { externalTileHeaders },
+                            set: { externalTileHeaders = $0; overlayControlToggled(bundle: bundle) }
+                        ),
+                        compact: true,
+                        helpText: "Place panel titles in clean external header bars above each tile so top-left image corners stay unobstructed",
+                        fill: true
+                    )
+                    .padding(.leading, 12)
                 }
 
                 if layout == .figureInset {
-                    Toggle("Inset Zoom Connectors", isOn: Binding(
-                        get: { insetZoomConnectors },
-                        set: { insetZoomConnectors = $0; overlayControlToggled(bundle: bundle) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 10.5))
-                    .padding(.leading, 18)
-                    .help("Draw zoom-callout connector lines linking the overview crop box to the magnified inset")
+                    DarkroomSwitchToggle(
+                        "Inset Zoom Connectors",
+                        isOn: Binding(
+                            get: { insetZoomConnectors },
+                            set: { insetZoomConnectors = $0; overlayControlToggled(bundle: bundle) }
+                        ),
+                        compact: true,
+                        helpText: "Draw zoom-callout connector lines linking the overview crop box to the magnified inset",
+                        fill: true
+                    )
+                    .padding(.leading, 12)
                 }
             }
 
             if showScientificColorbar {
-                Toggle("Colorbar Legend (LUT Scale)", isOn: Binding(
-                    get: { showColorbarLegend },
-                    set: { showColorbarLegend = $0; overlayControlToggled(bundle: bundle) }
-                ))
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11))
-                .help("Render a calibrated min–max colorbar scale for Fire, Viridis, CyanHot, or custom Fiji LUTs")
+                DarkroomSwitchToggle(
+                    "Colorbar Legend (LUT Scale)",
+                    isOn: Binding(
+                        get: { showColorbarLegend },
+                        set: { showColorbarLegend = $0; overlayControlToggled(bundle: bundle) }
+                    ),
+                    compact: true,
+                    helpText: "Render a calibrated min–max colorbar scale for Fire, Viridis, CyanHot, or custom Fiji LUTs",
+                    fill: true
+                )
             }
 
             if hasAnyOverlay {
-                Text("LIVE OVERLAYS")
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .tracking(0.5)
+                Text("Live Overlays")
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Darkroom.tertiary)
                     .padding(.top, 4)
 
@@ -1769,102 +2365,131 @@ struct ExportStudioView: View {
                     let maskCountLabel = !model.maskLayers.isEmpty
                         ? "\(model.maskLayers.count) layer\(model.maskLayers.count == 1 ? "" : "s")"
                         : "\(bundle.maskCellCount) cells"
-                    Toggle("Segmentation Masks (\(maskCountLabel))", isOn: Binding(
-                        get: { showMasks },
-                        set: { showMasks = $0; overlayControlToggled(bundle: bundle, refreshBase: true) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
+                    DarkroomSwitchToggle(
+                        "Segmentation Masks (\(maskCountLabel))",
+                        isOn: Binding(
+                            get: { showMasks },
+                            set: { showMasks = $0; overlayControlToggled(bundle: bundle, refreshBase: true) }
+                        ),
+                        compact: true,
+                        fill: true
+                    )
 
                     if showMasks && !model.maskLayers.isEmpty {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Picker("Mask Layer", selection: $selectedMaskLayerID) {
-                                Text("All Visible Layers").tag(UUID?.none)
-                                ForEach(model.maskLayers) { layer in
-                                    Text("\(layer.name) (\(layer.activeObjectCount))").tag(Optional(layer.id))
-                                }
+                        let maskLayerOptions: [(value: UUID?, title: String)] = {
+                            var list: [(value: UUID?, title: String)] = [(value: nil, title: "All Visible Layers")]
+                            for layer in model.maskLayers {
+                                list.append((value: layer.id, title: "\(layer.name) (\(layer.activeObjectCount))"))
                             }
-                            .labelsHidden()
-                            .controlSize(.small)
+                            return list
+                        }()
+                        VStack(alignment: .leading, spacing: 5) {
+                            DarkroomPopUp(
+                                options: maskLayerOptions,
+                                selection: $selectedMaskLayerID,
+                                compact: true,
+                                fill: true
+                            )
 
-                            HStack(spacing: 4) {
-                                ForEach([(0, "Outline+Fill"), (1, "Outlines"), (2, "Solid")], id: \.0) { code, lbl in
-                                    Button(lbl) {
-                                        maskRenderStyle = code
-                                        overlayControlToggled(bundle: bundle, refreshBase: true)
-                                    }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true, active: maskRenderStyle == code, fill: true))
-                                }
+                            DarkroomSegmentedSwitch(
+                                options: [(value: 0, title: "Outline+Fill"), (value: 1, title: "Outlines"), (value: 2, title: "Solid")],
+                                selection: maskRenderStyle,
+                                compact: true,
+                                fill: true
+                            ) { code in
+                                maskRenderStyle = code
+                                overlayControlToggled(bundle: bundle, refreshBase: true)
                             }
                         }
-                        .padding(.leading, 18)
+                        .padding(.leading, 12)
                     }
                 }
 
                 if !visibleROIs.isEmpty {
-                    Toggle("Managed ROIs (\(visibleROIs.count))", isOn: Binding(
-                        get: { showManagedROIs },
-                        set: { showManagedROIs = $0; overlayControlToggled(bundle: bundle) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
+                    DarkroomSwitchToggle(
+                        "Managed ROIs (\(visibleROIs.count))",
+                        isOn: Binding(
+                            get: { showManagedROIs },
+                            set: { showManagedROIs = $0; overlayControlToggled(bundle: bundle) }
+                        ),
+                        compact: true,
+                        fill: true
+                    )
                     if showManagedROIs {
-                        Toggle("ROI Labels", isOn: Binding(
-                            get: { showROILabels },
-                            set: { showROILabels = $0; overlayControlToggled(bundle: bundle) }
-                        ))
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 10.5))
-                        .padding(.leading, 18)
+                        DarkroomSwitchToggle(
+                            "ROI Labels",
+                            isOn: Binding(
+                                get: { showROILabels },
+                                set: { showROILabels = $0; overlayControlToggled(bundle: bundle) }
+                            ),
+                            compact: true,
+                            fill: true
+                        )
+                        .padding(.leading, 12)
                     }
                 }
 
                 if model.thresholdEnabled {
-                    Toggle("Live Threshold Overlay", isOn: Binding(
-                        get: { showThreshold },
-                        set: { showThreshold = $0; overlayControlToggled(bundle: bundle, refreshBase: true) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
+                    DarkroomSwitchToggle(
+                        "Live Threshold Overlay",
+                        isOn: Binding(
+                            get: { showThreshold },
+                            set: { showThreshold = $0; overlayControlToggled(bundle: bundle, refreshBase: true) }
+                        ),
+                        compact: true,
+                        fill: true
+                    )
                 }
 
                 if model.ruler != nil {
-                    Toggle("Ruler Line & Length", isOn: Binding(
-                        get: { showRuler },
-                        set: { showRuler = $0; overlayControlToggled(bundle: bundle) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
+                    DarkroomSwitchToggle(
+                        "Ruler Line & Length",
+                        isOn: Binding(
+                            get: { showRuler },
+                            set: { showRuler = $0; overlayControlToggled(bundle: bundle) }
+                        ),
+                        compact: true,
+                        fill: true
+                    )
                 }
 
                 if hasExportableSpots {
                     let visLayers = model.visibleSpotLayers.filter { !$0.dataset.spots.isEmpty }
                     let pText = model.hasCustomPerChannelSpotThresholds ? "per-ch p" : String(format: "p ≥ %.2f", model.spotProbThreshold)
                     let layerSuffix = visLayers.count > 1 ? "\(visLayers.count) layers · \(pText)" : pText
-                    Toggle("Spotiflow Spots (\(layerSuffix))", isOn: Binding(
-                        get: { showSpotiflow },
-                        set: { showSpotiflow = $0; overlayControlToggled(bundle: bundle, refreshBase: true) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
+                    DarkroomSwitchToggle(
+                        "Spotiflow Spots (\(layerSuffix))",
+                        isOn: Binding(
+                            get: { showSpotiflow },
+                            set: { showSpotiflow = $0; overlayControlToggled(bundle: bundle, refreshBase: true) }
+                        ),
+                        compact: true,
+                        fill: true
+                    )
                 }
 
                 if bundle.stitchOverlay != nil && (!isCropped(bundle: bundle) || layout == .figureInset) {
-                    Toggle("Stitching Seams & QC", isOn: Binding(
-                        get: { showStitchSeams },
-                        set: { showStitchSeams = $0; overlayControlToggled(bundle: bundle, refreshBase: true) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
+                    DarkroomSwitchToggle(
+                        "Stitching Seams & QC",
+                        isOn: Binding(
+                            get: { showStitchSeams },
+                            set: { showStitchSeams = $0; overlayControlToggled(bundle: bundle, refreshBase: true) }
+                        ),
+                        compact: true,
+                        fill: true
+                    )
                 }
 
                 if !bundle.isLabelMask {
-                    Toggle("HiLo Clipping Overlay", isOn: Binding(
-                        get: { showClipOverlay },
-                        set: { showClipOverlay = $0; overlayControlToggled(bundle: bundle, refreshBase: true) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
+                    DarkroomSwitchToggle(
+                        "HiLo Clipping Overlay",
+                        isOn: Binding(
+                            get: { showClipOverlay },
+                            set: { showClipOverlay = $0; overlayControlToggled(bundle: bundle, refreshBase: true) }
+                        ),
+                        compact: true,
+                        fill: true
+                    )
                 }
             }
         }
@@ -1898,25 +2523,13 @@ struct ExportStudioView: View {
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .foregroundStyle(Darkroom.tertiary)
                             .frame(width: 22, alignment: .leading)
-                        TextField(ch.label, text: Binding(
-                            get: { customChannelNames[idx] ?? "" },
-                            set: { val in
-                                if val.isEmpty { customChannelNames.removeValue(forKey: idx) }
-                                else { customChannelNames[idx] = val }
-                                overlayControlToggled(bundle: bundle)
-                            }
-                        ))
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(Darkroom.text)
-                        .padding(.horizontal, 7).padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.32)))
-                        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Darkroom.hairline))
-                        .onSubmit {
-                            NSApp.keyWindow?.makeFirstResponder(nil)
-                        }
-                        .onExitCommand {
-                            NSApp.keyWindow?.makeFirstResponder(nil)
+                        ExportChannelNameField(
+                            placeholder: ch.label,
+                            storedName: customChannelNames[idx] ?? ""
+                        ) { val in
+                            if val.isEmpty { customChannelNames.removeValue(forKey: idx) }
+                            else { customChannelNames[idx] = val }
+                            overlayControlToggled(bundle: bundle)
                         }
                     }
                 }
@@ -1980,36 +2593,21 @@ struct ExportStudioView: View {
     }
 
     private func numField(_ label: String, value: Binding<Int>, range: ClosedRange<Int>, bundle: ChannelBundle) -> some View {
-        HStack(spacing: 4) {
-            Text(verbatim: label)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .foregroundStyle(Darkroom.tertiary)
-                .frame(width: 14, alignment: .leading)
-            TextField("", value: Binding(
-                get: { value.wrappedValue },
-                set: { newVal in
-                    value.wrappedValue = min(max(newVal, range.lowerBound), range.upperBound)
-                    clampCrop(bundle: bundle)
-                    let nowFull = currentCropRect(for: bundle).coversFullImage(width: bundle.width, height: bundle.height)
-                    scope = nowFull ? .full : .custom
-                    if !nowFull { isCropCoordinatesExpanded = true }
-                    if nowFull && layout == .figureInset { layout = .composite }
-                    scheduleOutputPreview()
+        ExportCropIntField(label: label, value: value, range: range) { newVal in
+            value.wrappedValue = min(max(newVal, range.lowerBound), range.upperBound)
+            clampCrop(bundle: bundle)
+            if (label == "W" || label == "H"), let ratio = aspectPreset.ratio {
+                let expectedH = Double(cropW) / ratio
+                let expectedW = Double(cropH) * ratio
+                if abs(Double(cropH) - expectedH) > 0.5 && abs(Double(cropW) - expectedW) > 0.5 {
+                    aspectPreset = .free
                 }
-            ), format: .number.grouping(.never))
-            .textFieldStyle(.plain)
-            .font(.system(size: 11, design: .monospaced))
-            .monospacedDigit()
-            .foregroundStyle(Darkroom.text)
-            .padding(.horizontal, 6).padding(.vertical, 3)
-            .background(RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.32)))
-            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Darkroom.hairline))
-            .onSubmit {
-                NSApp.keyWindow?.makeFirstResponder(nil)
             }
-            .onExitCommand {
-                NSApp.keyWindow?.makeFirstResponder(nil)
-            }
+            let nowFull = currentCropRect(for: bundle).coversFullImage(width: bundle.width, height: bundle.height)
+            scope = nowFull ? .full : .custom
+            if !nowFull { isCropCoordinatesExpanded = true }
+            if nowFull && layout == .figureInset { layout = .composite }
+            scheduleOutputPreview()
         }
     }
 
@@ -2173,11 +2771,16 @@ struct ExportStudioView: View {
     }
 
     private func copySingleDatasetTSV(kind: DataStatsDatasetKind) {
-        guard let input = buildExportInputForStudio() else { return }
+        guard model.bundle != nil else { return }
         let selection = buildDataSelection()
         isExporting = true
         errorBanner = nil
-        Task {
+        Task { @MainActor in
+            let precomputedMaskPx = await ExportDataBridge.resolveActiveMaskPositivePixelsAsync(for: model)
+            guard let input = buildExportInputForStudio(precomputedMaskPositivePixels: precomputedMaskPx) else {
+                isExporting = false
+                return
+            }
             let fullTSV = await Task.detached(priority: .userInitiated) {
                 DataStatsExporter.formatDataset(
                     kind: kind,
@@ -2201,12 +2804,17 @@ struct ExportStudioView: View {
     }
 
     private func exportSingleDatasetCSV(kind: DataStatsDatasetKind, bundle: ChannelBundle) {
-        guard let input = buildExportInputForStudio() else { return }
+        guard model.bundle != nil else { return }
         let selection = buildDataSelection()
         let filename = suggestedSingleDatasetCSVFilename(for: kind, bundle: bundle)
         isExporting = true
         errorBanner = nil
-        Task {
+        Task { @MainActor in
+            let precomputedMaskPx = await ExportDataBridge.resolveActiveMaskPositivePixelsAsync(for: model)
+            guard let input = buildExportInputForStudio(precomputedMaskPositivePixels: precomputedMaskPx) else {
+                isExporting = false
+                return
+            }
             let fullCSV = await Task.detached(priority: .userInitiated) { () -> (csv: String, rowCount: Int)? in
                 guard let csv = DataStatsExporter.formatDataset(
                     kind: kind,
@@ -2429,20 +3037,17 @@ struct ExportStudioView: View {
                 HStack(spacing: 8) {
                     Image(systemName: showingLiveSummary ? "function" : (previewDataKind.isTabular ? "tablecells" : "doc.text"))
                         .font(.system(size: 11.5))
-                        .foregroundStyle(WorkbenchPalette.emerald)
+                        .foregroundStyle(Darkroom.secondary)
                     if showingLiveSummary, let customSummary = cachedCustomSummary {
                         Text("Custom Summary")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(Darkroom.text)
                             .fixedSize()
-                        if !customSummary.subtitle.isEmpty {
-                            Text(verbatim: "· \(customSummary.subtitle)")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(Darkroom.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .help(customSummary.subtitle)
-                        }
+                        Text(verbatim: "· custom_summary.csv")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         if !customSummary.notes.isEmpty {
                             Button {
                                 showSummaryNotesPopover.toggle()
@@ -2457,8 +3062,7 @@ struct ExportStudioView: View {
                                 .padding(.horizontal, 6.5)
                                 .padding(.vertical, 2)
                                 .background(Color.white.opacity(0.07), in: Capsule())
-                                .overlay(Capsule().strokeBorder(Darkroom.hairline, lineWidth: 0.7))
-                                .contentShape(Capsule())
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .fixedSize()
@@ -2494,9 +3098,13 @@ struct ExportStudioView: View {
                             }
                         }
                     } else {
-                        Text(verbatim: "\(previewDataKind.rawValue) · \(previewDataKind.defaultFilename)")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        Text(verbatim: previewDataKind.rawValue)
+                            .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(Darkroom.text)
+                            .lineLimit(1)
+                        Text(verbatim: "· \(previewDataKind.defaultFilename)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(Darkroom.tertiary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -2533,7 +3141,7 @@ struct ExportStudioView: View {
                     .help("Refresh table preview")
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(Color.black.opacity(0.24))
+                .background(Darkroom.sidebar)
 
                 activeFilterTokensBar(
                     maskLayers: effectiveMasks,
@@ -2579,6 +3187,7 @@ struct ExportStudioView: View {
                         showModeToggle: showSummaryModeToggle,
                         showSummaryTable: summaryToggleBinding,
                         summarySortSpec: customSummarySortSpec,
+                        hideDuplicateTSVCSV: true,
                         exportButtonPrefix: "Summary ",
                         suggestedCSVFilename: "\(FilenameSlugifier.slug(from: bundle.title, fallback: "fieldglass"))_custom_summary.csv",
                         exportDirectoryURL: bundle.sourceDirectory,
@@ -2633,7 +3242,7 @@ struct ExportStudioView: View {
                     Darkroom.canvas
                     if showingLiveSummary {
                         if let customSummary = cachedCustomSummary {
-                            ScientificSummaryTableView(result: customSummary, sortSpec: $customSummarySortSpec, showHeaderBar: false)
+                            ExportCustomSummaryTableView(result: customSummary, sortSpec: $customSummarySortSpec)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else if isBuildingDataPreview {
                             VStack(spacing: 8) {
@@ -2734,38 +3343,103 @@ struct ExportStudioView: View {
             VStack(spacing: 0) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("Quantitative Datasets")
+                        let tabularItems = checklistItems.filter { $0.kind.isTabular }
+                        let companionItems = checklistItems.filter { !$0.kind.isTabular }
+                        let availableKinds = Set(checklistItems.filter(\.isAvailable).map(\.kind))
+                        let selectedAvailable = selectedDataKinds.intersection(availableKinds)
+                        let allAvailableSelected = !availableKinds.isEmpty && selectedAvailable == availableKinds
+                        let availableTabularCount = tabularItems.filter(\.isAvailable).count
+                        HStack(spacing: 6) {
+                            Text(verbatim: availableTabularCount > 0 ? "Quantitative Datasets (\(availableTabularCount))" : "Quantitative Datasets")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(Darkroom.secondary)
                             Spacer()
-                            Button("Select All") {
-                                selectedDataKinds = Set(checklistItems.filter(\.isAvailable).map(\.kind))
+                            if allAvailableSelected {
+                                Button("Clear") {
+                                    selectedDataKinds.subtract(availableKinds)
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                                .help("Deselect all available datasets and companion files")
+                            } else {
+                                if selectedAvailable.count >= 2 {
+                                    Button("Clear") {
+                                        selectedDataKinds.subtract(availableKinds)
+                                    }
+                                    .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                                    .help("Deselect all available datasets and companion files")
+                                }
+                                Button("Select All") {
+                                    selectedDataKinds = availableKinds
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true))
+                                .disabled(availableKinds.isEmpty)
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
                         }
 
-                        VStack(spacing: 5) {
-                            ForEach(checklistItems) { item in
+                        VStack(spacing: 0) {
+                            ForEach(Array(tabularItems.enumerated()), id: \.element.id) { idx, item in
+                                if idx > 0 {
+                                    Rectangle()
+                                        .fill(Darkroom.hairline)
+                                        .frame(height: 1)
+                                        .padding(.leading, 34)
+                                }
                                 dataChecklistRow(item)
                             }
+                        }
+                        .background(
+                            RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard)
+                                .fill(Darkroom.card)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard))
+
+                        if !companionItems.isEmpty {
+                            let availableCompanionCount = companionItems.filter(\.isAvailable).count
+                            HStack(spacing: 6) {
+                                Text(verbatim: availableCompanionCount > 0 ? "Companion Files (\(availableCompanionCount))" : "Companion Files")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Darkroom.secondary)
+                                Spacer()
+                            }
+
+                            VStack(spacing: 0) {
+                                ForEach(Array(companionItems.enumerated()), id: \.element.id) { idx, item in
+                                    if idx > 0 {
+                                        Rectangle()
+                                            .fill(Darkroom.hairline)
+                                            .frame(height: 1)
+                                            .padding(.leading, 34)
+                                    }
+                                    dataChecklistRow(item)
+                                }
+                            }
+                            .background(
+                                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard)
+                                    .fill(Darkroom.card)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard))
                         }
 
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Bundle Options")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(Darkroom.secondary)
-                            Toggle("Tidy Long-Form ROI CSV (R / ggplot2 / seaborn)", isOn: $includeTidyLongFormROI)
-                                .toggleStyle(.checkbox)
-                                .font(.system(size: 10.5))
-                            Toggle("Include metadata JSON", isOn: $includeManifestJSON)
-                                .toggleStyle(.checkbox)
-                                .font(.system(size: 10.5))
+                            DarkroomSwitchToggle(
+                                "Tidy Long-Form ROI CSV (R / ggplot2 / seaborn)",
+                                isOn: $includeTidyLongFormROI,
+                                compact: true,
+                                fill: true
+                            )
+                            DarkroomSwitchToggle(
+                                "Include metadata JSON",
+                                isOn: $includeManifestJSON,
+                                compact: true,
+                                fill: true
+                            )
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+                        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
 
                         if !effectiveMasks.isEmpty {
                             spatialCompartmentCard(
@@ -2785,8 +3459,16 @@ struct ExportStudioView: View {
                         }
                     }
                     .padding(12)
+                    .padding(.bottom, 24)
                 }
                 .scrollIndicators(.automatic)
+                .mask {
+                    VStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 12)
+                    }
+                }
 
                 Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
@@ -2894,7 +3576,7 @@ struct ExportStudioView: View {
                                 .padding(.vertical, 3)
                                 .background(Capsule().fill(token.accent.opacity(0.16)))
                                 .overlay(Capsule().strokeBorder(token.accent.opacity(0.42), lineWidth: 0.75))
-                                .contentShape(Capsule())
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .help("Clear filter: \(token.label)")
@@ -2924,7 +3606,7 @@ struct ExportStudioView: View {
         checkedTabularCount: Int,
         checkedExportCount: Int
     ) -> some View {
-        let bundleSlug = FilenameSlugifier.slug(from: bundle.title, fallback: "fieldglass", maxLength: 48)
+        let bundleSlug = Self.bundleStemSlug(from: bundle.title, maxLength: 48)
         let plannedCount = cachedPlannedFiles.count
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -2933,12 +3615,20 @@ struct ExportStudioView: View {
                 showPlannedFilesPopover.toggle()
             } label: {
                 HStack(spacing: 5) {
-                    Text(verbatim: "→ \(bundleSlug)_data_bundle/ · \(plannedCount) file\(plannedCount == 1 ? "" : "s")")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(plannedCount > 0 ? Darkroom.secondary : Darkroom.amber)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    HStack(spacing: 0) {
+                        Text(verbatim: "→ \(bundleSlug)")
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Text(verbatim: "_data_bundle/")
+                            .lineLimit(1)
+                            .fixedSize()
+                        Text(verbatim: " · \(plannedCount) file\(plannedCount == 1 ? "" : "s")")
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(plannedCount > 0 ? Darkroom.secondary : Darkroom.amber)
                     Spacer(minLength: 4)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .semibold))
@@ -2972,28 +3662,130 @@ struct ExportStudioView: View {
                       : "Copy all checked tabular datasets as combined TSV for Excel / Prism / R (⇧⌘C)")
 
                 Button {
-                    exportDataBundleFolder()
+                    showMeasurementsExportPopover.toggle()
                 } label: {
-                    Label("Export Data…", systemImage: "folder.badge.plus")
+                    if isExportingLabReport {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("Exporting…")
+                        }
+                    } else {
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.and.arrow.up")
+                            Text("Export…")
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
                         .lineLimit(1)
+                    }
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true, fill: true))
-                .disabled(checkedExportCount == 0 || isExporting)
-                .help("Export all checked CSVs, Custom Summary, Compartments, RoiSet.zip, Mask TIFFs & manifest JSON")
+                .disabled(isExporting || isExportingLabReport)
+                .help("Export checked data bundle folder or self-contained HTML5 Lab Report")
+                .popover(isPresented: $showMeasurementsExportPopover, arrowEdge: .top) {
+                    measurementsExportPopoverContent(
+                        bundle: bundle,
+                        bundleSlug: bundleSlug,
+                        plannedCount: plannedCount,
+                        checkedExportCount: checkedExportCount
+                    )
+                }
             }
         }
         .padding(12)
         .background(Darkroom.card.opacity(0.6))
     }
 
+    private func measurementsExportPopoverContent(
+        bundle: ChannelBundle,
+        bundleSlug: String,
+        plannedCount: Int,
+        checkedExportCount: Int
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                showMeasurementsExportPopover = false
+                exportDataBundleFolder()
+            } label: {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(checkedExportCount > 0 ? Darkroom.text : Darkroom.tertiary)
+                        .frame(width: 16, alignment: .center)
+                        .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Export Data Bundle…")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(checkedExportCount > 0 ? Darkroom.text : Darkroom.tertiary)
+                        HStack(spacing: 0) {
+                            Text(verbatim: bundleSlug)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Text(verbatim: "_data_bundle/ · \(plannedCount) file\(plannedCount == 1 ? "" : "s")")
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Darkroom.tertiary)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(checkedExportCount == 0 || isExporting || isExportingLabReport)
+
+            Divider().overlay(Darkroom.hairline)
+
+            Button {
+                showMeasurementsExportPopover = false
+                exportLabNotebookHTMLReport(bundle: bundle)
+            } label: {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "doc.richtext")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                        .frame(width: 16, alignment: .center)
+                        .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Lab Report (.html)…")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.text)
+                        Text("Offline HTML5 report with annotated figure & tables")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isExporting || isExportingLabReport)
+        }
+        .padding(8)
+        .frame(width: 280)
+        .background(Darkroom.card)
+        .preferredColorScheme(.dark)
+    }
+
     private func plannedFilesPopoverContent(bundleSlug: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(verbatim: "\(bundleSlug)_data_bundle/")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Darkroom.text)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                HStack(spacing: 0) {
+                    Text(verbatim: bundleSlug)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(verbatim: "_data_bundle/")
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Darkroom.text)
                 Spacer(minLength: 8)
                 Text(verbatim: "\(cachedPlannedFiles.count) file\(cachedPlannedFiles.count == 1 ? "" : "s")")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -3122,8 +3914,8 @@ struct ExportStudioView: View {
                                     Spacer(minLength: 2)
                                 }
                                 .padding(.horizontal, 6).padding(.vertical, 3.5)
-                                .background(RoundedRectangle(cornerRadius: 5).fill(on ? Color.white.opacity(0.10) : Color.black.opacity(0.20)))
-                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(on ? col.opacity(0.45) : Darkroom.hairline))
+                                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(on ? Color.white.opacity(0.10) : Color.black.opacity(0.20)))
+                                .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(on ? col.opacity(0.45) : Darkroom.hairline))
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -3183,8 +3975,8 @@ struct ExportStudioView: View {
                                         .foregroundStyle(Darkroom.tertiary)
                                 }
                                 .padding(.horizontal, 6).padding(.vertical, 3.5)
-                                .background(RoundedRectangle(cornerRadius: 5).fill(on ? Color.white.opacity(0.10) : Color.black.opacity(0.20)))
-                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(on ? col.opacity(0.45) : Darkroom.hairline))
+                                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(on ? Color.white.opacity(0.10) : Color.black.opacity(0.20)))
+                                .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(on ? col.opacity(0.45) : Darkroom.hairline))
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -3245,8 +4037,8 @@ struct ExportStudioView: View {
                                     Spacer(minLength: 2)
                                 }
                                 .padding(.horizontal, 6).padding(.vertical, 3.5)
-                                .background(RoundedRectangle(cornerRadius: 5).fill(on ? Color.white.opacity(0.10) : Color.black.opacity(0.20)))
-                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(on ? col.opacity(0.45) : Darkroom.hairline))
+                                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(on ? Color.white.opacity(0.10) : Color.black.opacity(0.20)))
+                                .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(on ? col.opacity(0.45) : Darkroom.hairline))
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -3257,8 +4049,7 @@ struct ExportStudioView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private func compartmentRuleButton(_ rule: CompartmentRule, hasDistinctMaskB: Bool) -> some View {
@@ -3309,7 +4100,7 @@ struct ExportStudioView: View {
                         .frame(width: 10)
                     Image(systemName: "circle.lefthalf.filled.righthalf.striped.horizontal")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(WorkbenchPalette.emerald)
+                        .foregroundStyle(Darkroom.secondary)
                     Text("Spatial Compartment Setup")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Darkroom.text)
@@ -3339,30 +4130,35 @@ struct ExportStudioView: View {
 
             if isExpanded {
                 // Primary Mask A picker
+                let primaryMaskOptions: [(value: UUID?, title: String)] =
+                    eligibleMasks.map { (value: Optional($0.id), title: "\($0.name) (\($0.activeObjectCount))") }
+                let secondaryMaskOptions: [(value: UUID?, title: String)] = {
+                    var list: [(value: UUID?, title: String)] = [(value: nil, title: "None")]
+                    for layer in secondaryChoices {
+                        list.append((value: layer.id, title: "\(layer.name) (\(layer.activeObjectCount))"))
+                    }
+                    return list
+                }()
+
                 HStack(spacing: 6) {
                     Text("Mask A")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(Darkroom.secondary)
                         .frame(width: 48, alignment: .leading)
-                    Picker("", selection: Binding(
-                        get: { resolvedPrimaryID },
-                        set: { next in
-                            model.compartmentConfig.primaryMaskLayerID = next
-                            if model.compartmentConfig.secondaryMaskLayerID == next {
-                                model.compartmentConfig.secondaryMaskLayerID = nil
-                                if model.compartmentConfig.rule.requiresSecondaryMask {
-                                    model.compartmentConfig.rule = .insidePrimary
-                                }
+                    DarkroomPopUp(
+                        options: primaryMaskOptions,
+                        selection: resolvedPrimaryID,
+                        compact: true,
+                        fill: true
+                    ) { next in
+                        model.compartmentConfig.primaryMaskLayerID = next
+                        if model.compartmentConfig.secondaryMaskLayerID == next {
+                            model.compartmentConfig.secondaryMaskLayerID = nil
+                            if model.compartmentConfig.rule.requiresSecondaryMask {
+                                model.compartmentConfig.rule = .insidePrimary
                             }
                         }
-                    )) {
-                        ForEach(eligibleMasks) { layer in
-                            Text(verbatim: "\(layer.name) (\(layer.activeObjectCount))").tag(Optional(layer.id))
-                        }
                     }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity)
                 }
 
                 // Optional Secondary Mask B picker
@@ -3371,24 +4167,18 @@ struct ExportStudioView: View {
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(Darkroom.secondary)
                         .frame(width: 48, alignment: .leading)
-                    Picker("", selection: Binding(
-                        get: { resolvedSecondaryID },
-                        set: { next in
-                            hasExplicitSecondaryMaskChoice = true
-                            model.compartmentConfig.secondaryMaskLayerID = next
-                            if next == nil && model.compartmentConfig.rule.requiresSecondaryMask {
-                                model.compartmentConfig.rule = .insidePrimary
-                            }
-                        }
-                    )) {
-                        Text("None").tag(UUID?.none)
-                        ForEach(secondaryChoices) { layer in
-                            Text(verbatim: "\(layer.name) (\(layer.activeObjectCount))").tag(Optional(layer.id))
+                    DarkroomPopUp(
+                        options: secondaryMaskOptions,
+                        selection: resolvedSecondaryID,
+                        compact: true,
+                        fill: true
+                    ) { next in
+                        hasExplicitSecondaryMaskChoice = true
+                        model.compartmentConfig.secondaryMaskLayerID = next
+                        if next == nil && model.compartmentConfig.rule.requiresSecondaryMask {
+                            model.compartmentConfig.rule = .insidePrimary
                         }
                     }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity)
                 }
 
                 // Balanced Compartment Rule grid (calm tonal active styling, zero stray blue!)
@@ -3432,13 +4222,15 @@ struct ExportStudioView: View {
                 }
 
                 if hasVisibleROIs {
-                    Toggle("Restrict to selected ROIs", isOn: Binding(
-                        get: { model.compartmentConfig.restrictToROIs },
-                        set: { model.compartmentConfig.restrictToROIs = $0 }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Darkroom.text)
+                    DarkroomSwitchToggle(
+                        "Restrict to selected ROIs",
+                        isOn: Binding(
+                            get: { model.compartmentConfig.restrictToROIs },
+                            set: { model.compartmentConfig.restrictToROIs = $0 }
+                        ),
+                        compact: true,
+                        fill: true
+                    )
                 }
 
                 // Live compact compartment counts pill (shared from AppModel.cachedCompartmentAnalysis)
@@ -3452,9 +4244,9 @@ struct ExportStudioView: View {
                                 .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
                             Text(verbatim: "\(Fmt.grouped(comp.matchingSpots.count)) matching spot\(comp.matchingSpots.count == 1 ? "" : "s")")
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.0))
+                                .foregroundStyle(Color(hex: 0x56B4D3))
                                 .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(Capsule().fill(Color(red: 0.14, green: 0.92, blue: 1.0).opacity(0.14)))
+                                .background(Capsule().fill(Color(hex: 0x56B4D3).opacity(0.14)))
                             Spacer(minLength: 0)
                         }
                         if !comp.countsByCompartment.isEmpty {
@@ -3478,8 +4270,7 @@ struct ExportStudioView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private var canConfigureExportColocalization: Bool {
@@ -3498,7 +4289,7 @@ struct ExportStudioView: View {
         }
     }
 
-    private func buildExportInputForStudio() -> DataExportInput? {
+    private func buildExportInputForStudio(precomputedMaskPositivePixels: Int? = nil) -> DataExportInput? {
         let colocsOverride: [ColocalizationResult]? = {
             if colocExcludedFromExport { return [] }
             if colocExportMode == 0 && !exportAllPairsColoc.isEmpty {
@@ -3509,7 +4300,11 @@ struct ExportStudioView: View {
             }
             return nil
         }()
-        return ExportDataBridge.buildInput(from: model, colocalizationsOverride: colocsOverride)
+        return ExportDataBridge.buildInput(
+            from: model,
+            colocalizationsOverride: colocsOverride,
+            precomputedMaskPositivePixels: precomputedMaskPositivePixels
+        )
     }
 
     private static func isNuclearOrBrightfield(_ ch: LoadedChannel) -> Bool {
@@ -3577,6 +4372,7 @@ struct ExportStudioView: View {
         let token = exportColocToken
         let mode = colocExportMode
         let useRaw = model.showRaw
+        let colocROI = model.resolvedAnalysisROI
 
         let workPairs: [(labelA: String, planeA: TIFFPlane, labelB: String, planeB: TIFFPlane)]
         if mode == 0 {
@@ -3597,6 +4393,12 @@ struct ExportStudioView: View {
         } else {
             let safeA = min(max(0, colocPairA), b.channels.count - 1)
             let safeB = min(max(0, colocPairB), b.channels.count - 1)
+            guard safeA != safeB else {
+                isComputingExportColoc = false
+                exportSinglePairColoc = nil
+                refreshDataPreview()
+                return
+            }
             let chA = b.channels[safeA]
             let chB = b.channels[safeB]
             let pA = useRaw ? (chA.rawPlane ?? chA.plane) : chA.plane
@@ -3622,7 +4424,7 @@ struct ExportStudioView: View {
                         labelA: pair.labelA,
                         planeB: pair.planeB,
                         labelB: pair.labelB,
-                        roi: nil
+                        roi: colocROI
                     ) {
                         out.append(res)
                     }
@@ -3671,6 +4473,8 @@ struct ExportStudioView: View {
                     get: { colocExportMode },
                     set: { next in
                         colocExportMode = next
+                        colocExcludedFromExport = false
+                        selectedDataKinds.insert(.colocalization)
                         computeExportColocalization()
                     }
                 ),
@@ -3696,55 +4500,86 @@ struct ExportStudioView: View {
                         .truncationMode(.tail)
                 }
             } else {
-                Picker("", selection: Binding(
-                    get: { colocPairA },
-                    set: { next in
-                        colocPairA = next
-                        computeExportColocalization()
+                let colocChannelOptions: [(value: Int, title: String)] =
+                    Array(bundle.channels.enumerated()).map { idx, ch in
+                        (value: idx, title: "Ch \(idx + 1) · \(ch.label)")
                     }
-                )) {
-                    ForEach(Array(bundle.channels.enumerated()), id: \.offset) { idx, ch in
-                        Text(verbatim: "Ch \(idx + 1) · \(ch.label)").tag(idx)
-                    }
+                let isSameChannelPair = (colocPairA == colocPairB)
+                DarkroomPopUp(
+                    options: colocChannelOptions,
+                    selection: colocPairA,
+                    compact: true,
+                    fill: true
+                ) { next in
+                    colocPairA = next
+                    colocExcludedFromExport = false
+                    selectedDataKinds.insert(.colocalization)
+                    computeExportColocalization()
                 }
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(maxWidth: 136)
+                .frame(maxWidth: 148)
 
                 Text("vs")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(Darkroom.tertiary)
 
-                Picker("", selection: Binding(
-                    get: { colocPairB },
-                    set: { next in
-                        colocPairB = next
-                        computeExportColocalization()
-                    }
-                )) {
-                    ForEach(Array(bundle.channels.enumerated()), id: \.offset) { idx, ch in
-                        Text(verbatim: "Ch \(idx + 1) · \(ch.label)").tag(idx)
-                    }
+                DarkroomPopUp(
+                    options: colocChannelOptions,
+                    selection: colocPairB,
+                    compact: true,
+                    fill: true
+                ) { next in
+                    colocPairB = next
+                    colocExcludedFromExport = false
+                    selectedDataKinds.insert(.colocalization)
+                    computeExportColocalization()
                 }
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(maxWidth: 136)
+                .frame(maxWidth: 148)
 
                 Button {
                     let tmp = colocPairA
                     colocPairA = colocPairB
                     colocPairB = tmp
+                    colocExcludedFromExport = false
+                    selectedDataKinds.insert(.colocalization)
                     computeExportColocalization()
                 } label: {
                     Label("Swap", systemImage: "arrow.left.arrow.right")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .fixedSize()
+                .disabled(isSameChannelPair)
                 .help("Swap Channel A and Channel B")
 
-                if isComputingExportColoc {
+                if isSameChannelPair {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Pick two different channels")
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Darkroom.amber)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge).fill(Darkroom.amber.opacity(0.14)))
+                } else if isComputingExportColoc {
                     ProgressView().controlSize(.mini)
                 }
+            }
+
+            if model.analysisScope != .fullImage {
+                HStack(spacing: 4) {
+                    Image(systemName: "crop")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(verbatim: model.analysisScopeDisplayLabel)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Darkroom.amber)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge).fill(Darkroom.amber.opacity(0.14)))
+                .help("2D Colocalization is restricted to \(model.analysisScopeDisplayLabel) (change scope in Analysis Studio)")
             }
 
             Spacer(minLength: 4)
@@ -3784,22 +4619,21 @@ struct ExportStudioView: View {
         return HStack(spacing: 8) {
             Image(systemName: "circle.dashed")
                 .font(.system(size: 11))
-                .foregroundStyle(WorkbenchPalette.emerald)
+                .foregroundStyle(Darkroom.secondary)
             Text("Overlap Radius")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Darkroom.text)
-            HStack(spacing: 4) {
-                ForEach(presets, id: \.self) { radius in
-                    let active = abs(model.spotOverlapRadiusPx - radius) < 0.05
-                    Button(String(format: "%.1f px", radius)) {
-                        if abs(model.spotOverlapRadiusPx - radius) >= 0.001 {
-                            model.spotOverlapRadiusPx = radius
-                        }
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: active))
-                    .help("Set multi-color spot overlap tolerance radius to \(String(format: "%.1f", radius)) px")
+            DarkroomSegmentedSwitch(
+                options: presets.map { (value: $0, title: String(format: "%.1f px", $0)) },
+                selection: presets.min(by: { abs($0 - model.spotOverlapRadiusPx) < abs($1 - model.spotOverlapRadiusPx) }) ?? 2.5,
+                compact: true,
+                helpText: "Set multi-color spot overlap tolerance radius"
+            ) { radius in
+                if abs(model.spotOverlapRadiusPx - radius) >= 0.001 {
+                    model.spotOverlapRadiusPx = radius
                 }
             }
+            .fixedSize()
             Text(verbatim: physicalNote.map { String(format: "Active: %.1f px (%@)", model.spotOverlapRadiusPx, $0) }
                  ?? String(format: "Active: %.1f px", model.spotOverlapRadiusPx))
                 .font(.system(size: 10.5, design: .monospaced))
@@ -3819,6 +4653,10 @@ struct ExportStudioView: View {
         let isChecked = selectedDataKinds.contains(item.kind) && item.isAvailable
         let isPreviewing = (item.kind == .customSummary && (showExportSummaryTable || previewDataKind == .customSummary))
             || (!showExportSummaryTable && previewDataKind == item.kind)
+        let titleColor: Color = canInteract ? Darkroom.text : Darkroom.secondary.opacity(0.82)
+        let detailColor: Color = canInteract ? Darkroom.tertiary : Darkroom.secondary.opacity(0.68)
+        let countColor: Color = item.isAvailable ? Darkroom.secondary : (isConfigurableColoc ? Darkroom.secondary : Darkroom.secondary.opacity(0.68))
+
         return HStack(spacing: 7) {
             Button {
                 guard canInteract else { return }
@@ -3846,45 +4684,51 @@ struct ExportStudioView: View {
             } label: {
                 Image(systemName: isChecked ? "checkmark.square.fill" : "square")
                     .font(.system(size: 12))
-                    .foregroundStyle(isChecked ? WorkbenchPalette.emerald : Darkroom.tertiary)
+                    .foregroundStyle(isChecked ? Color.white.opacity(0.90) : (canInteract ? Darkroom.tertiary : Darkroom.secondary.opacity(0.55)))
                     .frame(width: 20, height: 20)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!canInteract)
 
-            VStack(alignment: .leading, spacing: 1.5) {
-                HStack(spacing: 5) {
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
                     Text(verbatim: item.kind.rawValue)
                         .font(.system(size: 11, weight: isPreviewing ? .semibold : .medium))
-                        .foregroundStyle(canInteract ? Darkroom.text : Darkroom.tertiary)
+                        .foregroundStyle(titleColor)
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     let badgeText: String = item.isAvailable
-                        ? "\(item.itemCount)"
+                        ? Fmt.grouped(item.itemCount)
                         : (isConfigurableColoc ? "Setup" : "0")
                     Text(verbatim: badgeText)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                         .monospacedDigit()
-                        .padding(.horizontal, 5.5).padding(.vertical, 1)
-                        .foregroundStyle(item.isAvailable ? WorkbenchPalette.emerald : (isConfigurableColoc ? Darkroom.secondary : Darkroom.tertiary))
-                        .background(Capsule().fill(item.isAvailable ? WorkbenchPalette.emerald.opacity(0.16) : Color.white.opacity(0.06)))
+                        .foregroundStyle(countColor)
                 }
                 let detailText = (!item.isAvailable && isConfigurableColoc)
                     ? "Click to compute all visible pairs or pick a pair"
                     : item.detail
                 Text(verbatim: detailText)
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(Darkroom.tertiary)
-                    .lineLimit(1)
+                    .foregroundStyle(detailColor)
+                    .lineLimit(item.kind == .customSummary ? 2 : 1)
                     .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: item.kind == .customSummary)
             }
         }
-        .padding(.horizontal, 8).padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 7).fill(isPreviewing ? Color.white.opacity(0.10) : Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(isPreviewing ? WorkbenchPalette.emerald.opacity(0.55) : Darkroom.hairline))
-        .opacity(canInteract ? 1.0 : 0.62)
-        .contentShape(RoundedRectangle(cornerRadius: 7))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4.5)
+        .frame(minHeight: 38, alignment: .leading)
+        .background(isPreviewing ? Color.white.opacity(0.10) : Color.clear)
+        .overlay(alignment: .leading) {
+            if isPreviewing {
+                Rectangle()
+                    .fill(Color.white.opacity(0.92))
+                    .frame(width: 2)
+            }
+        }
+        .contentShape(Rectangle())
         .onTapGesture {
             guard canInteract else { return }
             let wantSummary = (item.kind == .customSummary)
@@ -3903,6 +4747,8 @@ struct ExportStudioView: View {
             }
             showExportSummaryTable = wantSummary
             if item.kind == .colocalization && effectiveExportColocalizations.isEmpty && canConfigureExportColocalization {
+                colocExcludedFromExport = false
+                selectedDataKinds.insert(.colocalization)
                 computeExportColocalization()
             }
         }
@@ -3928,7 +4774,7 @@ struct ExportStudioView: View {
 
     private func refreshDataPreview() {
         lastDataVisMask = currentChannelVisMask
-        guard let input = buildExportInputForStudio() else {
+        guard model.bundle != nil else {
             dataPreviewText = ""
             cachedAvailability = []
             cachedCustomSummary = nil
@@ -3938,19 +4784,29 @@ struct ExportStudioView: View {
         reconcileDataSelections()
         dataPreviewToken += 1
         let token = dataPreviewToken
-        let kind = previewDataKind
-        let tidy = includeTidyLongFormROI
-        let selection = buildDataSelection()
-        let sumCfg = model.sharedSummaryConfig
-        let compCfg = selection.compartmentConfig
-        let compSignature = compartmentInputSignature
-        let canReuseCachedComp = (
-            model.cachedCompartmentAnalysis != nil
-            && compSignature == lastComputedCompSignature
-            && model.cachedCompartmentAnalysis?.config == compCfg
-        )
         isBuildingDataPreview = true
-        Task {
+        Task { @MainActor in
+            let precomputedMaskPx = await ExportDataBridge.resolveActiveMaskPositivePixelsAsync(for: model)
+            guard dataPreviewToken == token else { return }
+            guard let input = buildExportInputForStudio(precomputedMaskPositivePixels: precomputedMaskPx) else {
+                isBuildingDataPreview = false
+                dataPreviewText = ""
+                cachedAvailability = []
+                cachedCustomSummary = nil
+                cachedPlannedFiles = []
+                return
+            }
+            let kind = previewDataKind
+            let tidy = includeTidyLongFormROI
+            let selection = buildDataSelection()
+            let sumCfg = model.sharedSummaryConfig
+            let compCfg = selection.compartmentConfig
+            let compSignature = compartmentInputSignature
+            let canReuseCachedComp = (
+                model.cachedCompartmentAnalysis != nil
+                && compSignature == lastComputedCompSignature
+                && model.cachedCompartmentAnalysis?.config == compCfg
+            )
             let result = await Task.detached(priority: .userInitiated) { () -> (
                 preview: String,
                 availability: [DataDatasetAvailability],
@@ -4019,7 +4875,13 @@ struct ExportStudioView: View {
                     spotCompartmentByKey: resolvedCompMap,
                     spotOverlapByKey: resolvedOverlapMap,
                     exportProvenanceNote: input.exportProvenanceNote,
-                    colocalizations: input.colocalizations
+                    colocalizations: input.colocalizations,
+                    csrDomainAreaPx: input.csrDomainAreaPx,
+                    inCellsOnly: input.inCellsOnly,
+                    spotCurationVersion: input.spotCurationVersion,
+                    spotChannelThresholds: input.spotChannelThresholds,
+                    partnerTransform: input.partnerTransform,
+                    partnerTransformSummary: input.partnerTransformSummary
                 )
 
                 let avail = DataStatsExporter.availability(for: resolvedInput, selection: selection)
@@ -4055,7 +4917,7 @@ struct ExportStudioView: View {
 
                 let currentAvail = Set(result.availability.filter { $0.isAvailable && $0.kind != .manifest }.map(\.kind))
                 var newlyAdded = currentAvail.subtracting(previouslyAvailableKinds)
-                if model.lastColocalization == nil || colocExcludedFromExport {
+                if effectiveExportColocalizations.isEmpty || colocExcludedFromExport {
                     newlyAdded.remove(.colocalization)
                 }
                 if !newlyAdded.isEmpty {
@@ -4103,11 +4965,16 @@ struct ExportStudioView: View {
     }
 
     private func copyCombinedTSV() {
-        guard let input = buildExportInputForStudio() else { return }
+        guard model.bundle != nil else { return }
         let selection = buildDataSelection()
         isExporting = true
         errorBanner = nil
-        Task {
+        Task { @MainActor in
+            let precomputedMaskPx = await ExportDataBridge.resolveActiveMaskPositivePixelsAsync(for: model)
+            guard let input = buildExportInputForStudio(precomputedMaskPositivePixels: precomputedMaskPx) else {
+                isExporting = false
+                return
+            }
             let tsv = await Task.detached(priority: .userInitiated) {
                 DataStatsExporter.buildCombinedSummaryTSV(input: input, selection: selection)
             }.value
@@ -4151,7 +5018,7 @@ struct ExportStudioView: View {
         availabilitySyncToken &+= 1
         let token = availabilitySyncToken
         availabilitySyncTask = Task {
-            let (avail, planned) = await Task.detached(priority: .utility) { () -> ([DataDatasetAvailability], [String]) in
+            let (avail, planned) = await Task.detached(priority: .userInitiated) { () -> ([DataDatasetAvailability], [String]) in
                 let a = DataStatsExporter.availability(for: input, selection: selection)
                 let p = DataStatsExporter.plannedBundleFileNames(for: input, selection: selection)
                 return (a, p)
@@ -4164,7 +5031,7 @@ struct ExportStudioView: View {
                 let currentAvail = Set(nonManifest.filter(\.isAvailable).map(\.kind))
                 if selectInitialPreview {
                     previouslyAvailableKinds = currentAvail
-                    selectedDataKinds = (model.lastColocalization != nil && !colocExcludedFromExport)
+                    selectedDataKinds = (!effectiveExportColocalizations.isEmpty && !colocExcludedFromExport)
                         ? currentAvail
                         : currentAvail.subtracting([.colocalization])
                     if let first = nonManifest.first(where: { $0.isAvailable && $0.kind.isTabular && $0.kind != .customSummary })
@@ -4178,7 +5045,7 @@ struct ExportStudioView: View {
                     }
                 } else {
                     var newlyAdded = currentAvail.subtracting(previouslyAvailableKinds)
-                    if model.lastColocalization == nil || colocExcludedFromExport {
+                    if effectiveExportColocalizations.isEmpty || colocExcludedFromExport {
                         newlyAdded.remove(.colocalization)
                     }
                     if !newlyAdded.isEmpty {
@@ -4219,6 +5086,8 @@ struct ExportStudioView: View {
         showExportSummaryTable = wantSummary
         if triggerRefresh {
             if requested == .colocalization && effectiveExportColocalizations.isEmpty && canConfigureExportColocalization {
+                colocExcludedFromExport = false
+                selectedDataKinds.insert(.colocalization)
                 computeExportColocalization()
             } else {
                 refreshDataPreview()
@@ -4257,6 +5126,9 @@ struct ExportStudioView: View {
         model.syncMaskLayersFromBundle()
         lastDataVisMask = currentChannelVisMask
         basePreviewNeedsRefresh = false
+        if !batchContrastUserOverridden {
+            batchUseLockedContrast = model.isContrastLocked
+        }
         let visibleROIs = model.managedROIs.filter(\.isVisible)
         cropX = 0; cropY = 0; cropW = b.width; cropH = b.height
         showScaleBar = model.showScaleBar && b.hasValidCalibration
@@ -4280,6 +5152,9 @@ struct ExportStudioView: View {
             layout = .stageDifference
         } else if model.splitGrid && !b.isLabelMask && (b.channels.count >= 2 || model.compareBundle != nil) {
             layout = .splitGrid
+            if showChannelLabels {
+                showChannelLegend = false
+            }
         } else {
             layout = .composite
         }
@@ -4348,6 +5223,8 @@ struct ExportStudioView: View {
 
         if studioMode == .dataStats {
             if previewDataKind == .colocalization && effectiveExportColocalizations.isEmpty && canConfigureExportColocalization {
+                colocExcludedFromExport = false
+                selectedDataKinds.insert(.colocalization)
                 computeExportColocalization()
             } else {
                 refreshDataPreview()
@@ -4799,6 +5676,10 @@ struct ExportStudioView: View {
         }()
 
         guard let mode else { return nil }
+        let activeAffineFit: Affine2DFitResult? = (model.partnerLiveWarpMode == .landmarkAffine
+            || (model.partnerLiveWarpMode == .landmarkTPS && model.activeWarpField == nil))
+            ? model.lastAffineFit
+            : nil
         return ExportPartnerSpec(
             mode: mode,
             partnerNudge: model.partnerNudge,
@@ -4806,7 +5687,9 @@ struct ExportStudioView: View {
             partnerChannelOpacities: partnerOpacities,
             useRawSiblingAsPartner: useRawSibling,
             fullImageWidth: bundle.width,
-            fullImageHeight: bundle.height
+            fullImageHeight: bundle.height,
+            warpField: model.isPartnerWarpFieldActive ? model.activeWarpField : nil,
+            affineFit: activeAffineFit
         )
     }
 
@@ -4908,6 +5791,7 @@ struct ExportStudioView: View {
         cfg.insetZoomConnectors = insetZoomConnectors
         cfg.channelLegendPlacement = channelLegendPlacement
         cfg.scaleBarInExternalStrip = scaleBarInExternalStrip
+        cfg.figureBackground = figureBackground
         return cfg
     }
 
@@ -4993,8 +5877,9 @@ struct ExportStudioView: View {
 
     private func cropDimensionReadout(bundle: ChannelBundle) -> String {
         let c = currentCropRect(for: bundle)
-        if let um = bundle.physicalSizeXUm, um > 0 {
-            return String(format: "%d × %d px (%.1f × %.1f µm)", c.width, c.height, Double(c.width) * um, Double(c.height) * um)
+        if let umX = bundle.physicalSizeXUm, umX.isFinite, umX > 0 {
+            let umY = bundle.physicalSizeYUm.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil } ?? umX
+            return String(format: "%d × %d px (%.1f × %.1f µm)", c.width, c.height, Double(c.width) * umX, Double(c.height) * umY)
         }
         return "\(c.width) × \(c.height) px"
     }
@@ -5013,8 +5898,9 @@ struct ExportStudioView: View {
         let effectiveVisibleCount = visibleCount > 0 ? visibleCount : bundle.channels.count
         if format == .rawTIFF16 {
             let chCount = raw16PreserveAllChannels ? bundle.channels.count : effectiveVisibleCount
-            let files = layout == .individualChannels ? "\(chCount) files" : "1 multi-page file"
-            return "Lossless 16-bit uint16 · \(pred.width) × \(pred.height) px · \(chCount) ch · \(files)"
+            let perFileTag = layout == .individualChannels ? " per file" : ""
+            let files = layout == .individualChannels ? "\(chCount) \(chCount == 1 ? "file" : "files")" : "1 multi-page file"
+            return "Lossless 16-bit uint16 · \(pred.width) × \(pred.height) px\(perFileTag) · \(chCount) ch · \(files)"
         }
         if layout == .splitGrid {
             let gridTag: String
@@ -5027,7 +5913,8 @@ struct ExportStudioView: View {
         }
         if layout == .individualChannels {
             let chCount = splitGridVisibleOnly ? effectiveVisibleCount : bundle.channels.count
-            return "\(layout.rawValue) · \(format.rawValue) · \(pred.width) × \(pred.height) px · \(dpi) DPI · \(chCount + 1) files"
+            let fileCount = chCount + 1
+            return "\(layout.rawValue) · \(format.rawValue) · \(pred.width) × \(pred.height) px per file · \(dpi) DPI · \(fileCount) \(fileCount == 1 ? "file" : "files")"
         }
         return "\(layout.rawValue) · \(format.rawValue) · \(pred.width) × \(pred.height) px · \(dpi) DPI"
     }
@@ -5038,7 +5925,7 @@ struct ExportStudioView: View {
             let rawCh = raw16PreserveAllChannels ? bundle.channels.count : (visible.isEmpty ? bundle.channels.count : visible.count)
             let displayCh = splitGridVisibleOnly ? (visible.isEmpty ? bundle.channels.count : visible.count) : bundle.channels.count
             let n = format == .rawTIFF16 ? rawCh : (displayCh + 1)
-            return "Export \(n) Files…"
+            return "Export \(n) \(n == 1 ? "File" : "Files")…"
         }
         return "Export \(format.rawValue)…"
     }
@@ -5053,7 +5940,7 @@ struct ExportStudioView: View {
         scaleBarCorner = .bottomRight
         showScaleBarLabel = true
         scaleBarInExternalStrip = true
-        showChannelLegend = !bundle.isLabelMask && !bundle.isStandardRGB
+        showChannelLegend = !bundle.isLabelMask && !bundle.isStandardRGB && !(layout == .splitGrid && showChannelLabels)
         channelLegendPlacement = .bottomStrip
         channelLegendCorner = .topLeft
         showChannelLabels = true
@@ -5082,7 +5969,7 @@ struct ExportStudioView: View {
     }
 
     private func exportFijiPackFolder(bundle: ChannelBundle) {
-        guard let input = buildExportInputForStudio() else { return }
+        guard model.bundle != nil else { return }
         let panel = NSOpenPanel()
         panel.title = "Export Fiji Pack"
         panel.prompt = "Export Here"
@@ -5109,8 +5996,13 @@ struct ExportStudioView: View {
         )
         isExporting = true
         errorBanner = nil
-        Task {
+        Task { @MainActor in
             do {
+                let precomputedMaskPx = await ExportDataBridge.resolveActiveMaskPositivePixelsAsync(for: model)
+                guard let input = buildExportInputForStudio(precomputedMaskPositivePixels: precomputedMaskPx) else {
+                    isExporting = false
+                    return
+                }
                 let writtenCount = try await Task.detached(priority: .userInitiated) { () throws -> Int in
                     try FileManager.default.createDirectory(at: packFolder, withIntermediateDirectories: true)
                     let rawTIFFURL = packFolder.appendingPathComponent("\(slug)_raw16.tif")
@@ -5146,8 +6038,22 @@ struct ExportStudioView: View {
 
     private func copyConfiguredToClipboard(bundle: ChannelBundle) {
         var cfg = buildConfig(bundle: bundle)
-        if cfg.format == .rawTIFF16 {
+        let isRaw16 = (cfg.format == .rawTIFF16)
+        if isRaw16 {
             Self.stripOverlaysForRaw16Preview(&cfg)
+        }
+        if cfg.layout == .individualChannels {
+            if !bundle.isLabelMask && bundle.channels.count >= 2 {
+                cfg.layout = .splitGrid
+                cfg.splitGridIncludePartner = false
+                if isRaw16 {
+                    cfg.splitGridVisibleOnly = !raw16PreserveAllChannels
+                }
+                cfg.showChannelLabels = true
+                cfg.externalTileHeaders = true
+            } else {
+                cfg.layout = .composite
+            }
         }
         let finalCfg = cfg
         let targetDPI = Double(dpi)
@@ -5230,5 +6136,1361 @@ struct ExportStudioView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Multi-FOV Figure Composer & Self-Contained Lab Notebook HTML Report
+
+    private func openFigureComposerFromStudio(bundle: ChannelBundle) {
+        var seeds: [URL] = []
+        var seen = Set<String>()
+
+        let activeURLs = bundle.sourceURLs.isEmpty
+            ? bundle.channels.map(\.plane.url)
+            : bundle.sourceURLs
+        let reserveMultiFileSiblings = activeURLs.count > 1
+
+        func appendIfNew(_ url: URL, knownSiblings: [URL]? = nil) {
+            let std = url.standardizedFileURL.resolvingSymlinksInPath().path
+            guard !seen.contains(std) else { return }
+            let siblings: [URL] = {
+                if let knownSiblings, !knownSiblings.isEmpty { return knownSiblings }
+                let ext = url.pathExtension.lowercased()
+                if reserveMultiFileSiblings && (ext == "tif" || ext == "tiff" || ext == "btf" || ext == "tf8") {
+                    return ChannelLoader.findSiblingChannelURLs(for: url)
+                }
+                return [url]
+            }()
+            for sibling in siblings {
+                seen.insert(sibling.standardizedFileURL.resolvingSymlinksInPath().path)
+            }
+            seen.insert(std)
+            seeds.append(siblings.first ?? url)
+        }
+
+        if let cur = activeURLs.first {
+            appendIfNew(cur, knownSiblings: activeURLs)
+        }
+        let manifest = model.folderTriageManifest
+        for url in model.folderTIFFs where seeds.count < 4 {
+            if manifest.entry(for: url).flag == .picked {
+                appendIfNew(url)
+            }
+        }
+        if seeds.count < 4, !model.folderTIFFs.isEmpty {
+            let startIdx = model.folderIndex ?? 0
+            for offset in 1..<model.folderTIFFs.count where seeds.count < 4 {
+                appendIfNew(model.folderTIFFs[(startIdx + offset) % model.folderTIFFs.count])
+            }
+        }
+        model.openFigureComposer(seedURLs: seeds)
+    }
+
+    private func exportLabNotebookHTMLReport(bundle: ChannelBundle) {
+        guard !isExportingLabReport else { return }
+
+        let safeBase = FilenameSlugifier.slug(from: bundle.title, fallback: "fieldglass", maxLength: 64)
+        let panel = NSSavePanel()
+        panel.title = "Export Self-Contained Lab Notebook Report (HTML)"
+        panel.allowedContentTypes = [.html]
+        panel.canCreateDirectories = true
+        panel.directoryURL = bundle.sourceDirectory
+        panel.nameFieldStringValue = "\(safeBase)_lab_report.html"
+        guard panel.runModal() == .OK, let outURL = panel.url else { return }
+
+        // Snapshot live state cleanly on MainActor before off-main rendering & quantification
+        var snapshotCfg = buildConfig(bundle: bundle)
+        snapshotCfg.format = .png
+        snapshotCfg.layout = .composite
+        snapshotCfg.cropRect = nil
+        snapshotCfg.outputScale = 1
+        snapshotCfg.maxOutputEdge = 1600
+        let finalSnapshotCfg = snapshotCfg
+
+        let partner = model.compareBundle
+        let showRawSnap = model.showRaw
+        let dataInput = buildExportInputForStudio()
+        let dataSelection = buildDataSelection()
+        let allExportROIs = model.effectiveExportROIs()
+        let visibleROIs = allExportROIs.filter(\.isVisible)
+        let visibleROIIDs = Set(visibleROIs.map(\.id))
+        let cachedROIs = model.roiMeasurements.filter { visibleROIIDs.contains($0.roiID) }
+        let activeMaskLayer = model.activeMaskLayer
+        let activeMask32 = model.activeMask32Plane(for: bundle)
+        let bgMeans: [Int: Double] = model.hasBackgroundROI ? model.backgroundMeanByChannel : [:]
+        let colocs: [ColocalizationResult] = {
+            guard !colocExcludedFromExport else { return [] }
+            let eff = effectiveExportColocalizations
+            if !eff.isEmpty { return eff }
+            return model.lastColocalization.map { [$0] } ?? []
+        }()
+        let cellCounters = model.cellCounterSummaries
+        let partnerTransform = model.activePartnerSamplingTransform
+        let partnerTransformSummary: String? = partner != nil ? partnerTransform.summaryDescription : nil
+        let activeSpots = dataInput?.spots ?? []
+        let spotRuns = dataInput?.spotRuns ?? []
+        let spotRadiusPx = model.spotOverlapRadiusPx
+        let customNamesSnap = customChannelNames
+        let imagePixelGen = model.imagePixelGeneration
+        let spotProbThreshold = model.spotProbThreshold
+        let spotCurationVersion = model.spotCurationVersion
+        let spotChannelThresholds = model.spotChannelThresholds
+        let snapPxX = bundle.hasValidCalibration ? bundle.physicalSizeXUm : nil
+        let snapPxY = bundle.hasValidCalibration ? bundle.effectivePhysicalSizeYUm : nil
+        let expectedActiveMaskFP: String? = activeMaskLayer.map {
+            DataStatsExporter.maskStatsFingerprint(
+                for: $0,
+                bundle: bundle,
+                showRaw: showRawSnap,
+                spots: activeSpots,
+                imagePixelGeneration: imagePixelGen,
+                physicalSizeXUm: snapPxX,
+                physicalSizeYUm: snapPxY,
+                spotCurationVersion: spotCurationVersion,
+                spotChannelThresholds: spotChannelThresholds,
+                partnerTransformSummary: partnerTransformSummary
+            )
+        }
+        let validCachedMaskStats: MaskStatsSummary? = {
+            guard model.maskStatsScope == .fullImage,
+                  let cached = model.lastMaskStats,
+                  cached.scopeLabel == "Full Image",
+                  let layer = activeMaskLayer,
+                  let expectedFP = expectedActiveMaskFP,
+                  let providedFP = model.lastMaskStatsFingerprint,
+                  providedFP == expectedFP,
+                  cached.layerName == layer.name,
+                  !cached.objects.isEmpty,
+                  cached.objectCount == layer.activeObjectCount,
+                  cached.channelLabels == bundle.channels.map(\.label) else {
+                return nil
+            }
+            let activeFlagged = layer.flaggedCellIDs.subtracting(layer.excludedCellIDs)
+            let cachedFlagged = Set(cached.objects.filter(\.isFlagged).map(\.id))
+            guard cached.objects.filter(\.isFlagged).count == activeFlagged.count,
+                  cachedFlagged == activeFlagged else {
+                return nil
+            }
+            if !layer.excludedCellIDs.isEmpty,
+               cached.objects.contains(where: { layer.excludedCellIDs.contains($0.id) }) {
+                return nil
+            }
+            if let firstObj = cached.objects.first {
+                for ch in firstObj.channels {
+                    let expectedBG = bgMeans[ch.channelIndex]
+                    switch (ch.backgroundMean, expectedBG) {
+                    case (nil, nil):
+                        continue
+                    case let (a?, b?):
+                        if abs(a - b) > 1e-6 { return nil }
+                    default:
+                        return nil
+                    }
+                }
+            } else if !bgMeans.isEmpty {
+                return nil
+            }
+            return cached
+        }()
+        let validCachedROIs: [ROIMeasurementResult] = {
+            guard !visibleROIs.isEmpty,
+                  cachedROIs.count == visibleROIs.count,
+                  let providedROIFP = model.lastROIMeasurementsFingerprint else {
+                return []
+            }
+            let cachedByID = Dictionary(uniqueKeysWithValues: cachedROIs.map { ($0.roiID, $0) })
+            for roi in visibleROIs {
+                guard let m = cachedByID[roi.id],
+                      m.roiName == roi.name,
+                      m.isFlagged == roi.isFlagged,
+                      m.isBackground == roi.isBackground,
+                      m.roiType == roi.type else {
+                    return []
+                }
+                for ch in m.channels where !ch.isPartner {
+                    let expectedBG = bgMeans[ch.channelIndex]
+                    switch (ch.backgroundMean, expectedBG) {
+                    case (nil, nil):
+                        continue
+                    case let (a?, b?):
+                        if abs(a - b) > 1e-6 { return [] }
+                    default:
+                        return []
+                    }
+                }
+            }
+            let expectedAllFP = DataStatsExporter.roiMeasurementsFingerprint(
+                rois: allExportROIs,
+                imagePixelGeneration: imagePixelGen,
+                showRaw: showRawSnap,
+                maskFingerprint: expectedActiveMaskFP,
+                spotCount: activeSpots.count,
+                spotThreshold: spotProbThreshold,
+                physicalSizeXUm: snapPxX,
+                physicalSizeYUm: snapPxY,
+                spotCurationVersion: spotCurationVersion,
+                spotChannelThresholds: spotChannelThresholds,
+                partnerTransformSummary: partnerTransformSummary
+            )
+            let expectedVisibleFP = DataStatsExporter.roiMeasurementsFingerprint(
+                rois: visibleROIs,
+                imagePixelGeneration: imagePixelGen,
+                showRaw: showRawSnap,
+                maskFingerprint: expectedActiveMaskFP,
+                spotCount: activeSpots.count,
+                spotThreshold: spotProbThreshold,
+                physicalSizeXUm: snapPxX,
+                physicalSizeYUm: snapPxY,
+                spotCurationVersion: spotCurationVersion,
+                spotChannelThresholds: spotChannelThresholds,
+                partnerTransformSummary: partnerTransformSummary
+            )
+            guard providedROIFP == expectedAllFP || providedROIFP == expectedVisibleFP else {
+                return []
+            }
+            return cachedROIs
+        }()
+
+        let filePath = (bundle.sourceURLs.first ?? bundle.channels.first?.plane.url)?.path ?? bundle.sourceDirectory.path
+        let fileFormat = bundle.fileFormat ?? "TIFF"
+        let bitDepthSummary: String = {
+            guard let meta = bundle.channels.first?.plane.metadata else { return "16-bit uint16" }
+            if bundle.isStandardRGB { return "\(meta.bitsPerSample)-bit RGB" }
+            return "\(meta.bitsPerSample)-bit \(meta.intensityCalibration.sourceType)"
+        }()
+        let sourceStage: String = {
+            if showRawSnap { return "Raw" }
+            if let stage = bundle.dipsInfo?.stageName, !stage.isEmpty { return stage }
+            return bundle.hasAnyRawSibling ? "Corrected" : "Source"
+        }()
+        let zSpacingUm = bundle.stackDimensions?.spacingZUm ?? model.manualCalibrationZUm
+        let notesText = dataInput?.exportProvenanceNote
+
+        let channelSummaries: [(index: Int, label: String, wavelengthNm: Int?, black: UInt16, white: UInt16, gamma: Double, lut: String, visible: Bool)] =
+            bundle.channels.map { ch in
+                let rawCustom = customNamesSnap[ch.index]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = (rawCustom?.isEmpty == false ? rawCustom! : ch.label)
+                let lutName: String = {
+                    if let custom = ch.display.customLUTName, !custom.isEmpty {
+                        return custom
+                    }
+                    if ch.display.lut == .tint {
+                        let r = Int((min(1, max(0, ch.display.tint.r)) * 255).rounded())
+                        let g = Int((min(1, max(0, ch.display.tint.g)) * 255).rounded())
+                        let b = Int((min(1, max(0, ch.display.tint.b)) * 255).rounded())
+                        return String(format: "Tint (#%02X%02X%02X)", r, g, b)
+                    }
+                    return ch.display.lut.shortLabel
+                }()
+                return (
+                    index: ch.index,
+                    label: label,
+                    wavelengthNm: ch.wavelengthNm,
+                    black: ch.display.blackPoint,
+                    white: ch.display.whitePoint,
+                    gamma: Double(ch.display.gamma),
+                    lut: lutName,
+                    visible: ch.display.isVisible
+                )
+            }
+
+        isExportingLabReport = true
+        errorBanner = nil
+
+        Task { @MainActor in
+            do {
+                let precomputedMaskPx = await ExportDataBridge.resolveActiveMaskPositivePixelsAsync(for: model)
+                let resolvedDataInput: DataExportInput? = {
+                    guard let precomputedMaskPx, let base = dataInput, base.csrDomainAreaPx == nil else {
+                        return dataInput
+                    }
+                    return buildExportInputForStudio(precomputedMaskPositivePixels: precomputedMaskPx) ?? base
+                }()
+                try await Task.detached(priority: .userInitiated) { () throws in
+                    // 1. Render annotated composite Retina snapshot
+                    let snapshotPNG: Data? = {
+                        guard let img = try? HeadlessExporter.renderConfiguredCGImage(
+                            bundle: bundle,
+                            partner: partner,
+                            config: finalSnapshotCfg
+                        ) else {
+                            return nil
+                        }
+                        return HeadlessExporter.encodePNGData(img, dpi: 144.0)
+                    }()
+
+                    // 2. Live Channel Optical QC
+                    let qcReports = bundle.isLabelMask
+                        ? []
+                        : ImageQCEngine.analyzeBundle(bundle, useRaw: showRawSnap)
+
+                    // 3. ROI Measurements (including BG-subtracted CTCF)
+                    let finalROIs: [ROIMeasurementResult] = {
+                        if !validCachedROIs.isEmpty {
+                            return validCachedROIs
+                        }
+                        guard !visibleROIs.isEmpty else { return [] }
+                        let effectiveMask16 = activeMaskLayer?.effectivePlane() ?? bundle.maskPlane
+                        return ROIMeasurementEngine.measure(
+                            rois: visibleROIs,
+                            in: bundle,
+                            partner: partner,
+                            showRaw: showRawSnap,
+                            maskPlane: effectiveMask16,
+                            mask32: activeMask32,
+                            spots: activeSpots.isEmpty ? nil : activeSpots,
+                            partnerTransform: partnerTransform
+                        )
+                    }()
+
+                    // 4. Mask Quantification (including BG-subtracted CTCF)
+                    let finalMaskStats: MaskStatsSummary? = {
+                        if let cached = validCachedMaskStats { return cached }
+                        guard let layer = activeMaskLayer else { return nil }
+                        let bgParam: [Int: Double]? = bgMeans.isEmpty ? nil : bgMeans
+                        if let m32 = activeMask32, m32.width == bundle.width, m32.height == bundle.height {
+                            return MaskStatsEngine.extract(
+                                maskPlane32: m32,
+                                layerName: layer.name,
+                                bundle: bundle,
+                                showRaw: showRawSnap,
+                                spots: activeSpots.isEmpty ? nil : activeSpots,
+                                excludedIDs: layer.excludedCellIDs,
+                                flaggedIDs: layer.flaggedCellIDs,
+                                backgroundMeanByChannel: bgParam
+                            )
+                        }
+                        return MaskStatsEngine.extract(
+                            maskPlane: layer.plane,
+                            layerName: layer.name,
+                            bundle: bundle,
+                            showRaw: showRawSnap,
+                            spots: activeSpots.isEmpty ? nil : activeSpots,
+                            excludedIDs: layer.excludedCellIDs,
+                            flaggedIDs: layer.flaggedCellIDs,
+                            backgroundMeanByChannel: bgParam
+                        )
+                    }()
+
+                    // 5. Spots, Overlaps & Spatial Compartments summary lines
+                    var spotLines: [String] = []
+                    if !activeSpots.isEmpty {
+                        if spotRuns.count > 1 {
+                            for run in spotRuns {
+                                spotLines.append("Layer \(run.name): \(run.dataset.spots.count) spots")
+                            }
+                        }
+                        var byChannel: [String: Int] = [:]
+                        for sp in activeSpots {
+                            let key = sp.channelLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let resolved = key.isEmpty
+                                ? (sp.wavelengthNm.flatMap { $0 > 0 ? "\($0) nm" : nil } ?? "Unassigned")
+                                : key
+                            byChannel[resolved, default: 0] += 1
+                        }
+                        for key in byChannel.keys.sorted() {
+                            if let cnt = byChannel[key] {
+                                spotLines.append("Channel \(key): \(cnt) spots")
+                            }
+                        }
+                        if let dIn = resolvedDataInput {
+                            if let comp = dIn.precomputedCompartmentAnalysis
+                                ?? DataStatsExporter.resolvedCompartmentAnalysis(for: dIn, selection: dataSelection),
+                               !comp.countsByCompartment.isEmpty {
+                                for entry in comp.countsByCompartment {
+                                    spotLines.append("Compartment (\(entry.compartment)): \(entry.count) spots")
+                                }
+                            }
+                            if let ov = DataStatsExporter.resolvedSpotOverlapAnalysis(for: dIn, selection: dataSelection),
+                               !ov.combinations.isEmpty {
+                                let radiusStr = ov.radiusNm.map { String(format: "%.0f nm", $0) }
+                                    ?? String(format: "%.1f px", spotRadiusPx)
+                                spotLines.append("Multi-color overlap clusters (r ≤ \(radiusStr)): \(ov.clusters.count) clusters")
+                                for combo in ov.combinations.prefix(6) {
+                                    let enrich = combo.enrichmentRatio.map { String(format: " (%.2f× CSR)", $0) } ?? ""
+                                    spotLines.append("Overlap \(combo.signature): \(combo.clusterCount) clusters\(enrich)")
+                                }
+                            }
+                        }
+                    }
+
+                    let input = LabReportInput(
+                        title: bundle.title,
+                        filePath: filePath,
+                        generatedAt: Date(),
+                        widthPx: bundle.width,
+                        heightPx: bundle.height,
+                        originalWidthPx: bundle.originalWidth ?? bundle.width,
+                        originalHeightPx: bundle.originalHeight ?? bundle.height,
+                        overviewDownsampleFactor: bundle.overviewDownsampleFactor,
+                        physicalSizeXUm: bundle.hasValidCalibration ? bundle.physicalSizeXUm : nil,
+                        physicalSizeYUm: bundle.hasValidCalibration ? bundle.effectivePhysicalSizeYUm : nil,
+                        physicalSizeZUm: zSpacingUm,
+                        fileFormat: fileFormat,
+                        bitDepthSummary: bitDepthSummary,
+                        sourceStage: sourceStage,
+                        partnerTransformSummary: partnerTransformSummary,
+                        channelSummaries: channelSummaries,
+                        snapshotPNGData: snapshotPNG,
+                        qcReports: qcReports,
+                        roiMeasurements: finalROIs,
+                        maskStats: finalMaskStats,
+                        colocalizations: colocs,
+                        cellCounterSummaries: cellCounters,
+                        spotTotalCount: activeSpots.count,
+                        spotSummaryLines: spotLines,
+                        notes: notesText
+                    )
+                    let html = LabReportGenerator.generateHTML(input)
+                    try html.write(to: outURL, atomically: true, encoding: .utf8)
+                }.value
+
+                await MainActor.run {
+                    self.isExportingLabReport = false
+                    self.lastExportedLabReportURL = outURL
+                    let msg = "Saved Lab Report → \(outURL.lastPathComponent)"
+                    self.statusBanner = msg
+                    self.model.flashStatus(msg)
+                }
+            } catch {
+                await MainActor.run {
+                    self.isExportingLabReport = false
+                    self.errorBanner = "Lab Report failed: \(error.localizedDescription)"
+                    self.model.flashStatus("Lab Report failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    // MARK: - Batch Folder Export
+
+    private func batchExportPopoverContent(bundle: ChannelBundle) -> some View {
+        let folderCount = model.folderTIFFs.count
+        let effectiveBatchLayout: ExportLayout = (layout == .stageDifference || layout == .figureInset) ? .composite : layout
+        let cropNote = isCropped(bundle: bundle) ? " · Full FOV" : ""
+        let activeHasZ = (bundle.stackDimensions?.sizeZ ?? 1) > 1
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "square.stack.3d.down.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(WorkbenchPalette.emerald)
+                Text(verbatim: "Batch Export Folder (\(folderCount) FOVs)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+                Spacer(minLength: 0)
+            }
+
+            Text(verbatim: "\(effectiveBatchLayout.rawValue) · \(format.rawValue)\(format == .rawTIFF16 ? "" : " · \(dpi) DPI · \(outputScale)×")\(cropNote)")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(Darkroom.secondary)
+                .lineLimit(1)
+
+            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Contrast Policy")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Darkroom.secondary)
+
+                DarkroomSegmentedSwitch(
+                    options: [(true, "Locked B/W/γ"), (false, "Auto 1–99%")],
+                    selection: batchUseLockedContrast,
+                    compact: true,
+                    helpText: "Choose whether every FOV uses the active image's locked B/W/γ or per-FOV 1–99% contrast"
+                ) { next in
+                    batchContrastUserOverridden = true
+                    batchUseLockedContrast = next
+                }
+
+                Text(batchUseLockedContrast
+                     ? "Applies the active image's exact B/W, γ, LUTs, tints & channel visibility to every FOV."
+                     : "Preserves active LUTs, tints & channel visibility with per-FOV 1–99% contrast stretch.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+
+            if !activeHasZ {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("3D Stacks in Folder")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Darkroom.secondary)
+
+                    DarkroomSegmentedSwitch(
+                        options: [(true, "Max Projection (MIP)"), (false, "Middle Z Slice")],
+                        selection: batch3DStackUseMIP,
+                        compact: true,
+                        fill: true,
+                        helpText: "How multi-Z 3D stacks in the folder are flattened when the active image is 2D"
+                    ) { next in
+                        batch3DStackUseMIP = next
+                    }
+
+                    Text(batch3DStackUseMIP
+                         ? "Applies Max Intensity Projection (MIP) to any multi-Z stack in the folder."
+                         : "Exports the middle Z slice of any multi-Z stack in the folder.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Rectangle().fill(Darkroom.hairline).frame(height: 1)
+            } else {
+                let zPolicyNote = (bundle.stackDimensions?.isMIP == true)
+                    ? "Active Z policy: \(model.zProjectionMode.rawValue)"
+                    : "Active Z policy: Z slice \(model.displayZ + 1)/\(bundle.stackDimensions?.sizeZ ?? 1)"
+                Text(verbatim: zPolicyNote)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Darkroom.tertiary)
+
+                Rectangle().fill(Darkroom.hairline).frame(height: 1)
+            }
+
+            HStack(spacing: 8) {
+                Button("Cancel") {
+                    showBatchExportPopover = false
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                Spacer(minLength: 0)
+                Button {
+                    showBatchExportPopover = false
+                    runBatchFolderExport(bundle: bundle)
+                } label: {
+                    Label("Choose Folder & Export…", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+            }
+        }
+        .padding(12)
+        .frame(width: 316)
+        .background(Darkroom.sidebar)
+        .preferredColorScheme(.dark)
+    }
+
+    private nonisolated static func applyBatchDisplay(
+        to fovBundle: ChannelBundle,
+        from recipe: DisplayRecipe,
+        lockedContrast: Bool
+    ) -> ChannelBundle {
+        var out = fovBundle
+        for i in out.channels.indices {
+            let ch = out.channels[i]
+            let match: DisplayRecipeChannel? = {
+                if let nm = ch.wavelengthNm,
+                   let byNm = recipe.channels.first(where: { $0.wavelengthNm == nm }) {
+                    return byNm
+                }
+                if !ch.label.isEmpty,
+                   let byLabel = recipe.channels.first(where: { candidate in
+                       guard candidate.label == ch.label else { return false }
+                       if let targetNm = ch.wavelengthNm, let sourceNm = candidate.wavelengthNm {
+                           return targetNm == sourceNm
+                       }
+                       return true
+                   }) {
+                    return byLabel
+                }
+                if recipe.channels.indices.contains(i) {
+                    let candidate = recipe.channels[i]
+                    if let targetNm = ch.wavelengthNm, let sourceNm = candidate.wavelengthNm {
+                        return targetNm == sourceNm ? candidate : nil
+                    }
+                    return candidate
+                }
+                return nil
+            }()
+            if let match {
+                if lockedContrast {
+                    out.channels[i].display = match.displaySettings
+                } else {
+                    var disp = out.channels[i].display
+                    disp.tint = match.tint
+                    disp.lut = match.lut
+                    disp.isVisible = match.isVisible
+                    disp.customLUTName = match.customLUTName
+                    disp.customLUTPath = match.customLUTPath
+                    if !out.isStandardRGB {
+                        let lo = ch.stats.p01
+                        let hi = ch.stats.p99 > lo ? ch.stats.p99 : max(ch.stats.maxValue, min(65534, lo) + 1)
+                        disp.blackPoint = lo
+                        disp.whitePoint = max(hi, min(65534, lo) + 1)
+                        disp.gamma = 1.0
+                    }
+                    out.channels[i].display = disp
+                }
+            } else if !lockedContrast && !out.isStandardRGB {
+                let lo = ch.stats.p01
+                let hi = ch.stats.p99 > lo ? ch.stats.p99 : max(ch.stats.maxValue, min(65534, lo) + 1)
+                out.channels[i].display.blackPoint = lo
+                out.channels[i].display.whitePoint = max(hi, min(65534, lo) + 1)
+                out.channels[i].display.gamma = 1.0
+            }
+        }
+        return out
+    }
+
+    private nonisolated static func batchCandidateOutputURLs(
+        stem: String,
+        destDir: URL,
+        ext: String,
+        bundle: ChannelBundle,
+        config: ExportConfiguration
+    ) -> [URL] {
+        var candidates: [URL] = [destDir.appendingPathComponent("\(stem).\(ext)")]
+        if config.format == .rawTIFF16 {
+            let chosenPairs: [(Int, LoadedChannel)] = {
+                if config.raw16PreserveAllChannels {
+                    return Array(bundle.channels.enumerated())
+                }
+                let vis = bundle.channels.enumerated().filter { $0.element.display.isVisible }
+                return vis.isEmpty ? Array(bundle.channels.enumerated()) : vis
+            }()
+            if config.layout == .individualChannels && chosenPairs.count > 1 {
+                for (origIdx, ch) in chosenPairs {
+                    let rawCustom = config.customChannelNames[ch.index] ?? config.customChannelNames[origIdx]
+                    let custom = rawCustom?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let displayLabel = (custom?.isEmpty == false ? custom! : ch.label)
+                    let safeName = FilenameSlugifier.slug(from: displayLabel, fallback: "ch")
+                    candidates.append(destDir.appendingPathComponent("\(stem)_C\(origIdx + 1)_\(safeName).tif"))
+                }
+            }
+        } else if config.layout == .individualChannels && bundle.channels.count > 1 && !bundle.isLabelMask {
+            let chosenIndices: [Int] = {
+                if config.splitGridVisibleOnly {
+                    let vis = bundle.channels.indices.filter { bundle.channels[$0].display.isVisible }
+                    if !vis.isEmpty { return vis }
+                }
+                return Array(bundle.channels.indices)
+            }()
+            for idx in chosenIndices {
+                let ch = bundle.channels[idx]
+                let rawCustom = config.customChannelNames[ch.index] ?? config.customChannelNames[idx]
+                let custom = rawCustom?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let displayLabel = (custom?.isEmpty == false ? custom! : ch.label)
+                let safeName = FilenameSlugifier.slug(from: displayLabel, fallback: "ch")
+                candidates.append(destDir.appendingPathComponent("\(stem)_C\(idx + 1)_\(safeName).\(ext)"))
+            }
+            candidates.append(destDir.appendingPathComponent("\(stem)_composite.\(ext)"))
+        }
+        if config.saveRecipeSidecar {
+            candidates.append(destDir.appendingPathComponent("\(stem).fieldglass.json"))
+        }
+        return candidates
+    }
+
+    private func runBatchFolderExport(bundle: ChannelBundle) {
+        let urls = model.folderTIFFs
+        guard urls.count > 1, !isBatchExporting else { return }
+
+        let fm = FileManager.default
+        let suggestedSubfolder = bundle.sourceDirectory.appendingPathComponent("Fieldglass_Exports", isDirectory: true)
+        var createdSuggestedSubfolder = false
+        if !fm.fileExists(atPath: suggestedSubfolder.path) {
+            if (try? fm.createDirectory(at: suggestedSubfolder, withIntermediateDirectories: true)) != nil {
+                createdSuggestedSubfolder = true
+            }
+        }
+
+        let panel = NSOpenPanel()
+        panel.title = "Batch Export Folder (\(urls.count) FOVs)"
+        panel.message = "Defaults to a Fieldglass_Exports subfolder. Original source files and existing files are never overwritten."
+        panel.prompt = "Export Here"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.directoryURL = fm.fileExists(atPath: suggestedSubfolder.path) ? suggestedSubfolder : bundle.sourceDirectory
+        guard panel.runModal() == .OK, let destDir = panel.url else {
+            if createdSuggestedSubfolder,
+               let contents = try? fm.contentsOfDirectory(atPath: suggestedSubfolder.path),
+               contents.isEmpty {
+                try? fm.removeItem(at: suggestedSubfolder)
+            }
+            return
+        }
+        if createdSuggestedSubfolder,
+           destDir.standardizedFileURL.resolvingSymlinksInPath().path != suggestedSubfolder.standardizedFileURL.resolvingSymlinksInPath().path,
+           let contents = try? fm.contentsOfDirectory(atPath: suggestedSubfolder.path),
+           contents.isEmpty {
+            try? fm.removeItem(at: suggestedSubfolder)
+        }
+
+        var cfg = buildConfig(bundle: bundle)
+        // Strip single-image-specific buffers and crop rects that belong only to the active FOV
+        cfg.cropRect = nil
+        cfg.maskLayers = []
+        cfg.overrideSpotiflow = nil
+        cfg.spotLayers = []
+        cfg.partnerSpec = nil
+        cfg.showRuler = false
+        cfg.rulerStart = nil
+        cfg.rulerEnd = nil
+        cfg.rulerLabel = nil
+        cfg.showManagedROIs = false
+        cfg.managedROIs = []
+        cfg.thresholdOverlay = nil
+        if cfg.layout == .stageDifference || cfg.layout == .figureInset {
+            cfg.layout = .composite
+        }
+        let immutableCfg = cfg
+        let activeRecipe = DisplayRecipe.capture(
+            from: bundle,
+            showScaleBar: showScaleBar,
+            showMasks: showMasks,
+            showClipOverlay: showClipOverlay
+        )
+        let lockedContrast = batchUseLockedContrast
+        let activeStackDims = bundle.stackDimensions
+        let activeHasZ = (activeStackDims?.sizeZ ?? 1) > 1
+        let activeHasT = (activeStackDims?.sizeT ?? 1) > 1
+        let activeSliceZ: Int? = activeHasZ ? model.displayZ : nil
+        let activeSliceT: Int = activeHasT ? model.displayT : 0
+        let activeIsMIP: Bool = (activeStackDims?.isMIP == true) && activeHasZ
+        let activeProjectionMode: ZProjectionKind = model.zProjectionMode
+        let activeProjectionRange: ClosedRange<Int>? = activeIsMIP
+            ? (model.zProjectionRange ?? activeStackDims?.zProjectionRange)
+            : nil
+        let useMIPFor3DInFolder = batch3DStackUseMIP
+        let ext = immutableCfg.format.fileExtension
+        let total = urls.count
+
+        // Build a complete set of all standardized source paths so batch export can NEVER overwrite a source image.
+        let sourceFilePaths: Set<String> = {
+            var set = Set<String>()
+            func record(_ u: URL) {
+                let std = u.standardizedFileURL.path
+                let resolved = u.standardizedFileURL.resolvingSymlinksInPath().path
+                set.insert(std)
+                set.insert(std.lowercased())
+                set.insert(resolved)
+                set.insert(resolved.lowercased())
+            }
+            for u in bundle.sourceURLs { record(u) }
+            for ch in bundle.channels { record(ch.plane.url) }
+            for u in urls { record(u) }
+            return set
+        }()
+
+        let activeFOVPaths: Set<String> = {
+            var set = Set<String>()
+            for u in bundle.sourceURLs {
+                set.insert(u.standardizedFileURL.resolvingSymlinksInPath().path)
+            }
+            if set.isEmpty, let first = bundle.channels.first?.plane.url {
+                set.insert(first.standardizedFileURL.resolvingSymlinksInPath().path)
+            }
+            return set
+        }()
+
+        isBatchExporting = true
+        batchCurrentIndex = 1
+        batchCompleted = 0
+        batchTotal = total
+        batchCurrentFilename = urls.first?.lastPathComponent ?? ""
+        statusBanner = nil
+        errorBanner = nil
+
+        let (progressStream, progressContinuation) = AsyncStream<(Int, Int, String)>.makeStream(bufferingPolicy: .bufferingNewest(4))
+
+        batchExportTask = Task { @MainActor in
+            let progressTask = Task { @MainActor in
+                for await (currentIndex, completedCount, fileName) in progressStream {
+                    batchCurrentIndex = currentIndex
+                    batchCompleted = completedCount
+                    batchCurrentFilename = fileName
+                }
+            }
+            defer { progressTask.cancel() }
+
+            let worker = Task.detached(priority: .userInitiated) { () -> (exported: Int, failed: Int, cancelled: Bool, lastError: String?, flattened3DCount: Int) in
+                defer { progressContinuation.finish() }
+                let workerFM = FileManager.default
+                var exportedCount = 0
+                var failedCount = 0
+                var flattened3DCount = 0
+                var lastError: String? = nil
+                var usedOutputPaths = Set<String>()
+
+                for (idx, fileURL) in urls.enumerated() {
+                    if Task.isCancelled {
+                        return (exportedCount, failedCount, true, lastError, flattened3DCount)
+                    }
+                    let fileName = fileURL.lastPathComponent
+                    progressContinuation.yield((idx + 1, idx, fileName))
+
+                    do {
+                        let loaded: ChannelBundle
+                        if activeIsMIP {
+                            if activeProjectionMode == .max && activeProjectionRange == nil {
+                                loaded = try ChannelLoader.load(
+                                    urls: [fileURL],
+                                    zIndex: activeSliceZ,
+                                    tIndex: activeSliceT,
+                                    mip: true
+                                )
+                            } else {
+                                let base = try ChannelLoader.load(
+                                    urls: [fileURL],
+                                    zIndex: activeSliceZ,
+                                    tIndex: activeSliceT,
+                                    mip: false
+                                )
+                                if Task.isCancelled {
+                                    return (exportedCount, failedCount, true, lastError, flattened3DCount)
+                                }
+                                if let dims = base.stackDimensions, dims.sizeZ > 1 {
+                                    let clampedZ = min(max(0, activeSliceZ ?? dims.currentZ), dims.sizeZ - 1)
+                                    let clampedT = min(max(0, activeSliceT), max(0, dims.sizeT - 1))
+                                    let clampedRange = activeProjectionRange.map {
+                                        ZProjectionEngine.clampedRange($0, sliceCount: dims.sizeZ)
+                                    }
+                                    loaded = try ChannelLoader.loadSlice(
+                                        of: base,
+                                        zIndex: clampedZ,
+                                        tIndex: clampedT,
+                                        mip: true,
+                                        projectionKind: activeProjectionMode,
+                                        zRange: clampedRange
+                                    )
+                                } else {
+                                    loaded = base
+                                }
+                            }
+                        } else if activeSliceZ != nil {
+                            let initial = try ChannelLoader.load(
+                                urls: [fileURL],
+                                zIndex: activeSliceZ,
+                                tIndex: activeSliceT,
+                                mip: false
+                            )
+                            if let dims = initial.stackDimensions {
+                                let clampedZ = min(max(0, activeSliceZ ?? dims.currentZ), max(0, dims.sizeZ - 1))
+                                let clampedT = min(max(0, activeSliceT), max(0, dims.sizeT - 1))
+                                if clampedZ != dims.currentZ || clampedT != dims.currentT {
+                                    loaded = try ChannelLoader.loadSlice(
+                                        of: initial,
+                                        zIndex: clampedZ,
+                                        tIndex: clampedT,
+                                        mip: false
+                                    )
+                                } else {
+                                    loaded = initial
+                                }
+                            } else {
+                                loaded = initial
+                            }
+                        } else {
+                            // Active image is 2D (`depth == 1`): apply explicit user-selected Z policy (`Max Projection (MIP)` or `Middle Z Slice`) to any 3D stacks in the folder
+                            loaded = try ChannelLoader.load(
+                                urls: [fileURL],
+                                zIndex: nil,
+                                tIndex: activeSliceT,
+                                mip: useMIPFor3DInFolder
+                            )
+                            if (loaded.stackDimensions?.sizeZ ?? 1) > 1 {
+                                flattened3DCount += 1
+                            }
+                        }
+                        if Task.isCancelled {
+                            return (exportedCount, failedCount, true, lastError, flattened3DCount)
+                        }
+                        let styled = Self.applyBatchDisplay(
+                            to: loaded,
+                            from: activeRecipe,
+                            lockedContrast: lockedContrast
+                        )
+                        let isActiveFOV = activeFOVPaths.contains(fileURL.standardizedFileURL.resolvingSymlinksInPath().path)
+                        var fovCfg = immutableCfg
+                        if !isActiveFOV {
+                            fovCfg.spotColocAllowedIDs = nil
+                        }
+
+                        var itemSourcePaths = Set<String>()
+                        for u in loaded.sourceURLs {
+                            let std = u.standardizedFileURL.path
+                            let resolved = u.standardizedFileURL.resolvingSymlinksInPath().path
+                            itemSourcePaths.insert(std)
+                            itemSourcePaths.insert(std.lowercased())
+                            itemSourcePaths.insert(resolved)
+                            itemSourcePaths.insert(resolved.lowercased())
+                        }
+                        for ch in loaded.channels {
+                            let std = ch.plane.url.standardizedFileURL.path
+                            let resolved = ch.plane.url.standardizedFileURL.resolvingSymlinksInPath().path
+                            itemSourcePaths.insert(std)
+                            itemSourcePaths.insert(std.lowercased())
+                            itemSourcePaths.insert(resolved)
+                            itemSourcePaths.insert(resolved.lowercased())
+                        }
+
+                        func checkCollision(for candidateStem: String) -> (collides: Bool, urls: [URL]) {
+                            let candidates = Self.batchCandidateOutputURLs(
+                                stem: candidateStem,
+                                destDir: destDir,
+                                ext: ext,
+                                bundle: styled,
+                                config: fovCfg
+                            )
+                            for candidate in candidates {
+                                let stdPath = candidate.standardizedFileURL.path
+                                let resolvedPath = candidate.standardizedFileURL.resolvingSymlinksInPath().path
+                                if sourceFilePaths.contains(stdPath)
+                                    || sourceFilePaths.contains(stdPath.lowercased())
+                                    || sourceFilePaths.contains(resolvedPath)
+                                    || sourceFilePaths.contains(resolvedPath.lowercased())
+                                    || itemSourcePaths.contains(stdPath)
+                                    || itemSourcePaths.contains(stdPath.lowercased())
+                                    || itemSourcePaths.contains(resolvedPath)
+                                    || itemSourcePaths.contains(resolvedPath.lowercased())
+                                    || usedOutputPaths.contains(stdPath.lowercased())
+                                    || usedOutputPaths.contains(resolvedPath.lowercased())
+                                    || workerFM.fileExists(atPath: candidate.path) {
+                                    return (true, candidates)
+                                }
+                            }
+                            return (false, candidates)
+                        }
+
+                        let rawStem = fileURL.deletingPathExtension().lastPathComponent
+                        let baseStem = rawStem.isEmpty ? "fov_\(idx + 1)" : rawStem
+                        var stem = baseStem
+                        var check = checkCollision(for: stem)
+                        if check.collides {
+                            stem = "\(baseStem)_export"
+                            check = checkCollision(for: stem)
+                            var suffix = 2
+                            while check.collides {
+                                stem = "\(baseStem)_export_\(suffix)"
+                                check = checkCollision(for: stem)
+                                suffix += 1
+                            }
+                        }
+                        for reserved in check.urls {
+                            usedOutputPaths.insert(reserved.standardizedFileURL.path.lowercased())
+                            usedOutputPaths.insert(reserved.standardizedFileURL.resolvingSymlinksInPath().path.lowercased())
+                        }
+                        let outURL = destDir.appendingPathComponent("\(stem).\(ext)")
+                        try HeadlessExporter.exportConfigured(
+                            bundle: styled,
+                            partner: nil,
+                            config: fovCfg,
+                            to: outURL
+                        )
+                        exportedCount += 1
+                        progressContinuation.yield((idx + 1, idx + 1, fileName))
+                    } catch is CancellationError {
+                        return (exportedCount, failedCount, true, lastError, flattened3DCount)
+                    } catch {
+                        failedCount += 1
+                        lastError = "\(fileName): \(error.localizedDescription)"
+                        progressContinuation.yield((idx + 1, idx + 1, fileName))
+                    }
+                }
+                return (exportedCount, failedCount, Task.isCancelled, lastError, flattened3DCount)
+            }
+
+            let summary = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+                progressContinuation.finish()
+            }
+
+            isBatchExporting = false
+            batchExportTask = nil
+            batchCurrentFilename = ""
+
+            if summary.cancelled {
+                let msg = "Batch export cancelled (\(summary.exported) / \(total) FOVs)"
+                statusBanner = msg
+                model.flashStatus(msg)
+            } else {
+                let zSuffix = (!activeHasZ && summary.flattened3DCount > 0)
+                    ? " · \(summary.flattened3DCount) 3D stack\(summary.flattened3DCount == 1 ? "" : "s") via \(useMIPFor3DInFolder ? "MIP" : "middle Z")"
+                    : ""
+                let msg = summary.failed > 0
+                    ? "Batch exported \(summary.exported) / \(total) FOVs (\(summary.failed) failed)\(zSuffix)"
+                    : "Batch exported \(summary.exported) / \(total) FOVs\(zSuffix)"
+                statusBanner = msg
+                model.flashStatus(msg)
+                if let err = summary.lastError {
+                    errorBanner = err
+                }
+                if summary.exported > 0 {
+                    model.revealInFinder(destDir)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Optical Graphite 2×2 Recessed Grid Tile & Grouped Custom Summary Preview
+
+private struct ExportRecessedGridTile: View {
+    let title: String
+    let isSelected: Bool
+    let isDisabled: Bool
+    var helpText: String? = nil
+    let action: () -> Void
+
+    @Environment(\.isEnabled) private var isEnabled
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        let effectiveEnabled = isEnabled && !isDisabled
+        let fillColor: Color = isSelected
+            ? Color.white.opacity(0.16)
+            : (isHovered && effectiveEnabled ? Color.white.opacity(0.06) : Color.clear)
+        let textColor: Color = isSelected
+            ? Color.white.opacity(0.96)
+            : (isDisabled ? Darkroom.tertiary.opacity(0.60) : Darkroom.secondary)
+
+        let btn = Button(action: action) {
+            Text(verbatim: title)
+                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(textColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.horizontal, 6)
+                .frame(maxWidth: .infinity)
+                .frame(height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                        .fill(fillColor)
+                        .shadow(color: isSelected ? Color.black.opacity(0.35) : .clear, radius: 1, y: 0.5)
+                )
+                .overlay {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.14), .clear],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.5
+                            )
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { isHovered = $0 }
+
+        if let helpText, !helpText.isEmpty {
+            btn.help(helpText)
+        } else {
+            btn
+        }
+    }
+}
+
+/// Custom Summary table preview with grouped dataset labels (printed once per consecutive group)
+/// and consistent thousands separators across all numeric columns (`>= 1,000`, e.g., `8,804.07`).
+private struct ExportCustomSummaryTableView: View {
+    let result: SummaryTableResult
+    @Binding var sortSpec: ScientificSortSpec?
+
+    private var columnIDs: [String] {
+        result.columns.map(\.id)
+    }
+
+    private var activeSortSpec: ScientificSortSpec? {
+        guard let spec = sortSpec, result.columns.contains(where: { $0.id == spec.columnID }) else {
+            return nil
+        }
+        return spec
+    }
+
+    private static func formatGroupedNumber(_ raw: String) -> String {
+        guard !raw.isEmpty else { return raw }
+        let isNegative = raw.hasPrefix("-")
+        let body = isNegative ? raw.dropFirst() : raw[...]
+        let dotIdx = body.firstIndex(of: ".")
+        let intPart = dotIdx.map { body[..<$0] } ?? body
+        guard intPart.count >= 4, intPart.allSatisfy(\.isASCII), intPart.allSatisfy(\.isNumber) else {
+            return raw
+        }
+        let fracPart: Substring
+        if let dotIdx {
+            let afterDot = body[body.index(after: dotIdx)...]
+            guard afterDot.allSatisfy(\.isASCII), afterDot.allSatisfy(\.isNumber) else { return raw }
+            fracPart = body[dotIdx...]
+        } else {
+            fracPart = ""
+        }
+        var grouped = String()
+        grouped.reserveCapacity(raw.count + (intPart.count - 1) / 3)
+        if isNegative { grouped.append("-") }
+        let totalDigits = intPart.count
+        for (offset, ch) in intPart.enumerated() {
+            let remaining = totalDigits - offset
+            if offset > 0 && remaining % 3 == 0 {
+                grouped.append(",")
+            }
+            grouped.append(ch)
+        }
+        grouped.append(contentsOf: fracPart)
+        return grouped
+    }
+
+    private func formattedCellText(for row: SummaryRow, at idx: Int, column: SummaryColumn) -> String {
+        let raw = row.displayValue(at: idx, placeholder: "—")
+        guard raw != "—", column.isNumeric, column.id != "cell_id" else {
+            return raw
+        }
+        let colIDLower = column.id.lowercased()
+        let colTitleLower = column.title.lowercased()
+        let isContinuousStatCol = [
+            "mean", "sd", "stddev", "sem", "median", "iqr", "p10", "p90", "cv%"
+        ].contains(colIDLower) || [
+            "mean", "sd", "sem", "median", "iqr", "p10", "p90", "cv%"
+        ].contains(colTitleLower)
+        if isContinuousStatCol,
+           row.metricLabel.localizedCaseInsensitiveContains("Spot"),
+           let numericVal = (idx < row.sortValues.count ? row.sortValues[idx] : nil) ?? Double(raw),
+           numericVal.isFinite,
+           !raw.contains(".") {
+            return Self.formatGroupedNumber(String(format: "%.2f", numericVal))
+        }
+        return Self.formatGroupedNumber(raw)
+    }
+
+    private var columns: [ScientificTableColumn] {
+        result.columns.enumerated().map { idx, col in
+            let accent: Color? = col.accentARGB.map { argb in
+                Color(
+                    red: Double((argb >> 16) & 0xFF) / 255.0,
+                    green: Double((argb >> 8) & 0xFF) / 255.0,
+                    blue: Double(argb & 0xFF) / 255.0
+                )
+            }
+            let titleWidth = CGFloat(col.title.count) * 6.8 + 26
+            let width: ScientificColumnWidth = {
+                if idx == 0 {
+                    let minW = max(92, min(170, ceil(titleWidth)))
+                    return .flexible(min: minW, ideal: max(118, minW + 12), max: 220)
+                }
+                if !col.isNumeric {
+                    let minW = max(78, min(180, ceil(titleWidth)))
+                    return .flexible(min: minW, ideal: minW + 16, max: 220)
+                }
+                let maxCellChars = result.rows.prefix(120).reduce(0) { best, row in
+                    max(best, formattedCellText(for: row, at: idx, column: col).count)
+                }
+                let contentWidth = CGFloat(maxCellChars) * 6.9 + 18
+                let floorW: CGFloat = (col.title == "N") ? 46 : 78
+                let numericW = max(floorW, min(158, ceil(max(titleWidth, contentWidth))))
+                return .fixed(numericW)
+            }()
+            return ScientificTableColumn(
+                id: col.id,
+                title: col.title,
+                width: width,
+                alignment: col.isNumeric ? .trailing : .leading,
+                isSortable: true,
+                accentColor: accent
+            )
+        }
+    }
+
+    private var groupedRows: [ScientificTableRow] {
+        let sorted = ScientificSummaryTableSorter.sortedResult(result, by: activeSortSpec)
+        let cols = sorted.columns
+        let collapseDatasetCol = cols.first?.id == "dataset"
+        var lastDatasetLabel: String? = nil
+
+        return sorted.rows.map { row in
+            var map: [String: ScientificCellContent] = [:]
+            map.reserveCapacity(cols.count)
+            for (idx, col) in cols.enumerated() {
+                let rawText = formattedCellText(for: row, at: idx, column: col)
+                let isPlaceholder = (rawText == "—")
+                let num: Double? = isPlaceholder ? nil : (idx < row.sortValues.count ? row.sortValues[idx] : nil)
+
+                if idx == 0 && collapseDatasetCol && !isPlaceholder {
+                    let isNewGroup = (rawText != lastDatasetLabel)
+                    lastDatasetLabel = rawText
+                    map[col.id] = ScientificCellContent(
+                        isNewGroup ? rawText : "",
+                        textColor: isNewGroup ? Darkroom.text : Darkroom.tertiary,
+                        isMonospaced: false,
+                        isBold: isNewGroup,
+                        sortNumber: nil,
+                        sortText: rawText
+                    )
+                } else {
+                    map[col.id] = ScientificCellContent(
+                        rawText,
+                        textColor: isPlaceholder
+                            ? Darkroom.tertiary
+                            : (col.isNumeric ? Darkroom.text : (idx == 0 ? Darkroom.text : Darkroom.secondary)),
+                        isMonospaced: col.isNumeric || isPlaceholder,
+                        isBold: idx == 0 && !isPlaceholder,
+                        sortNumber: num
+                    )
+                }
+            }
+            return ScientificTableRow(id: row.id, cells: map)
+        }
+    }
+
+    var body: some View {
+        ScientificDataTable(
+            columns: columns,
+            rows: groupedRows,
+            sortSpec: $sortSpec,
+            emptyTitle: "No summary statistics yet",
+            emptySubtitle: "Select metrics or broaden filters to summarize this dataset.",
+            preSorted: true
+        )
+        .onChange(of: columnIDs) { _, _ in
+            sortSpec = nil
+        }
+    }
+}
+
+private struct ExportChannelNameField: View {
+    let placeholder: String
+    let storedName: String
+    let onLiveChange: (String) -> Void
+
+    @ViewState private var snapshotName: String = ""
+    @ViewState private var hasSnapshot = false
+    @ViewState private var isCancelling = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        TextField(placeholder, text: Binding(
+            get: { storedName },
+            set: { val in
+                guard !isCancelling else { return }
+                if !hasSnapshot {
+                    snapshotName = storedName
+                    hasSnapshot = true
+                }
+                onLiveChange(val)
+            }
+        ))
+        .font(.system(size: 11, design: .monospaced))
+        .foregroundStyle(Darkroom.text)
+        .darkroomField(height: 24)
+        .focused($isFocused)
+        .onChange(of: isFocused) { _, focused in
+            if focused {
+                isCancelling = false
+                snapshotName = storedName
+                hasSnapshot = true
+            } else if !isCancelling {
+                snapshotName = storedName
+                hasSnapshot = false
+            }
+        }
+        .onSubmit {
+            snapshotName = storedName
+            hasSnapshot = false
+            isFocused = false
+            NSApp.keyWindow?.makeFirstResponder(nil)
+        }
+        .onExitCommand {
+            isCancelling = true
+            let restored = hasSnapshot ? snapshotName : storedName
+            hasSnapshot = false
+            if restored != storedName {
+                onLiveChange(restored)
+            }
+            isFocused = false
+            NSApp.keyWindow?.makeFirstResponder(nil)
+            Task { @MainActor in
+                isCancelling = false
+            }
+        }
+    }
+}
+
+private struct ExportCropIntField: View {
+    let label: String
+    let value: Binding<Int>
+    let range: ClosedRange<Int>
+    let onCommit: (Int) -> Void
+
+    @ViewState private var draftText: String = ""
+    @ViewState private var snapshotValue: Int = 0
+    @ViewState private var isCancelling = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(verbatim: label)
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(Darkroom.tertiary)
+                .frame(width: 14, alignment: .leading)
+            TextField("", text: Binding(
+                get: { draftText },
+                set: { newText in
+                    guard !isCancelling else { return }
+                    draftText = newText
+                }
+            ))
+            .font(.system(size: 11, design: .monospaced))
+            .monospacedDigit()
+            .foregroundStyle(Darkroom.text)
+            .darkroomField(height: 24)
+            .focused($isFocused)
+            .onAppear {
+                let current = value.wrappedValue
+                draftText = String(current)
+                snapshotValue = current
+            }
+            .onChange(of: value.wrappedValue) { _, newVal in
+                if !isFocused {
+                    draftText = String(newVal)
+                    snapshotValue = newVal
+                }
+            }
+            .onChange(of: isFocused) { _, focused in
+                if focused {
+                    isCancelling = false
+                    let current = value.wrappedValue
+                    snapshotValue = current
+                    draftText = String(current)
+                } else if isCancelling {
+                    draftText = String(snapshotValue)
+                } else {
+                    commitDraft()
+                }
+            }
+            .onSubmit {
+                commitDraft()
+                isFocused = false
+                NSApp.keyWindow?.makeFirstResponder(nil)
+            }
+            .onExitCommand {
+                isCancelling = true
+                draftText = String(snapshotValue)
+                isFocused = false
+                NSApp.keyWindow?.makeFirstResponder(nil)
+                Task { @MainActor in
+                    isCancelling = false
+                    draftText = String(snapshotValue)
+                }
+            }
+        }
+    }
+
+    private func commitDraft() {
+        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = Int(trimmed) else {
+            draftText = String(snapshotValue)
+            return
+        }
+        let clamped = min(max(parsed, range.lowerBound), range.upperBound)
+        if clamped != value.wrappedValue {
+            onCommit(clamped)
+        }
+        let actual = value.wrappedValue
+        snapshotValue = actual
+        draftText = String(actual)
     }
 }

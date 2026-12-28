@@ -25,6 +25,8 @@ struct IMSTileGridView: View {
     @ViewState private var hoveredTileID: Int?
     @ViewState private var loadElapsedMs: Double?
     @ViewState private var loadToken = 0
+    @ViewState private var renderToken = 0
+    @ViewState private var renderTask: Task<Void, Never>? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -34,9 +36,17 @@ struct IMSTileGridView: View {
             if isLoading {
                 VStack(spacing: 10) {
                     ProgressView().controlSize(.regular)
-                    Text("Reading \(urls.count) raw .ims pyramid headers & stage coordinates…")
+                    Text(verbatim: "Reading \(urls.count) raw .ims pyramid headers & stage coordinates…")
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(Darkroom.secondary)
+                    Button("Cancel") {
+                        loadToken += 1
+                        isLoading = false
+                        loadError = "Cancelled loading raw .ims tile grid."
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .padding(.top, 2)
+                    .help("Cancel loading raw .ims tile headers")
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error = loadError {
@@ -47,6 +57,11 @@ struct IMSTileGridView: View {
                     Text(error)
                         .font(.system(size: 12))
                         .foregroundStyle(Darkroom.secondary)
+                    Button("Retry") {
+                        loadGrid(mip: useMIP)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .padding(.top, 4)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let grid {
@@ -65,6 +80,12 @@ struct IMSTileGridView: View {
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
         .onAppear { loadGrid(mip: false) }
+        .onDisappear {
+            renderTask?.cancel()
+            renderTask = nil
+            renderToken += 1
+            loadToken += 1
+        }
     }
 
     private var headerBar: some View {
@@ -95,9 +116,10 @@ struct IMSTileGridView: View {
             Button {
                 model.openRunner(.process)
             } label: {
-                Label("Run dips process…", systemImage: "play.rectangle")
+                Label("Process Tiles…", systemImage: "play.rectangle")
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+            .help("Open Pipeline Runner to process raw .ims tiles into TIFF")
             WorkbenchWindowTrailingControls(model: model, kind: .imsTileGrid, showPin: true, onClose: nil)
         }
         .padding(.horizontal, 14)
@@ -107,15 +129,13 @@ struct IMSTileGridView: View {
 
     private func toolbar(_ grid: IMSTileGrid) -> some View {
         HStack(spacing: 10) {
-            HStack(spacing: 3) {
-                ForEach(DisplayMode.allCases, id: \.self) { m in
-                    Button { displayMode = m } label: {
-                        Text(verbatim: m.rawValue)
-                            .font(.system(size: 10.5, weight: .semibold))
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: displayMode == m))
-                }
-            }
+            DarkroomSegmentedSwitch(
+                options: DisplayMode.allCases.map { (value: $0, title: $0.rawValue) },
+                selection: $displayMode,
+                compact: true,
+                helpText: "Switch between Stage Mosaic layout and Tile Grid cards"
+            )
+            .fixedSize()
 
             Divider().frame(height: 16).overlay(Darkroom.hairline)
 
@@ -234,7 +254,7 @@ struct IMSTileGridView: View {
                                                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                                                 .foregroundStyle(isHover ? Color.black : Darkroom.text)
                                             Text(verbatim: "\(tile.sizeZ)Z")
-                                                .font(.system(size: 9, design: .monospaced))
+                                                .font(.system(size: 10, design: .monospaced))
                                                 .foregroundStyle(isHover ? Color.black.opacity(0.75) : Darkroom.secondary)
                                         }
                                         .padding(.horizontal, 6).padding(.vertical, 2.5)
@@ -255,6 +275,13 @@ struct IMSTileGridView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
                     .shadow(color: .black.opacity(0.5), radius: 14, y: 4)
+                } else {
+                    VStack(spacing: 10) {
+                        ProgressView().controlSize(.regular)
+                        Text("Rendering stage mosaic preview…")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(Darkroom.secondary)
+                    }
                 }
             }
         }
@@ -310,8 +337,8 @@ struct IMSTileGridView: View {
                             }
                             .frame(minWidth: minColW)
                             .padding(8)
-                            .background(RoundedRectangle(cornerRadius: 9).fill(Darkroom.card))
-                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(
+                            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
+                            .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).strokeBorder(
                                 hoveredTileID == tile.id ? WorkbenchPalette.emerald : Darkroom.hairline, lineWidth: hoveredTileID == tile.id ? 1.5 : 1
                             ))
                             .contentShape(Rectangle())
@@ -349,15 +376,24 @@ struct IMSTileGridView: View {
     }
 
     private func openTile(_ tile: IMSTilePreview) {
-        model.showIMSTileGrid = false
-        model.reload(urls: [tile.url])
+        let appModel = model
+        let tileURL = tile.url
+        model.confirmDiscardUnsavedWorkIfNeeded {
+            appModel.showIMSTileGrid = false
+            appModel.reload(urls: [tileURL])
+        }
     }
 
     private func loadGrid(mip: Bool) {
+        renderTask?.cancel()
+        renderTask = nil
+        renderToken += 1
         loadToken += 1
         let token = loadToken
         isLoading = true
         loadError = nil
+        mosaicImage = nil
+        tileImages = [:]
         let targetURLs = urls
         let t0 = CFAbsoluteTimeGetCurrent()
         Task {
@@ -382,15 +418,40 @@ struct IMSTileGridView: View {
 
     private func rerender(_ g: IMSTileGrid) {
         let vis = visibleChannels
-        if let cg = IMSTileGridLoader.renderStageMosaicImage(g, visibleChannels: vis, maxEdge: 820) {
-            mosaicImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-        }
-        var dict: [Int: NSImage] = [:]
-        for t in g.tiles {
-            if let cg = IMSTileGridLoader.renderTileImage(t, visibleChannels: vis) {
-                dict[t.id] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        renderToken += 1
+        let myToken = renderToken
+        renderTask?.cancel()
+        renderTask = Task {
+            let worker = Task.detached(priority: .userInitiated) { () -> (CGImage?, [(Int, CGImage)])? in
+                if Task.isCancelled { return nil }
+                let mosaicCG = IMSTileGridLoader.renderStageMosaicImage(g, visibleChannels: vis, maxEdge: 820)
+                if Task.isCancelled { return nil }
+                var tiles: [(Int, CGImage)] = []
+                tiles.reserveCapacity(g.tiles.count)
+                for t in g.tiles {
+                    if Task.isCancelled { return nil }
+                    if let cg = IMSTileGridLoader.renderTileImage(t, visibleChannels: vis) {
+                        tiles.append((t.id, cg))
+                    }
+                }
+                if Task.isCancelled { return nil }
+                return (mosaicCG, tiles)
             }
+            let rendered = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, myToken == renderToken, let (mosaicCG, tiles) = rendered else { return }
+            if let cg = mosaicCG {
+                mosaicImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+            var dict: [Int: NSImage] = [:]
+            dict.reserveCapacity(tiles.count)
+            for (id, cg) in tiles {
+                dict[id] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+            tileImages = dict
         }
-        tileImages = dict
     }
 }

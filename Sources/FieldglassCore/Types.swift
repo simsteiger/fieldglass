@@ -31,6 +31,43 @@ public enum FieldglassError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
+// MARK: - Intensity Calibration
+
+/// Linear mapping from stored 16-bit display/texture counts back to native source intensity units:
+///   `raw = isInverted ? Double(65535 - Int(u16)) : Double(u16)`
+///   `physical = offset + raw * scale`
+public struct IntensityCalibration: Codable, Equatable, Sendable {
+    public var scale: Double
+    public var offset: Double
+    public var sourceType: String
+    public var isInverted: Bool
+
+    public init(scale: Double = 1.0, offset: Double = 0.0, sourceType: String = "uint16", isInverted: Bool = false) {
+        self.scale = scale
+        self.offset = offset
+        self.sourceType = sourceType
+        self.isInverted = isInverted
+    }
+
+    public static let identity = IntensityCalibration()
+
+    public var isIdentity: Bool {
+        abs(scale - 1.0) < 1e-12 && abs(offset) < 1e-12 && !isInverted
+    }
+
+    @inline(__always)
+    public func physicalValue(forUInt16 u: UInt16) -> Double {
+        let v = isInverted ? Double(65535 - Int(u)) : Double(u)
+        return offset + v * scale
+    }
+
+    public var summaryDescription: String {
+        if isIdentity { return sourceType }
+        let inv = isInverted ? ", inverted" : ""
+        return "\(sourceType) (scale=\(String(format: "%.6g", scale)), offset=\(String(format: "%.6g", offset))\(inv))"
+    }
+}
+
 // MARK: - TIFF Metadata & Plane
 
 public struct TIFFMetadata: Sendable, Equatable {
@@ -53,6 +90,8 @@ public struct TIFFMetadata: Sendable, Equatable {
     public let isFloat32Source: Bool
     public let floatMin: Float?
     public let floatMax: Float?
+    public var isSignedInt16Source: Bool
+    public var intensityCalibration: IntensityCalibration
 
     public init(
         width: Int,
@@ -73,7 +112,9 @@ public struct TIFFMetadata: Sendable, Equatable {
         fileFormat: String? = nil,
         isFloat32Source: Bool = false,
         floatMin: Float? = nil,
-        floatMax: Float? = nil
+        floatMax: Float? = nil,
+        isSignedInt16Source: Bool = false,
+        intensityCalibration: IntensityCalibration = .identity
     ) {
         self.width = width
         self.height = height
@@ -94,6 +135,26 @@ public struct TIFFMetadata: Sendable, Equatable {
         self.isFloat32Source = isFloat32Source
         self.floatMin = floatMin
         self.floatMax = floatMax
+        self.isSignedInt16Source = isSignedInt16Source
+        if intensityCalibration == .identity, isFloat32Source,
+           let lo = floatMin, let hi = floatMax, lo.isFinite, hi.isFinite {
+            let span = Double(hi) - Double(lo)
+            self.intensityCalibration = IntensityCalibration(
+                scale: span > 0 ? span / 65535.0 : 0.0,
+                offset: Double(lo),
+                sourceType: "float32",
+                isInverted: photometricInterpretation == 0
+            )
+        } else if intensityCalibration == .identity, isSignedInt16Source {
+            self.intensityCalibration = IntensityCalibration(
+                scale: 1.0,
+                offset: -32768.0,
+                sourceType: "int16",
+                isInverted: photometricInterpretation == 0
+            )
+        } else {
+            self.intensityCalibration = intensityCalibration
+        }
     }
 
     public init(
@@ -132,6 +193,7 @@ public struct TIFFPlane: Sendable, Equatable {
 
     public var width: Int { metadata.width }
     public var height: Int { metadata.height }
+    public var intensityCalibration: IntensityCalibration { metadata.intensityCalibration }
 
     public init(url: URL, metadata: TIFFMetadata, pixels: [UInt16]) {
         self.url = url
@@ -143,6 +205,12 @@ public struct TIFFPlane: Sendable, Equatable {
     public func sample(x: Int, y: Int) -> UInt16? {
         guard x >= 0, y >= 0, x < width, y < height else { return nil }
         return pixels[y * width + x]
+    }
+
+    /// Widened 32-bit label lookup returning `0` when out of bounds.
+    @inlinable
+    public func maskLabel32(atX x: Int, y: Int) -> UInt32 {
+        sample(x: x, y: y).map(UInt32.init) ?? 0
     }
 }
 
@@ -236,9 +304,23 @@ public struct MaskPlane: Sendable, Equatable {
         return labels[y * width + x]
     }
 
-    /// Compatibility bridge for legacy `UInt16` callers (lossless up to 65,535; clamps higher IDs cleanly).
+    /// Lossless 32-bit label lookup returning `0` when out of bounds.
+    @inlinable
+    public func maskLabel32(atX x: Int, y: Int) -> UInt32 {
+        guard x >= 0, y >= 0, x < width, y < height else { return 0 }
+        let idx = y * width + x
+        guard idx < labels.count else { return 0 }
+        return labels[idx]
+    }
+
+    /// Compatibility display bridge for legacy `UInt16` callers (lossless up to 65,535;
+    /// folds higher IDs modularly into `1...65535` to preserve visual separation instead of clamping into `65535`).
     public func toUInt16TIFFPlane() -> TIFFPlane {
-        let pixels16 = labels.map { UInt16(clamping: $0) }
+        let pixels16: [UInt16] = labels.map { id in
+            if id == 0 { return 0 }
+            if id <= UInt32(UInt16.max) { return UInt16(id) }
+            return UInt16(((id - 1) % 65_535) + 1)
+        }
         let meta = TIFFMetadata(
             width: width,
             height: height,
@@ -289,6 +371,12 @@ public struct ChannelStats: Sendable, Equatable {
     public let smartWhite: UInt16
     public let smartGamma: Float
     public let hasPrecomputedSmartWindow: Bool
+    /// Peak bin of the lower 50% of the 16-bit histogram (camera background pedestal).
+    public let bgMode: Double
+    /// Robust lower-half background noise spread (MAD-scaled sigma) around `bgMode`.
+    public let bgSigma: Double
+    /// Estimated peak-to-background SNR `max(0, (p99 - bgMode) / max(bgSigma, 1.0))`.
+    public let estimatedSNR: Double
 
     public var clippedHighFraction: Double {
         guard totalPixels > 0 else { return 0 }
@@ -319,7 +407,10 @@ public struct ChannelStats: Sendable, Equatable {
         hasDetachedZeroPadding: Bool = false,
         smartBlack: UInt16? = nil,
         smartWhite: UInt16? = nil,
-        smartGamma: Float? = nil
+        smartGamma: Float? = nil,
+        bgMode: Double = 0,
+        bgSigma: Double = 0,
+        estimatedSNR: Double = 0
     ) {
         self.minValue = minValue
         self.maxValue = maxValue
@@ -349,6 +440,9 @@ public struct ChannelStats: Sendable, Equatable {
             self.smartGamma = 1.0
             self.hasPrecomputedSmartWindow = false
         }
+        self.bgMode = bgMode
+        self.bgSigma = bgSigma
+        self.estimatedSNR = estimatedSNR
     }
 }
 
@@ -685,8 +779,10 @@ public struct StackDimensions: Sendable, Equatable {
     public let currentZ: Int
     public let currentT: Int
     public let spacingZUm: Double?
-    /// True when the displayed planes are a computed Max Intensity Projection across all Z slices.
+    /// True when the displayed planes are a computed Z-projection across Z slices.
     public let isMIP: Bool
+    /// Optional 0-based inclusive substack range used when `isMIP` is true (`nil` means full `0...(sizeZ - 1)`).
+    public let zProjectionRange: ClosedRange<Int>?
 
     public var hasZ: Bool { sizeZ > 1 }
     public var hasT: Bool { sizeT > 1 }
@@ -699,15 +795,39 @@ public struct StackDimensions: Sendable, Equatable {
         currentZ: Int = 0,
         currentT: Int = 0,
         spacingZUm: Double? = nil,
-        isMIP: Bool = false
+        isMIP: Bool = false,
+        zProjectionRange: ClosedRange<Int>? = nil
     ) {
-        self.sizeC = max(1, sizeC)
-        self.sizeZ = max(1, sizeZ)
-        self.sizeT = max(1, sizeT)
-        self.currentZ = min(max(0, currentZ), max(0, sizeZ - 1))
-        self.currentT = min(max(0, currentT), max(0, sizeT - 1))
+        let clampedC = max(1, sizeC)
+        let clampedZ = max(1, sizeZ)
+        let clampedT = max(1, sizeT)
+        self.sizeC = clampedC
+        self.sizeZ = clampedZ
+        self.sizeT = clampedT
+        self.currentZ = min(max(0, currentZ), max(0, clampedZ - 1))
+        self.currentT = min(max(0, currentT), max(0, clampedT - 1))
         self.spacingZUm = spacingZUm
         self.isMIP = isMIP
+        if isMIP, let r = zProjectionRange, clampedZ > 1 {
+            let lo = min(max(r.lowerBound, 0), clampedZ - 1)
+            let hi = min(max(r.upperBound, lo), clampedZ - 1)
+            self.zProjectionRange = (lo == 0 && hi == clampedZ - 1) ? nil : (lo...hi)
+        } else {
+            self.zProjectionRange = nil
+        }
+    }
+
+    public func withZSpacing(_ newSpacingZUm: Double?) -> StackDimensions {
+        StackDimensions(
+            sizeC: sizeC,
+            sizeZ: sizeZ,
+            sizeT: sizeT,
+            currentZ: currentZ,
+            currentT: currentT,
+            spacingZUm: newSpacingZUm.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil },
+            isMIP: isMIP,
+            zProjectionRange: zProjectionRange
+        )
     }
 }
 
@@ -1410,6 +1530,7 @@ public struct ROIScopeGeometry: Sendable, Codable, Equatable {
     }
 
     public static func from(roi: ImageJROI, imageWidth: Int, imageHeight: Int) -> ROIScopeGeometry? {
+        guard roi.type.isClosedArea else { return nil }
         let x0 = max(0, min(imageWidth - 1, Int(floor(roi.bounds.minX))))
         let y0 = max(0, min(imageHeight - 1, Int(floor(roi.bounds.minY))))
         let x1 = max(x0 + 1, min(imageWidth, Int(ceil(roi.bounds.maxX))))
@@ -1625,6 +1746,8 @@ public struct ChannelBundle: Sendable, Equatable {
     /// Optional same-dimension uint16 Cellpose label mask auto-discovered in `_masks/` (or next to the image).
     public let maskURL: URL?
     public let maskPlane: TIFFPlane?
+    /// Lossless 32-bit segmentation label plane preserved whenever loaded via `MaskReader` (>65,535 labels).
+    public let maskPlane32: MaskPlane?
     public let maskCellCount: Int
     /// Z-stack / Time-series hyperstack dimensions when `sizeZ > 1` or `sizeT > 1`.
     public let stackDimensions: StackDimensions?
@@ -1655,7 +1778,20 @@ public struct ChannelBundle: Sendable, Equatable {
     }
 
     public var hasMaskOverlay: Bool {
-        maskPlane != nil
+        maskPlane != nil || maskPlane32 != nil
+    }
+
+    /// Lossless 32-bit segmentation mask label lookup at pixel `(x, y)`:
+    /// reads `maskPlane32` when present, else widens `maskPlane` to `UInt32` (`0` when out of bounds or absent).
+    @inlinable
+    public func maskLabel32(atX x: Int, y: Int) -> UInt32 {
+        if let m32 = maskPlane32 {
+            return m32.maskLabel32(atX: x, y: y)
+        }
+        if let m16 = maskPlane, let v = m16.sample(x: x, y: y) {
+            return UInt32(v)
+        }
+        return 0
     }
 
     public var effectivePhysicalSizeYUm: Double? {
@@ -1665,6 +1801,46 @@ public struct ChannelBundle: Sendable, Equatable {
     public var hasValidCalibration: Bool {
         guard let x = physicalSizeXUm else { return false }
         return x.isFinite && x > 0
+    }
+
+    /// Returns a non-destructive copy of this bundle with updated physical XY pixel size and optional Z spacing.
+    public func withPhysicalCalibration(xyUm: Double?, zSpacingUm: Double?) -> ChannelBundle {
+        withPhysicalCalibration(xUm: xyUm, yUm: xyUm, zSpacingUm: zSpacingUm)
+    }
+
+    /// Returns a non-destructive copy of this bundle with updated physical X/Y pixel sizes and optional Z spacing.
+    public func withPhysicalCalibration(xUm: Double?, yUm: Double?, zSpacingUm: Double?) -> ChannelBundle {
+        let validX = xUm.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let validY = yUm.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil } ?? validX
+        let updatedDims = stackDimensions?.withZSpacing(zSpacingUm)
+        return ChannelBundle(
+            title: title,
+            sourceDirectory: sourceDirectory,
+            width: width,
+            height: height,
+            channels: channels,
+            isStandardRGB: isStandardRGB,
+            physicalSizeXUm: validX,
+            physicalSizeYUm: validY,
+            fileFormat: fileFormat,
+            isLabelMask: isLabelMask,
+            maskURL: maskURL,
+            maskPlane: maskPlane,
+            maskPlane32: maskPlane32,
+            maskCellCount: maskCellCount,
+            stackDimensions: updatedDims,
+            sourceURLs: sourceURLs,
+            dipsStages: dipsStages,
+            dipsInfo: dipsInfo,
+            dipsOverview: dipsOverview,
+            stitchOverlay: stitchOverlay,
+            cellTable: cellTable,
+            spotiflow: spotiflow,
+            spotiflowRuns: spotiflowRuns,
+            overviewDownsampleFactor: overviewDownsampleFactor,
+            originalWidth: originalWidth,
+            originalHeight: originalHeight
+        )
     }
 
     public init(
@@ -1680,6 +1856,7 @@ public struct ChannelBundle: Sendable, Equatable {
         isLabelMask: Bool = false,
         maskURL: URL? = nil,
         maskPlane: TIFFPlane? = nil,
+        maskPlane32: MaskPlane? = nil,
         maskCellCount: Int = 0,
         stackDimensions: StackDimensions? = nil,
         sourceURLs: [URL] = [],
@@ -1705,7 +1882,8 @@ public struct ChannelBundle: Sendable, Equatable {
         self.fileFormat = fileFormat
         self.isLabelMask = isLabelMask
         self.maskURL = maskURL
-        self.maskPlane = maskPlane
+        self.maskPlane = maskPlane ?? maskPlane32?.toUInt16TIFFPlane()
+        self.maskPlane32 = maskPlane32
         self.maskCellCount = maskCellCount
         self.stackDimensions = stackDimensions
         self.sourceURLs = sourceURLs
@@ -1724,7 +1902,7 @@ public struct ChannelBundle: Sendable, Equatable {
 
 // MARK: - Spotiflow Subpixel Spot Detections
 
-public struct SpotiflowSpot: Identifiable, Sendable, Equatable {
+public struct SpotiflowSpot: Identifiable, Sendable, Equatable, Codable {
     public let id: Int
     public let xPx: Double
     public let yPx: Double
@@ -1732,7 +1910,7 @@ public struct SpotiflowSpot: Identifiable, Sendable, Equatable {
     public let probability: Double
     public let wavelengthNm: Int?
     public let channelLabel: String
-    public let cellID: UInt16?
+    public let cellID: UInt32?
     public let peakIntensity: UInt16?
 
     public var isInsideCell: Bool { (cellID ?? 0) > 0 }
@@ -1745,7 +1923,7 @@ public struct SpotiflowSpot: Identifiable, Sendable, Equatable {
         probability: Double,
         wavelengthNm: Int? = nil,
         channelLabel: String,
-        cellID: UInt16? = nil,
+        cellID: UInt32? = nil,
         peakIntensity: UInt16? = nil
     ) {
         self.id = id
@@ -1757,6 +1935,23 @@ public struct SpotiflowSpot: Identifiable, Sendable, Equatable {
         self.channelLabel = channelLabel
         self.cellID = cellID
         self.peakIntensity = peakIntensity
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, xPx, yPx, zPx, probability, wavelengthNm, channelLabel, cellID, peakIntensity
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        xPx = try c.decode(Double.self, forKey: .xPx)
+        yPx = try c.decode(Double.self, forKey: .yPx)
+        zPx = try c.decodeIfPresent(Double.self, forKey: .zPx)
+        probability = try c.decode(Double.self, forKey: .probability)
+        wavelengthNm = try c.decodeIfPresent(Int.self, forKey: .wavelengthNm)
+        channelLabel = try c.decode(String.self, forKey: .channelLabel)
+        cellID = try c.decodeIfPresent(UInt32.self, forKey: .cellID)
+        peakIntensity = try c.decodeIfPresent(UInt16.self, forKey: .peakIntensity)
     }
 
     private static let genericUnassignedChannelLabels: Set<String> = [
@@ -1903,6 +2098,7 @@ public struct SpotiflowChannelSummary: Identifiable, Sendable, Equatable {
     public let meanProbability: Double
     public let spotsInCells: Int
     public let spotsOutsideCells: Int
+    public let skippedRowCount: Int
 
     public init(
         id: String,
@@ -1914,7 +2110,8 @@ public struct SpotiflowChannelSummary: Identifiable, Sendable, Equatable {
         medianProbability: Double,
         meanProbability: Double,
         spotsInCells: Int,
-        spotsOutsideCells: Int
+        spotsOutsideCells: Int,
+        skippedRowCount: Int = 0
     ) {
         self.id = id
         self.wavelengthNm = wavelengthNm
@@ -1926,6 +2123,7 @@ public struct SpotiflowChannelSummary: Identifiable, Sendable, Equatable {
         self.meanProbability = meanProbability
         self.spotsInCells = spotsInCells
         self.spotsOutsideCells = spotsOutsideCells
+        self.skippedRowCount = max(0, skippedRowCount)
     }
 }
 
@@ -1947,10 +2145,12 @@ public struct SpotiflowDataset: Sendable, Equatable {
     public let spots: [SpotiflowSpot]
     public let defaultThreshold: Double
     /// Cell ID -> [wavelengthNm (or 0 if untagged) -> spot count].
-    public let spotsPerCell: [UInt16: [Int: Int]]
-    public let totalSpotsPerCell: [UInt16: Int]
+    public let spotsPerCell: [UInt32: [Int: Int]]
+    public let totalSpotsPerCell: [UInt32: Int]
     public let denseCluster: SpotiflowCluster?
     public let modelName: String?
+    /// Count of malformed or unparseable CSV rows skipped during import (e.g. non-numeric coordinates or probability).
+    public let skippedRowCount: Int
 
     public var totalCount: Int { spots.count }
     public var hasHeatmaps: Bool { channels.contains { $0.heatmapURL != nil } }
@@ -1960,10 +2160,11 @@ public struct SpotiflowDataset: Sendable, Equatable {
         channels: [SpotiflowChannelSummary],
         spots: [SpotiflowSpot],
         defaultThreshold: Double = 0.5,
-        spotsPerCell: [UInt16: [Int: Int]] = [:],
-        totalSpotsPerCell: [UInt16: Int] = [:],
+        spotsPerCell: [UInt32: [Int: Int]] = [:],
+        totalSpotsPerCell: [UInt32: Int] = [:],
         denseCluster: SpotiflowCluster? = nil,
-        modelName: String? = nil
+        modelName: String? = nil,
+        skippedRowCount: Int = 0
     ) {
         self.sourceDirectory = sourceDirectory
         self.channels = channels
@@ -1973,6 +2174,7 @@ public struct SpotiflowDataset: Sendable, Equatable {
         self.totalSpotsPerCell = totalSpotsPerCell
         self.denseCluster = denseCluster
         self.modelName = modelName
+        self.skippedRowCount = max(0, skippedRowCount)
     }
 }
 
@@ -2096,9 +2298,9 @@ public struct SpotiflowColocalizedPair: Identifiable, Sendable, Equatable {
     public let spotB: SpotiflowSpot
     public let distancePx: Double
     public let distanceNm: Double?
-    public let cellID: UInt16?
+    public let cellID: UInt32?
 
-    public init(id: Int, spotA: SpotiflowSpot, spotB: SpotiflowSpot, distancePx: Double, distanceNm: Double?, cellID: UInt16?) {
+    public init(id: Int, spotA: SpotiflowSpot, spotB: SpotiflowSpot, distancePx: Double, distanceNm: Double?, cellID: UInt32?) {
         self.id = id
         self.spotA = spotA
         self.spotB = spotB
@@ -2121,7 +2323,7 @@ public struct SpotiflowColocalizationSummary: Sendable, Equatable {
     public let meanDistancePx: Double
     public let medianDistancePx: Double
     public let colocalizedSpotIDs: Set<Int>
-    public let perCellColocalized: [UInt16: Int]
+    public let perCellColocalized: [UInt32: Int]
     public let topPairs: [SpotiflowColocalizedPair]
 
     public var fractionOfA: Double { totalA > 0 ? Double(colocalizedCount) / Double(totalA) : 0 }
@@ -2143,7 +2345,7 @@ public struct SpotiflowColocalizationSummary: Sendable, Equatable {
         meanDistancePx: Double,
         medianDistancePx: Double,
         colocalizedSpotIDs: Set<Int>,
-        perCellColocalized: [UInt16: Int],
+        perCellColocalized: [UInt32: Int],
         topPairs: [SpotiflowColocalizedPair]
     ) {
         self.channelALabel = channelALabel
@@ -2168,7 +2370,7 @@ public enum SpotInvestigationScope: Sendable, Equatable, Hashable {
     case fullImage
     case viewport(minX: Double, minY: Double, maxX: Double, maxY: Double)
     case region(minX: Double, minY: Double, maxX: Double, maxY: Double)
-    case cell(UInt16)
+    case cell(UInt32)
     case spotNeighborhood(spotID: Int, centerX: Double, centerY: Double, radiusPx: Double)
 
     public var shortLabel: String {
@@ -2210,7 +2412,7 @@ public struct SpotiflowAnalyticsSummary: Sendable, Equatable {
     public let perChannelTotal: [String: Int]
     public let perChannelPassing: [String: Int]
     /// Ranked `(cellID, spotCount)` pairs sorted descending by count (capped at top 80 cells).
-    public let topCells: [(cellID: UInt16, count: Int)]
+    public let topCells: [(cellID: UInt32, count: Int)]
     public let totalCellsWithSpots: Int
     public let meanSpotsPerCell: Double
     /// Bounded top-K spots (default 300) selected in O(N) without sorting the full 110k array.
@@ -2233,7 +2435,7 @@ public struct SpotiflowAnalyticsSummary: Sendable, Equatable {
         probabilityBins: [Int],
         perChannelTotal: [String: Int],
         perChannelPassing: [String: Int],
-        topCells: [(cellID: UInt16, count: Int)],
+        topCells: [(cellID: UInt32, count: Int)],
         totalCellsWithSpots: Int,
         meanSpotsPerCell: Double,
         topSpots: [SpotiflowSpot]

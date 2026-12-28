@@ -29,6 +29,7 @@ struct FijiRoundTripNotice: Identifiable, Equatable, Sendable {
     enum Kind: Sendable, Equatable {
         case imageEdited
         case bigWarpLandmarksUpdated
+        case bUnwarpJTransformUpdated
         case roiSetUpdated
     }
     let id = UUID()
@@ -51,7 +52,17 @@ final class FijiRoundTripWatcher {
         var lastSize: Int64?
     }
 
+    private struct DirectorySuffixTarget {
+        let dirURL: URL
+        let suffixes: [String]
+        let kind: FijiRoundTripNotice.Kind
+        var label: String
+        /// Snapshot of known matching files (`standardizedPath -> (modDate, size)`) so only fresh or updated saves fire.
+        var knownFiles: [String: (mod: Date?, size: Int64)]
+    }
+
     private var targets: [Target] = []
+    private var directoryTargets: [DirectorySuffixTarget] = []
     private var sources: [DispatchSourceFileSystemObject] = []
     private var fds: [Int32] = []
     private var watchedDirPaths: Set<String> = []
@@ -75,6 +86,7 @@ final class FijiRoundTripWatcher {
         fds.removeAll()
         watchedDirPaths.removeAll()
         targets.removeAll()
+        directoryTargets.removeAll()
     }
 
     func watch(url: URL, kind: FijiRoundTripNotice.Kind, label: String) {
@@ -93,6 +105,56 @@ final class FijiRoundTripWatcher {
         }
         targets.append(Target(url: std, kind: kind, label: label, lastMod: mod, lastSize: size))
         ensureWatchingDirectory(std.deletingLastPathComponent())
+    }
+
+    /// Watches `dirURL` for any newly written or updated file whose lowercased name ends with one of `suffixes`
+    /// (e.g. `["_direct_transf.txt", "_inverse_transf.txt", "_transf.txt"]` emitted by Fiji `bUnwarpJ`).
+    func watchDirectory(
+        _ dirURL: URL,
+        matchingSuffixes suffixes: [String],
+        kind: FijiRoundTripNotice.Kind,
+        label: String
+    ) {
+        let stdDir = dirURL.standardizedFileURL
+        try? FileManager.default.createDirectory(at: stdDir, withIntermediateDirectories: true)
+        let lowerSuffixes = suffixes.map { $0.lowercased() }
+        let snapshot = Self.scanMatchingFiles(in: stdDir, lowerSuffixes: lowerSuffixes)
+        if let idx = directoryTargets.firstIndex(where: { $0.dirURL == stdDir && $0.kind == kind }) {
+            directoryTargets[idx].label = label
+            directoryTargets[idx].knownFiles = snapshot
+            ensureWatchingDirectory(stdDir)
+            return
+        }
+        directoryTargets.append(DirectorySuffixTarget(
+            dirURL: stdDir,
+            suffixes: lowerSuffixes,
+            kind: kind,
+            label: label,
+            knownFiles: snapshot
+        ))
+        ensureWatchingDirectory(stdDir)
+    }
+
+    private static func scanMatchingFiles(
+        in dirURL: URL,
+        lowerSuffixes: [String]
+    ) -> [String: (mod: Date?, size: Int64)] {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: dirURL,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [:] }
+        var map: [String: (mod: Date?, size: Int64)] = [:]
+        for item in items {
+            let name = item.lastPathComponent.lowercased()
+            guard lowerSuffixes.contains(where: { name.hasSuffix($0) }) else { continue }
+            guard let attrs = try? fm.attributesOfItem(atPath: item.path) else { continue }
+            let mod = attrs[.modificationDate] as? Date
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            map[item.standardizedFileURL.path] = (mod: mod, size: size)
+        }
+        return map
     }
 
     private func ensureWatchingDirectory(_ dir: URL) {
@@ -120,11 +182,12 @@ final class FijiRoundTripWatcher {
     }
 
     /// Requires 2 consecutive matching `(fileSize, modDate)` checks 250 ms apart before firing callbacks
-    /// so Fiji finishes flushing large TIFFs and `bigwarp_landmarks.csv` writes completely.
+    /// so Fiji finishes flushing large TIFFs, `bigwarp_landmarks.csv`, and `*_direct_transf.txt` writes completely.
     private func scheduleStabilityCheck() {
         stabilityCheckTask?.cancel()
         stabilityCheckTask = Task { @MainActor [weak self] in
             var previous: [Int: (size: Int64, mod: Date?)] = [:]
+            var previousDirFiles: [String: (size: Int64, mod: Date?)] = [:]
             for _ in 0..<24 {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, let self else { return }
@@ -159,6 +222,34 @@ final class FijiRoundTripWatcher {
                         pendingUnstable = true
                     }
                 }
+
+                for dIdx in self.directoryTargets.indices {
+                    let dt = self.directoryTargets[dIdx]
+                    let scanned = Self.scanMatchingFiles(in: dt.dirURL, lowerSuffixes: dt.suffixes)
+                    for (path, info) in scanned {
+                        let known = dt.knownFiles[path]
+                        let changed = info.size > 0 && (known == nil || known?.mod != info.mod || known?.size != info.size)
+                        guard changed else {
+                            previousDirFiles.removeValue(forKey: path)
+                            continue
+                        }
+                        if let prev = previousDirFiles[path], prev.size == info.size, prev.mod == info.mod {
+                            self.directoryTargets[dIdx].knownFiles[path] = info
+                            previousDirFiles.removeValue(forKey: path)
+                            let fileURL = URL(fileURLWithPath: path)
+                            self.onUpdate(FijiRoundTripNotice(
+                                kind: dt.kind,
+                                fileURL: fileURL,
+                                label: fileURL.lastPathComponent,
+                                detectedAt: Date()
+                            ))
+                        } else {
+                            previousDirFiles[path] = (size: info.size, mod: info.mod)
+                            pendingUnstable = true
+                        }
+                    }
+                }
+
                 if !pendingUnstable {
                     self.stabilityCheckTask = nil
                     return
@@ -272,6 +363,95 @@ enum FijiAutoRunInstaller {
     }
 }
 
+/// Shared SingleInstance macro handoff helper with cold-start RMI stub waiting so rapid launches
+/// across BigWarp, bUnwarpJ, and RS-FISH never fail during Fiji JVM warm-up or spawn duplicate Fiji apps.
+@MainActor
+private enum FijiMacroHandoff {
+    static func launchMacro(
+        exe: URL,
+        macroURL: URL,
+        noStubError: String,
+        successMessage: String,
+        failurePrefix: String,
+        report: @escaping @MainActor (String, Bool) -> Void
+    ) {
+        func spawn(existing: NSRunningApplication?, liveStub: FijiBridge.LiveStubInfo?) {
+            let proc = Process()
+            proc.executableURL = exe
+            var env = ProcessInfo.processInfo.environment
+            if let liveStub {
+                if let disp = liveStub.matchingDisplayEnv {
+                    env["DISPLAY"] = disp
+                } else {
+                    env.removeValue(forKey: "DISPLAY")
+                }
+            }
+            proc.environment = env
+            proc.arguments = ["--force-single-instance", "--no-splash", "-macro", macroURL.path]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                if existing == nil {
+                    FijiBridge.recordColdLaunch()
+                }
+                let pid = proc.processIdentifier
+                let existingAfter = existing ?? FijiBridge.runningFijiApp()
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(existing != nil ? 700 : 1200))
+                    (existingAfter ?? FijiBridge.runningFijiApp() ?? NSRunningApplication(processIdentifier: pid))?.activate()
+                }
+                report(successMessage, false)
+            } catch {
+                report("\(failurePrefix): \(error.localizedDescription)", true)
+            }
+        }
+
+        let existing = FijiBridge.runningFijiApp()
+        if let existing, let liveStub = FijiBridge.findLiveSingleInstanceStub(for: existing, port: 7) {
+            spawn(existing: existing, liveStub: liveStub)
+            return
+        }
+        // Check cold-start grace BEFORE treating `existing == nil` as a fresh cold launch so a second
+        // click during Fiji's initial JVM boot (before NSRunningApplication registers) never purges
+        // stubs or spawns a duplicate Fiji process.
+        if FijiBridge.isWithinColdStartGrace(for: existing) {
+            report("Waiting for Fiji startup to complete…", false)
+            Task { @MainActor in
+                for _ in 0..<30 {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    let running = FijiBridge.runningFijiApp()
+                    if running == nil {
+                        if FijiBridge.isWithinColdStartGrace(for: nil) {
+                            continue
+                        }
+                        FijiBridge.purgeStaleSingleInstanceStubs(port: 7)
+                        spawn(existing: nil, liveStub: nil)
+                        return
+                    }
+                    if let stub = FijiBridge.findLiveSingleInstanceStub(for: running, port: 7) {
+                        spawn(existing: running, liveStub: stub)
+                        return
+                    }
+                }
+                if FijiBridge.runningFijiApp() == nil && !FijiBridge.isWithinColdStartGrace(for: nil) {
+                    FijiBridge.purgeStaleSingleInstanceStubs(port: 7)
+                    spawn(existing: nil, liveStub: nil)
+                    return
+                }
+                report(noStubError, true)
+            }
+            return
+        }
+        if existing == nil {
+            FijiBridge.purgeStaleSingleInstanceStubs(port: 7)
+            spawn(existing: nil, liveStub: nil)
+            return
+        }
+        report(noStubError, true)
+    }
+}
+
 /// Launches Fiji's BigWarp plugin with the active Primary (fixed) and Partner (moving) images plus
 /// Fieldglass's current `bigwarp_landmarks.csv` so TPS/affine refinement round-trips cleanly.
 @MainActor
@@ -282,15 +462,15 @@ enum FijiBigWarpLauncher {
 
     static func buildBigWarpMacro(fixedURL: URL, movingURL: URL, landmarksCSV: URL) -> String {
         func esc(_ p: String) -> String {
-            p.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
+            FijiBridge.escapeMacroString(p)
         }
-        func escBracketParam(_ p: String) -> String {
-            esc(p).replacingOccurrences(of: "]", with: "\\]")
+        func bracketPath(_ url: URL, mustExist: Bool) -> String {
+            let safe = FijiBridge.stageBracketSafeURL(url, mustExist: mustExist).url
+            return esc(safe.path).replacingOccurrences(of: "]", with: "\\]")
         }
         func openCmd(for url: URL) -> String {
             if bioFormatsExtensions.contains(url.pathExtension.lowercased()) {
-                return "run(\"Bio-Formats Importer\", \"open=[\(escBracketParam(url.path))] color_mode=Composite view=Hyperstack stack_order=XYCZT series_1\");"
+                return "run(\"Bio-Formats Importer\", \"open=[\(bracketPath(url, mustExist: true))] color_mode=Composite view=Hyperstack stack_order=XYCZT series_1\");"
             }
             return "open(\"\(esc(url.path))\");"
         }
@@ -300,7 +480,7 @@ enum FijiBigWarpLauncher {
         fg_fixed = getTitle();
         \(openCmd(for: movingURL))
         fg_moving = getTitle();
-        run("Big Warp", "moving_image=[" + fg_moving + "] target_image=[" + fg_fixed + "] landmarks=[\(escBracketParam(landmarksCSV.path))] apply");
+        run("Big Warp", "moving_image=[" + fg_moving + "] target_image=[" + fg_fixed + "] landmarks=[\(bracketPath(landmarksCSV, mustExist: false))] apply");
         showStatus("Fieldglass BigWarp ready — save landmarks to \(esc(landmarksCSV.lastPathComponent)) to sync back");
         """
     }
@@ -332,7 +512,34 @@ enum FijiBigWarpLauncher {
             report("BigWarp plugin is not installed in \(app.lastPathComponent). In Fiji open Help › Update… › Manage Update Sites and enable “BigDataViewer” (or refine landmarks directly inside Fieldglass's Spatial Workbench).", true)
             return
         }
-        let macro = buildBigWarpMacro(fixedURL: fixedURL, movingURL: movingURL, landmarksCSV: landmarksCSV)
+        var effectiveFixed = fixedURL
+        if bioFormatsExtensions.contains(fixedURL.pathExtension.lowercased()), fixedURL.path.contains("]") {
+            let staged = FijiBridge.stageBracketSafeURL(fixedURL, mustExist: true)
+            if let warning = staged.warning {
+                report(warning, true)
+                return
+            }
+            effectiveFixed = staged.url
+        }
+        var effectiveMoving = movingURL
+        if bioFormatsExtensions.contains(movingURL.pathExtension.lowercased()), movingURL.path.contains("]") {
+            let staged = FijiBridge.stageBracketSafeURL(movingURL, mustExist: true)
+            if let warning = staged.warning {
+                report(warning, true)
+                return
+            }
+            effectiveMoving = staged.url
+        }
+        var effectiveLandmarks = landmarksCSV
+        if landmarksCSV.path.contains("]") {
+            let staged = FijiBridge.stageBracketSafeURL(landmarksCSV, mustExist: false)
+            if let warning = staged.warning {
+                report(warning, true)
+                return
+            }
+            effectiveLandmarks = staged.url
+        }
+        let macro = buildBigWarpMacro(fixedURL: effectiveFixed, movingURL: effectiveMoving, landmarksCSV: effectiveLandmarks)
         let macroURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("fieldglass-bigwarp-\(UUID().uuidString.prefix(8)).ijm")
         do {
@@ -341,36 +548,118 @@ enum FijiBigWarpLauncher {
             report("Could not write BigWarp macro: \(error.localizedDescription)", true)
             return
         }
-        let existing = FijiBridge.runningFijiApp()
-        if existing == nil {
-            FijiBridge.purgeStaleSingleInstanceStubs(port: 7)
+        FijiMacroHandoff.launchMacro(
+            exe: exe,
+            macroURL: macroURL,
+            noStubError: "Fiji is running without a live SingleInstance RMI stub — restart Fiji once or open BigWarp directly from Plugins › BigDataViewer › Big Warp",
+            successMessage: "Launched Fiji BigWarp — save landmarks to sync live into Fieldglass",
+            failurePrefix: "BigWarp launch failed",
+            report: report
+        )
+    }
+}
+
+/// Launches Fiji's `bUnwarpJ` elastic B-spline registration plugin with the active Primary (fixed) and Partner (moving)
+/// images, sets the default save directory to `outputDir`, and arms live round-trip watching for `*_direct_transf.txt`.
+@MainActor
+enum FijiBUnwarpJLauncher {
+    private static let bioFormatsExtensions: Set<String> = [
+        "ims", "czi", "nd2", "lif", "lsm", "oib", "oif", "vsi", "btf", "tf8", "qptiff", "svs", "zarr",
+    ]
+
+    static func buildBUnwarpJMacro(fixedURL: URL, movingURL: URL, outputDir: URL) -> String {
+        func esc(_ p: String) -> String {
+            FijiBridge.escapeMacroString(p)
         }
-        let liveStub = existing != nil ? FijiBridge.findLiveSingleInstanceStub(for: existing, port: 7) : nil
-        if existing != nil && liveStub == nil {
-            report("Fiji is running without a live SingleInstance RMI stub — restart Fiji once or open BigWarp directly from Plugins › BigDataViewer › Big Warp", true)
+        func bracketPath(_ url: URL) -> String {
+            let safe = FijiBridge.stageBracketSafeURL(url, mustExist: true).url
+            return esc(safe.path).replacingOccurrences(of: "]", with: "\\]")
+        }
+        func openCmd(for url: URL) -> String {
+            if bioFormatsExtensions.contains(url.pathExtension.lowercased()) {
+                return "run(\"Bio-Formats Importer\", \"open=[\(bracketPath(url))] color_mode=Composite view=Hyperstack stack_order=XYCZT series_1\");"
+            }
+            return "open(\"\(esc(url.path))\");"
+        }
+        let dirPath = outputDir.path.hasSuffix("/") ? outputDir.path : (outputDir.path + "/")
+        return """
+        // Auto-generated by Fieldglass for Fiji bUnwarpJ elastic B-spline registration
+        call("ij.io.OpenDialog.setDefaultDirectory", "\(esc(dirPath))");
+        \(openCmd(for: fixedURL))
+        \(openCmd(for: movingURL))
+        run("bUnwarpJ");
+        showStatus("Fieldglass bUnwarpJ ready — enable Save Transformations and save *_direct_transf.txt into \(esc(outputDir.lastPathComponent))");
+        """
+    }
+
+    static func isBUnwarpJInstalled(in fijiAppURL: URL? = nil) -> Bool {
+        guard let app = fijiAppURL ?? FijiBridge.fijiURL() else { return false }
+        let fm = FileManager.default
+        for subdir in ["jars", "plugins"] {
+            let dir = app.appendingPathComponent(subdir)
+            if let items = try? fm.contentsOfDirectory(atPath: dir.path),
+               items.contains(where: { $0.localizedCaseInsensitiveContains("bunwarpj") }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func launch(
+        fixedURL: URL,
+        movingURL: URL,
+        outputDir: URL,
+        report: @escaping @MainActor (String, Bool) -> Void
+    ) {
+        guard let app = FijiAutoRunInstaller.resolvedFijiAppURL(), let exe = FijiBridge.fijiExecutable(in: app) else {
+            report("Fiji.app was not found in \(FijiAutoRunInstaller.standardInstallLocationsDescription)", true)
             return
         }
-        let proc = Process()
-        proc.executableURL = exe
-        var env = ProcessInfo.processInfo.environment
-        if let liveStub {
-            if let disp = liveStub.matchingDisplayEnv { env["DISPLAY"] = disp } else { env.removeValue(forKey: "DISPLAY") }
+        guard isBUnwarpJInstalled(in: app) else {
+            report("bUnwarpJ plugin is not installed in \(app.lastPathComponent). In Fiji open Help › Update… › Manage Update Sites and ensure Fiji's core plugins include bUnwarpJ.", true)
+            return
         }
-        proc.environment = env
-        proc.arguments = ["--force-single-instance", "--no-splash", "-macro", macroURL.path]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
         do {
-            try proc.run()
-            let existing = FijiBridge.runningFijiApp()
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(700))
-                (existing ?? FijiBridge.runningFijiApp())?.activate()
-            }
-            report("Launched Fiji BigWarp — save landmarks to sync live into Fieldglass", false)
+            try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
         } catch {
-            report("BigWarp launch failed: \(error.localizedDescription)", true)
+            report("Could not create bUnwarpJ output folder: \(error.localizedDescription)", true)
+            return
         }
+        var effectiveFixed = fixedURL
+        if bioFormatsExtensions.contains(fixedURL.pathExtension.lowercased()), fixedURL.path.contains("]") {
+            let staged = FijiBridge.stageBracketSafeURL(fixedURL, mustExist: true)
+            if let warning = staged.warning {
+                report(warning, true)
+                return
+            }
+            effectiveFixed = staged.url
+        }
+        var effectiveMoving = movingURL
+        if bioFormatsExtensions.contains(movingURL.pathExtension.lowercased()), movingURL.path.contains("]") {
+            let staged = FijiBridge.stageBracketSafeURL(movingURL, mustExist: true)
+            if let warning = staged.warning {
+                report(warning, true)
+                return
+            }
+            effectiveMoving = staged.url
+        }
+        let macro = buildBUnwarpJMacro(fixedURL: effectiveFixed, movingURL: effectiveMoving, outputDir: outputDir)
+        let macroURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fieldglass-bunwarpj-\(UUID().uuidString.prefix(8)).ijm")
+        do {
+            try macro.write(to: macroURL, atomically: true, encoding: .utf8)
+        } catch {
+            report("Could not write bUnwarpJ macro: \(error.localizedDescription)", true)
+            return
+        }
+        FijiMacroHandoff.launchMacro(
+            exe: exe,
+            macroURL: macroURL,
+            noStubError: "Fiji is running without a live SingleInstance RMI stub — restart Fiji once or open Plugins › Registration › bUnwarpJ directly",
+            successMessage: "Launched Fiji bUnwarpJ — save *_direct_transf.txt to sync live into Fieldglass",
+            failurePrefix: "bUnwarpJ launch failed",
+            report: report
+        )
     }
 }
 
@@ -506,8 +795,15 @@ enum FijiRSFishLauncher {
         "ims", "czi", "nd2", "lif", "lsm", "oib", "oif", "vsi", "btf", "tf8", "qptiff", "svs", "zarr",
     ]
 
-    static func isRSFishInstalled(in fijiAppURL: URL? = nil) -> Bool {
-        guard let app = fijiAppURL ?? FijiBridge.fijiURL() else { return false }
+    private static var cachedRSFishStatusByPath: [String: Bool] = [:]
+    private static var lastCachedRSFishStatus: Bool? = nil
+
+    /// Returns the most recent session-cached RS-FISH installation check without touching disk.
+    static var isRSFishInstalledCached: Bool? {
+        lastCachedRSFishStatus
+    }
+
+    nonisolated private static func scanRSFishInstalled(in app: URL) -> Bool {
         let fm = FileManager.default
         func matchesRSFish(_ name: String) -> Bool {
             name.localizedCaseInsensitiveContains("rs-fish")
@@ -535,35 +831,75 @@ enum FijiRSFishLauncher {
         return false
     }
 
+    /// Checks whether Fiji's RS-FISH plugin is installed off the main actor, caching the result
+    /// per Fiji.app path for the session unless `forceRefresh` is `true`.
+    static func checkRSFishInstalledAsync(in fijiAppURL: URL? = nil, forceRefresh: Bool = false) async -> Bool {
+        guard let app = fijiAppURL ?? FijiBridge.fijiURL() else {
+            lastCachedRSFishStatus = false
+            return false
+        }
+        let key = app.standardizedFileURL.path
+        if !forceRefresh, let cached = cachedRSFishStatusByPath[key] {
+            lastCachedRSFishStatus = cached
+            return cached
+        }
+        let installed = await Task.detached(priority: .utility) {
+            scanRSFishInstalled(in: app)
+        }.value
+        cachedRSFishStatusByPath[key] = installed
+        lastCachedRSFishStatus = installed
+        return installed
+    }
+
+    static func isRSFishInstalled(in fijiAppURL: URL? = nil, forceRefresh: Bool = false) -> Bool {
+        guard let app = fijiAppURL ?? FijiBridge.fijiURL() else {
+            lastCachedRSFishStatus = false
+            return false
+        }
+        let key = app.standardizedFileURL.path
+        if !forceRefresh, let cached = cachedRSFishStatusByPath[key] {
+            lastCachedRSFishStatus = cached
+            return cached
+        }
+        let installed = scanRSFishInstalled(in: app)
+        cachedRSFishStatusByPath[key] = installed
+        lastCachedRSFishStatus = installed
+        return installed
+    }
+
     static func buildMacro(imageURL: URL, outputCSVURL: URL, params: FijiRSFishParams) -> String {
         func esc(_ p: String) -> String {
-            p.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
+            FijiBridge.escapeMacroString(p)
         }
-        func escBracketParam(_ p: String) -> String {
-            esc(p).replacingOccurrences(of: "]", with: "\\]")
+        func bracketPath(_ url: URL, mustExist: Bool) -> String {
+            let safe = FijiBridge.stageBracketSafeURL(url, mustExist: mustExist).url
+            return esc(safe.path).replacingOccurrences(of: "]", with: "\\]")
         }
         let ext = imageURL.pathExtension.lowercased()
         let openCmd: String = bioFormatsExtensions.contains(ext)
-            ? "run(\"Bio-Formats Importer\", \"open=[\(escBracketParam(imageURL.path))] color_mode=Grayscale view=Hyperstack stack_order=XYCZT series_1\");"
+            ? "run(\"Bio-Formats Importer\", \"open=[\(bracketPath(imageURL, mustExist: true))] color_mode=Grayscale view=Hyperstack stack_order=XYCZT series_1\");"
             : "open(\"\(esc(imageURL.path))\");"
         let anisoStr = String(format: "%.4f", max(0.05, params.anisotropy))
         let roiFlag = params.addToROIManager ? " add" : ""
-        let csvBracket = escBracketParam(outputCSVURL.path)
+        let csvBracket = bracketPath(outputCSVURL, mustExist: false)
         let csvQuoted = esc(outputCSVURL.path)
 
         if params.interactive {
             // Interactive mode opens RS-FISH's live DoG + RANSAC slider preview with exact image min/max.
-            // Once the user clicks OK in RS-FISH, the macro saves the "smFISH localizations" table to CSV
-            // so Fieldglass's watcher ingests it automatically as a new spot layer.
+            // Close any stale "smFISH localizations" table before running so cancelling never re-saves
+            // detections from an earlier run, and close it again after saving so subsequent runs stay clean.
             return """
             // Auto-generated by Fieldglass for Fiji RS-FISH (Interactive Mode)
             \(openCmd)
             fg_img = getTitle();
+            if (isOpen("smFISH localizations")) {
+                close("smFISH localizations");
+            }
             run("RS-FISH", "image=[" + fg_img + "] mode=Interactive anisotropy=\(anisoStr) robust_fitting=RANSAC compute_min/max use_anisotropy spot_intensity=[\(params.intensityMethod.rawValue)]\(roiFlag)");
             if (isOpen("smFISH localizations")) {
                 selectWindow("smFISH localizations");
                 saveAs("Results", "\(csvQuoted)");
+                close("smFISH localizations");
                 showStatus("Fieldglass RS-FISH saved detections to \(esc(outputCSVURL.lastPathComponent))");
             }
             """
@@ -643,7 +979,25 @@ enum FijiRSFishLauncher {
             report("Could not create RS-FISH output folder: \(error.localizedDescription)", true)
             return
         }
-        let macro = buildMacro(imageURL: imageURL, outputCSVURL: outputCSVURL, params: params)
+        var effectiveImage = imageURL
+        if bioFormatsExtensions.contains(imageURL.pathExtension.lowercased()), imageURL.path.contains("]") {
+            let staged = FijiBridge.stageBracketSafeURL(imageURL, mustExist: true)
+            if let warning = staged.warning {
+                report(warning, true)
+                return
+            }
+            effectiveImage = staged.url
+        }
+        var effectiveOutputCSV = outputCSVURL
+        if !params.interactive, outputCSVURL.path.contains("]") {
+            let staged = FijiBridge.stageBracketSafeURL(outputCSVURL, mustExist: false)
+            if let warning = staged.warning {
+                report(warning, true)
+                return
+            }
+            effectiveOutputCSV = staged.url
+        }
+        let macro = buildMacro(imageURL: effectiveImage, outputCSVURL: effectiveOutputCSV, params: params)
         let macroURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("fieldglass-rsfish-\(UUID().uuidString.prefix(8)).ijm")
         do {
@@ -652,39 +1006,17 @@ enum FijiRSFishLauncher {
             report("Could not write RS-FISH macro: \(error.localizedDescription)", true)
             return
         }
-        let existing = FijiBridge.runningFijiApp()
-        if existing == nil {
-            FijiBridge.purgeStaleSingleInstanceStubs(port: 7)
-        }
-        let liveStub = existing != nil ? FijiBridge.findLiveSingleInstanceStub(for: existing, port: 7) : nil
-        if existing != nil && liveStub == nil {
-            report("Fiji is running without a live SingleInstance RMI stub — restart Fiji once or run Plugins › RS-FISH › RS-FISH directly", true)
-            return
-        }
-        let proc = Process()
-        proc.executableURL = exe
-        var env = ProcessInfo.processInfo.environment
-        if let liveStub {
-            if let disp = liveStub.matchingDisplayEnv { env["DISPLAY"] = disp } else { env.removeValue(forKey: "DISPLAY") }
-        }
-        proc.environment = env
-        proc.arguments = ["--force-single-instance", "--no-splash", "-macro", macroURL.path]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            let existingAfter = FijiBridge.runningFijiApp()
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(700))
-                (existingAfter ?? FijiBridge.runningFijiApp())?.activate()
-            }
-            let modeDesc = params.interactive
-                ? "Launched Fiji RS-FISH (Interactive) — click OK in Fiji to auto-import"
-                : String(format: "Launched Fiji RS-FISH (σ=%.1f, thr=%.4f, min=%.0f)", params.sigma, params.dogThreshold, params.spotIntensityThreshold)
-            report(modeDesc, false)
-        } catch {
-            report("RS-FISH launch failed: \(error.localizedDescription)", true)
-        }
+        let modeDesc = params.interactive
+            ? "Launched Fiji RS-FISH (Interactive) — click OK in Fiji to auto-import"
+            : String(format: "Launched Fiji RS-FISH (σ=%.1f, thr=%.4f, min=%.0f)", params.sigma, params.dogThreshold, params.spotIntensityThreshold)
+        FijiMacroHandoff.launchMacro(
+            exe: exe,
+            macroURL: macroURL,
+            noStubError: "Fiji is running without a live SingleInstance RMI stub — restart Fiji once or run Plugins › RS-FISH › RS-FISH directly",
+            successMessage: modeDesc,
+            failurePrefix: "RS-FISH launch failed",
+            report: report
+        )
     }
 
     static func launch(

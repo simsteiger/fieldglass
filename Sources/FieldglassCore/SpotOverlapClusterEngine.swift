@@ -11,7 +11,7 @@ public struct SpotOverlapCluster: Identifiable, Sendable, Equatable {
     public let spots: [SpotiflowSpot]
     public let centroidX: Double
     public let centroidY: Double
-    public let cellID: UInt16?
+    public let cellID: UInt32?
     public let maxPairwiseDistancePx: Double
     public let meanPairwiseDistancePx: Double
     public let maxPairwiseDistanceNm: Double?
@@ -26,7 +26,7 @@ public struct SpotOverlapCluster: Identifiable, Sendable, Equatable {
         spots: [SpotiflowSpot],
         centroidX: Double,
         centroidY: Double,
-        cellID: UInt16?,
+        cellID: UInt32?,
         maxPairwiseDistancePx: Double,
         meanPairwiseDistancePx: Double,
         maxPairwiseDistanceNm: Double?,
@@ -120,6 +120,12 @@ public struct SpotOverlapAnalysisResult: Sendable, Equatable {
         clusters.filter { $0.colorCount == k }
     }
 
+    /// Exact count of spots participating in multi-color overlap clusters (accurate even when
+    /// multiple spot runs share colliding `spot.id` values).
+    public var spotsInOverlapsCount: Int {
+        clusters.reduce(0) { $0 + $1.spots.count }
+    }
+
     public func clusters(matchingSignature sig: String) -> [SpotOverlapCluster] {
         clusters.filter { $0.signature == sig || $0.shortSignature == sig }
     }
@@ -193,14 +199,22 @@ public enum SpotOverlapClusterEngine {
         spots: [SpotiflowSpot],
         maxDistancePx: Double,
         physicalSizeXUm: Double? = nil,
+        physicalSizeYUm: Double? = nil,
         scopeAreaPx2: Double? = nil,
         channelOrder: [String] = []
     ) -> SpotOverlapAnalysisResult {
         let radius = max(0.0, maxDistancePx.isFinite ? maxDistancePx : 0.0)
-        let nmPerPx: Double? = (physicalSizeXUm != nil && physicalSizeXUm!.isFinite && physicalSizeXUm! > 0)
+        let nmPerPxX: Double? = (physicalSizeXUm != nil && physicalSizeXUm!.isFinite && physicalSizeXUm! > 0)
             ? physicalSizeXUm! * 1000.0
             : nil
-        let radiusNm = nmPerPx.map { radius * $0 }
+        let nmPerPxY: Double? = {
+            if let y = physicalSizeYUm, y.isFinite, y > 0 { return y * 1000.0 }
+            return nmPerPxX
+        }()
+        let radiusNm: Double? = {
+            guard let nx = nmPerPxX, let ny = nmPerPxY else { return nil }
+            return radius * sqrt(nx * ny)
+        }()
         let validAreaPx2: Double? = (scopeAreaPx2 != nil && scopeAreaPx2!.isFinite && scopeAreaPx2! > 0)
             ? scopeAreaPx2
             : nil
@@ -442,17 +456,20 @@ public enum SpotOverlapClusterEngine {
             }
         }
 
-        // 5. Finalize multi-color clusters, compute exact pairwise distances, and sort deterministically.
+        // 5. Finalize multi-color clusters, compute exact pairwise distances (px & anisotropic nm), and sort deterministically.
         struct DraftCluster {
             let channelsPresent: [String]
+            let channelRanks: [Int]
             let signature: String
             let shortSignature: String
             let spots: [SpotiflowSpot]
             let centroidX: Double
             let centroidY: Double
-            let cellID: UInt16?
+            let cellID: UInt32?
             let maxPairwiseDistancePx: Double
             let meanPairwiseDistancePx: Double
+            let maxPairwiseDistanceNm: Double?
+            let meanPairwiseDistanceNm: Double?
         }
 
         var drafts: [DraftCluster] = []
@@ -466,26 +483,39 @@ public enum SpotOverlapClusterEngine {
                 return spots[a].id < spots[b].id
             }
             let channelsPresent = orderedMembers.map { spotChannelLabels[$0] }
+            let memberRanks = orderedMembers.map { spotChannelRank[$0] }
             let clusterSpots = orderedMembers.map { spots[$0] }
             let k = orderedMembers.count
             let cx = wc.sumX / Double(k)
             let cy = wc.sumY / Double(k)
 
-            var maxDist = 0.0
-            var sumDist = 0.0
+            var maxDistPx = 0.0
+            var sumDistPx = 0.0
+            var maxDistNm = 0.0
+            var sumDistNm = 0.0
             var pairCount = 0
             for a in 0..<k {
                 for b in (a + 1)..<k {
-                    let d = hypot(clusterSpots[a].xPx - clusterSpots[b].xPx, clusterSpots[a].yPx - clusterSpots[b].yPx)
-                    if d > maxDist { maxDist = d }
-                    sumDist += d
+                    let dx = clusterSpots[a].xPx - clusterSpots[b].xPx
+                    let dy = clusterSpots[a].yPx - clusterSpots[b].yPx
+                    let dPx = hypot(dx, dy)
+                    if dPx > maxDistPx { maxDistPx = dPx }
+                    sumDistPx += dPx
+                    if let nx = nmPerPxX, let ny = nmPerPxY {
+                        let dNm = hypot(dx * nx, dy * ny)
+                        if dNm > maxDistNm { maxDistNm = dNm }
+                        sumDistNm += dNm
+                    }
                     pairCount += 1
                 }
             }
-            let meanDist = pairCount > 0 ? sumDist / Double(pairCount) : 0.0
+            let meanDistPx = pairCount > 0 ? sumDistPx / Double(pairCount) : 0.0
+            let hasPhys = (nmPerPxX != nil && nmPerPxY != nil)
+            let meanDistNm: Double? = hasPhys ? (pairCount > 0 ? sumDistNm / Double(pairCount) : 0.0) : nil
+            let maxDistNmOpt: Double? = hasPhys ? maxDistNm : nil
 
             // Majority positive cellID among cluster spots (tie-broken by smallest positive ID).
-            var cellVotes: [UInt16: Int] = [:]
+            var cellVotes: [UInt32: Int] = [:]
             for s in clusterSpots {
                 if let cid = s.cellID, cid > 0 {
                     cellVotes[cid, default: 0] += 1
@@ -501,14 +531,17 @@ public enum SpotOverlapClusterEngine {
 
             drafts.append(DraftCluster(
                 channelsPresent: channelsPresent,
+                channelRanks: memberRanks,
                 signature: signature,
                 shortSignature: shortSignature,
                 spots: clusterSpots,
                 centroidX: cx,
                 centroidY: cy,
                 cellID: majorityCellID,
-                maxPairwiseDistancePx: maxDist,
-                meanPairwiseDistancePx: meanDist
+                maxPairwiseDistancePx: maxDistPx,
+                meanPairwiseDistancePx: meanDistPx,
+                maxPairwiseDistanceNm: maxDistNmOpt,
+                meanPairwiseDistanceNm: meanDistNm
             ))
         }
 
@@ -542,8 +575,8 @@ public enum SpotOverlapClusterEngine {
                 cellID: d.cellID,
                 maxPairwiseDistancePx: d.maxPairwiseDistancePx,
                 meanPairwiseDistancePx: d.meanPairwiseDistancePx,
-                maxPairwiseDistanceNm: nmPerPx.map { d.maxPairwiseDistancePx * $0 },
-                meanPairwiseDistanceNm: nmPerPx.map { d.meanPairwiseDistancePx * $0 }
+                maxPairwiseDistanceNm: d.maxPairwiseDistanceNm,
+                meanPairwiseDistanceNm: d.meanPairwiseDistanceNm
             )
             finalClusters.append(cluster)
             for s in cluster.spots {
@@ -559,48 +592,62 @@ public enum SpotOverlapClusterEngine {
             singletons[spotChannelLabels[i], default: 0] += 1
         }
 
-        // 7. Build combination summaries with Poisson CSR random expectation and enrichment ratio.
+        // 7. Build combination summaries with unbiased Monte-Carlo / analytical-matched CSR expectation.
         var clustersBySignature: [String: [SpotOverlapCluster]] = [:]
         for c in finalClusters {
             clustersBySignature[c.signature, default: []].append(c)
         }
 
+        let channelCounts: [Int] = orderedChannels.map { totalSpotsByChannel[$0] ?? 0 }
+        let csrNull: CSRNullModel? = {
+            guard let area = validAreaPx2, radius > 0, !clustersBySignature.isEmpty else { return nil }
+            var minX = Double.infinity, maxX = -Double.infinity
+            var minY = Double.infinity, maxY = -Double.infinity
+            for s in spots {
+                if s.xPx < minX { minX = s.xPx }
+                if s.xPx > maxX { maxX = s.xPx }
+                if s.yPx < minY { minY = s.yPx }
+                if s.yPx > maxY { maxY = s.yPx }
+            }
+            let obsW = maxX - minX
+            let obsH = maxY - minY
+            let aspect = (obsW > 1e-3 && obsH > 1e-3) ? min(10.0, max(0.1, obsW / obsH)) : 1.0
+            return buildCSRNullModel(
+                channelCounts: channelCounts,
+                areaPx2: area,
+                radius: radius,
+                aspectRatio: aspect
+            )
+        }()
+
         let totalMultiColor = finalClusters.count
-        let diskArea = Double.pi * radius * radius
         var combinations: [SpotCombinationSummary] = []
         combinations.reserveCapacity(clustersBySignature.count)
 
         for (sig, group) in clustersBySignature {
             guard let first = group.first else { continue }
             let channels = first.channelsPresent
-            let sortedDists = group.map(\.meanPairwiseDistancePx).sorted()
-            let medDist: Double = {
-                let n = sortedDists.count
+            let ranks = channels.compactMap { channelRank[$0] }.sorted()
+
+            let sortedDistsPx = group.map(\.meanPairwiseDistancePx).sorted()
+            let medDistPx: Double = {
+                let n = sortedDistsPx.count
                 guard n > 0 else { return 0.0 }
-                if n % 2 == 1 { return sortedDists[n / 2] }
-                return 0.5 * (sortedDists[n / 2 - 1] + sortedDists[n / 2])
+                if n % 2 == 1 { return sortedDistsPx[n / 2] }
+                return 0.5 * (sortedDistsPx[n / 2 - 1] + sortedDistsPx[n / 2])
+            }()
+            let sortedDistsNm = group.compactMap(\.meanPairwiseDistanceNm).sorted()
+            let medDistNm: Double? = {
+                let n = sortedDistsNm.count
+                guard n > 0 else { return nil }
+                if n % 2 == 1 { return sortedDistsNm[n / 2] }
+                return 0.5 * (sortedDistsNm[n / 2 - 1] + sortedDistsNm[n / 2])
             }()
 
             let expectedRandom: Double?
             let enrichment: Double?
-            if let area = validAreaPx2, radius > 0 {
-                // Anchor on the rarest channel in combination C:
-                // E ≈ n_anchor * Π_{c != anchor} (1 - exp(-λ_c * π * r²))
-                var anchorIdx = 0
-                var minCount = Int.max
-                for (i, ch) in channels.enumerated() {
-                    let cnt = totalSpotsByChannel[ch] ?? 0
-                    if cnt < minCount {
-                        minCount = cnt
-                        anchorIdx = i
-                    }
-                }
-                var prob = 1.0
-                for (i, ch) in channels.enumerated() where i != anchorIdx {
-                    let lambdaC = Double(totalSpotsByChannel[ch] ?? 0) / area
-                    prob *= (1.0 - exp(-lambdaC * diskArea))
-                }
-                let expVal = Double(minCount) * prob
+            if let nullModel = csrNull {
+                let expVal = nullModel.expectedCount(forChannelRanks: ranks)
                 expectedRandom = expVal
                 enrichment = expVal > 1e-6 ? Double(group.count) / expVal : nil
             } else {
@@ -617,8 +664,8 @@ public enum SpotOverlapClusterEngine {
                 fractionOfMultiColor: totalMultiColor > 0 ? Double(group.count) / Double(totalMultiColor) : 0.0,
                 expectedRandomCount: expectedRandom,
                 enrichmentRatio: enrichment,
-                medianDistancePx: medDist,
-                medianDistanceNm: nmPerPx.map { medDist * $0 }
+                medianDistancePx: medDistPx,
+                medianDistanceNm: medDistNm
             ))
         }
 
@@ -637,6 +684,584 @@ public enum SpotOverlapClusterEngine {
             combinations: combinations,
             singleSpotCountsByChannel: singletons,
             clusterBySpotID: clusterBySpotID
+        )
+    }
+
+    /// Forwarding overload accepting `pixelSizeYUm` explicitly alongside `physicalSizeXUm`.
+    public static func analyze(
+        spots: [SpotiflowSpot],
+        maxDistancePx: Double,
+        physicalSizeXUm: Double? = nil,
+        pixelSizeYUm: Double?,
+        scopeAreaPx2: Double? = nil,
+        channelOrder: [String] = []
+    ) -> SpotOverlapAnalysisResult {
+        analyze(
+            spots: spots,
+            maxDistancePx: maxDistancePx,
+            physicalSizeXUm: physicalSizeXUm,
+            physicalSizeYUm: pixelSizeYUm,
+            scopeAreaPx2: scopeAreaPx2,
+            channelOrder: channelOrder
+        )
+    }
+
+    // MARK: - Unbiased Seeded Deterministic Greedy-Matched CSR Null Model
+
+    private struct SplitMix64 {
+        private var state: UInt64
+
+        init(seed: UInt64) {
+            self.state = seed == 0 ? 0x9E37_79B9_7F4A_7C15 : seed
+        }
+
+        @inline(__always)
+        mutating func nextUInt64() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+
+        @inline(__always)
+        mutating func nextUnitDouble() -> Double {
+            Double(nextUInt64() >> 11) * (1.0 / 9007199254740992.0)
+        }
+    }
+
+    private struct CSRNullModel {
+        let channelCounts: [Int]
+        let areaPx2: Double
+        let radius: Double
+        let realizations: Int
+        let areaScaleFactor: Double
+        let didRunMonteCarlo: Bool
+        let mcTotalsByMask: [UInt64: Int]
+        let mcTotalsByRanks: [[Int]: Int]
+
+        func expectedCount(forChannelRanks ranks: [Int]) -> Double {
+            let analytic = analyticalConnectedExclusionExpectation(forChannelRanks: ranks)
+            guard didRunMonteCarlo, realizations > 0 else { return analytic }
+
+            let mcTotal: Int
+            if let maxRank = ranks.last, maxRank < 64 {
+                var mask: UInt64 = 0
+                for r in ranks { mask |= (UInt64(1) << UInt64(r)) }
+                mcTotal = mcTotalsByMask[mask] ?? 0
+            } else {
+                mcTotal = mcTotalsByRanks[ranks] ?? 0
+            }
+
+            if mcTotal >= 5 {
+                return (Double(mcTotal) / Double(realizations)) * areaScaleFactor
+            }
+            if mcTotal == 0 {
+                return analytic
+            }
+            // Smooth transition for rare events (1...4 hits across all realizations).
+            let mcEst = (Double(mcTotal) / Double(realizations)) * areaScaleFactor
+            let weight = Double(mcTotal) / 5.0
+            return weight * mcEst + (1.0 - weight) * analytic
+        }
+
+        /// Closed-form sparse/exclusion-corrected connected-graph expectation for greedy multi-color clustering.
+        /// Accounts for both union-of-disks triple geometry `(1 + 3*sqrt(3)/(2*pi))` and exclusion of non-member channels.
+        private func analyticalConnectedExclusionExpectation(forChannelRanks ranks: [Int]) -> Double {
+            let k = ranks.count
+            guard k >= 2, areaPx2 > 0, radius > 0 else { return 0.0 }
+            let diskFrac = (Double.pi * radius * radius) / areaPx2
+            guard diskFrac > 0 else { return 0.0 }
+
+            let rankSet = Set(ranks)
+            var countsInCombo: [Int] = []
+            countsInCombo.reserveCapacity(k)
+            for r in ranks {
+                let c = r < channelCounts.count ? channelCounts[r] : 0
+                if c <= 0 { return 0.0 }
+                countsInCombo.append(c)
+            }
+            countsInCombo.sort()
+
+            // Probability that no excluded channel lies within the union of disks around the k-tuple.
+            // Two points separated by average pair distance ~0.67r have union disk area ~1.413 * pi * r^2.
+            let unionDiskMultiplier: Double = {
+                if k == 2 { return 1.4135 }
+                if k == 3 { return 1.75 }
+                return Double(k) * 0.65
+            }()
+            var exclusionProb = 1.0
+            for (idx, cnt) in channelCounts.enumerated() where !rankSet.contains(idx) && cnt > 0 {
+                exclusionProb *= exp(-Double(cnt) * unionDiskMultiplier * diskFrac)
+            }
+
+            if k == 2 {
+                let nSmall = Double(countsInCombo[0])
+                let nLarge = Double(countsInCombo[1])
+                let pMatch = 1.0 - exp(-nLarge * diskFrac)
+                return nSmall * pMatch * exclusionProb
+            }
+
+            if k == 3 {
+                // Exact probability that 3 uniform points form a connected distance graph at threshold r:
+                // (1 + 3*sqrt(3)/(2*pi)) * (pi*r^2/A)^2 ≈ 1.826993 * diskFrac^2.
+                let tripleGeomFactor = 1.0 + (3.0 * sqrt(3.0)) / (2.0 * Double.pi)
+                let raw = tripleGeomFactor
+                    * Double(countsInCombo[0])
+                    * Double(countsInCombo[1])
+                    * Double(countsInCombo[2])
+                    * diskFrac * diskFrac
+                let upperBound = Double(countsInCombo[0])
+                    * (1.0 - exp(-Double(countsInCombo[1]) * diskFrac))
+                    * (1.0 - exp(-Double(countsInCombo[2]) * diskFrac)) * tripleGeomFactor
+                return min(Double(countsInCombo[0]), min(raw, upperBound)) * exclusionProb
+            }
+
+            // General k >= 4 connected-cluster estimate bounded by anchor count.
+            var prob = 1.0
+            for i in 1..<k {
+                prob *= (1.0 - exp(-Double(countsInCombo[i]) * diskFrac))
+            }
+            let cayleyBoost = min(Double(k) * 1.25, pow(1.35, Double(k - 2)))
+            return min(Double(countsInCombo[0]), Double(countsInCombo[0]) * prob * cayleyBoost) * exclusionProb
+        }
+    }
+
+    private static func buildCSRNullModel(
+        channelCounts: [Int],
+        areaPx2: Double,
+        radius: Double,
+        aspectRatio: Double
+    ) -> CSRNullModel {
+        let totalSpots = channelCounts.reduce(0, +)
+        guard totalSpots >= 2, areaPx2 > 0, radius > 0 else {
+            return CSRNullModel(
+                channelCounts: channelCounts,
+                areaPx2: areaPx2,
+                radius: radius,
+                realizations: 0,
+                areaScaleFactor: 1.0,
+                didRunMonteCarlo: false,
+                mcTotalsByMask: [:],
+                mcTotalsByRanks: [:]
+            )
+        }
+
+        // Preserve exact per-channel spatial densities λ_c = n_c / A.
+        // For huge clouds (> 20,000 spots), simulate a density-matched sub-window of ~15,000 spots and rescale,
+        // using stratified per-realization rounding so rare channels (< 1 expected spot in the sub-window)
+        // preserve their EXACT fractional expected density instead of inflating via `max(1, ...)`.
+        let maxSimSpots = 20_000
+        let scale: Double
+        let simArea: Double
+        let areaScaleFactor: Double
+        if totalSpots > maxSimSpots {
+            let target = 15_000.0
+            scale = target / Double(totalSpots)
+            simArea = areaPx2 * scale
+            areaScaleFactor = areaPx2 / simArea
+        } else {
+            scale = 1.0
+            simArea = areaPx2
+            areaScaleFactor = 1.0
+        }
+
+        let numChannels = channelCounts.count
+        let expectedSimCounts: [Double] = channelCounts.map { Double($0) * scale }
+        let baseSimCounts: [Int] = channelCounts.enumerated().map { idx, cnt in
+            scale == 1.0 ? cnt : Int(floor(expectedSimCounts[idx]))
+        }
+        let fracSimCounts: [Double] = channelCounts.enumerated().map { idx, _ in
+            scale == 1.0 ? 0.0 : max(0.0, min(1.0, expectedSimCounts[idx] - Double(baseSimCounts[idx])))
+        }
+        let maxSimTotal = channelCounts.enumerated().reduce(0) { acc, pair in
+            let (idx, cnt) = pair
+            if cnt <= 0 { return acc }
+            if scale == 1.0 { return acc + cnt }
+            return acc + baseSimCounts[idx] + (fracSimCounts[idx] > 1e-12 ? 1 : 0)
+        }
+
+        var crossPairs = 0.0
+        for i in 0..<numChannels {
+            for j in (i + 1)..<numChannels {
+                crossPairs += expectedSimCounts[i] * expectedSimCounts[j]
+            }
+        }
+        let estEdges = crossPairs * (Double.pi * radius * radius / max(1e-9, simArea))
+
+        let cellSize = max(1.0, radius)
+        let simW = sqrt(simArea * aspectRatio)
+        let simH = simArea / max(1e-12, simW)
+        let rawGridW = simW / cellSize
+        let rawGridH = simH / cellSize
+
+        // Guard against degenerate ultra-dense regimes or astronomical spatial domains (where analytical CSR is exact).
+        guard estEdges.isFinite, estEdges <= 250_000.0, maxSimTotal >= 2,
+              simW.isFinite, simH.isFinite, simW > 0, simH > 0,
+              rawGridW.isFinite, rawGridH.isFinite,
+              rawGridW < Double(Int32.max / 4), rawGridH < Double(Int32.max / 4) else {
+            return CSRNullModel(
+                channelCounts: channelCounts,
+                areaPx2: areaPx2,
+                radius: radius,
+                realizations: 0,
+                areaScaleFactor: 1.0,
+                didRunMonteCarlo: false,
+                mcTotalsByMask: [:],
+                mcTotalsByRanks: [:]
+            )
+        }
+
+        let realizations = estEdges <= 60_000.0 ? 16 : 12
+
+        // Deterministic seed derived strictly from problem parameters via non-trapping bit patterns.
+        var seed: UInt64 = 0x517C_C1B7_2722_0A95
+        seed ^= UInt64(numChannels) &* 0x9E37_79B9_7F4A_7C15
+        for c in channelCounts {
+            seed = (seed &* 0xBF58_476D_1CE4_E5B9) ^ UInt64(bitPattern: Int64(c))
+        }
+        seed ^= areaPx2.bitPattern &* 0x94D0_49BB_1331_11EB
+        seed ^= radius.bitPattern &* 0xBF58_476D_1CE4_E5B9
+        var rng = SplitMix64(seed: seed)
+
+        // Independent randomized phases per channel for low-variance stratified fractional counts across realizations.
+        var channelPhases = [Double](repeating: 0.0, count: numChannels)
+        if scale < 1.0 {
+            for c in 0..<numChannels {
+                channelPhases[c] = rng.nextUnitDouble()
+            }
+        }
+
+        // Pre-allocate reusable SoA buffers across all Monte-Carlo realizations.
+        var xs = [Double](repeating: 0.0, count: maxSimTotal)
+        var ys = [Double](repeating: 0.0, count: maxSimTotal)
+        var chRanks = [Int](repeating: 0, count: maxSimTotal)
+        if scale == 1.0 {
+            var pos = 0
+            for c in 0..<numChannels {
+                for _ in 0..<baseSimCounts[c] {
+                    chRanks[pos] = c
+                    pos += 1
+                }
+            }
+        }
+
+        let useBitmask = numChannels <= 64
+        var mcTotalsByMask: [UInt64: Int] = [:]
+        var mcTotalsByRanks: [[Int]: Int] = [:]
+
+        let r2 = radius * radius
+        let centroidLimit = 1.5 * radius
+        let centroidLimit2 = centroidLimit * centroidLimit + 1e-12
+
+        let useFlatGrid = (rawGridW <= 4095.0 && rawGridH <= 4095.0 && (rawGridW + 1.0) * (rawGridH + 1.0) <= 2_000_000.0)
+        let gridW = useFlatGrid ? max(1, Int(ceil(rawGridW)) + 1) : 1
+        let gridH = useFlatGrid ? max(1, Int(ceil(rawGridH)) + 1) : 1
+
+        var cellCounts = useFlatGrid ? [Int](repeating: 0, count: gridW * gridH) : []
+        var cellStarts = useFlatGrid ? [Int](repeating: 0, count: gridW * gridH + 1) : []
+        var cellCursor = useFlatGrid ? [Int](repeating: 0, count: gridW * gridH) : []
+        var sortedIdx = useFlatGrid ? [Int](repeating: 0, count: maxSimTotal) : []
+
+        struct SimEdge {
+            let i: Int
+            let j: Int
+            let d2: Double
+        }
+        struct SimCluster {
+            var members: [Int]
+            var mask: UInt64
+            var channelSet: Set<Int>
+            var sumX: Double
+            var sumY: Double
+            var active: Bool
+        }
+
+        var edges: [SimEdge] = []
+        edges.reserveCapacity(max(64, Int(estEdges * 1.3)))
+        var clusterOf = [Int](repeating: -1, count: maxSimTotal)
+        var working: [SimCluster] = []
+        working.reserveCapacity(max(64, Int(estEdges * 0.6)))
+
+        for rIdx in 0..<realizations {
+            let simTotal: Int
+            if scale < 1.0 {
+                var pos = 0
+                for c in 0..<numChannels {
+                    var cnt = baseSimCounts[c]
+                    let frac = fracSimCounts[c]
+                    if frac > 1e-12 {
+                        let phase = channelPhases[c]
+                        let prevTick = Int(floor((Double(rIdx) + phase) * frac))
+                        let nextTick = Int(floor((Double(rIdx + 1) + phase) * frac))
+                        if nextTick > prevTick {
+                            cnt += 1
+                        }
+                    }
+                    for _ in 0..<cnt {
+                        chRanks[pos] = c
+                        pos += 1
+                    }
+                }
+                simTotal = pos
+            } else {
+                simTotal = maxSimTotal
+            }
+            guard simTotal >= 2 else { continue }
+
+            for i in 0..<simTotal {
+                xs[i] = rng.nextUnitDouble() * simW
+                ys[i] = rng.nextUnitDouble() * simH
+            }
+
+            edges.removeAll(keepingCapacity: true)
+
+            if useFlatGrid {
+                let nCells = gridW * gridH
+                for c in 0..<nCells { cellCounts[c] = 0 }
+                for i in 0..<simTotal {
+                    let cx = min(gridW - 1, max(0, Int(xs[i] / cellSize)))
+                    let cy = min(gridH - 1, max(0, Int(ys[i] / cellSize)))
+                    cellCounts[cy * gridW + cx] += 1
+                }
+                var sum = 0
+                for c in 0..<nCells {
+                    cellStarts[c] = sum
+                    cellCursor[c] = sum
+                    sum += cellCounts[c]
+                }
+                cellStarts[nCells] = sum
+                for i in 0..<simTotal {
+                    let cx = min(gridW - 1, max(0, Int(xs[i] / cellSize)))
+                    let cy = min(gridH - 1, max(0, Int(ys[i] / cellSize)))
+                    let cell = cy * gridW + cx
+                    sortedIdx[cellCursor[cell]] = i
+                    cellCursor[cell] += 1
+                }
+
+                // Visit each cell + its 4 forward neighbors: covers every 3×3 unordered pair exactly once.
+                for cy in 0..<gridH {
+                    let rowOff = cy * gridW
+                    for cx in 0..<gridW {
+                        let cell = rowOff + cx
+                        let s0 = cellStarts[cell]
+                        let e0 = cellStarts[cell + 1]
+                        guard s0 < e0 else { continue }
+
+                        // Same cell
+                        if e0 - s0 >= 2 {
+                            for p in s0..<(e0 - 1) {
+                                let i = sortedIdx[p]
+                                let xi = xs[i], yi = ys[i], ci = chRanks[i]
+                                for q in (p + 1)..<e0 {
+                                    let j = sortedIdx[q]
+                                    if chRanks[j] == ci { continue }
+                                    let dx = xi - xs[j]
+                                    let dy = yi - ys[j]
+                                    let d2 = dx * dx + dy * dy
+                                    if d2 <= r2 {
+                                        edges.append(SimEdge(i: i < j ? i : j, j: i < j ? j : i, d2: d2))
+                                    }
+                                }
+                            }
+                        }
+
+                        // Forward neighbors: (+1, 0), (-1, +1), (0, +1), (+1, +1)
+                        let neighborCells: [(Int, Int)] = [
+                            (cx + 1, cy),
+                            (cx - 1, cy + 1),
+                            (cx, cy + 1),
+                            (cx + 1, cy + 1),
+                        ]
+                        for (nx, ny) in neighborCells {
+                            guard nx >= 0, nx < gridW, ny < gridH else { continue }
+                            let nCell = ny * gridW + nx
+                            let s1 = cellStarts[nCell]
+                            let e1 = cellStarts[nCell + 1]
+                            guard s1 < e1 else { continue }
+                            for p in s0..<e0 {
+                                let i = sortedIdx[p]
+                                let xi = xs[i], yi = ys[i], ci = chRanks[i]
+                                for q in s1..<e1 {
+                                    let j = sortedIdx[q]
+                                    if chRanks[j] == ci { continue }
+                                    let dx = xi - xs[j]
+                                    let dy = yi - ys[j]
+                                    let d2 = dx * dx + dy * dy
+                                    if d2 <= r2 {
+                                        edges.append(SimEdge(i: i < j ? i : j, j: i < j ? j : i, d2: d2))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                var hashGrid: [Int64: [Int]] = [:]
+                hashGrid.reserveCapacity(simTotal)
+                @inline(__always)
+                func pack(_ cx: Int, _ cy: Int) -> Int64 {
+                    (Int64(cx) << 32) | Int64(UInt32(bitPattern: Int32(cy)))
+                }
+                for i in 0..<simTotal {
+                    let cx = Int(floor(xs[i] / cellSize))
+                    let cy = Int(floor(ys[i] / cellSize))
+                    hashGrid[pack(cx, cy), default: []].append(i)
+                }
+                for i in 0..<simTotal {
+                    let xi = xs[i], yi = ys[i], ci = chRanks[i]
+                    let cx = Int(floor(xi / cellSize))
+                    let cy = Int(floor(yi / cellSize))
+                    for dy in -1...1 {
+                        for dx in -1...1 {
+                            guard let bucket = hashGrid[pack(cx + dx, cy + dy)] else { continue }
+                            for j in bucket where j > i {
+                                if chRanks[j] == ci { continue }
+                                let ddx = xi - xs[j]
+                                let ddy = yi - ys[j]
+                                let d2 = ddx * ddx + ddy * ddy
+                                if d2 <= r2 {
+                                    edges.append(SimEdge(i: i, j: j, d2: d2))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            edges.sort { a, b in
+                if a.d2 != b.d2 { return a.d2 < b.d2 }
+                return a.i != b.i ? a.i < b.i : a.j < b.j
+            }
+
+            for i in 0..<simTotal { clusterOf[i] = -1 }
+            working.removeAll(keepingCapacity: true)
+
+            func canAdd(_ spotIdx: Int, to cIdx: Int) -> Bool {
+                let wc = working[cIdx]
+                let ch = chRanks[spotIdx]
+                if useBitmask {
+                    if (wc.mask & (UInt64(1) << UInt64(ch))) != 0 { return false }
+                } else {
+                    if wc.channelSet.contains(ch) { return false }
+                }
+                let n = Double(wc.members.count)
+                let curCX = wc.sumX / n
+                let curCY = wc.sumY / n
+                let sx = xs[spotIdx], sy = ys[spotIdx]
+                let dxCur = sx - curCX
+                let dyCur = sy - curCY
+                guard dxCur * dxCur + dyCur * dyCur <= centroidLimit2 else { return false }
+
+                let newN = n + 1.0
+                let newCX = (wc.sumX + sx) / newN
+                let newCY = (wc.sumY + sy) / newN
+                let dxNew = sx - newCX
+                let dyNew = sy - newCY
+                guard dxNew * dxNew + dyNew * dyNew <= centroidLimit2 else { return false }
+                for mIdx in wc.members {
+                    let dmx = xs[mIdx] - newCX
+                    let dmy = ys[mIdx] - newCY
+                    if dmx * dmx + dmy * dmy > centroidLimit2 { return false }
+                }
+                return true
+            }
+
+            func canMergeSim(_ idxA: Int, _ idxB: Int) -> Bool {
+                let a = working[idxA]
+                let b = working[idxB]
+                if useBitmask {
+                    if (a.mask & b.mask) != 0 { return false }
+                } else {
+                    if !a.channelSet.isDisjoint(with: b.channelSet) { return false }
+                }
+                let totalN = Double(a.members.count + b.members.count)
+                let mergedCX = (a.sumX + b.sumX) / totalN
+                let mergedCY = (a.sumY + b.sumY) / totalN
+                for mIdx in a.members {
+                    let dmx = xs[mIdx] - mergedCX
+                    let dmy = ys[mIdx] - mergedCY
+                    if dmx * dmx + dmy * dmy > centroidLimit2 { return false }
+                }
+                for mIdx in b.members {
+                    let dmx = xs[mIdx] - mergedCX
+                    let dmy = ys[mIdx] - mergedCY
+                    if dmx * dmx + dmy * dmy > centroidLimit2 { return false }
+                }
+                return true
+            }
+
+            for edge in edges {
+                let ci = clusterOf[edge.i]
+                let cj = clusterOf[edge.j]
+                if ci == -1 && cj == -1 {
+                    let newID = working.count
+                    let rI = chRanks[edge.i]
+                    let rJ = chRanks[edge.j]
+                    let mask: UInt64 = useBitmask ? ((UInt64(1) << UInt64(rI)) | (UInt64(1) << UInt64(rJ))) : 0
+                    let set: Set<Int> = useBitmask ? [] : [rI, rJ]
+                    working.append(SimCluster(
+                        members: [edge.i, edge.j],
+                        mask: mask,
+                        channelSet: set,
+                        sumX: xs[edge.i] + xs[edge.j],
+                        sumY: ys[edge.i] + ys[edge.j],
+                        active: true
+                    ))
+                    clusterOf[edge.i] = newID
+                    clusterOf[edge.j] = newID
+                } else if ci >= 0 && cj == -1 {
+                    if canAdd(edge.j, to: ci) {
+                        working[ci].members.append(edge.j)
+                        let rJ = chRanks[edge.j]
+                        if useBitmask { working[ci].mask |= (UInt64(1) << UInt64(rJ)) }
+                        else { working[ci].channelSet.insert(rJ) }
+                        working[ci].sumX += xs[edge.j]
+                        working[ci].sumY += ys[edge.j]
+                        clusterOf[edge.j] = ci
+                    }
+                } else if ci == -1 && cj >= 0 {
+                    if canAdd(edge.i, to: cj) {
+                        working[cj].members.append(edge.i)
+                        let rI = chRanks[edge.i]
+                        if useBitmask { working[cj].mask |= (UInt64(1) << UInt64(rI)) }
+                        else { working[cj].channelSet.insert(rI) }
+                        working[cj].sumX += xs[edge.i]
+                        working[cj].sumY += ys[edge.i]
+                        clusterOf[edge.i] = cj
+                    }
+                } else if ci >= 0 && cj >= 0 && ci != cj {
+                    if canMergeSim(ci, cj) {
+                        let bMembers = working[cj].members
+                        working[ci].members.append(contentsOf: bMembers)
+                        if useBitmask { working[ci].mask |= working[cj].mask }
+                        else { working[ci].channelSet.formUnion(working[cj].channelSet) }
+                        working[ci].sumX += working[cj].sumX
+                        working[ci].sumY += working[cj].sumY
+                        working[cj].active = false
+                        for mIdx in bMembers { clusterOf[mIdx] = ci }
+                    }
+                }
+            }
+
+            for wc in working where wc.active && wc.members.count >= 2 {
+                if useBitmask {
+                    mcTotalsByMask[wc.mask, default: 0] += 1
+                } else {
+                    mcTotalsByRanks[wc.channelSet.sorted(), default: 0] += 1
+                }
+            }
+        }
+
+        return CSRNullModel(
+            channelCounts: channelCounts,
+            areaPx2: areaPx2,
+            radius: radius,
+            realizations: realizations,
+            areaScaleFactor: areaScaleFactor,
+            didRunMonteCarlo: true,
+            mcTotalsByMask: mcTotalsByMask,
+            mcTotalsByRanks: mcTotalsByRanks
         )
     }
 

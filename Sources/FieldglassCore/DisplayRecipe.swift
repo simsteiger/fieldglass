@@ -111,24 +111,43 @@ public struct DisplayRecipe: Codable, Sendable, Equatable {
         )
     }
 
-    /// Applies recipe channel settings to `bundle`, matching by wavelength first and falling back to
-    /// channel index ONLY when both the recipe entry and target channel have no wavelength (`nil`).
+    /// Applies recipe channel settings to `bundle`, matching by exact wavelength first and falling back
+    /// to label or channel index when either side lacks wavelength metadata (never overwriting a channel
+    /// whose known `wavelengthNm` disagrees with the recipe channel's known `wavelengthNm`).
     public func applied(to bundle: ChannelBundle) -> ChannelBundle {
         var out = bundle
         for i in out.channels.indices {
-            let ch = out.channels[i]
-            let match: DisplayRecipeChannel?
-            if let nm = ch.wavelengthNm {
-                match = channels.first { $0.wavelengthNm == nm }
-            } else {
-                match = channels.first { $0.wavelengthNm == nil && !$0.label.isEmpty && $0.label == ch.label }
-                    ?? channels.first { $0.wavelengthNm == nil && $0.index == i }
-            }
-            if let match {
+            if let match = matchChannel(for: out.channels[i]) {
                 out.channels[i].display = match.displaySettings
             }
         }
         return out
+    }
+
+    private func matchChannel(for channel: LoadedChannel) -> DisplayRecipeChannel? {
+        if let nm = channel.wavelengthNm,
+           let byNm = channels.first(where: { $0.wavelengthNm == nm }) {
+            return byNm
+        }
+        if !channel.label.isEmpty,
+           let byLabel = channels.first(where: {
+               (channel.wavelengthNm == nil || $0.wavelengthNm == nil)
+                   && !$0.label.isEmpty && $0.label == channel.label
+           }) {
+            return byLabel
+        }
+        if let byIndex = channels.first(where: {
+            $0.index == channel.index && (channel.wavelengthNm == nil || $0.wavelengthNm == nil)
+        }) {
+            return byIndex
+        }
+        if channels.indices.contains(channel.index) {
+            let candidate = channels[channel.index]
+            if channel.wavelengthNm == nil || candidate.wavelengthNm == nil {
+                return candidate
+            }
+        }
+        return nil
     }
 
     /// Merges `newer.channels` into `self.channels` by `wavelengthNm` (or `label` when `wavelengthNm == nil`),

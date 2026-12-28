@@ -34,17 +34,26 @@ enum LabelPalette {
     }
 }
 
-/// `Cell #142` (high-contrast tonal label badge) or `bg` for label 0.
+/// `Cell #142` (neutral tonal graphite badge with 5 pt label-color dot) or `bg` for label 0.
 struct CellIDPill: View {
     let id: UInt16
 
     var body: some View {
-        Text(verbatim: id == 0 ? "bg" : "Cell #\(id)")
-            .font(.system(size: 10, weight: .bold, design: .monospaced))
-            .padding(.horizontal, 7).padding(.vertical, 2)
-            .foregroundStyle(id == 0 ? Darkroom.secondary : LabelPalette.pillTextColor(id))
-            .background(Capsule().fill(id == 0 ? Color.white.opacity(0.08) : LabelPalette.pillFillColor(id)))
-            .overlay(Capsule().strokeBorder(id == 0 ? Color.white.opacity(0.14) : LabelPalette.pillBorderColor(id), lineWidth: 0.8))
+        HStack(spacing: 4.5) {
+            if id != 0 {
+                Circle()
+                    .fill(LabelPalette.color(id))
+                    .frame(width: 5, height: 5)
+            }
+            Text(verbatim: id == 0 ? "bg" : "Cell #\(id)")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(id == 0 ? Darkroom.secondary : Darkroom.text)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 6.5).padding(.vertical, 2)
+        .background(Capsule().fill(Color.white.opacity(id == 0 ? 0.06 : 0.08)))
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7))
+        .fixedSize()
     }
 }
 
@@ -91,9 +100,8 @@ struct LabelMaskBadge: View {
         Label("Label Mask · \(Fmt.grouped(cells)) cells", systemImage: "circle.hexagongrid.fill")
             .font(.system(size: 10.5, weight: .semibold))
             .padding(.horizontal, 8).padding(.vertical, 3)
-            .foregroundStyle(Color(red: 0.62, green: 0.80, blue: 1.0))
-            .background(Capsule().fill(Color(red: 0.35, green: 0.55, blue: 1.0).opacity(0.16)))
-            .overlay(Capsule().strokeBorder(Color(red: 0.45, green: 0.65, blue: 1.0).opacity(0.45)))
+            .foregroundStyle(Darkroom.text)
+            .background(Capsule().fill(Color.white.opacity(0.08)))
     }
 }
 
@@ -104,31 +112,25 @@ struct DIPSStageBar: View {
     let stages: [DIPSStageEntry]
 
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(stages) { stage in
-                Button { model.switchStage(to: stage) } label: {
-                    Text(verbatim: stage.displayName)
-                        .font(.system(size: 10.5, weight: stage.isCurrent ? .semibold : .regular))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 3)
-                        .padding(.horizontal, 4)
-                        .foregroundStyle(stage.isCurrent ? Color.black.opacity(0.85) : Darkroom.secondary)
-                        .background(RoundedRectangle(cornerRadius: 5)
-                            .fill(stage.isCurrent ? Color.white.opacity(0.86) : Color.clear))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(stage.isCurrent || model.isStageLoading)
-                .help("Show the \(stage.displayName) stage with the exact same contrast and viewport (Space blinks)")
+        let currentToken = stages.first(where: \.isCurrent)?.token ?? ""
+        HStack(spacing: 4) {
+            DarkroomSegmentedSwitch(
+                options: stages.map { (value: $0.token, title: $0.displayName) },
+                selection: currentToken,
+                compact: true,
+                fill: true,
+                helpText: "Switch pipeline stage with the exact same contrast and viewport (Space blinks)"
+            ) { nextToken in
+                guard let stage = stages.first(where: { $0.token == nextToken }),
+                      !stage.isCurrent else { return }
+                model.switchStage(to: stage)
             }
+            .disabled(model.isStageLoading)
+
             if model.isStageLoading {
-                ProgressView().controlSize(.mini).padding(.horizontal, 4)
+                ProgressView().controlSize(.mini).padding(.horizontal, 2)
             }
         }
-        .padding(2)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.25)))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
     }
 }
 
@@ -182,7 +184,7 @@ struct DIPSInfoButton: View {
             if let level = qcLevel {
                 Button { model.showProvenancePopover.toggle() } label: {
                     Text(verbatim: level == "fail" ? "QC FAIL" : "QC WARN")
-                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .padding(.horizontal, 5).padding(.vertical, 2)
                         .foregroundStyle(level == "fail" ? Darkroom.clipRed : Darkroom.amber)
                         .background(Capsule().fill((level == "fail" ? Darkroom.clipRed : Darkroom.amber).opacity(0.16)))
@@ -195,10 +197,45 @@ struct DIPSInfoButton: View {
     }
 }
 
+private enum InfoPopoverTab: String, CaseIterable, Hashable {
+    case overview = "Overview"
+    case qc = "QC"
+    case metadata = "Metadata"
+}
+
 struct DIPSInfoPopoverView: View {
     let model: AppModel
     let bundle: ChannelBundle
     let info: DIPSMetadataSummary?
+
+    @ViewState private var selectedTab: InfoPopoverTab = .overview
+    @ViewState private var xyDraftText = ""
+    @ViewState private var zDraftText = ""
+    @ViewState private var knownRulerUmText = "10"
+    @ViewState private var calibrationError: String? = nil
+    @FocusState private var isXYFieldFocused: Bool
+
+    // Single-Image Channel QC diagnostics state
+    @ViewState private var qcReports: [ChannelQCReport]? = nil
+    @ViewState private var isLoadingQC = false
+    @ViewState private var qcLoadedKey = ""
+    @ViewState private var qcTask: Task<Void, Never>? = nil
+
+    // Searchable Raw Metadata Inspector state
+    @ViewState private var rawMetadata: [RawMetadataEntry]? = nil
+    @ViewState private var isLoadingMetadata = false
+    @ViewState private var metadataLoadedKey = ""
+    @ViewState private var metadataTask: Task<Void, Never>? = nil
+    @ViewState private var metadataSearchText = ""
+    @ViewState private var selectedMetadataSection = "All"
+
+    private var qcKey: String {
+        "\(model.loadToken)-\(model.imagePixelGeneration)-\(model.showRaw ? 1 : 0)-\(bundle.physicalSizeXUm ?? -1)"
+    }
+
+    private var metadataKey: String {
+        "\(model.loadToken)-\(model.imagePixelGeneration)-\(bundle.physicalSizeXUm ?? -1)"
+    }
 
     private var primaryURL: URL {
         if let spatialURL = model.spatialBundle?.bundleURL { return spatialURL }
@@ -214,6 +251,12 @@ struct DIPSInfoPopoverView: View {
         return []
     }
 
+    private var activeRulerPxLength: Double? {
+        guard let r = model.ruler else { return nil }
+        let len = hypot(Double(r.end.x - r.start.x), Double(r.end.y - r.start.y))
+        return len > 0.5 ? len : nil
+    }
+
     private var rows: [(String, String)] {
         var out: [(String, String)] = []
         func add(_ k: String, _ v: String?) { if let v, !v.isEmpty { out.append((k, v)) } }
@@ -221,12 +264,12 @@ struct DIPSInfoPopoverView: View {
         if bundle.sourceURLs.count > 1 {
             add("Files", "\(bundle.sourceURLs.count) files in \(bundle.sourceDirectory.lastPathComponent)")
         }
-        var cal: [String] = []
-        if let x = info?.resolutionXUm ?? bundle.physicalSizeXUm { cal.append(String(format: "XY %.3f µm/px", x)) }
-        if let z = info?.resolutionZUm ?? bundle.stackDimensions?.spacingZUm { cal.append(String(format: "Z %.3f µm", z)) }
-        add("Calibration", cal.joined(separator: " · "))
         if let d = bundle.stackDimensions, d.hasZ || d.hasT {
-            add("Hyperstack", "Z \(d.sizeZ) · T \(d.sizeT) · C \(d.sizeC)")
+            var hyper = "Z \(d.sizeZ) · T \(d.sizeT) · C \(d.sizeC)"
+            if d.isMIP, let r = d.zProjectionRange {
+                hyper += " (Proj Z \(r.lowerBound + 1)–\(r.upperBound + 1))"
+            }
+            add("Hyperstack", hyper)
         }
         if let info {
             add("Stage", bundle.dipsStages.first(where: \.isCurrent)?.displayName ?? info.stageName)
@@ -251,6 +294,51 @@ struct DIPSInfoPopoverView: View {
             add("Masks", "\(Fmt.grouped(bundle.maskCellCount)) objects\(bundle.maskURL.map { " · \($0.lastPathComponent)" } ?? "")")
         }
         return out
+    }
+
+    private func syncCalibrationDrafts() {
+        let effectiveXY = model.hasManualCalibrationOverride
+            ? bundle.physicalSizeXUm
+            : (bundle.physicalSizeXUm ?? info?.resolutionXUm)
+        let effectiveZ = model.effectivePhysicalSizeZUm
+        xyDraftText = effectiveXY.map { String(format: "%.4g", $0) } ?? ""
+        zDraftText = effectiveZ.map { String(format: "%.4g", $0) } ?? ""
+        calibrationError = nil
+    }
+
+    private func parseOptionalPositiveDouble(_ raw: String) -> (ok: Bool, value: Double?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        if trimmed.isEmpty { return (true, nil) }
+        guard let v = Double(trimmed), v.isFinite, v > 0 else { return (false, nil) }
+        return (true, v)
+    }
+
+    private func applyCalibrationDrafts() {
+        let parsedXY = parseOptionalPositiveDouble(xyDraftText)
+        guard parsedXY.ok else {
+            calibrationError = "Enter a positive XY pixel size (µm/px) or leave empty."
+            return
+        }
+        let parsedZ = parseOptionalPositiveDouble(zDraftText)
+        guard parsedZ.ok else {
+            calibrationError = "Enter a positive Z-step spacing (µm) or leave empty."
+            return
+        }
+        calibrationError = nil
+        model.setPhysicalCalibration(xyUm: parsedXY.value, zSpacingUm: parsedZ.value)
+        syncCalibrationDrafts()
+    }
+
+    private func applyRulerCalibration() {
+        let parsed = parseOptionalPositiveDouble(knownRulerUmText)
+        guard parsed.ok, let um = parsed.value else {
+            calibrationError = "Enter a positive known ruler length (µm)."
+            return
+        }
+        calibrationError = nil
+        model.calibrateFromRuler(knownLengthUm: um)
+        syncCalibrationDrafts()
     }
 
     var body: some View {
@@ -280,42 +368,606 @@ struct DIPSInfoPopoverView: View {
                 .disabled(!canReveal)
             }
 
-            // Full path readout
-            VStack(alignment: .leading, spacing: 2) {
-                Text(model.isUnsavedCropWorkspace ? "Source Location (Unsaved Crop)" : "Path")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Darkroom.tertiary)
-                Text(verbatim: primaryURL.path)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(Darkroom.secondary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+            DarkroomSegmentedSwitch(
+                options: InfoPopoverTab.allCases.map { (value: $0, title: $0.rawValue) },
+                selection: $selectedTab,
+                compact: true,
+                fill: true
+            )
+
+            switch selectedTab {
+            case .overview:
+                overviewTabContent
+            case .qc:
+                qcTabContent
+            case .metadata:
+                metadataTabContent
             }
-            .padding(7)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.28)))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+        }
+        .padding(14)
+        .frame(width: 410, alignment: .leading)
+        .frame(maxHeight: 540, alignment: .top)
+        .background(Darkroom.card)
+        .onAppear {
+            syncCalibrationDrafts()
+            if model.showCalibrationPopover {
+                selectedTab = .overview
+                isXYFieldFocused = true
+            }
+        }
+        .onDisappear {
+            qcTask?.cancel()
+            qcTask = nil
+            metadataTask?.cancel()
+            metadataTask = nil
+        }
+        .onChange(of: selectedTab) { _, tab in
+            if tab == .qc {
+                loadQCIfNeeded(force: false)
+            } else if tab == .metadata {
+                loadMetadataIfNeeded(force: false)
+            }
+        }
+        .onChange(of: qcKey) { _, _ in
+            if selectedTab == .qc {
+                loadQCIfNeeded(force: true)
+            } else {
+                qcLoadedKey = ""
+            }
+            if selectedTab == .metadata {
+                loadMetadataIfNeeded(force: true)
+            } else {
+                metadataLoadedKey = ""
+            }
+        }
+        .onChange(of: model.showCalibrationPopover) { _, showCal in
+            if showCal {
+                selectedTab = .overview
+                isXYFieldFocused = true
+            }
+        }
+        .onChange(of: bundle.physicalSizeXUm) { _, _ in
+            syncCalibrationDrafts()
+        }
+        .onChange(of: model.effectivePhysicalSizeZUm) { _, _ in
+            syncCalibrationDrafts()
+        }
+        .onChange(of: model.hasManualCalibrationOverride) { _, _ in
+            syncCalibrationDrafts()
+        }
+    }
 
-            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+    // MARK: - Overview Tab
 
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                    GridRow {
-                        Text(verbatim: row.0)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(Darkroom.tertiary)
-                        Text(verbatim: row.1)
-                            .font(.system(size: 10.5, design: .monospaced))
+    private var overviewTabContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                // Full path readout
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.isUnsavedCropWorkspace ? "Source Location (Unsaved Crop)" : "Path")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Darkroom.tertiary)
+                    Text(verbatim: primaryURL.path)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Darkroom.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.28)))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+
+                // Interactive Physical Calibration ("Set Scale…")
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("Physical Calibration")
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(Darkroom.text)
-                            .textSelection(.enabled)
+                        if model.hasManualCalibrationOverride {
+                            Text("Manual override")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Darkroom.amber)
+                                .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                .background(Capsule().fill(Darkroom.amber.opacity(0.16)))
+                                .overlay(Capsule().strokeBorder(Darkroom.amber.opacity(0.38), lineWidth: 0.7))
+                        } else if !bundle.hasValidCalibration {
+                            Text("Uncalibrated")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(Darkroom.tertiary)
+                                .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                .background(Capsule().fill(Color.white.opacity(0.06)))
+                        }
+                        Spacer(minLength: 0)
+                        if model.hasManualCalibrationOverride {
+                            Button("Reset") {
+                                model.resetPhysicalCalibration()
+                                syncCalibrationDrafts()
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .help("Restore physical pixel size from original file metadata")
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        HStack(spacing: 4) {
+                            Text("XY (µm/px)")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Darkroom.tertiary)
+                                .fixedSize()
+                            TextField("0.108", text: $xyDraftText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .frame(width: 72)
+                                .focused($isXYFieldFocused)
+                                .onSubmit { applyCalibrationDrafts() }
+                        }
+                        HStack(spacing: 4) {
+                            Text("Z (µm)")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Darkroom.tertiary)
+                                .fixedSize()
+                            TextField("opt", text: $zDraftText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .frame(width: 58)
+                                .onSubmit { applyCalibrationDrafts() }
+                        }
+                        Spacer(minLength: 0)
+                        Button("Apply") {
+                            applyCalibrationDrafts()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                        .help("Apply physical XY / Z calibration immediately to scale bar, ROIs, masks, and profiles")
+                    }
+
+                    if let pxLen = activeRulerPxLength {
+                        HStack(spacing: 6) {
+                            Text(verbatim: String(format: "From Ruler (%.1f px)", pxLen))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(Darkroom.secondary)
+                                .fixedSize()
+                            TextField("Known µm", text: $knownRulerUmText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .frame(width: 68)
+                                .onSubmit { applyRulerCalibration() }
+                            Text("µm")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Darkroom.tertiary)
+                            Spacer(minLength: 0)
+                            Button("Calibrate") {
+                                applyRulerCalibration()
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .help("Set XY pixel size from active ruler length and known physical distance")
+                        }
+                    }
+
+                    if let err = calibrationError {
+                        Text(verbatim: err)
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.amber)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.24)))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(model.showCalibrationPopover ? Darkroom.amber.opacity(0.45) : Darkroom.hairline)
+                )
+
+                Rectangle().fill(Darkroom.hairline).frame(height: 1)
+
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        GridRow {
+                            Text(verbatim: row.0)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Darkroom.tertiary)
+                            Text(verbatim: row.1)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(Darkroom.text)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
             }
         }
-        .padding(14)
-        .frame(width: 400, alignment: .leading)
-        .background(Darkroom.card)
+        .scrollIndicators(.automatic)
+    }
+
+    // MARK: - QC Tab (Single-Image Channel Diagnostics)
+
+    @ViewBuilder
+    private var qcTabContent: some View {
+        if isLoadingQC && qcReports == nil {
+            VStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Analyzing channel SNR, saturation, flatness & chromatic shift…")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity, minHeight: 160)
+        } else if let reports = qcReports, !reports.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Text(verbatim: "\(reports.count) channel\(reports.count == 1 ? "" : "s") · \(model.showRaw ? "Raw" : "Processed")")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Darkroom.secondary)
+                    if isLoadingQC {
+                        ProgressView().controlSize(.mini).scaleEffect(0.75)
+                    }
+                    Spacer()
+                    Button {
+                        copyQCTSV(reports)
+                    } label: {
+                        Label("Copy QC TSV", systemImage: "doc.on.clipboard")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Copy per-channel QC diagnostics as TSV")
+                }
+
+                VStack(spacing: 0) {
+                    // Header row
+                    HStack(spacing: 5) {
+                        Text("Channel")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("SNR")
+                            .frame(width: 40, alignment: .trailing)
+                        Text("Sat %")
+                            .frame(width: 44, alignment: .trailing)
+                        Text("Flat")
+                            .frame(width: 36, alignment: .trailing)
+                        Text("Shift")
+                            .frame(width: 56, alignment: .trailing)
+                        Text("Status")
+                            .frame(width: 66, alignment: .trailing)
+                    }
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.26))
+
+                    Rectangle().fill(Darkroom.hairline).frame(height: 1)
+
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(Array(reports.enumerated()), id: \.element.id) { idx, r in
+                                let dotColor = qcChannelColor(for: r)
+                                let isHealthy = (r.statusLabel == "Healthy")
+                                let statusTint: Color = isHealthy ? WorkbenchPalette.emerald : Darkroom.amber
+                                let shiftText: String = {
+                                    guard let s = r.shiftFromRefPx else { return "Ref" }
+                                    if let nm = r.shiftFromRefNm {
+                                        return String(format: "%.0f nm", nm)
+                                    }
+                                    return String(format: "%.1f,%.1f", s.dx, s.dy)
+                                }()
+                                let shiftHelp: String = {
+                                    guard let s = r.shiftFromRefPx else { return "Reference channel for lateral shift" }
+                                    if let nm = r.shiftFromRefNm {
+                                        return String(format: "2D FFT shift: dx %+.2f px, dy %+.2f px (%.0f nm)", s.dx, s.dy, nm)
+                                    }
+                                    return String(format: "2D FFT shift: dx %+.2f px, dy %+.2f px", s.dx, s.dy)
+                                }()
+
+                                HStack(spacing: 5) {
+                                    HStack(spacing: 5) {
+                                        Circle()
+                                            .fill(dotColor)
+                                            .frame(width: 6.5, height: 6.5)
+                                        Text(verbatim: r.label)
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(Darkroom.text)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                    Text(verbatim: String(format: "%.1f", r.estimatedSNR))
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(r.estimatedSNR < 3.0 ? Darkroom.amber : Darkroom.text)
+                                        .frame(width: 40, alignment: .trailing)
+
+                                    Text(verbatim: r.saturatedPercent < 0.005 ? "0%" : String(format: "%.2f%%", r.saturatedPercent))
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(r.saturatedPercent >= 0.1 ? Darkroom.amber : Darkroom.secondary)
+                                        .frame(width: 44, alignment: .trailing)
+
+                                    Text(verbatim: String(format: "%.2f", r.radialVignettingRatio))
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(r.radialVignettingRatio < 0.75 ? Darkroom.amber : Darkroom.secondary)
+                                        .frame(width: 36, alignment: .trailing)
+
+                                    Text(verbatim: shiftText)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(r.shiftFromRefPx == nil ? Darkroom.tertiary : Darkroom.secondary)
+                                        .lineLimit(1)
+                                        .frame(width: 56, alignment: .trailing)
+                                        .help(shiftHelp)
+
+                                    Text(verbatim: r.statusLabel)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(statusTint)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(statusTint.opacity(0.16)))
+                                        .frame(width: 66, alignment: .trailing)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+
+                                if idx + 1 < reports.count {
+                                    Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 330)
+                }
+                .background(RoundedRectangle(cornerRadius: 6).fill(Darkroom.well))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+
+                Text("Flat = corner/center 95th pct envelope · Shift measured via 2D FFT phase correlation")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+        } else {
+            Text("No channel diagnostics available for this dataset.")
+                .font(.system(size: 11))
+                .foregroundStyle(Darkroom.tertiary)
+                .frame(maxWidth: .infinity, minHeight: 120)
+        }
+    }
+
+    // MARK: - Metadata Tab (Searchable Raw Tag Inspector)
+
+    @ViewBuilder
+    private var metadataTabContent: some View {
+        if isLoadingMetadata && rawMetadata == nil {
+            VStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Reading TIFF IFDs, OME-XML, ImageJ & HDF5 metadata…")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.secondary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 160)
+        } else if let entries = rawMetadata {
+            let discoveredSections: [String] = {
+                var seen = Set<String>()
+                var out: [String] = []
+                for e in entries where seen.insert(e.section).inserted {
+                    out.append(e.section)
+                }
+                return out
+            }()
+            let sectionOptions: [(value: String, title: String)] =
+                [(value: "All", title: "All")] + discoveredSections.map { (value: $0, title: $0) }
+            let activeSection = (selectedMetadataSection == "All" || discoveredSections.contains(selectedMetadataSection))
+                ? selectedMetadataSection
+                : "All"
+            let q = metadataSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let filtered = entries.filter { entry in
+                if activeSection != "All" && entry.section != activeSection { return false }
+                guard !q.isEmpty else { return true }
+                return entry.key.lowercased().contains(q)
+                    || entry.value.lowercased().contains(q)
+                    || entry.section.lowercased().contains(q)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                        TextField("Filter tags, OME-XML, HDF5…", text: $metadataSearchText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Darkroom.text)
+                        if !metadataSearchText.isEmpty {
+                            Button {
+                                metadataSearchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(Darkroom.tertiary)
+                                    .frame(width: 18, height: 18)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .darkroomField(height: 24)
+                    .frame(maxWidth: .infinity)
+
+                    DarkroomPopUp(
+                        options: sectionOptions,
+                        selection: Binding(
+                            get: { activeSection },
+                            set: { selectedMetadataSection = $0 }
+                        ),
+                        compact: true,
+                        helpText: "Filter raw metadata by container section"
+                    )
+                    .fixedSize()
+
+                    Button("Copy All") {
+                        copyMetadataTSV(filtered)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(filtered.isEmpty)
+                    .fixedSize()
+                    .help("Copy displayed metadata tags as TSV")
+                }
+
+                Text(verbatim: filtered.count == entries.count
+                     ? "\(entries.count) metadata tag\(entries.count == 1 ? "" : "s")"
+                     : "\(filtered.count) of \(entries.count) tags")
+                    .font(.system(size: 10, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(Darkroom.tertiary)
+
+                if filtered.isEmpty {
+                    Text(verbatim: q.isEmpty
+                         ? "No metadata tags in \(activeSection)."
+                         : "No metadata tags match “\(metadataSearchText)”.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .frame(maxWidth: .infinity, minHeight: 140)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Darkroom.well))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(filtered) { entry in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 5) {
+                                        Text(verbatim: entry.key)
+                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(Darkroom.secondary)
+                                            .textSelection(.enabled)
+                                        Spacer(minLength: 4)
+                                        if activeSection == "All" {
+                                            Text(verbatim: entry.section)
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundStyle(Darkroom.tertiary)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill(Color.white.opacity(0.06)))
+                                        }
+                                    }
+                                    Text(verbatim: entry.value)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(Darkroom.text)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                            }
+                        }
+                    }
+                    .frame(height: 336)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Darkroom.well))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
+                }
+            }
+        } else {
+            Text("No raw metadata found.")
+                .font(.system(size: 11))
+                .foregroundStyle(Darkroom.tertiary)
+                .frame(maxWidth: .infinity, minHeight: 120)
+        }
+    }
+
+    // MARK: - Async Loaders & TSV Exports
+
+    private func loadQCIfNeeded(force: Bool) {
+        let key = qcKey
+        if !force && qcLoadedKey == key && qcReports != nil { return }
+        qcTask?.cancel()
+        isLoadingQC = true
+        let b = bundle
+        let useRaw = model.showRaw
+        qcTask = Task {
+            let workTask = Task.detached(priority: .userInitiated) {
+                ImageQCEngine.analyzeBundle(b, useRaw: useRaw)
+            }
+            let computed = await withTaskCancellationHandler {
+                await workTask.value
+            } onCancel: {
+                workTask.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            qcReports = computed
+            qcLoadedKey = key
+            isLoadingQC = false
+            qcTask = nil
+        }
+    }
+
+    private func loadMetadataIfNeeded(force: Bool) {
+        let key = metadataKey
+        if !force && metadataLoadedKey == key && rawMetadata != nil { return }
+        metadataTask?.cancel()
+        isLoadingMetadata = true
+        let b = bundle
+        metadataTask = Task {
+            let workTask = Task.detached(priority: .userInitiated) {
+                ImageQCEngine.dumpRawMetadata(for: b)
+            }
+            let entries = await withTaskCancellationHandler {
+                await workTask.value
+            } onCancel: {
+                workTask.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            rawMetadata = entries
+            metadataLoadedKey = key
+            isLoadingMetadata = false
+            metadataTask = nil
+        }
+    }
+
+    private func qcChannelColor(for report: ChannelQCReport) -> Color {
+        if let ch = bundle.channels.first(where: { $0.index == report.id }) {
+            let rgb = ch.display.representativeRGB()
+            return Color(red: Double(rgb.r), green: Double(rgb.g), blue: Double(rgb.b))
+        }
+        return Darkroom.secondary
+    }
+
+    private func copyQCTSV(_ reports: [ChannelQCReport]) {
+        var lines = ["Channel\tWavelength_nm\tSNR\tBg_Mode\tBg_Sigma\tSat_Pct\tDynRange_Pct\tFlatness\tShift_dx_px\tShift_dy_px\tShift_nm\tStatus"]
+        for r in reports {
+            let cols = [
+                r.label.replacingOccurrences(of: "\t", with: " "),
+                r.wavelengthNm.map(String.init) ?? "",
+                String(format: "%.2f", r.estimatedSNR),
+                String(format: "%.1f", r.bgMode),
+                String(format: "%.2f", r.bgSigma),
+                String(format: "%.4f", r.saturatedPercent),
+                String(format: "%.2f", r.dynamicRangeUsedPct),
+                String(format: "%.3f", r.radialVignettingRatio),
+                r.shiftFromRefPx.map { String(format: "%.3f", $0.dx) } ?? "0.000",
+                r.shiftFromRefPx.map { String(format: "%.3f", $0.dy) } ?? "0.000",
+                r.shiftFromRefNm.map { String(format: "%.1f", $0) } ?? "",
+                r.statusLabel,
+            ]
+            lines.append(cols.joined(separator: "\t"))
+        }
+        ClipboardAndSaveHelper.copyText(
+            lines.joined(separator: "\n") + "\n",
+            status: "Copied channel QC diagnostics (\(reports.count) ch, TSV)",
+            model: model
+        )
+    }
+
+    private func copyMetadataTSV(_ entries: [RawMetadataEntry]) {
+        var lines = ["Section\tKey\tValue"]
+        for e in entries {
+            let s = e.section.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
+            let k = e.key.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
+            let v = e.value.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
+            lines.append("\(s)\t\(k)\t\(v)")
+        }
+        ClipboardAndSaveHelper.copyText(
+            lines.joined(separator: "\n") + "\n",
+            status: "Copied \(entries.count) metadata tag\(entries.count == 1 ? "" : "s") (TSV)",
+            model: model
+        )
     }
 }
 
@@ -372,13 +1024,24 @@ struct HyperstackBar: View {
                 .foregroundStyle(Darkroom.text)
                 .fixedSize()
             HStack(spacing: 2) {
+                let slabTag: String = {
+                    if let r = model.zProjectionRange {
+                        return " Z\(r.lowerBound + 1)–\(r.upperBound + 1)"
+                    }
+                    return ""
+                }()
+                let pillTitle = model.isMIP
+                    ? "\(model.zProjectionMode.shortLabel)\(slabTag)"
+                    : (model.zProjectionRange != nil ? "MIP\(slabTag)" : "MIP")
                 DarkroomTogglePill(
-                    model.isMIP ? model.zProjectionMode.shortLabel : "MIP",
+                    pillTitle,
                     isOn: model.isMIP,
                     isLoading: model.isMIPComputing,
                     helpText: model.supportsZProjectionModes
-                        ? "\(model.zProjectionMode.rawValue) Z-Projection across all \(d.sizeZ) Z slices (P)"
-                        : "Z-Projections are unavailable for this format or single-plane stack"
+                        ? (model.zProjectionRange.map {
+                            "\(model.zProjectionMode.rawValue) Z-Projection across Z \($0.lowerBound + 1)–\($0.upperBound + 1) of \(d.sizeZ) (P)"
+                        } ?? "\(model.zProjectionMode.rawValue) Z-Projection across all \(d.sizeZ) Z slices (P)")
+                        : "Z-Projections require a multi-plane Z-stack"
                 ) {
                     model.toggleMIP()
                 }
@@ -388,47 +1051,174 @@ struct HyperstackBar: View {
                     showZProjPopover.toggle()
                 } label: {
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: showZProjPopover))
                 .disabled(model.isMIPComputing || !model.supportsZProjectionModes)
                 .help(model.supportsZProjectionModes
-                      ? "Choose Z-Projection mode: Max (MIP), Mean, Sum, StdDev, or Depth Color"
-                      : "Z-Projections are unavailable for this format or single-plane stack")
+                      ? "Choose Z-Projection mode (Max, Mean, Median, Sum, StdDev, Depth Color) & optional substack Z-range"
+                      : "Z-Projections require a multi-plane Z-stack")
                 .popover(isPresented: $showZProjPopover, arrowEdge: .top) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Z-PROJECTION MODE")
-                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                            .tracking(0.6)
-                            .foregroundStyle(Darkroom.tertiary)
-                            .padding(.bottom, 2)
-                        ForEach(ZProjectionKind.allCases) { kind in
-                            let selected = model.isMIP && model.zProjectionMode == kind
-                            Button {
-                                model.setZProjectionMode(kind)
-                                showZProjPopover = false
-                            } label: {
-                                HStack {
-                                    Text(verbatim: kind.rawValue)
-                                        .font(.system(size: 11, weight: selected ? .semibold : .regular))
-                                    Spacer(minLength: 8)
-                                    if selected {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 9.5, weight: .bold))
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: selected))
+                    zProjectionPopoverContent(d)
+                }
+            }
+
+            if d.sizeZ > 1 {
+                Button {
+                    model.computeFocusCurveAndJumpToBestZ(jumpToBest: true)
+                } label: {
+                    HStack(spacing: 4) {
+                        if model.isComputingFocusCurve {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.72)
+                                .frame(width: 11, height: 11)
+                        } else {
+                            Image(systemName: "scope")
+                                .font(.system(size: 10.5, weight: .medium))
                         }
+                        Text("Best Z")
+                            .font(.system(size: 10.5, weight: .medium))
                     }
-                    .padding(8)
-                    .frame(width: 170)
-                    .background(Darkroom.sidebar)
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                .fixedSize()
+                .disabled(model.isComputingFocusCurve || model.isMIPComputing)
+                .help("Find sharpest focal plane (Tenengrad focus curve)")
+
+                if let curve = model.cachedFocusCurve, curve.scores.count == d.sizeZ {
+                    FocusCurveSparklineView(
+                        curve: curve,
+                        currentZ: model.displayZ,
+                        isMIP: model.isMIP,
+                        width: isBoth ? 58 : 82
+                    ) { targetZ in
+                        model.setZ(targetZ)
+                    }
+                    .fixedSize()
                 }
             }
         }
         .buttonStyle(DarkroomButtonStyle(compact: true))
+    }
+
+    @ViewBuilder
+    private func zProjectionPopoverContent(_ d: StackDimensions) -> some View {
+        let activeRange = model.zProjectionRange ?? 0...(max(0, d.sizeZ - 1))
+        let fromZ1 = activeRange.lowerBound + 1
+        let toZ1 = activeRange.upperBound + 1
+
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Z-Projection Mode")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(Darkroom.tertiary)
+                .padding(.bottom, 1)
+            ForEach(ZProjectionKind.allCases) { kind in
+                let selected = model.isMIP && model.zProjectionMode == kind
+                Button {
+                    model.setZProjectionMode(kind)
+                    showZProjPopover = false
+                } label: {
+                    HStack {
+                        Text(verbatim: kind.rawValue)
+                            .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                        Spacer(minLength: 8)
+                        if selected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: selected))
+            }
+
+            if d.sizeZ > 2 {
+                Rectangle().fill(Darkroom.hairline).frame(height: 1).padding(.vertical, 3)
+                HStack(spacing: 6) {
+                    Text("Z Slab")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Darkroom.tertiary)
+                    Spacer()
+                    Text(verbatim: model.zProjectionRange != nil ? "Z \(fromZ1)–\(toZ1)" : "All Z")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(model.zProjectionRange != nil ? Darkroom.amber : Darkroom.secondary)
+                }
+
+                HStack(spacing: 6) {
+                    Text("From Z")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Darkroom.secondary)
+                        .frame(width: 44, alignment: .leading)
+                    Spacer(minLength: 0)
+                    Button {
+                        let nextLo = max(0, activeRange.lowerBound - 1)
+                        model.setZProjectionRange(nextLo...max(nextLo, activeRange.upperBound))
+                    } label: {
+                        Image(systemName: "minus").font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(activeRange.lowerBound <= 0)
+                    Text(verbatim: "\(fromZ1)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Darkroom.text)
+                        .frame(minWidth: 26)
+                    Button {
+                        let nextLo = min(d.sizeZ - 1, activeRange.lowerBound + 1)
+                        model.setZProjectionRange(nextLo...max(nextLo, activeRange.upperBound))
+                    } label: {
+                        Image(systemName: "plus").font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(activeRange.lowerBound >= d.sizeZ - 1)
+                }
+
+                HStack(spacing: 6) {
+                    Text("To Z")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Darkroom.secondary)
+                        .frame(width: 44, alignment: .leading)
+                    Spacer(minLength: 0)
+                    Button {
+                        let nextHi = max(0, activeRange.upperBound - 1)
+                        model.setZProjectionRange(min(activeRange.lowerBound, nextHi)...nextHi)
+                    } label: {
+                        Image(systemName: "minus").font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(activeRange.upperBound <= 0)
+                    Text(verbatim: "\(toZ1)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Darkroom.text)
+                        .frame(minWidth: 26)
+                    Button {
+                        let nextHi = min(d.sizeZ - 1, activeRange.upperBound + 1)
+                        model.setZProjectionRange(min(activeRange.lowerBound, nextHi)...nextHi)
+                    } label: {
+                        Image(systemName: "plus").font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(activeRange.upperBound >= d.sizeZ - 1)
+                }
+
+                if model.zProjectionRange != nil {
+                    Button {
+                        model.resetZProjectionRange()
+                    } label: {
+                        Text("Full Z (1–\(d.sizeZ))")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(9)
+        .frame(width: 196)
+        .background(Darkroom.sidebar)
     }
 
     @ViewBuilder
@@ -458,20 +1248,120 @@ struct HyperstackBar: View {
     }
 
     private func zReadout(_ d: StackDimensions, omitMicrons: Bool) -> String {
-        if model.isMIP { return "\(model.zProjectionMode.shortLabel) of \(d.sizeZ)" }
+        if model.isMIP {
+            if let r = model.zProjectionRange {
+                return "\(model.zProjectionMode.shortLabel) Z \(r.lowerBound + 1)–\(r.upperBound + 1)/\(d.sizeZ)"
+            }
+            return "\(model.zProjectionMode.shortLabel) of \(d.sizeZ)"
+        }
         var s = "\(model.displayZ + 1) / \(d.sizeZ)"
         if !omitMicrons, let dz = d.spacingZUm, dz > 0 { s += String(format: "  (%.2f µm)", Double(model.displayZ) * dz) }
         return s
     }
 }
 
-// MARK: - Cine playback (▶ / ⏸ + fps popover)
+private struct FocusCurveSparklineView: View {
+    let curve: FocusCurveResult
+    let currentZ: Int
+    let isMIP: Bool
+    var width: CGFloat = 82
+    let onSelectZ: (Int) -> Void
+
+    var body: some View {
+        let count = curve.scores.count
+        GeometryReader { geo in
+            Canvas { ctx, size in
+                guard count >= 2 else { return }
+                let padX: CGFloat = 3.0
+                let padY: CGFloat = 2.5
+                let usableW = max(1.0, size.width - padX * 2.0)
+                let usableH = max(1.0, size.height - padY * 2.0)
+
+                func xPos(_ z: Int) -> CGFloat {
+                    padX + CGFloat(z) / CGFloat(count - 1) * usableW
+                }
+                func yPos(_ score: Double) -> CGFloat {
+                    let clamped = min(1.0, max(0.0, score.isFinite ? score : 0.0))
+                    return size.height - padY - CGFloat(clamped) * usableH
+                }
+
+                var strokePath = Path()
+                var fillPath = Path()
+                for z in 0..<count {
+                    let pt = CGPoint(x: xPos(z), y: yPos(curve.scores[z]))
+                    if z == 0 {
+                        strokePath.move(to: pt)
+                        fillPath.move(to: CGPoint(x: pt.x, y: size.height - padY))
+                        fillPath.addLine(to: pt)
+                    } else {
+                        strokePath.addLine(to: pt)
+                        fillPath.addLine(to: pt)
+                    }
+                }
+                fillPath.addLine(to: CGPoint(x: xPos(count - 1), y: size.height - padY))
+                fillPath.closeSubpath()
+
+                ctx.fill(fillPath, with: .color(Color.white.opacity(0.10)))
+                ctx.stroke(strokePath, with: .color(Color.white.opacity(0.65)), style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round))
+
+                // Current Z slice marker
+                if !isMIP && currentZ >= 0 && currentZ < count {
+                    let cx = xPos(currentZ)
+                    var vline = Path()
+                    vline.move(to: CGPoint(x: cx, y: 1.0))
+                    vline.addLine(to: CGPoint(x: cx, y: size.height - 1.0))
+                    ctx.stroke(vline, with: .color(Color.white.opacity(0.45)), lineWidth: 0.9)
+                    let cy = yPos(curve.scores[currentZ])
+                    let cDot = CGRect(x: cx - 2.0, y: cy - 2.0, width: 4.0, height: 4.0)
+                    ctx.fill(Path(ellipseIn: cDot), with: .color(.white))
+                }
+
+                // Best-focus emerald peak dot
+                if curve.bestZIndex >= 0 && curve.bestZIndex < count {
+                    let bx = xPos(curve.bestZIndex)
+                    let by = yPos(curve.scores[curve.bestZIndex])
+                    let bDot = CGRect(x: bx - 2.6, y: by - 2.6, width: 5.2, height: 5.2)
+                    ctx.stroke(Path(ellipseIn: bDot), with: .color(Color.black.opacity(0.85)), lineWidth: 1.8)
+                    ctx.fill(Path(ellipseIn: bDot), with: .color(WorkbenchPalette.emerald))
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 4).fill(Darkroom.well))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Darkroom.hairline, lineWidth: 0.6))
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onEnded { value in
+                        guard count >= 2, geo.size.width > 1 else { return }
+                        let padX: CGFloat = 3.0
+                        let usableW = max(1.0, geo.size.width - padX * 2.0)
+                        let frac = min(1.0, max(0.0, Double((value.location.x - padX) / usableW)))
+                        let targetZ = Int((frac * Double(count - 1)).rounded())
+                        onSelectZ(min(max(0, targetZ), count - 1))
+                    }
+            )
+        }
+        .frame(width: width, height: 18)
+        .help(String(
+            format: "Tenengrad focus curve · Best focus Z %d/%d (%.1f× median) · Click any slice to jump",
+            curve.bestZIndex + 1,
+            count,
+            curve.peakToMedianRatio
+        ))
+    }
+}
+
+// MARK: - Cine playback (▶ / ⏸ + Axis + Bounce + fps popover)
 
 struct CineControls: View {
     let model: AppModel
     @ViewState private var showFPSPopover = false
 
     var body: some View {
+        let dims = model.bundle?.stackDimensions
+        let hasBoth = (dims?.hasT == true && dims?.hasZ == true)
+        let axisLabel = model.effectiveCineAxis.rawValue
+        let readout = hasBoth ? "\(axisLabel) · \(model.cineFPS) fps" : "\(model.cineFPS) fps"
+
         HStack(spacing: 3) {
             Button { model.toggleCine() } label: {
                 Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
@@ -479,46 +1369,82 @@ struct CineControls: View {
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isPlaying))
             .disabled(!model.canPlayCine)
-            .help(model.isPlaying ? "Pause playback (\\)" : "Play \(model.bundle?.stackDimensions?.hasT == true ? "T" : "Z") at \(model.cineFPS) fps (\\)")
+            .help(model.isPlaying
+                  ? "Pause \(axisLabel) playback (\\)"
+                  : "Play \(axisLabel) at \(model.cineFPS) fps\(model.cineBounce ? " (Bounce)" : "") (\\)")
             Button {
                 showFPSPopover.toggle()
             } label: {
-                Text(verbatim: "\(model.cineFPS) fps")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Darkroom.secondary)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 3)
-                    .contentShape(Rectangle())
+                HStack(spacing: 3) {
+                    if model.cineBounce {
+                        Image(systemName: "arrow.left.and.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Darkroom.amber)
+                    }
+                    Text(verbatim: readout)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Darkroom.secondary)
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .fixedSize()
-            .help("Playback speed")
+            .help("Playback axis, bounce mode, and frame rate")
             .popover(isPresented: $showFPSPopover, arrowEdge: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("PLAYBACK FPS")
-                        .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                        .tracking(0.6)
-                        .foregroundStyle(Darkroom.tertiary)
-                        .padding(.bottom, 2)
-                    ForEach([4, 8, 15], id: \.self) { fps in
-                        Button {
-                            model.setCineFPS(fps)
-                            showFPSPopover = false
-                        } label: {
-                            HStack {
-                                Text(verbatim: "\(fps) fps")
-                                Spacer(minLength: 8)
-                                if fps == model.cineFPS {
-                                    Image(systemName: "checkmark").font(.system(size: 9, weight: .bold))
-                                }
+                VStack(alignment: .leading, spacing: 6) {
+                    if hasBoth {
+                        HStack(spacing: 6) {
+                            Text("Axis")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Darkroom.tertiary)
+                            Spacer()
+                            DarkroomSegmentedSwitch(
+                                options: [(CineAxis.time, "T"), (CineAxis.z, "Z")],
+                                selection: model.effectiveCineAxis,
+                                compact: true,
+                                helpText: "Choose whether Cine plays across Time (T) or Depth (Z)"
+                            ) { axis in
+                                model.setCineAxis(axis)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: fps == model.cineFPS))
+                    }
+
+                    DarkroomSwitchToggle(
+                        "Bounce",
+                        isOn: Binding(
+                            get: { model.cineBounce },
+                            set: { model.setCineBounce($0) }
+                        ),
+                        compact: true,
+                        helpText: "Ping-pong playback direction at stack boundaries",
+                        fill: true
+                    )
+
+                    Rectangle().fill(Darkroom.hairline).frame(height: 1)
+
+                    Text("Playback FPS")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Darkroom.tertiary)
+
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 4), GridItem(.flexible(), spacing: 4)], spacing: 4) {
+                        ForEach(AppModel.supportedCineFPS, id: \.self) { fps in
+                            let selected = (fps == model.cineFPS)
+                            Button {
+                                model.setCineFPS(fps)
+                                showFPSPopover = false
+                            } label: {
+                                Text(verbatim: "\(fps) fps")
+                                    .font(.system(size: 10.5, weight: selected ? .semibold : .regular, design: .monospaced))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: selected, fill: true))
+                        }
                     }
                 }
-                .padding(8)
-                .frame(width: 110)
+                .padding(9)
+                .frame(width: 164)
                 .background(Darkroom.sidebar)
             }
         }

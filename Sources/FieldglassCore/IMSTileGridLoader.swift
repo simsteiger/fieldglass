@@ -462,10 +462,13 @@ public enum IMSTileGridLoader {
                     guard buf.withUnsafeMutableBytes({ h.read(ds, h.float32, memSpace, space, 0, $0.baseAddress!) }) >= 0 else {
                         throw FieldglassError.fileUnreadable(url, "IMS float read failed.")
                     }
-                    var reduced = [Float](repeating: -.greatestFiniteMagnitude, count: sliceCount)
+                    var reduced = [Float](repeating: -.infinity, count: sliceCount)
                     for z in 0..<readDepth {
                         let base = z * sliceCount
-                        for i in 0..<sliceCount where buf[base + i] > reduced[i] { reduced[i] = buf[base + i] }
+                        for i in 0..<sliceCount {
+                            let v = buf[base + i]
+                            if v.isFinite && v > reduced[i] { reduced[i] = v }
+                        }
                     }
                     planePixels = PixelReduction.normalize(reduced).0
                 } else if bytes == 1 {

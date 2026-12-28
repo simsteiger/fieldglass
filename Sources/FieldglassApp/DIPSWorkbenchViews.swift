@@ -6,7 +6,7 @@ import FieldglassCore
 // DIPS workbench UI: pipeline stepper, stage-compare overlays, cell inspector, population strip, seam QC, runner sheet.
 
 enum WorkbenchPalette {
-    static let emerald = Color(red: 0.20, green: 0.86, blue: 0.56)
+    static let emerald = Color(hex: 0x2FA878)
     static let amber = Color(red: 1.0, green: 0.71, blue: 0.20)
     static let orange = Color(red: 1.0, green: 0.45, blue: 0.10)
     static let red = Color(red: 1.0, green: 0.24, blue: 0.20)
@@ -34,16 +34,45 @@ private func fmt(_ v: Double?, _ digits: Int = 2) -> String {
 struct DIPSPipelineStepper: View {
     let model: AppModel
     let overview: DIPSDatasetOverview
+    @ViewState private var stepperWidth: CGFloat = 320
 
     private var allComplete: Bool {
         overview.steps.allSatisfy(\.isPresent)
     }
 
+    private func stageLabel(for step: DIPSStepID, narrow: Bool) -> String {
+        guard narrow else { return step.label }
+        switch step {
+        case .rawIMS: return "IMS"
+        case .process: return "Proc"
+        case .denoise: return "Den"
+        case .stitch: return "Stitch"
+        case .segment: return "Seg"
+        case .stats: return "Stats"
+        }
+    }
+
+    private func stageCaption(for step: DIPSPipelineStep) -> (text: String, color: Color) {
+        if step.step != .rawIMS,
+           model.runner.isRunning,
+           AppModel.commandKind(for: step.step) == model.runner.kind {
+            return ("running", Darkroom.amber)
+        }
+        if let badge = step.badge?.trimmingCharacters(in: .whitespacesAndNewlines), !badge.isEmpty {
+            return (badge, step.isPresent ? WorkbenchPalette.emerald.opacity(0.92) : Darkroom.secondary)
+        }
+        if step.isPresent {
+            return ("done", WorkbenchPalette.emerald.opacity(0.92))
+        }
+        return ("", .clear)
+    }
+
     var body: some View {
         let nextMissing = model.nextMissingStep(in: overview)
-        VStack(alignment: .leading, spacing: 5) {
+        let isNarrow = stepperWidth < 295
+        VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .top) {
-                // Continuous precision connecting track spanning dot-center to dot-center (zero broken gaps or mid-segment color splits!)
+                // Continuous precision connecting track spanning dot-center to dot-center
                 Canvas { ctx, size in
                     let n = overview.steps.count
                     guard n >= 2 else { return }
@@ -66,10 +95,10 @@ struct DIPSPipelineStepper: View {
                 .frame(height: 14)
                 .allowsHitTesting(false)
 
-                HStack(spacing: 0) {
+                HStack(alignment: .top, spacing: 0) {
                     ForEach(Array(overview.steps.enumerated()), id: \.element.id) { _, step in
                         Button { model.activate(step: step) } label: {
-                            cell(step)
+                            cell(step, narrow: isNarrow)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -81,7 +110,13 @@ struct DIPSPipelineStepper: View {
                                     Button("Reveal in Finder") { model.revealInFinder(reveal) }
                                 }
                                 if step.step == .segment, !step.openURLs.isEmpty {
-                                    Button("Open Standalone Mask File") { model.reload(urls: step.openURLs) }
+                                    Button("Open Standalone Mask File") {
+                                        let appModel = model
+                                        let urls = step.openURLs
+                                        model.confirmDiscardUnsavedWorkIfNeeded {
+                                            appModel.reload(urls: urls)
+                                        }
+                                    }
                                 }
                                 if step.step == .process, model.canInspectProcessCorrection {
                                     Button("Inspect Process Corrections (FFC & CA)…") { model.openProcessInspector() }
@@ -126,9 +161,10 @@ struct DIPSPipelineStepper: View {
                     .help("All DIPS steps are complete — open runner only if you want to re-run a step (⇧⌘D)")
                 } else if let missing = nextMissing {
                     Button { model.openRunner(AppModel.commandKind(for: missing.step)) } label: {
-                        Label("Run \(missing.step.label)…", systemImage: "play.fill")
+                        Label(isNarrow ? "\(missing.step.label)…" : "Run \(missing.step.label)…", systemImage: "play.fill")
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: true))
+                    .fixedSize()
                     .help("Run the next missing DIPS step: dips \(missing.step.label.lowercased())")
 
                     Button { model.openRunner() } label: {
@@ -138,50 +174,61 @@ struct DIPSPipelineStepper: View {
                     .help("Choose any DIPS step to run or re-run (⇧⌘D)")
                 } else {
                     Button { model.openRunner() } label: {
-                        Label("DIPS Runner…", systemImage: "terminal")
+                        Label("Runner…", systemImage: "terminal")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Open the DIPS Pipeline Runner (⇧⌘D)")
+                    .help("Open Pipeline & AI Runner (⇧⌘D)")
                 }
             }
         }
-        .padding(.vertical, 7).padding(.horizontal, 7)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.22)))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
+        .padding(.vertical, 8).padding(.horizontal, 8)
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { stepperWidth = proxy.size.width }
+                    .onChange(of: proxy.size.width) { _, w in stepperWidth = w }
+            }
+        )
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
-    private func cell(_ step: DIPSPipelineStep) -> some View {
+    private func cell(_ step: DIPSPipelineStep, narrow: Bool) -> some View {
         let lit = step.isPresent
         let dotColor = step.isCurrent ? Color.white : (lit ? WorkbenchPalette.emerald : Color.white.opacity(0.28))
+        let caption = stageCaption(for: step)
         return VStack(spacing: 2) {
             ZStack {
-                // Solid darkroom backdrop cleanly masks the continuous track right at the dot rim
+                // Solid optical graphite backdrop cleanly masks the continuous track right at the dot rim
                 Circle()
-                    .fill(Color(hex: 0x0E121A))
+                    .fill(Darkroom.card)
                     .frame(width: step.isCurrent ? 14 : 11, height: step.isCurrent ? 14 : 11)
                 if lit {
                     Circle().fill(dotColor).frame(width: 8, height: 8)
-                        .shadow(color: dotColor.opacity(step.isCurrent ? 0.85 : 0.45), radius: step.isCurrent ? 3.5 : 2.5)
+                        .shadow(color: dotColor.opacity(step.isCurrent ? 0.75 : 0.40), radius: step.isCurrent ? 3 : 2)
                     if step.isCurrent {
                         Circle().strokeBorder(WorkbenchPalette.emerald, lineWidth: 1.5).frame(width: 12, height: 12)
                     }
                 } else {
                     Circle()
-                        .strokeBorder(Color.white.opacity(0.32), lineWidth: 1.2)
+                        .strokeBorder(Color.white.opacity(0.30), lineWidth: 1.2)
                         .frame(width: 8, height: 8)
                 }
             }
             .frame(width: 14, height: 14)
-            Text(verbatim: step.step.label)
-                .font(.system(size: 10, weight: step.isCurrent ? .bold : .medium))
+
+            Text(verbatim: stageLabel(for: step.step, narrow: narrow))
+                .font(.system(size: 10, weight: step.isCurrent ? .semibold : .medium))
                 .foregroundStyle(step.isCurrent ? Darkroom.text : (lit ? Darkroom.secondary : Darkroom.tertiary))
                 .lineLimit(1)
-                .minimumScaleFactor(0.72)
-            Text(verbatim: step.badge ?? (lit ? "done" : "run"))
-                .font(.system(size: 8, design: .monospaced))
-                .foregroundStyle(lit ? WorkbenchPalette.emerald.opacity(0.9) : Darkroom.tertiary)
+                .minimumScaleFactor(0.85)
+                .frame(height: 13)
+
+            Text(verbatim: caption.text)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(caption.color)
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.75)
+                .frame(height: 14)
         }
         .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
@@ -333,6 +380,42 @@ struct CellInspectorCard: View {
         self.id32 = UInt32(id)
     }
 
+    private var activeSpotSourceTitle: String {
+        let run = model.activeSpotiflowRun
+        let rawModel = (run?.modelName ?? model.effectiveSpotiflow?.modelName ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawName = (run.map { model.spotLayerDisplayName($0) } ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerModel = rawModel.lowercased()
+        let lowerName = rawName.lowercased()
+
+        if lowerModel.contains("rs-fish") || lowerModel.contains("rsfish")
+            || lowerName.contains("rs-fish") || (run?.id.hasPrefix("rsfish-") == true) {
+            return "RS-FISH"
+        }
+        if lowerModel.contains("dog") || lowerModel.contains("radial") {
+            return "Spots (DoG + RS)"
+        }
+        if lowerModel.contains("spotiflow") || SpotiflowRunConfig.builtinModels.contains(lowerModel) {
+            return "Spotiflow"
+        }
+        if !rawModel.isEmpty {
+            return "Spots (\(rawModel))"
+        }
+        if !rawName.isEmpty {
+            return "Spots (\(rawName))"
+        }
+        return "Spots"
+    }
+
+    private func formattedSpotCountHeadline(_ count: Int) -> String {
+        let source = activeSpotSourceTitle
+        if source.hasPrefix("Spots") {
+            return "\(source): \(Fmt.grouped(count))"
+        }
+        return "\(source): \(Fmt.grouped(count)) spot\(count == 1 ? "" : "s")"
+    }
+
     var body: some View {
         let id16: UInt16? = id32 <= UInt32(UInt16.max) ? UInt16(id32) : nil
         let activeLayer = model.activeMaskLayer
@@ -347,63 +430,88 @@ struct CellInspectorCard: View {
             return s
         }()
         let maskObject: MaskObjectStat? = matchingMaskStats?.objects.first(where: { $0.id == id32 })
+        let hasLiveSpots = (model.effectiveSpotiflow != nil && id32 > 0)
+        let cid32 = id32
+        let isFlagged = model.isMaskCellFlagged(cid32)
+
         VStack(alignment: .leading, spacing: 8) {
+            // Header: clean 13 pt semibold title + optional metadata badge + ghost close ×
             HStack(spacing: 6) {
-                if let id16 {
-                    CellIDPill(id: id16)
-                } else {
-                    let lbl16 = UInt16(truncatingIfNeeded: id32)
-                    Text(verbatim: id32 == 0 ? "bg" : "Cell #\(id32)")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 7).padding(.vertical, 2)
-                        .foregroundStyle(id32 == 0 ? Darkroom.secondary : LabelPalette.pillTextColor(lbl16))
-                        .background(Capsule().fill(id32 == 0 ? Color.white.opacity(0.08) : LabelPalette.pillFillColor(lbl16)))
-                        .overlay(Capsule().strokeBorder(id32 == 0 ? Color.white.opacity(0.14) : LabelPalette.pillBorderColor(lbl16), lineWidth: 0.8))
-                }
+                Text(verbatim: id32 == 0 ? "Background" : "Cell #\(id32)")
+                    .font(.system(size: 13, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(Darkroom.text)
+                    .lineLimit(1)
                 if let profile = stats?.signalProfile {
                     Text(verbatim: profile)
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .foregroundStyle(WorkbenchPalette.gold)
                         .background(Capsule().fill(WorkbenchPalette.gold.opacity(0.14)))
-                        .overlay(Capsule().strokeBorder(WorkbenchPalette.gold.opacity(0.4)))
                         .lineLimit(1)
                 } else if !isDIPSMask, let layer = activeLayer {
                     Text(verbatim: layer.source.rawValue)
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .foregroundStyle(Darkroom.secondary)
                         .background(Capsule().fill(Color.white.opacity(0.08)))
-                        .overlay(Capsule().strokeBorder(Darkroom.hairline))
                         .lineLimit(1)
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
                 Button { model.setSelectedCell(id32: nil) } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Darkroom.secondary)
-                        .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
                 .help("Clear selection (Esc)")
             }
+
+            // Priority 1: Live detected spot counts promoted ABOVE optional cell statistics
+            if hasLiveSpots {
+                let filtered = model.filteredSpotCounts(forCell: id32)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "dot.scope")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Darkroom.secondary)
+                        Text(verbatim: formattedSpotCountHeadline(filtered.total))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(Darkroom.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    if !filtered.perWavelength.isEmpty {
+                        Text(verbatim: filtered.perWavelength.sorted(by: { $0.key < $1.key }).map { $0.key > 0 ? "\($0.key)nm: \($0.value)" : "\($0.value)" }.joined(separator: " · "))
+                            .font(.system(size: 10, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(Darkroom.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+            }
+
+            // Priority 2: Cell morphology & per-channel statistics (calm 1-line hint when absent)
             if isDIPSMask {
                 if bundle.cellTable == nil {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("No DIPS stats CSV found — run dips stats")
+                    HStack(spacing: 6) {
+                        Text("No cell statistics yet")
                             .font(.system(size: 10.5))
                             .foregroundStyle(Darkroom.secondary)
-                        Button { model.openRunner(.stats) } label: {
-                            Label("Run dips stats…", systemImage: "play.rectangle")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button("Run Stats…") { model.openRunner(.stats) }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                            .fixedSize()
+                            .help("Run dips stats to generate per-cell morphology and channel statistics")
                     }
                 } else if let stats {
                     morphology(stats)
                     if !stats.channels.isEmpty { channelTable(stats) }
                 } else {
-                    Text("Cell #\(id32) is not in \(bundle.cellTable?.csvURL.lastPathComponent ?? "the stats CSV")")
+                    Text(verbatim: "Cell #\(id32) is not in \(bundle.cellTable?.csvURL.lastPathComponent ?? "the stats CSV")")
                         .font(.system(size: 10.5))
                         .foregroundStyle(Darkroom.tertiary)
                 }
@@ -411,19 +519,13 @@ struct CellInspectorCard: View {
                 maskObjectMorphology(obj)
                 if !obj.channels.isEmpty { maskObjectChannelTable(obj) }
             } else {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: activeLayer?.name ?? "Active Mask Layer")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(Darkroom.text)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text(verbatim: matchingMaskStats.map { "Outside measured scope (\($0.scopeLabel))" }
-                             ?? (model.isExtractingMaskStats ? "Measuring mask objects…" : "Layer not measured yet"))
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(Darkroom.tertiary)
-                            .lineLimit(1)
-                    }
+                HStack(spacing: 6) {
+                    Text(verbatim: matchingMaskStats.map { "Outside measured scope (\($0.scopeLabel))" }
+                         ?? (model.isExtractingMaskStats ? "Measuring mask objects…" : "Layer not measured yet"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Darkroom.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     Spacer(minLength: 4)
                     Button {
                         if matchingMaskStats != nil {
@@ -438,105 +540,83 @@ struct CellInspectorCard: View {
                                 Text("Measuring…")
                             }
                         } else {
-                            Label("Measure Layer", systemImage: "ruler")
+                            Text("Measure…")
                         }
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
                     .fixedSize()
                     .disabled(model.isExtractingMaskStats)
                     .help("Measure area, circularity, and per-channel intensities for the active mask layer")
                 }
             }
-            if model.effectiveSpotiflow != nil, let id16 {
-                let filtered = model.filteredSpotCounts(forCell: id16)
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(WorkbenchPalette.emerald)
-                        Text(verbatim: "Spotiflow: \(filtered.total) spots")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(Darkroom.text)
-                        if !filtered.perWavelength.isEmpty {
-                            Text(verbatim: filtered.perWavelength.sorted(by: { $0.key < $1.key }).map { $0.key > 0 ? "\($0.key)nm:\($0.value)" : "\($0.value)" }.joined(separator: " · "))
-                                .font(.system(size: 9.5, design: .monospaced))
-                                .foregroundStyle(Darkroom.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    HStack(spacing: 6) {
-                        Button {
-                            model.openSpotiflowInvestigator(scope: .cell(id16))
-                        } label: {
-                            Label("Spot Inspector", systemImage: "scope")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Open Spot Inspector scoped to Cell #\(id32)")
-                        if model.canOpenZOrtho {
-                            Button {
-                                model.openZOrthoForSelectedCell(cellID: id16)
-                            } label: {
-                                Label("3D Z", systemImage: "cube")
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .help("View Cell #\(id32) in 3D orthogonal XY/XZ/YZ from the original .ims or Z-stack")
-                        }
-                        Button {
-                            model.presentExportPanel(scope: .cell)
-                        } label: {
-                            Label("Export", systemImage: "crop")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Crop & Export Cell #\(id32) (PNG, Overview+Inset, or Raw 16-bit TIFF)")
-                        Spacer(minLength: 0)
-                    }
-                }
-                .padding(.top, 2)
-            } else {
-                HStack(spacing: 6) {
-                    if model.canOpenZOrtho, let id16 {
-                        Button {
-                            model.openZOrthoForSelectedCell(cellID: id16)
-                        } label: {
-                            Label("3D Z · Cell #\(id32)", systemImage: "cube")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("View Cell #\(id32) in 3D orthogonal XY/XZ/YZ from the original .ims or Z-stack")
-                    }
+
+            // Compact inspection & export row
+            HStack(spacing: 6) {
+                if hasLiveSpots {
                     Button {
-                        model.presentExportPanel(scope: .cell)
+                        model.openSpotiflowInvestigator(scope: .cell(id32))
                     } label: {
-                        Label("Export", systemImage: "crop")
+                        Label("Spot Inspector", systemImage: "scope")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Crop & Export Cell #\(id32) (PNG, Overview+Inset, or Raw 16-bit TIFF)")
-                    Spacer(minLength: 0)
+                    .fixedSize()
+                    .help("Open Spot Inspector scoped to Cell #\(id32)")
                 }
-                .padding(.top, 2)
+                if model.canOpenZOrtho, id32 > 0 {
+                    Button {
+                        model.openZOrthoForSelectedCell(cellID: id32)
+                    } label: {
+                        Label("3D Z", systemImage: "cube")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .fixedSize()
+                    .help("View Cell #\(id32) in 3D orthogonal XY/XZ/YZ from the original .ims or Z-stack")
+                }
+                Button {
+                    model.presentExportPanel(scope: .cell)
+                } label: {
+                    Label("Export", systemImage: "crop")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .fixedSize()
+                .help("Crop & Export Cell #\(id32) (PNG, Overview+Inset, or Raw 16-bit TIFF)")
+                Spacer(minLength: 0)
             }
 
-            // Smart 1-click QC curation strip for this segmented cell
-            let cid32 = id32
-            let isFlagged = model.isMaskCellFlagged(cid32)
-            Divider().overlay(Darkroom.hairline.opacity(0.6))
-            HStack(spacing: 5) {
+            // Consolidated borderless ghost curation row (Flag, Hide, → ROI | red Erase)
+            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+            HStack(spacing: 4) {
                 Button {
                     model.toggleFlagMaskCell(cid32)
                 } label: {
                     Label(isFlagged ? "Flagged" : "Flag", systemImage: isFlagged ? "flag.fill" : "flag")
                         .foregroundStyle(isFlagged ? Darkroom.amber : Darkroom.secondary)
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: isFlagged))
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: isFlagged, ghost: !isFlagged))
+                .fixedSize()
                 .help("Mark Cell #\(id32) for review or batch hiding")
 
                 Button {
                     model.toggleExcludeMaskCell(cid32)
                 } label: {
                     Label("Hide", systemImage: "eye.slash")
+                        .foregroundStyle(Darkroom.secondary)
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                .fixedSize()
                 .help("Hide & exclude Cell #\(id32) from overlay, stats, and exports (reversible in Masks Manager)")
+
+                Button {
+                    model.promoteMaskCellToROI(cellID: cid32)
+                } label: {
+                    Label("→ ROI", systemImage: "selection.pin.in.out")
+                        .foregroundStyle(Darkroom.secondary)
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                .fixedSize()
+                .help("Trace exact contour of Cell #\(id32) into ROI Manager")
+
+                Spacer(minLength: 4)
 
                 Button {
                     model.eraseMaskCellPermanently(cid32)
@@ -544,28 +624,15 @@ struct CellInspectorCard: View {
                     Label("Erase", systemImage: "trash")
                         .foregroundStyle(Darkroom.clipRed.opacity(0.92))
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
                 .fixedSize()
                 .disabled(id32 == 0)
                 .help("Erase cell from this mask layer (⌘Z to undo)")
-
-                Spacer(minLength: 2)
-
-                Button {
-                    model.promoteMaskCellToROI(cellID: cid32)
-                } label: {
-                    Label("→ ROI", systemImage: "selection.pin.in.out")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .fixedSize()
-                .help("Trace exact contour of Cell #\(id32) into ROI Manager")
             }
         }
-        .padding(10)
+        .padding(11)
         .frame(width: 316, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Darkroom.card.opacity(0.95)))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(WorkbenchPalette.gold.opacity(0.35)))
-        .shadow(color: .black.opacity(0.5), radius: 12, y: 4)
+        .canvasHUDShell(cornerRadius: 10)
     }
 
     private func maskObjectMorphology(_ obj: MaskObjectStat) -> some View {
@@ -589,7 +656,7 @@ struct CellInspectorCard: View {
                 Text(verbatim: "Median")
                 Text(verbatim: "Max")
             }
-            .font(.system(size: 8.5, weight: .medium))
+            .font(.system(size: 10, weight: .medium))
             .foregroundStyle(Darkroom.tertiary)
             ForEach(obj.channels) { c in
                 GridRow {
@@ -631,7 +698,7 @@ struct CellInspectorCard: View {
 
     private func metric(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text(verbatim: title).font(.system(size: 8.5, weight: .medium)).foregroundStyle(Darkroom.tertiary)
+            Text(verbatim: title).font(.system(size: 10, weight: .medium)).foregroundStyle(Darkroom.tertiary)
             Text(verbatim: value).font(.system(size: 11.5, weight: .semibold, design: .monospaced)).foregroundStyle(Darkroom.text)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -647,7 +714,7 @@ struct CellInspectorCard: View {
                 Text(verbatim: "Bleed")
                 Text(verbatim: "±")
             }
-            .font(.system(size: 8.5, weight: .medium))
+            .font(.system(size: 10, weight: .medium))
             .foregroundStyle(Darkroom.tertiary)
             ForEach(s.channels) { c in
                 GridRow {
@@ -700,7 +767,7 @@ struct StageWipeOverlay: View {
             let x = model.wipePosition * width
             let handleX = min(max(12, x), max(12, width - 12))
             let labels = model.compareLabels
-            let passThrough = drawToolActive
+            let passThrough = drawToolActive || model.isSpacePanning
             ZStack(alignment: .topLeading) {
                 HStack(spacing: 8) {
                     pill(labels.partner)
@@ -724,8 +791,8 @@ struct StageWipeOverlay: View {
                         .frame(width: 16, height: height)
                     ZStack {
                         Capsule()
-                            .fill(.ultraThinMaterial)
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(passThrough ? 0.25 : 0.55), lineWidth: 1))
+                            .fill(Color(hex: 0x1A1A1C).opacity(0.93))
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
                             .frame(width: 24, height: 44)
                             .shadow(color: .black.opacity(0.5), radius: 6, y: 2)
                         Text(verbatim: "◀▶")
@@ -741,6 +808,13 @@ struct StageWipeOverlay: View {
                 .gesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .named("wipeSpace"))
                         .onChanged { val in
+                            if NSEvent.modifierFlags.contains(.option) || passThrough {
+                                if isDraggingHandle {
+                                    isDraggingHandle = false
+                                    if !isHoveringHandle { NSCursor.arrow.set() }
+                                }
+                                return
+                            }
                             if !isDraggingHandle {
                                 isDraggingHandle = true
                                 NSCursor.resizeLeftRight.set()
@@ -749,7 +823,7 @@ struct StageWipeOverlay: View {
                         }
                         .onEnded { _ in
                             isDraggingHandle = false
-                            if !isHoveringHandle {
+                            if !isHoveringHandle || passThrough {
                                 NSCursor.arrow.set()
                             }
                         }
@@ -759,6 +833,13 @@ struct StageWipeOverlay: View {
                     if inside && !passThrough {
                         NSCursor.resizeLeftRight.set()
                     } else if !isDraggingHandle {
+                        NSCursor.arrow.set()
+                    }
+                }
+                .onChange(of: passThrough) { _, isPassThrough in
+                    if isPassThrough && (isHoveringHandle || isDraggingHandle) {
+                        isHoveringHandle = false
+                        isDraggingHandle = false
                         NSCursor.arrow.set()
                     }
                 }
@@ -797,7 +878,7 @@ struct DiffLegendOverlay: View {
             Divider().frame(height: 12)
             Text(verbatim: "− Removed").foregroundStyle(WorkbenchPalette.removed)
             ZStack {
-                LinearGradient(colors: [WorkbenchPalette.removed, Color(hex: 0x0B0E13), WorkbenchPalette.amplified],
+                LinearGradient(colors: [WorkbenchPalette.removed, Darkroom.canvas, WorkbenchPalette.amplified],
                                startPoint: .leading, endPoint: .trailing)
                     .frame(width: 84, height: 6)
                     .clipShape(Capsule())
@@ -927,7 +1008,7 @@ struct StitchSeamOverlay: View {
                     let by = rect.minY + insetY
                     guard bx >= bounds.minX + 4, by >= bounds.minY + 4,
                           bx <= bounds.maxX - 36, by <= bounds.maxY - 22 else { continue }
-                    let badgeText = Text("F\(tile.id)")
+                    let badgeText = Text(verbatim: "F\(tile.id)")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(Color.white.opacity(0.92))
                     let resolved = layerCtx.resolve(badgeText)
@@ -1096,13 +1177,108 @@ struct StitchSeamTopRibbon: View {
 struct DIPSRunnerSheet: View {
     let model: AppModel
     @ViewState private var copied = false
+    @ViewState private var isConsoleManuallyCollapsed = false
 
-    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    private static let processProjectionOptions: [String] = ["maximum", "sum", "mean", "stack"]
+    private static let processTiffFormatOptions: [String] = ["imagej", "ome"]
+
     private var session: DIPSRunnerSession { model.runner }
+
+    private var isConsoleExpanded: Bool {
+        session.isRunning || !session.console.isEmpty || !isConsoleManuallyCollapsed
+    }
+
+    static func friendlyPathLabel(_ rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if trimmed == home { return "~" }
+        if trimmed.hasPrefix(home + "/") {
+            return "~" + String(trimmed.dropFirst(home.count))
+        }
+        let tmpRoot = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        let isTemp = trimmed.hasPrefix(tmpRoot)
+            || trimmed.hasPrefix("/var/folders/")
+            || trimmed.hasPrefix("/private/var/folders/")
+            || trimmed.hasPrefix("/tmp/")
+            || trimmed.hasPrefix("/private/tmp/")
+        if isTemp {
+            let url = URL(fileURLWithPath: trimmed)
+            let name = url.lastPathComponent
+            let parent = url.deletingLastPathComponent().lastPathComponent
+            if !parent.isEmpty && parent != "T" && parent != "tmp" && parent != "/" {
+                return "\(name)  (\(parent))"
+            }
+            return name
+        }
+        return trimmed
+    }
+
+    private static func abbreviatedPath(_ rawPath: String) -> String {
+        friendlyPathLabel(rawPath)
+    }
+
+    private static func normalizedCommandPreview(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "  # ", with: " # ")
+    }
+
+    private static func displayCommandPreview(_ normalized: String) -> String {
+        var out = normalized
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if !home.isEmpty {
+            out = out.replacingOccurrences(of: home, with: "~")
+        }
+        let tmp = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        let tmpWithSlash = tmp.hasSuffix("/") ? tmp : tmp + "/"
+        out = out.replacingOccurrences(of: tmpWithSlash, with: "<tmp>/")
+        if let regex = try? NSRegularExpression(pattern: "(?:/private)?/var/folders/[^/\\s\"']+/[^/\\s\"']+/T/") {
+            let range = NSRange(out.startIndex..<out.endIndex, in: out)
+            out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "<tmp>/")
+        }
+        return out
+    }
+
+    private func cellposeExecutionSummary(cellposeROIs: [ROIScopeGeometry]) -> (display: String, copyable: String) {
+        guard let b = model.bundle else {
+            let msg = "Open any image in Fieldglass (.ims, OME-TIFF, BigTIFF, PNG, .npy) to run Cellpose segmentation."
+            return (msg, msg)
+        }
+        let c = session.cellposeConfig
+        let chLabel = b.channels.indices.contains(c.primaryChannelIndex)
+            ? b.channels[c.primaryChannelIndex].label
+            : "C\(c.primaryChannelIndex + 1)"
+        let diamStr = c.diameterPx > 0 ? String(format: "%.0f px", c.diameterPx) : "auto"
+        let flowStr = String(format: "%.2f", c.flowThreshold)
+        let probStr = String(format: "%.1f", c.cellprobThreshold)
+        let scopeStr: String = {
+            if cellposeROIs.count > 1 { return "\(cellposeROIs.count) ROIs" }
+            if let r = cellposeROIs.first {
+                let w = max(1, r.width)
+                let h = max(1, r.height)
+                return "\(r.name) (\(w)×\(h))"
+            }
+            if let crop = model.activeRegionContext?.rect, c.roiScope != .fullImage {
+                return "ROI \(Int(crop.width.rounded()))×\(Int(crop.height.rounded()))"
+            }
+            return "full \(b.width)×\(b.height)"
+        }()
+        let modelName = URL(fileURLWithPath: c.modelNameOrPath).lastPathComponent
+        let scaleTag = c.intensityScaling == .linear ? "" : " · scale=\(c.intensityScaling.rawValue)"
+        let outName: String = {
+            let trimmed = session.cellposeOutputMaskPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return URL(fileURLWithPath: trimmed).lastPathComponent }
+            return "\(b.title)_mask.tif"
+        }()
+        let summary = "model=\(modelName) · gpu=\(c.device) · ch=\(chLabel) · diam=\(diamStr) · flow=\(flowStr) · cellprob=\(probStr) · min=\(c.minSizePx) px\(scaleTag) · \(scopeStr) → \(outName)"
+        return (summary, summary)
+    }
 
     var body: some View {
         GeometryReader { geo in
-            let maxConfigHeight = max(200.0, floor(geo.size.height * 0.56))
+            let expanded = isConsoleExpanded
+            let maxConfigHeight = expanded
+                ? max(220.0, floor(geo.size.height - 220.0))
+                : max(240.0, floor(geo.size.height - 170.0))
             let configStack = VStack(alignment: .leading, spacing: 10) {
                 if session.kind == .spots {
                     spotiflowBatchCard
@@ -1111,8 +1287,7 @@ struct DIPSRunnerSheet: View {
                 } else {
                     optionsCard
                 }
-                executableRow
-                commandPreview
+                environmentAndCommandCard
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -1138,12 +1313,19 @@ struct DIPSRunnerSheet: View {
                     .frame(maxHeight: maxConfigHeight)
                 }
 
-                Rectangle().fill(Darkroom.hairline).frame(height: 1)
-
-                console
-                    .frame(minHeight: 160, maxHeight: .infinity)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                if expanded {
+                    Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                    console
+                        .frame(minHeight: 96, maxHeight: .infinity)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                } else {
+                    Spacer(minLength: 0)
+                    Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                    collapsedConsoleStrip
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                }
 
                 Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
@@ -1152,12 +1334,13 @@ struct DIPSRunnerSheet: View {
                     .padding(.vertical, 10)
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .animation(.easeOut(duration: 0.16), value: expanded)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.sidebar)
         .preferredColorScheme(.dark)
         .onAppear {
-            configureCellposeAutoAttachCallback()
+            configureAutoAttachCallbacks()
         }
         .onChange(of: session.cellposeConfig.modelNameOrPath) { _, _ in
             session.refreshSuggestedCellposeOutputMaskPath(bundle: model.bundle)
@@ -1170,7 +1353,7 @@ struct DIPSRunnerSheet: View {
         }
     }
 
-    private func configureCellposeAutoAttachCallback() {
+    private func configureAutoAttachCallbacks() {
         let appModel = model
         session.onCellposeSucceeded = { [weak appModel] maskURL, mode, layerName, scopeLabel, modelLabel, capturedToken in
             guard let appModel else { return }
@@ -1190,13 +1373,24 @@ struct DIPSRunnerSheet: View {
                 }
             )
         }
+        session.onSpotiflowSucceeded = { [weak appModel] outURL, capturedToken in
+            guard let appModel else { return }
+            if capturedToken >= 0 && capturedToken != appModel.loadToken { return }
+            appModel.loadSpotiflowFromDirectory(outURL) { [weak appModel] attached in
+                if attached {
+                    appModel?.runner.lastSpotiflowDidAutoAttach = true
+                }
+            }
+        }
     }
 
     private var header: some View {
         let isDIPSCLIStage = (session.kind != .cellpose && session.kind != .spots)
         return HStack(spacing: 8) {
-            Image(systemName: "play.rectangle.fill").foregroundStyle(WorkbenchPalette.emerald)
-            Text(isDIPSCLIStage ? "Quick Pipeline Runner" : "DIPS & AI Runner")
+            Image(systemName: "play.rectangle")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Darkroom.secondary)
+            Text("Pipeline & AI Runner")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Darkroom.text)
             Spacer()
@@ -1204,7 +1398,7 @@ struct DIPSRunnerSheet: View {
                 Button {
                     model.openSpotManager(tab: .layers)
                 } label: {
-                    Label("Open Spots…", systemImage: "sparkles")
+                    Label("Open Spots…", systemImage: "dot.scope")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: model.showSpotManager))
                 .help("Open unified Spots & RS-FISH workspace — DoG + RS, Fiji RS-FISH, layers, PSF & Overlap (⇧⌘O)")
@@ -1233,16 +1427,16 @@ struct DIPSRunnerSheet: View {
     }
 
     private var stepPicker: some View {
-        HStack(spacing: 8) {
-            Picker("Step", selection: Binding(get: { session.kind }, set: { copied = false; model.openRunner($0) })) {
-                ForEach(DIPSCommandKind.allCases, id: \.self) { kind in
-                    Text(verbatim: Self.shortTitle(kind)).tag(kind)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .disabled(session.isRunning)
+        DarkroomSegmentedSwitch(
+            options: DIPSCommandKind.allCases.map { (value: $0, title: Self.shortTitle($0)) },
+            selection: session.kind,
+            compact: true,
+            fill: true
+        ) { next in
+            copied = false
+            model.openRunner(next)
         }
+        .disabled(session.isRunning)
     }
 
     static func shortTitle(_ kind: DIPSCommandKind) -> String {
@@ -1258,6 +1452,22 @@ struct DIPSRunnerSheet: View {
         }
     }
 
+    private func formRow<Content: View>(
+        _ label: String,
+        labelWidth: CGFloat = 100,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(verbatim: label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Darkroom.secondary)
+                .frame(width: labelWidth, alignment: .trailing)
+                .lineLimit(1)
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     private var cellposeAnyImageCard: some View {
         let channels = model.bundle?.channels ?? []
         let resolvedROIs = model.resolveROIGeometries(for: session.cellposeConfig.roiScope)
@@ -1267,15 +1477,27 @@ struct DIPSRunnerSheet: View {
             && (session.cellposeConfig.layerName == "Foci"
                 || (session.cellposeConfig.diameterPx > 0 && session.cellposeConfig.diameterPx <= 15 && session.cellposeConfig.cellprobThreshold <= -0.5))
 
-        return VStack(alignment: .leading, spacing: 8) {
+        let primaryChannelOptions: [(value: Int, title: String)] = channels.isEmpty
+            ? [(value: 0, title: "C1")]
+            : channels.map { (value: $0.index, title: "C\($0.index + 1) · \($0.label)") }
+        let nuclearChannelOptions: [(value: Int, title: String)] =
+            [(value: -1, title: "None (1-ch)")] + channels.map { (value: $0.index, title: "C\($0.index + 1) · \($0.label)") }
+        let formColumns = [
+            GridItem(.flexible(), spacing: 14),
+            GridItem(.flexible(), spacing: 14),
+        ]
+
+        return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
-                Image(systemName: "brain.head.profile").foregroundStyle(WorkbenchPalette.emerald)
-                Text("Cellpose Segmentation")
+                Image(systemName: "brain.head.profile")
                     .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Darkroom.secondary)
+                Text("Cellpose Segmentation")
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
                 if let b = model.bundle {
                     Text(verbatim: "· \(b.title) (\(b.width)×\(b.height))")
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(Darkroom.tertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -1284,7 +1506,9 @@ struct DIPSRunnerSheet: View {
             }
 
             HStack(spacing: 5) {
-                Text("Presets").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
+                Text("Presets")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Darkroom.tertiary)
                 Button("CellposeSAM") { session.applyCellposePreset("cpsam", bundle: model.bundle) }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: session.cellposeConfig.modelNameOrPath == "cpsam" && !isFociPreset))
                     .help("Cellpose v4 CellposeSAM foundation model (auto MPS/CUDA GPU)")
@@ -1303,180 +1527,201 @@ struct DIPSRunnerSheet: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true))
             }
 
-            HStack(spacing: 10) {
-                HStack(spacing: 4) {
-                    Text("Model").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
+            LazyVGrid(columns: formColumns, alignment: .leading, spacing: 8) {
+                formRow("Model") {
                     if isCustomModel {
-                        Text(verbatim: URL(fileURLWithPath: session.cellposeConfig.modelNameOrPath).lastPathComponent)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(WorkbenchPalette.emerald)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(RoundedRectangle(cornerRadius: 4).fill(WorkbenchPalette.emerald.opacity(0.14)))
-                    } else {
-                        Picker("", selection: cfgBinding.modelNameOrPath) {
-                            ForEach(CellposeRunConfig.builtinModels, id: \.self) { m in
-                                Text(verbatim: m).tag(m)
+                        HStack(spacing: 6) {
+                            Text(verbatim: URL(fileURLWithPath: session.cellposeConfig.modelNameOrPath).lastPathComponent)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(Darkroom.text)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .padding(.horizontal, 8)
+                                .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Darkroom.well))
+                            Button {
+                                session.cellposeConfig.modelNameOrPath = "cpsam"
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .semibold))
                             }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                            .help("Revert to built-in Cellpose model")
                         }
-                        .labelsHidden()
-                        .controlSize(.small)
-                        .frame(width: 124)
+                    } else {
+                        DarkroomPopUp(
+                            options: CellposeRunConfig.builtinModels.map { (value: $0, title: $0) },
+                            selection: cfgBinding.modelNameOrPath,
+                            compact: true,
+                            fill: true
+                        )
                     }
                 }
 
-                HStack(spacing: 4) {
-                    Text("Primary Ch").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
-                    Picker("", selection: cfgBinding.primaryChannelIndex) {
-                        ForEach(channels) { ch in
-                            Text(verbatim: "C\(ch.index + 1) · \(ch.label)").tag(ch.index)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: 148)
+                formRow("Primary Channel") {
+                    DarkroomPopUp(
+                        options: primaryChannelOptions,
+                        selection: cfgBinding.primaryChannelIndex,
+                        compact: true,
+                        fill: true
+                    )
+                    .disabled(channels.isEmpty)
                 }
 
-                if channels.count >= 2 {
-                    HStack(spacing: 4) {
-                        Text("Nuclear Ch").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
-                        Picker("", selection: Binding<Int>(
+                formRow("Nuclear Channel") {
+                    DarkroomPopUp(
+                        options: nuclearChannelOptions,
+                        selection: Binding<Int>(
                             get: { session.cellposeConfig.secondaryChannelIndex ?? -1 },
                             set: { session.cellposeConfig.secondaryChannelIndex = ($0 < 0 ? nil : $0) }
-                        )) {
-                            Text("None (1-ch)").tag(-1)
-                            ForEach(channels) { ch in
-                                Text(verbatim: "C\(ch.index + 1) · \(ch.label)").tag(ch.index)
-                            }
+                        ),
+                        compact: true,
+                        fill: true
+                    )
+                    .disabled(channels.count < 2)
+                }
+
+                formRow("Scaling") {
+                    DarkroomPopUp(
+                        options: CellposeIntensityScaling.allCases.map { (value: $0, title: $0.displayName) },
+                        selection: cfgBinding.intensityScaling,
+                        compact: true,
+                        fill: true,
+                        helpText: "Linear: standard 1–99% scaling. Log (log1p): compresses extreme bright spikes so dim foci/puncta segment cleanly. Display (B/W/γ): matches your active sidebar windowing."
+                    )
+                }
+
+                formRow("Diameter (px)") {
+                    HStack(spacing: 6) {
+                        LocaleSafeDoubleField(
+                            placeholder: "0 = auto",
+                            value: cfgBinding.diameterPx,
+                            fractionDigits: 0,
+                            minValue: 0.0
+                        )
+                        Text("0 = auto")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .fixedSize()
+                    }
+                }
+                .help("Expected object diameter in pixels (0 lets Cellpose estimate diameter automatically)")
+
+                formRow("Flow") {
+                    HStack(spacing: 6) {
+                        LocaleSafeDoubleField(
+                            placeholder: "0.40",
+                            value: cfgBinding.flowThreshold,
+                            fractionDigits: 2,
+                            minValue: 0.0
+                        )
+                        Text("Flow error threshold")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .help("Flow error threshold — maximum allowed gradient flow error (default 0.40; raise to 0.80 to keep more small foci)")
+
+                formRow("Cellprob") {
+                    HStack(spacing: 6) {
+                        LocaleSafeDoubleField(
+                            placeholder: "0.0",
+                            value: cfgBinding.cellprobThreshold,
+                            fractionDigits: 1
+                        )
+                        Text("Cell probability threshold")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .help("Cell probability threshold — lower negative values (e.g. -1.0) capture dimmer or smaller objects; higher values are stricter")
+
+                formRow("Min size (px)") {
+                    LocaleSafeIntField(
+                        placeholder: "15",
+                        value: cfgBinding.minSizePx,
+                        minValue: 0
+                    )
+                }
+                .help("Minimum segmented object area in pixels (smaller regions are filtered out)")
+
+                formRow("Scope") {
+                    HStack(spacing: 6) {
+                        DarkroomPopUp(
+                            options: ROIRunScope.allCases.map { (value: $0, title: $0.rawValue) },
+                            selection: cfgBinding.roiScope,
+                            compact: true,
+                            fill: true
+                        )
+                        if session.cellposeConfig.roiScope != .fullImage {
+                            Text(verbatim: resolvedROIs.isEmpty ? "0 ROIs" : "\(resolvedROIs.count) ROI\(resolvedROIs.count == 1 ? "" : "s")")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(resolvedROIs.isEmpty ? Darkroom.amber : WorkbenchPalette.emerald)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Capsule().fill((resolvedROIs.isEmpty ? Darkroom.amber : WorkbenchPalette.emerald).opacity(0.14)))
+                                .fixedSize()
                         }
-                        .labelsHidden()
-                        .controlSize(.small)
-                        .frame(width: 132)
-                    }
-                }
-            }
-
-            HStack(spacing: 12) {
-                HStack(spacing: 4) {
-                    Text("Diam (0=auto)").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                    TextField("0", value: cfgBinding.diameterPx, format: .number.locale(Self.posixLocale).precision(.fractionLength(0)))
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .monospacedDigit()
-                        .frame(width: 52)
-                    Text("px").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                }
-                HStack(spacing: 4) {
-                    Text("Flow").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                    TextField("0.40", value: cfgBinding.flowThreshold, format: .number.locale(Self.posixLocale).precision(.fractionLength(2)))
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .monospacedDigit()
-                        .frame(width: 50)
-                }
-                HStack(spacing: 4) {
-                    Text("Cellprob").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                    TextField("0.0", value: cfgBinding.cellprobThreshold, format: .number.locale(Self.posixLocale).precision(.fractionLength(1)))
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .monospacedDigit()
-                        .frame(width: 50)
-                }
-                HStack(spacing: 4) {
-                    Text("Min px").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                    TextField("15", value: cfgBinding.minSizePx, format: .number.locale(Self.posixLocale))
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .monospacedDigit()
-                        .frame(width: 48)
-                }
-                HStack(spacing: 4) {
-                    Text("Scaling").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                    Picker("", selection: cfgBinding.intensityScaling) {
-                        ForEach(CellposeIntensityScaling.allCases) { sc in
-                            Text(verbatim: sc.displayName).tag(sc)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: 126)
-                    .help("Linear: standard 1–99% scaling. Log (log1p): compresses extreme bright spikes so dim foci/puncta segment cleanly. Display (B/W/γ): matches your active sidebar windowing.")
-                }
-                Spacer()
-            }
-
-            HStack(spacing: 10) {
-                HStack(spacing: 4) {
-                    Text("Scope").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
-                    Picker("", selection: cfgBinding.roiScope) {
-                        ForEach(ROIRunScope.allCases) { sc in
-                            Text(verbatim: sc.rawValue).tag(sc)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: 142)
-
-                    if session.cellposeConfig.roiScope != .fullImage {
-                        Text(verbatim: resolvedROIs.isEmpty ? "0 ROIs" : "\(resolvedROIs.count) ROI\(resolvedROIs.count == 1 ? "" : "s")")
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(resolvedROIs.isEmpty ? Darkroom.amber : WorkbenchPalette.emerald)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Capsule().fill((resolvedROIs.isEmpty ? Darkroom.amber : WorkbenchPalette.emerald).opacity(0.14)))
                     }
                 }
 
-                HStack(spacing: 4) {
-                    Text("Output").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
-                    Picker("", selection: cfgBinding.outputMode) {
-                        ForEach(CellposeOutputMode.allCases) { m in
-                            Text(verbatim: m.rawValue).tag(m)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: 158)
+                formRow("Output") {
+                    DarkroomPopUp(
+                        options: CellposeOutputMode.allCases.map { (value: $0, title: $0.rawValue) },
+                        selection: cfgBinding.outputMode,
+                        compact: true,
+                        fill: true
+                    )
                 }
 
-                HStack(spacing: 4) {
-                    Text("Layer").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
+                formRow("Layer") {
                     TextField("CellposeSAM", text: cfgBinding.layerName)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .frame(minWidth: 110)
+                        .font(.system(size: 11, design: .monospaced))
+                        .darkroomField(height: 24)
+                }
+
+                formRow("Attach") {
+                    DarkroomSwitchToggle(
+                        "Auto-attach mask layer",
+                        isOn: Binding(
+                            get: { session.autoAttachCellposeMask },
+                            set: { session.autoAttachCellposeMask = $0 }
+                        ),
+                        compact: true,
+                        helpText: "Automatically attach the produced mask layer to the active canvas when Cellpose finishes",
+                        fill: true
+                    )
                 }
             }
 
             if session.cellposeConfig.roiScope != .fullImage && resolvedROIs.isEmpty {
                 Text("Draw a crop box (X) or select an ROI first — or switch Scope to Full Image.")
-                    .font(.system(size: 10))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(Darkroom.amber)
             }
 
-            HStack(spacing: 6) {
-                Text("Mask").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
-                MiddleTruncatingPathField(
-                    placeholder: "Output *_mask.tif path",
-                    text: Binding(
-                        get: { session.cellposeOutputMaskPath },
-                        set: { session.setCustomCellposeOutputMaskPath($0) }
-                    ),
-                    fontSize: 10.5
-                )
-                Button("Choose…") { chooseCellposeOutputMask() }.buttonStyle(DarkroomButtonStyle(compact: true))
-                Toggle("Auto-attach", isOn: Binding(
-                    get: { session.autoAttachCellposeMask },
-                    set: { session.autoAttachCellposeMask = $0 }
-                ))
-                .toggleStyle(.checkbox)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(Darkroom.secondary)
-                .help("Automatically attach the produced mask layer to the active canvas when Cellpose finishes")
+            formRow("Mask") {
+                HStack(spacing: 6) {
+                    MiddleTruncatingPathField(
+                        placeholder: "Output *_mask.tif path",
+                        text: Binding(
+                            get: { session.cellposeOutputMaskPath },
+                            set: { session.setCustomCellposeOutputMaskPath($0) }
+                        ),
+                        fontSize: 10.5
+                    )
+                    Button("Choose…") { chooseCellposeOutputMask() }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .fixedSize()
+                }
             }
         }
-        .padding(10)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
         .disabled(session.isRunning)
     }
 
@@ -1510,9 +1755,11 @@ struct DIPSRunnerSheet: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Image(systemName: "sparkles").foregroundStyle(WorkbenchPalette.emerald)
-                Text("Spotiflow Batch")
+                Image(systemName: "dot.scope")
                     .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Darkroom.secondary)
+                Text("Spotiflow Batch")
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
                 if let b = model.bundle {
                     let dimSuffix: String = {
@@ -1522,27 +1769,24 @@ struct DIPSRunnerSheet: View {
                         return ""
                     }()
                     Text(verbatim: "· \(b.title)\(dimSuffix)")
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(Darkroom.tertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 Spacer(minLength: 4)
-                HStack(spacing: 4) {
-                    Text("Scope").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                    Picker("", selection: Binding(get: { session.spotiflowROIScope }, set: { session.spotiflowROIScope = $0 })) {
-                        ForEach(ROIRunScope.allCases) { sc in
-                            Text(verbatim: sc.rawValue).tag(sc)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: 138)
+                HStack(spacing: 6) {
+                    DarkroomPopUp(
+                        options: ROIRunScope.allCases.map { (value: $0, title: $0.rawValue) },
+                        selection: Binding(get: { session.spotiflowROIScope }, set: { session.spotiflowROIScope = $0 }),
+                        prefix: "Scope:",
+                        compact: true
+                    )
                     if session.spotiflowROIScope != .fullImage {
                         Text(verbatim: resolvedSpotROIs.isEmpty ? "0 ROIs" : "\(resolvedSpotROIs.count) ROI\(resolvedSpotROIs.count == 1 ? "" : "s")")
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .foregroundStyle(resolvedSpotROIs.isEmpty ? Darkroom.amber : WorkbenchPalette.emerald)
-                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(Capsule().fill((resolvedSpotROIs.isEmpty ? Darkroom.amber : WorkbenchPalette.emerald).opacity(0.14)))
                     }
                 }
@@ -1606,12 +1850,20 @@ struct DIPSRunnerSheet: View {
                     fontSize: 10.5
                 )
                 Button("Choose…") { chooseSpotiflowOutput() }.buttonStyle(DarkroomButtonStyle(compact: true))
+                DarkroomSwitchToggle(
+                    "Auto-attach",
+                    isOn: Binding(
+                        get: { session.autoAttachSpotiflowResults },
+                        set: { session.autoAttachSpotiflowResults = $0 }
+                    ),
+                    compact: true,
+                    helpText: "Automatically load & overlay Spotiflow detections onto the active canvas when finished"
+                )
             }
         }
-        .padding(10)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
         .disabled(session.isRunning)
     }
 
@@ -1619,19 +1871,25 @@ struct DIPSRunnerSheet: View {
     private func spotiflowRunRow(index: Int, run: SpotiflowRunConfig) -> some View {
         let isCustom = !SpotiflowRunConfig.builtinModels.contains(run.modelNameOrPath)
         HStack(spacing: 6) {
-            Toggle("", isOn: Binding(
-                get: { session.spotiflowRuns.indices.contains(index) ? session.spotiflowRuns[index].enabled : false },
-                set: { if session.spotiflowRuns.indices.contains(index) { session.spotiflowRuns[index].enabled = $0 } }
-            ))
-            .toggleStyle(.checkbox)
-            .labelsHidden()
+            let isRunEnabled = session.spotiflowRuns.indices.contains(index) ? session.spotiflowRuns[index].enabled : false
+            DarkroomTogglePill(
+                nil,
+                systemImage: "checkmark",
+                isOn: isRunEnabled,
+                compact: true,
+                helpText: isRunEnabled ? "Run enabled — click to skip" : "Run skipped — click to enable"
+            ) {
+                if session.spotiflowRuns.indices.contains(index) {
+                    session.spotiflowRuns[index].enabled.toggle()
+                }
+            }
 
             TextField("Run label", text: Binding(
                 get: { session.spotiflowRuns.indices.contains(index) ? session.spotiflowRuns[index].label : "" },
                 set: { if session.spotiflowRuns.indices.contains(index) { session.spotiflowRuns[index].label = $0 } }
             ))
-            .textFieldStyle(.roundedBorder)
             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+            .darkroomField(height: 24)
             .frame(width: 118)
 
             if isCustom {
@@ -1645,24 +1903,23 @@ struct DIPSRunnerSheet: View {
                     .truncationMode(.middle)
                     .help(run.modelNameOrPath)
             } else {
-                Picker("", selection: Binding(
-                    get: { session.spotiflowRuns.indices.contains(index) ? session.spotiflowRuns[index].modelNameOrPath : "general" },
-                    set: { newVal in
-                        guard session.spotiflowRuns.indices.contains(index) else { return }
-                        let old = session.spotiflowRuns[index].modelNameOrPath
-                        session.spotiflowRuns[index].modelNameOrPath = newVal
-                        if session.spotiflowRuns[index].label == old {
-                            session.spotiflowRuns[index].label = newVal
+                DarkroomPopUp(
+                    options: SpotiflowRunConfig.builtinModels.map { (value: $0, title: $0) },
+                    selection: Binding(
+                        get: { session.spotiflowRuns.indices.contains(index) ? session.spotiflowRuns[index].modelNameOrPath : "general" },
+                        set: { newVal in
+                            guard session.spotiflowRuns.indices.contains(index) else { return }
+                            let old = session.spotiflowRuns[index].modelNameOrPath
+                            session.spotiflowRuns[index].modelNameOrPath = newVal
+                            if session.spotiflowRuns[index].label == old {
+                                session.spotiflowRuns[index].label = newVal
+                            }
                         }
-                    }
-                )) {
-                    ForEach(SpotiflowRunConfig.builtinModels, id: \.self) { m in
-                        Text(verbatim: m).tag(m)
-                    }
-                }
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(width: 122)
+                    ),
+                    compact: true,
+                    fill: true
+                )
+                .frame(width: 124)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -1682,7 +1939,7 @@ struct DIPSRunnerSheet: View {
                                 .padding(.horizontal, 5).padding(.vertical, 2)
                                 .foregroundStyle(on ? Color.black.opacity(0.88) : Darkroom.secondary)
                                 .background(RoundedRectangle(cornerRadius: 4).fill(on ? WorkbenchPalette.emerald : Color.white.opacity(0.08)))
-                                .contentShape(RoundedRectangle(cornerRadius: 4))
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -1699,20 +1956,26 @@ struct DIPSRunnerSheet: View {
             )
             HStack(spacing: 3) {
                 Text("p≥").font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
-                TextField("0.30", value: probBinding, format: .number.locale(Self.posixLocale).precision(.fractionLength(2)))
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 10, design: .monospaced))
-                .monospacedDigit()
-                .frame(width: 46)
+                LocaleSafeDoubleField(
+                    placeholder: "0.30",
+                    value: probBinding,
+                    fractionDigits: 2,
+                    minValue: 0.05,
+                    maxValue: 0.99,
+                    fontSize: 10.5
+                )
+                .frame(width: 52)
             }
 
-            Toggle("HM", isOn: Binding(
-                get: { session.spotiflowRuns.indices.contains(index) ? session.spotiflowRuns[index].saveHeatmap : true },
-                set: { if session.spotiflowRuns.indices.contains(index) { session.spotiflowRuns[index].saveHeatmap = $0 } }
-            ))
-            .toggleStyle(.checkbox)
-            .font(.system(size: 10, design: .monospaced))
-            .help("Save Spotiflow probability heatmap (*_spots_heatmap.tif)")
+            DarkroomSwitchToggle(
+                "HM",
+                isOn: Binding(
+                    get: { session.spotiflowRuns.indices.contains(index) ? session.spotiflowRuns[index].saveHeatmap : true },
+                    set: { if session.spotiflowRuns.indices.contains(index) { session.spotiflowRuns[index].saveHeatmap = $0 } }
+                ),
+                compact: true,
+                helpText: "Save Spotiflow probability heatmap (*_spots_heatmap.tif)"
+            )
 
             Button { session.removeSpotiflowRun(id: run.id) } label: {
                 Image(systemName: "trash")
@@ -1725,31 +1988,35 @@ struct DIPSRunnerSheet: View {
             .help("Remove this run")
         }
         .padding(.horizontal, 7).padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(run.enabled ? 0.28 : 0.14)))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(run.enabled && run.channels.isEmpty ? Darkroom.amber.opacity(0.7) : Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: 6).fill(Darkroom.well.opacity(run.enabled ? 0.65 : 0.35)))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(run.enabled && run.channels.isEmpty ? Darkroom.amber.opacity(0.65) : Color.clear))
         .opacity(run.enabled ? 1 : 0.55)
     }
 
     private var optionsCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 9) {
             Text(verbatim: session.kind.title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Darkroom.secondary)
-            HStack(spacing: 6) {
-                Text("Input").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary).frame(width: 44, alignment: .leading)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Darkroom.text)
+            HStack(spacing: 8) {
+                Text("Input")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Darkroom.secondary)
+                    .frame(width: 72, alignment: .trailing)
                 MiddleTruncatingPathField(
                     placeholder: "Folder or file",
                     text: Binding(get: { session.inputPath }, set: { session.inputPath = $0 }),
                     fontSize: 11
                 )
-                Button("Choose…") { chooseInput() }.buttonStyle(DarkroomButtonStyle(compact: true))
+                Button("Choose…") { chooseInput() }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .fixedSize()
             }
             optionFields
         }
-        .padding(10)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
         .disabled(session.isRunning)
     }
 
@@ -1758,18 +2025,56 @@ struct DIPSRunnerSheet: View {
         let o = Binding(get: { session.options }, set: { session.options = $0 })
         switch session.kind {
         case .process:
+            let projectionChoices: [(value: String, title: String)] = {
+                var list = Self.processProjectionOptions
+                let cur = session.options.projection.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cur.isEmpty && !list.contains(cur) { list.insert(cur, at: 0) }
+                return list.map { (value: $0, title: $0) }
+            }()
+            let tiffChoices: [(value: String, title: String)] = {
+                var list = Self.processTiffFormatOptions
+                let cur = session.options.tiffFormat.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cur.isEmpty && !list.contains(cur) { list.insert(cur, at: 0) }
+                return list.map { (value: $0, title: $0) }
+            }()
+            let toggleGridColumns = [
+                GridItem(.flexible(), spacing: 10),
+                GridItem(.flexible(), spacing: 10),
+            ]
             HStack(spacing: 12) {
-                field("Projection", o.projection, helpText: "CLI flag: --projection")
-                field("TIFF format", o.tiffFormat, helpText: "CLI flag: --tiff-format")
+                formRow("Projection", labelWidth: 72) {
+                    DarkroomPopUp(
+                        options: projectionChoices,
+                        selection: o.projection,
+                        compact: true,
+                        fill: true,
+                        helpText: "CLI flag: --projection"
+                    )
+                }
+                formRow("TIFF format", labelWidth: 76) {
+                    DarkroomPopUp(
+                        options: tiffChoices,
+                        selection: o.tiffFormat,
+                        compact: true,
+                        fill: true,
+                        helpText: "CLI flag: --tiff-format"
+                    )
+                }
             }
-            HStack(spacing: 14) {
-                toggle("Skip flat-field (FFC)", o.skipFFC, helpText: "CLI flag: --skip-ffc")
-                toggle("Skip chromatic aberration (CA)", o.skipCA, helpText: "CLI flag: --skip-ca")
-                toggle("Save raw planes", o.storeRaw, helpText: "CLI flag: --store-raw")
-            }
-            HStack(spacing: 14) {
-                toggle("Save multichannel TIFF", o.storeMultichannel, helpText: "CLI flag: --store-multichannel")
-                toggle("Overwrite existing", o.force, helpText: "CLI flag: --force")
+            let applyFFCBinding = Binding<Bool>(
+                get: { !session.options.skipFFC },
+                set: { session.options.skipFFC = !$0 }
+            )
+            let applyCABinding = Binding<Bool>(
+                get: { !session.options.skipCA },
+                set: { session.options.skipCA = !$0 }
+            )
+            LazyVGrid(columns: toggleGridColumns, alignment: .leading, spacing: 6) {
+                toggle("Flat-field correction (FFC)", applyFFCBinding, fill: true, helpText: "Apply flat-field illumination correction (turn off for --skip-ffc)")
+                toggle("Chromatic aberration (CA)", applyCABinding, fill: true, helpText: "Apply chromatic aberration correction (turn off for --skip-ca)")
+                toggle("Save raw planes", o.storeRaw, fill: true, helpText: "CLI flag: --store-raw")
+                toggle("Save multichannel TIFF", o.storeMultichannel, fill: true, helpText: "CLI flag: --store-multichannel")
+                toggle("Overwrite existing", o.force, fill: true, helpText: "CLI flag: --force")
             }
         case .denoise:
             HStack(spacing: 12) {
@@ -1793,18 +2098,15 @@ struct DIPSRunnerSheet: View {
             }
         case .segment:
             HStack(spacing: 12) {
-                HStack(spacing: 4) {
-                    Text("Mode").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
-                    Picker("", selection: o.segmentMode) {
-                        Text("auto").tag("auto")
-                        Text("stitched").tag("stitched")
-                        Text("tiles").tag("tiles")
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: 104)
+                HStack(spacing: 6) {
+                    Text("Mode").font(.system(size: 11, weight: .medium)).foregroundStyle(Darkroom.secondary)
+                    DarkroomPopUp(
+                        options: [(value: "auto", title: "auto"), (value: "stitched", title: "stitched"), (value: "tiles", title: "tiles")],
+                        selection: o.segmentMode,
+                        compact: true,
+                        helpText: "CLI flag: --mode"
+                    )
                 }
-                .help("CLI flag: --mode")
                 field("Channel", o.segmentChannel, helpText: "CLI flag: --channel")
                 field("Model", o.segmentModel, helpText: "CLI flag: --model")
                 toggle("Use GPU", o.segmentUseGPU, helpText: "CLI flag: --gpu")
@@ -1812,13 +2114,16 @@ struct DIPSRunnerSheet: View {
         case .stats:
             HStack(spacing: 12) {
                 field("Background", o.statsBackgroundMode, helpText: "CLI flag: --background-mode")
-                HStack(spacing: 4) {
-                    Text("SNR threshold").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
-                    TextField("3.0", value: o.statsSNRThreshold, format: .number.locale(Self.posixLocale).precision(.fractionLength(0...2)))
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11, design: .monospaced))
-                        .monospacedDigit()
-                        .frame(width: 54)
+                HStack(spacing: 6) {
+                    Text("SNR threshold").font(.system(size: 11, weight: .medium)).foregroundStyle(Darkroom.secondary)
+                    LocaleSafeDoubleField(
+                        placeholder: "3.0",
+                        value: o.statsSNRThreshold,
+                        fractionDigits: 2,
+                        trimTrailingZeros: true,
+                        minValue: 0.0
+                    )
+                    .frame(width: 60)
                 }
                 .help("CLI flag: --snr-threshold")
                 toggle("Save QC plots", o.statsVisualize, helpText: "CLI flag: --visualize")
@@ -1827,44 +2132,40 @@ struct DIPSRunnerSheet: View {
             EmptyView()
         case .zproject:
             HStack(spacing: 12) {
-                HStack(spacing: 4) {
-                    Text("Method").font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
-                    Picker("", selection: Binding(get: { session.zprojectMethod }, set: { session.zprojectMethod = $0 })) {
-                        ForEach(DIPSRunnerSession.zprojectMethods, id: \.self) { m in
-                            Text(verbatim: m).tag(m)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: 128)
+                formRow("Method", labelWidth: 72) {
+                    DarkroomPopUp(
+                        options: DIPSRunnerSession.zprojectMethods.map { (value: $0, title: $0) },
+                        selection: Binding(get: { session.zprojectMethod }, set: { session.zprojectMethod = $0 }),
+                        compact: true,
+                        helpText: "CLI flag: --method"
+                    )
                 }
-                .help("CLI flag: --method")
                 Spacer()
             }
         }
     }
 
     private func field(_ title: String, _ binding: Binding<String>, helpText: String? = nil) -> some View {
-        HStack(spacing: 4) {
-            Text(verbatim: title).font(.system(size: 10.5)).foregroundStyle(Darkroom.tertiary)
+        HStack(spacing: 6) {
+            Text(verbatim: title).font(.system(size: 11, weight: .medium)).foregroundStyle(Darkroom.secondary)
             TextField("", text: binding)
-                .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11, design: .monospaced))
+                .darkroomField(height: 24)
         }
         .help(helpText ?? title)
     }
 
-    private func toggle(_ title: String, _ binding: Binding<Bool>, helpText: String? = nil) -> some View {
-        Toggle(isOn: binding) {
-            Text(verbatim: title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Darkroom.text)
-        }
-        .toggleStyle(.checkbox)
-        .help(helpText ?? title)
+    private func toggle(_ title: String, _ binding: Binding<Bool>, fill: Bool = false, helpText: String? = nil) -> some View {
+        DarkroomSwitchToggle(
+            title,
+            isOn: binding,
+            compact: true,
+            helpText: helpText ?? title,
+            fill: fill
+        )
     }
 
-    private var executableRow: some View {
+    private var environmentAndCommandCard: some View {
         let label: String
         let resolvedURL: URL?
         let missingText: String
@@ -1883,91 +2184,169 @@ struct DIPSRunnerSheet: View {
             missingText = "Not found — install or configure in Settings › Python & GPU"
         }
 
-        return HStack(spacing: 8) {
-            Image(systemName: resolvedURL == nil ? "xmark.circle.fill" : "checkmark.circle.fill")
-                .font(.system(size: 11))
-                .foregroundStyle(resolvedURL == nil ? Darkroom.clipRed : WorkbenchPalette.emerald)
-            Text(verbatim: label)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(Darkroom.secondary)
-                .fixedSize()
-            Text(verbatim: resolvedURL?.path ?? missingText)
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(resolvedURL == nil ? Darkroom.amber : Darkroom.tertiary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                .help(resolvedURL?.path ?? missingText)
-            Button {
-                model.openPreferences(tab: .pythonGPU)
-            } label: {
-                Label("Configure in Settings…", systemImage: "gearshape")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .fixedSize()
-            .help("Open Settings › Python & GPU to manage executable paths and the unified ~/.fieldglass/env suite")
+        let cellposeROIs = model.resolveROIGeometries(for: session.cellposeConfig.roiScope)
+        let isCellposeSummary = (session.kind == .cellpose)
+        let normalizedPreview: String
+        let shownPreview: String
+        if isCellposeSummary {
+            let summary = cellposeExecutionSummary(cellposeROIs: cellposeROIs)
+            normalizedPreview = summary.copyable
+            shownPreview = summary.display
+        } else {
+            let rawPreview = session.commandPreview(
+                bundle: model.bundle,
+                currentZ: model.bundle?.stackDimensions?.currentZ,
+                isMIP: model.bundle?.stackDimensions?.isMIP ?? false,
+                activeROIRect: model.activeRegionContext?.rect,
+                cellposeROIs: cellposeROIs,
+                spotiflowROIs: model.resolveROIGeometries(for: session.spotiflowROIScope),
+                currentT: model.bundle?.stackDimensions?.currentT
+            )
+            normalizedPreview = Self.normalizedCommandPreview(rawPreview)
+            shownPreview = Self.displayCommandPreview(normalizedPreview)
         }
-        .padding(.horizontal, 9).padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.24)))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
-        .disabled(session.isRunning)
-    }
+        let shownExecutablePath = resolvedURL.map { Self.abbreviatedPath($0.path) } ?? missingText
 
-    private var commandPreview: some View {
-        let previewText = session.commandPreview(
-            bundle: model.bundle,
-            currentZ: model.bundle?.stackDimensions?.currentZ,
-            isMIP: model.bundle?.stackDimensions?.isMIP ?? false,
-            activeROIRect: model.activeRegionContext?.rect,
-            cellposeROIs: model.resolveROIGeometries(for: session.cellposeConfig.roiScope),
-            spotiflowROIs: model.resolveROIGeometries(for: session.spotiflowROIScope),
-            currentT: model.bundle?.stackDimensions?.currentT
-        )
-        return HStack(alignment: .top, spacing: 8) {
-            Text(verbatim: previewText)
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(Darkroom.text)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-            Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(previewText, forType: .string)
-                copied = true
-            } label: {
-                Label(copied ? "Copied" : "Copy Command", systemImage: copied ? "checkmark" : "doc.on.doc")
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: resolvedURL == nil ? "xmark.circle.fill" : "checkmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(resolvedURL == nil ? Darkroom.clipRed : WorkbenchPalette.emerald)
+                Text(verbatim: label)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Darkroom.secondary)
+                    .fixedSize()
+                Text(verbatim: shownExecutablePath)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(resolvedURL == nil ? Darkroom.amber : Darkroom.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    .help(resolvedURL?.path ?? missingText)
+                Button {
+                    model.openPreferences(tab: .pythonGPU)
+                } label: {
+                    Label("Settings…", systemImage: "gearshape")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                .fixedSize()
+                .help("Open Settings › Python & GPU to manage executable paths and the unified ~/.fieldglass/env suite")
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .fixedSize()
+
+            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if isCellposeSummary {
+                        Text("Execution Summary")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                    Text(verbatim: shownPreview)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Darkroom.text)
+                        .textSelection(.enabled)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help(normalizedPreview)
+                }
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(normalizedPreview, forType: .string)
+                    copied = true
+                } label: {
+                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                .fixedSize()
+                .help(isCellposeSummary ? "Copy execution summary to clipboard" : "Copy full command to clipboard")
+            }
         }
-        .padding(8)
-        .frame(minHeight: 36, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.35)))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
-        .onChange(of: previewText) { _, _ in
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
+        .disabled(session.isRunning)
+        .onChange(of: normalizedPreview) { _, _ in
             if copied { copied = false }
         }
     }
 
-    private var console: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(verbatim: session.console.isEmpty ? "Console output streams here…" : session.console)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(session.console.isEmpty ? Darkroom.tertiary : Color(hex: 0xC8D3E0))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Color.clear.frame(height: 1).id("console-end")
-                }
-                .padding(8)
+    private var collapsedConsoleStrip: some View {
+        Button {
+            isConsoleManuallyCollapsed = false
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "terminal")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Darkroom.tertiary)
+                Text("Output console ready")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Darkroom.tertiary)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Darkroom.tertiary)
             }
-            .background(RoundedRectangle(cornerRadius: 7).fill(Color(hex: 0x070A0E)))
-            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
-            .onChange(of: session.console.count) {
-                proxy.scrollTo("console-end", anchor: .bottom)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity)
+            .frame(height: 32)
+            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.well))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Expand output console")
+    }
+
+    private var console: some View {
+        let canCollapse = !session.isRunning && session.console.isEmpty
+        return VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "terminal")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.tertiary)
+                Text("Output Console")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Darkroom.secondary)
+                if session.console.isEmpty && !session.isRunning {
+                    Text("· Ready")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Darkroom.tertiary)
+                }
+                Spacer()
+                if canCollapse {
+                    Button {
+                        isConsoleManuallyCollapsed = true
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Darkroom.secondary)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                    .help("Collapse empty console")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            Rectangle().fill(Darkroom.hairline).frame(height: 1)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(verbatim: session.console.isEmpty ? "Console output streams here when you press ⌘↩…" : session.console)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(session.console.isEmpty ? Darkroom.tertiary : Darkroom.text)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Color.clear.frame(height: 1).id("console-end")
+                    }
+                    .padding(10)
+                }
+                .onChange(of: session.console.count) {
+                    proxy.scrollTo("console-end", anchor: .bottom)
+                }
             }
         }
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.well))
         .frame(minHeight: 72, maxHeight: .infinity)
     }
 
@@ -1976,9 +2355,18 @@ struct DIPSRunnerSheet: View {
         let spotiflowROIs = model.resolveROIGeometries(for: session.spotiflowROIScope)
         let cellposeMissingROI = session.kind == .cellpose && session.cellposeConfig.roiScope != .fullImage && cellposeROIs.isEmpty
         let spotsMissingROI = session.kind == .spots && session.spotiflowROIScope != .fullImage && spotiflowROIs.isEmpty
+        let missingBinary: Bool = {
+            switch session.kind {
+            case .spots: return session.spotiflowPython == nil
+            case .cellpose: return session.cellposePython == nil
+            default: return session.executable == nil
+            }
+        }()
+        let missingInputPath = (session.kind != .cellpose && session.kind != .spots)
+            && session.inputPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let cellposeRunDisabled = session.kind == .cellpose && (model.bundle == nil || cellposeMissingROI)
         let spotsRunDisabled = session.kind == .spots && (model.bundle == nil || session.enabledSpotiflowCount == 0 || hasEmptyEnabledSpotiflowRun || spotsMissingROI)
-        let runDisabled = spotsRunDisabled || cellposeRunDisabled
+        let runDisabled = missingBinary || missingInputPath || spotsRunDisabled || cellposeRunDisabled
         let runMatchesDataset = session.lastRunSourceLoadToken == nil || session.lastRunSourceLoadToken == model.loadToken
         return HStack(spacing: 10) {
             statusView
@@ -2005,13 +2393,21 @@ struct DIPSRunnerSheet: View {
                     } label: {
                         Label("Open Masks Manager", systemImage: "circle.hexagongrid")
                     }
-                    .buttonStyle(EmeraldPillStyle())
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: true))
+                } else if session.kind == .spots && session.lastSpotiflowDidAutoAttach {
+                    Button {
+                        model.showRunnerSheet = false
+                        model.openSpotManager(tab: .layers)
+                    } label: {
+                        Label("Open Spots Manager", systemImage: "dot.scope")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: true))
                 } else {
                     Button { loadOutput() } label: {
                         Label(session.kind == .cellpose ? "Attach Mask Overlay Now" : "Load Output in Fieldglass",
                               systemImage: session.kind == .cellpose ? "hexagon.fill" : "arrow.down.doc")
                     }
-                    .buttonStyle(EmeraldPillStyle())
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: true))
                 }
             }
             if session.isRunning {
@@ -2020,19 +2416,40 @@ struct DIPSRunnerSheet: View {
                     .keyboardShortcut(".", modifiers: .command)
             } else {
                 let runLabel: String = {
-                    if session.kind == .spots {
+                    switch session.kind {
+                    case .spots:
                         let n = session.enabledSpotiflowCount
                         let scopeTag = spotiflowROIs.count > 1 ? " (\(spotiflowROIs.count) ROIs)" : (spotiflowROIs.count == 1 ? " (ROI)" : "")
                         return n > 1 ? "Run Batch (\(n))\(scopeTag)" : "Run Spotiflow\(scopeTag)"
-                    }
-                    if session.kind == .cellpose {
+                    case .cellpose:
                         if cellposeROIs.count > 1 { return "Run Cellpose (\(cellposeROIs.count) ROIs)" }
                         if cellposeROIs.count == 1 { return "Run Cellpose (ROI)" }
                         return "Run Cellpose"
+                    case .process:
+                        return "Run Process"
+                    case .denoise:
+                        return "Run Denoise"
+                    case .stitch:
+                        return "Run Stitch"
+                    case .segment:
+                        return "Run Segment"
+                    case .stats:
+                        return "Run Stats"
+                    case .zproject:
+                        return "Run Z-Project"
                     }
-                    return "Run"
                 }()
                 let runHelp: String = {
+                    if missingBinary {
+                        switch session.kind {
+                        case .spots: return "Spotiflow Python binary not found — configure in Settings › Python & GPU"
+                        case .cellpose: return "Cellpose Python binary not found — configure in Settings › Python & GPU"
+                        default: return "DIPS CLI executable not found — configure in Settings › Python & GPU"
+                        }
+                    }
+                    if missingInputPath {
+                        return "Choose an input folder or file first"
+                    }
                     if cellposeMissingROI || spotsMissingROI {
                         return "Draw a crop box (X) or select an ROI first — or switch Scope to Full Image"
                     }
@@ -2042,10 +2459,12 @@ struct DIPSRunnerSheet: View {
                     return "Start run (⌘↩)"
                 }()
                 Button {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
                     copied = false
-                    configureCellposeAutoAttachCallback()
+                    configureAutoAttachCallbacks()
                     session.start(
                         bundle: model.bundle,
+                        showRaw: model.showRaw,
                         currentZ: model.bundle?.stackDimensions?.currentZ,
                         isMIP: model.bundle?.stackDimensions?.isMIP ?? false,
                         activeROIRect: model.activeRegionContext?.rect,
@@ -2093,14 +2512,22 @@ struct DIPSRunnerSheet: View {
         return String(format: "%02d:%02d", s / 60, s % 60)
     }
 
+    private func reloadOutputGuarded(_ urls: [URL]) {
+        let appModel = model
+        model.confirmDiscardUnsavedWorkIfNeeded {
+            appModel.showRunnerSheet = false
+            appModel.reload(urls: urls)
+        }
+    }
+
     private func loadOutput() {
         guard session.lastRunSourceLoadToken == nil || session.lastRunSourceLoadToken == model.loadToken else {
             model.flashStatus("Skipped loading runner output — active image changed while job was running")
             return
         }
-        model.showRunnerSheet = false
         if session.kind == .cellpose, let maskURL = session.lastCellposeOutputMaskURL,
            FileManager.default.fileExists(atPath: maskURL.path) {
+            model.showRunnerSheet = false
             let expectedToken = session.lastCellposeLoadToken ?? model.loadToken
             let appModel = model
             model.attachMaskOverlay(
@@ -2120,6 +2547,7 @@ struct DIPSRunnerSheet: View {
             return
         }
         if session.kind == .spots {
+            model.showRunnerSheet = false
             let outDir: URL
             if let captured = session.lastSpotiflowOutputURL {
                 outDir = captured
@@ -2130,7 +2558,12 @@ struct DIPSRunnerSheet: View {
             } else {
                 return
             }
-            model.loadSpotiflowFromDirectory(outDir)
+            let appModel = model
+            model.loadSpotiflowFromDirectory(outDir) { [weak appModel] attached in
+                if attached {
+                    appModel?.runner.lastSpotiflowDidAutoAttach = true
+                }
+            }
             return
         }
         if session.kind == .zproject {
@@ -2155,7 +2588,7 @@ struct DIPSRunnerSheet: View {
                             .filter { ["tif", "tiff"].contains($0.pathExtension.lowercased()) }
                             .sorted { $0.lastPathComponent < $1.lastPathComponent }
                         if !topTiffs.isEmpty {
-                            model.reload(urls: [outURL])
+                            reloadOutputGuarded([outURL])
                             return
                         }
                         if let enumerator = fm.enumerator(at: outURL, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
@@ -2164,12 +2597,12 @@ struct DIPSRunnerSheet: View {
                                 found.append(fileURL)
                             }
                             if let first = found.sorted(by: { $0.path < $1.path }).first {
-                                model.reload(urls: [first])
+                                reloadOutputGuarded([first])
                                 return
                             }
                         }
                     }
-                    model.reload(urls: [outURL])
+                    reloadOutputGuarded([outURL])
                     return
                 }
             }
@@ -2202,14 +2635,16 @@ struct DIPSRunnerSheet: View {
             if let targetStep,
                let step = liveOverview.steps.first(where: { $0.step == targetStep }),
                !step.openURLs.isEmpty {
-                model.reload(urls: step.openURLs)
+                reloadOutputGuarded(step.openURLs)
                 return
             }
         }
         if let b = model.bundle {
-            model.reload(urls: b.sourceURLs.isEmpty ? [b.sourceDirectory] : b.sourceURLs)
+            reloadOutputGuarded(b.sourceURLs.isEmpty ? [b.sourceDirectory] : b.sourceURLs)
         } else if !session.inputPath.isEmpty {
-            model.reload(urls: [session.inputURL])
+            reloadOutputGuarded([session.inputURL])
+        } else {
+            model.showRunnerSheet = false
         }
     }
 
@@ -2273,8 +2708,8 @@ struct DIPSRunnerSheet: View {
     }
 }
 
-/// Editable path field that displays crisp middle-truncation at rest (keeping the filename visible)
-/// and switches to a native scrollable `TextField` on click.
+/// Editable path field that displays filename-first for temporary paths and `~/…` for home paths
+/// at rest (with the full exact path in the tooltip) and switches to a native scrollable `TextField` on click.
 private struct MiddleTruncatingPathField: View {
     let placeholder: String
     @Binding var text: String
@@ -2283,12 +2718,17 @@ private struct MiddleTruncatingPathField: View {
     @ViewState private var isEditing = false
     @FocusState private var isFocused: Bool
 
+    private var displayPath: String {
+        guard !text.isEmpty else { return placeholder }
+        return DIPSRunnerSheet.friendlyPathLabel(text)
+    }
+
     var body: some View {
         Group {
             if isEditing {
                 TextField(placeholder, text: $text)
-                    .textFieldStyle(.roundedBorder)
                     .font(.system(size: fontSize, design: .monospaced))
+                    .darkroomField(height: 24)
                     .focused($isFocused)
                     .onAppear { isFocused = true }
                     .onSubmit { isEditing = false }
@@ -2297,16 +2737,16 @@ private struct MiddleTruncatingPathField: View {
                         if !focused { isEditing = false }
                     }
             } else {
-                Text(verbatim: text.isEmpty ? placeholder : text)
+                Text(verbatim: displayPath)
                     .font(.system(size: fontSize, design: .monospaced))
                     .foregroundStyle(text.isEmpty ? Darkroom.tertiary : Darkroom.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.white.opacity(0.14)))
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Darkroom.well))
+                    .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
                     .contentShape(Rectangle())
                     .onTapGesture {
                         isEditing = true
@@ -2314,5 +2754,167 @@ private struct MiddleTruncatingPathField: View {
                     .help(text.isEmpty ? placeholder : "\(text)\nClick to edit path")
             }
         }
+    }
+}
+
+/// Locale-safe numeric Double field parsing both `.` and `,` decimals via `LocaleSafeNumberParser.parseDouble`
+/// without POSIX `NumberFormatter` truncation on European decimal commas (`"0,40"`, `"0,007"`, `"1,5"`, `"-1,5"`).
+private struct LocaleSafeDoubleField: View {
+    let placeholder: String
+    @Binding var value: Double
+    var fractionDigits: Int = 2
+    var trimTrailingZeros: Bool = false
+    var minValue: Double? = nil
+    var maxValue: Double? = nil
+    var fontSize: CGFloat = 11
+
+    @ViewState private var draftText: String = ""
+    @ViewState private var isInitialized = false
+    @FocusState private var isFocused: Bool
+
+    private func formatted(_ v: Double) -> String {
+        let base = String(format: "%.\(max(0, fractionDigits))f", v)
+        guard trimTrailingZeros, fractionDigits > 0, base.contains(".") else { return base }
+        var out = base
+        while out.hasSuffix("0") { out.removeLast() }
+        if out.hasSuffix(".") { out.removeLast() }
+        return out
+    }
+
+    private func clamped(_ v: Double) -> Double {
+        var r = v
+        if let minValue { r = max(r, minValue) }
+        if let maxValue { r = min(r, maxValue) }
+        return r
+    }
+
+    private func applyDraft(reformat: Bool) {
+        if let parsed = LocaleSafeNumberParser.parseDouble(draftText), parsed.isFinite {
+            let next = clamped(parsed)
+            if abs(next - value) > 1e-12 {
+                value = next
+            }
+            if reformat {
+                draftText = formatted(next)
+            }
+        } else if reformat {
+            draftText = formatted(value)
+        }
+    }
+
+    var body: some View {
+        TextField(placeholder, text: $draftText)
+            .font(.system(size: fontSize, design: .monospaced))
+            .monospacedDigit()
+            .darkroomField(height: 24)
+            .focused($isFocused)
+            .onAppear {
+                if !isInitialized {
+                    draftText = formatted(value)
+                    isInitialized = true
+                }
+            }
+            .onChange(of: draftText) { _, _ in
+                guard isFocused else { return }
+                applyDraft(reformat: false)
+            }
+            .onChange(of: value) { _, newValue in
+                guard !isFocused else { return }
+                let target = formatted(newValue)
+                if draftText != target {
+                    draftText = target
+                }
+            }
+            .onSubmit {
+                applyDraft(reformat: true)
+                isFocused = false
+            }
+            .onExitCommand {
+                draftText = formatted(value)
+                isFocused = false
+            }
+            .onChange(of: isFocused) { _, focused in
+                if !focused {
+                    applyDraft(reformat: true)
+                }
+            }
+            .onDisappear {
+                applyDraft(reformat: false)
+            }
+    }
+}
+
+/// Locale-safe integer field accepting decimal/grouped input cleanly via `LocaleSafeNumberParser.parseDouble`.
+private struct LocaleSafeIntField: View {
+    let placeholder: String
+    @Binding var value: Int
+    var minValue: Int? = nil
+    var maxValue: Int? = nil
+    var fontSize: CGFloat = 11
+
+    @ViewState private var draftText: String = ""
+    @ViewState private var isInitialized = false
+    @FocusState private var isFocused: Bool
+
+    private func clamped(_ v: Int) -> Int {
+        var r = v
+        if let minValue { r = max(r, minValue) }
+        if let maxValue { r = min(r, maxValue) }
+        return r
+    }
+
+    private func applyDraft(reformat: Bool) {
+        if let parsed = LocaleSafeNumberParser.parseDouble(draftText), parsed.isFinite {
+            let next = clamped(Int(parsed.rounded()))
+            if next != value {
+                value = next
+            }
+            if reformat {
+                draftText = String(next)
+            }
+        } else if reformat {
+            draftText = String(value)
+        }
+    }
+
+    var body: some View {
+        TextField(placeholder, text: $draftText)
+            .font(.system(size: fontSize, design: .monospaced))
+            .monospacedDigit()
+            .darkroomField(height: 24)
+            .focused($isFocused)
+            .onAppear {
+                if !isInitialized {
+                    draftText = String(value)
+                    isInitialized = true
+                }
+            }
+            .onChange(of: draftText) { _, _ in
+                guard isFocused else { return }
+                applyDraft(reformat: false)
+            }
+            .onChange(of: value) { _, newValue in
+                guard !isFocused else { return }
+                let target = String(newValue)
+                if draftText != target {
+                    draftText = target
+                }
+            }
+            .onSubmit {
+                applyDraft(reformat: true)
+                isFocused = false
+            }
+            .onExitCommand {
+                draftText = String(value)
+                isFocused = false
+            }
+            .onChange(of: isFocused) { _, focused in
+                if !focused {
+                    applyDraft(reformat: true)
+                }
+            }
+            .onDisappear {
+                applyDraft(reformat: false)
+            }
     }
 }

@@ -40,8 +40,11 @@ public enum SpotiflowReader {
         for imageURLs: [URL],
         channels: [LoadedChannel],
         maskPlane: TIFFPlane?,
+        maskPlane32: MaskPlane? = nil,
         width: Int,
-        height: Int
+        height: Int,
+        overviewScaleX: Double = 1.0,
+        overviewScaleY: Double = 1.0
     ) -> [SpotiflowRun] {
         guard let first = imageURLs.first, width > 0, height > 0 else { return [] }
         let fm = FileManager.default
@@ -122,7 +125,17 @@ public enum SpotiflowReader {
                     }
                 }
                 for group in groupedByFamily {
-                    guard let ds = load(csvURLs: group.urls, sourceDirectory: searchDir, channels: channels, maskPlane: maskPlane, width: width, height: height) else {
+                    guard let ds = load(
+                        csvURLs: group.urls,
+                        sourceDirectory: searchDir,
+                        channels: channels,
+                        maskPlane: maskPlane,
+                        maskPlane32: maskPlane32,
+                        width: width,
+                        height: height,
+                        overviewScaleX: overviewScaleX,
+                        overviewScaleY: overviewScaleY
+                    ) else {
                         continue
                     }
                     let isPrimaryFamily = !isDetectDir && (groupedByFamily.count == 1 || group.family == "default")
@@ -152,7 +165,17 @@ public enum SpotiflowReader {
                 for sub in subdirs {
                     let subCSVs = matchingCSVs(in: sub, dedicated: true)
                     guard !subCSVs.isEmpty,
-                          let ds = load(csvURLs: subCSVs, sourceDirectory: sub, channels: channels, maskPlane: maskPlane, width: width, height: height) else {
+                          let ds = load(
+                              csvURLs: subCSVs,
+                              sourceDirectory: sub,
+                              channels: channels,
+                              maskPlane: maskPlane,
+                              maskPlane32: maskPlane32,
+                              width: width,
+                              height: height,
+                              overviewScaleX: overviewScaleX,
+                              overviewScaleY: overviewScaleY
+                          ) else {
                         continue
                     }
                     let label = readRunLabel(in: sub) ?? sub.lastPathComponent
@@ -188,10 +211,22 @@ public enum SpotiflowReader {
         for imageURLs: [URL],
         channels: [LoadedChannel],
         maskPlane: TIFFPlane?,
+        maskPlane32: MaskPlane? = nil,
         width: Int,
-        height: Int
+        height: Int,
+        overviewScaleX: Double = 1.0,
+        overviewScaleY: Double = 1.0
     ) -> SpotiflowDataset? {
-        discoverRuns(for: imageURLs, channels: channels, maskPlane: maskPlane, width: width, height: height).first?.dataset
+        discoverRuns(
+            for: imageURLs,
+            channels: channels,
+            maskPlane: maskPlane,
+            maskPlane32: maskPlane32,
+            width: width,
+            height: height,
+            overviewScaleX: overviewScaleX,
+            overviewScaleY: overviewScaleY
+        ).first?.dataset
     }
 
     private static func readRunLabel(in dir: URL) -> String? {
@@ -284,8 +319,11 @@ public enum SpotiflowReader {
         sourceDirectory: URL? = nil,
         channels: [LoadedChannel],
         maskPlane: TIFFPlane?,
+        maskPlane32: MaskPlane? = nil,
         width: Int,
-        height: Int
+        height: Int,
+        overviewScaleX: Double = 1.0,
+        overviewScaleY: Double = 1.0
     ) -> SpotiflowDataset? {
         guard !csvURLs.isEmpty else { return nil }
         let fm = FileManager.default
@@ -294,6 +332,9 @@ public enum SpotiflowReader {
         var allSpots: [SpotiflowSpot] = []
         var summaries: [SpotiflowChannelSummary] = []
         var nextID = 1
+        var usedSpotIDs = Set<Int>()
+        var totalSkippedRows = 0
+        let hasLiveMask = (maskPlane32 != nil || maskPlane != nil)
 
         struct GroupKey: Hashable {
             let nm: Int?
@@ -307,21 +348,42 @@ public enum SpotiflowReader {
             var probs: [Double]
             var inCells: Int
             var outCells: Int
+            var skippedRows: Int
         }
         var groupedSummaries: [GroupKey: GroupAccum] = [:]
         var groupOrder: [GroupKey] = []
 
         var detectedFormatModel: String?
 
-        for csvURL in csvURLs {
-            guard let parsed = parseCSV(url: csvURL, width: width, height: height) else { continue }
+        let fileChannelHints: [(nm: Int?, rawIdx: Int?)] = csvURLs.map { url in
+            let nm = parseChannelFromFilename(url.lastPathComponent)
+            let rawIdx = nm == nil ? parseChannelIndexFromFilename(url.lastPathComponent) : nil
+            return (nm, rawIdx)
+        }
+        let isZeroBasedFilenameChannelIndex = fileChannelHints.contains { $0.rawIdx == 0 }
+
+        for (csvIndex, csvURL) in csvURLs.enumerated() {
+            guard let parsed = parseCSV(
+                url: csvURL,
+                width: width,
+                height: height,
+                overviewScaleX: overviewScaleX,
+                overviewScaleY: overviewScaleY
+            ) else { continue }
+            totalSkippedRows += parsed.skippedRowCount
             guard !parsed.rows.isEmpty else { continue }
+            var csvAttributedSkipped = false
 
             if detectedFormatModel == nil {
                 detectedFormatModel = parsed.detectedSourceName ?? inferSourceNameFromFilename(csvURL.lastPathComponent)
             }
 
-            let fileNm = parseChannelFromFilename(csvURL.lastPathComponent)
+            let fileNm = fileChannelHints[csvIndex].nm
+            let fileChannelZeroBasedIndex: Int? = {
+                guard let rawIdx = fileChannelHints[csvIndex].rawIdx else { return nil }
+                let resolved = isZeroBasedFilenameChannelIndex ? rawIdx : (rawIdx - 1)
+                return (resolved >= 0 && resolved < channels.count) ? resolved : nil
+            }()
             let heatmapURL = findHeatmapURL(for: csvURL, fileManager: fm)
             let isZeroBasedChannelIndex = parsed.minChannelIndex == 0
             let hasSingleConstantChannelIndex = parsed.distinctChannelIndices.count == 1
@@ -329,26 +391,49 @@ public enum SpotiflowReader {
             for row in parsed.rows {
                 // Resolve channel:
                 // 1. Explicit per-row wavelength (`wavelength_nm` or `488nm` label)
-                // 2. Multi-channel RS-FISH / generic `c` index (0-based or 1-based) mapped onto `channels`
-                //    (note: when a single-channel RS-FISH CSV has constant `c=1` AND the filename names a wavelength
-                //    such as `637nm_F0_rsfish.csv`, honor the filename wavelength first so it attaches to 637 nm!)
-                // 3. Per-row channel label string match
-                // 4. Filename wavelength or single-channel bundle fallback.
+                // 2. Explicit per-row CSV channel label exact match in `channels`
+                // 3. Per-row channel index (`c` / `channel_index` / `"Ch 2"`), honoring filename wavelength or
+                //    `_c1_..` fallback only for bare-numeric single-channel dummy indices (e.g., RS-FISH `c=1`)
+                // 4. Filename wavelength / `_c1_..` index / single-channel bundle fallback ONLY when the CSV row
+                //    does not supply an explicit channel label.
                 var channelObj: LoadedChannel?
+                let trimmedRaw = row.channelRaw?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasExplicitCSVLabel = (trimmedRaw?.isEmpty == false)
+                let isBareNumericChannelIndex: Bool = {
+                    guard let raw = trimmedRaw, !raw.isEmpty, row.channelIndex != nil else { return false }
+                    return Int(raw) != nil || Double(raw) != nil
+                }()
+                let hasExplicitNonNumericCSVLabel = hasExplicitCSVLabel && !isBareNumericChannelIndex
+
                 var inferredNm: Int? = row.wavelengthNm
-                    ?? row.channelRaw.flatMap { ChannelLoader.parseWavelengthNm(from: $0) }
+                    ?? trimmedRaw.flatMap { ChannelLoader.parseWavelengthNm(from: $0) }
 
                 if let nm = inferredNm {
                     channelObj = channels.first(where: { $0.wavelengthNm == nm })
                 }
 
+                if channelObj == nil, let raw = trimmedRaw, !raw.isEmpty {
+                    channelObj = channels.first(where: { $0.label.lowercased() == raw.lowercased() })
+                    if let ch = channelObj {
+                        inferredNm = inferredNm ?? ch.wavelengthNm
+                    }
+                }
+
                 if channelObj == nil, let cIdx = row.channelIndex {
-                    // Prefer filename wavelength if the entire CSV only reports one constant channel index
-                    // (e.g., Fiji RS-FISH run on a single-channel `637nm.tif` writes `c=1` on every row).
-                    if hasSingleConstantChannelIndex, let fNm = fileNm,
+                    // Prefer filename wavelength or `_c(\d+)_` channel index (auto-handling 0-based `_c0_..` and
+                    // 1-based `_c1_..`) ONLY if the entire CSV reports a single constant bare-numeric channel index
+                    // (e.g., Fiji RS-FISH run on a single-channel `637nm.tif` or `fov_c2.tif` writes `c=1` on every row).
+                    if hasSingleConstantChannelIndex, isBareNumericChannelIndex, let fNm = fileNm,
                        let byFileNm = channels.first(where: { $0.wavelengthNm == fNm }) {
                         channelObj = byFileNm
                         inferredNm = fNm
+                    } else if hasSingleConstantChannelIndex,
+                              isBareNumericChannelIndex,
+                              (cIdx == 0 || cIdx == 1),
+                              fileNm == nil,
+                              let fChanIdx = fileChannelZeroBasedIndex {
+                        channelObj = channels[fChanIdx]
+                        inferredNm = channelObj?.wavelengthNm ?? inferredNm
                     } else {
                         let resolvedZeroBased: Int? = {
                             if isZeroBasedChannelIndex {
@@ -369,18 +454,14 @@ public enum SpotiflowReader {
                     }
                 }
 
-                if channelObj == nil, let raw = row.channelRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                    channelObj = channels.first(where: { $0.label.lowercased() == raw.lowercased() })
-                    if let ch = channelObj {
-                        inferredNm = inferredNm ?? ch.wavelengthNm
-                    }
-                }
-
                 if channelObj == nil {
-                    if let fNm = fileNm {
+                    if let fNm = fileNm, !hasExplicitNonNumericCSVLabel {
                         inferredNm = inferredNm ?? fNm
                         channelObj = channels.first(where: { $0.wavelengthNm == fNm })
-                    } else if channels.count == 1 {
+                    } else if !hasExplicitCSVLabel, let fChanIdx = fileChannelZeroBasedIndex {
+                        channelObj = channels[fChanIdx]
+                        inferredNm = inferredNm ?? channelObj?.wavelengthNm
+                    } else if !hasExplicitCSVLabel, channels.count == 1 {
                         channelObj = channels[0]
                         inferredNm = inferredNm ?? channels[0].wavelengthNm
                     }
@@ -389,47 +470,74 @@ public enum SpotiflowReader {
                 let label: String = {
                     if let ch = channelObj { return ch.label }
                     if let nm = inferredNm { return "\(nm) nm" }
+                    if let raw = trimmedRaw, !raw.isEmpty, !isBareNumericChannelIndex { return raw }
                     if let cIdx = row.channelIndex { return "Ch \(cIdx)" }
-                    if let raw = row.channelRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty { return raw }
+                    if let raw = trimmedRaw, !raw.isEmpty { return raw }
                     return csvURL.deletingPathExtension().lastPathComponent
                 }()
 
-                // Unified floor pixel lookup matching MaskStatsEngine & CompartmentAnalysisEngine;
+                // Pixel-center nearest-pixel lookup matching RS-FISH / Spotiflow / NumPy integer pixel centers;
                 // strictly reject out-of-bounds or non-finite coordinates rather than clamping or trapping.
-                let floorX: Int
-                let floorY: Int
+                let nearestX: Int
+                let nearestY: Int
                 let inBounds: Bool
                 if row.x.isFinite, row.y.isFinite,
-                   row.x >= 0, row.y >= 0,
+                   row.x >= -0.5, row.y >= -0.5,
                    row.x < Double(width), row.y < Double(height) {
-                    floorX = Int(row.x.rounded(.down))
-                    floorY = Int(row.y.rounded(.down))
-                    inBounds = floorX >= 0 && floorX < width && floorY >= 0 && floorY < height
+                    nearestX = Int(row.x.rounded())
+                    nearestY = Int(row.y.rounded())
+                    inBounds = nearestX >= 0 && nearestX < width && nearestY >= 0 && nearestY < height
                 } else {
-                    floorX = -1
-                    floorY = -1
+                    nearestX = -1
+                    nearestY = -1
                     inBounds = false
                 }
-                let rawCell: UInt16? = inBounds ? maskPlane?.sample(x: floorX, y: floorY) : nil
-                let cellID: UInt16? = (rawCell ?? 0) > 0 ? rawCell : row.cellID
+                // When a live label mask is provided, it authoritatively decides cellID
+                // (never fall back to a stale CSV cell_id when the live mask reports background).
+                let cellID: UInt32?
+                if let mask32 = maskPlane32 {
+                    let rawCell: UInt32 = inBounds ? mask32.maskLabel32(atX: nearestX, y: nearestY) : 0
+                    cellID = rawCell > 0 ? rawCell : nil
+                } else if let mask = maskPlane {
+                    let rawCell = inBounds ? mask.sample(x: nearestX, y: nearestY) : nil
+                    cellID = (rawCell ?? 0) > 0 ? UInt32(rawCell!) : nil
+                } else {
+                    cellID = row.cellID
+                }
                 let peak: UInt16? = {
                     if let intensity = row.intensity, intensity.isFinite, intensity > 0 {
                         if intensity >= 1.0 {
                             let clamped = min(max(intensity, 0.0), Double(UInt16.max))
                             return UInt16(clamped.rounded())
                         }
-                        if inBounds, let sampled = channelObj.map({ sampleLocalPeak(plane: $0.plane, cx: floorX, cy: floorY) }) {
+                        if inBounds, let sampled = channelObj.map({ sampleLocalPeak(plane: $0.plane, cx: nearestX, cy: nearestY) }) {
                             return sampled
                         }
                         let scaled = min(max(intensity * Double(UInt16.max), 0.0), Double(UInt16.max))
                         return UInt16(scaled.rounded())
                     }
                     guard inBounds else { return nil }
-                    return channelObj.map { sampleLocalPeak(plane: $0.plane, cx: floorX, cy: floorY) }
+                    return channelObj.map { sampleLocalPeak(plane: $0.plane, cx: nearestX, cy: nearestY) }
                 }()
 
+                let spotID: Int
+                if let explicitID = row.spotID, !usedSpotIDs.contains(explicitID) {
+                    spotID = explicitID
+                    usedSpotIDs.insert(explicitID)
+                    if explicitID >= nextID && explicitID < Int.max {
+                        nextID = explicitID + 1
+                    }
+                } else {
+                    while usedSpotIDs.contains(nextID) {
+                        nextID += 1
+                    }
+                    spotID = nextID
+                    usedSpotIDs.insert(spotID)
+                    nextID += 1
+                }
+
                 let spot = SpotiflowSpot(
-                    id: nextID,
+                    id: spotID,
                     xPx: row.x,
                     yPx: row.y,
                     zPx: row.z,
@@ -439,7 +547,6 @@ public enum SpotiflowReader {
                     cellID: cellID,
                     peakIntensity: peak
                 )
-                nextID += 1
                 allSpots.append(spot)
 
                 let gKey = GroupKey(nm: inferredNm, label: label)
@@ -447,13 +554,17 @@ public enum SpotiflowReader {
                     groupOrder.append(gKey)
                     groupedSummaries[gKey] = GroupAccum(
                         nm: inferredNm, label: label, csvURL: csvURL, heatmapURL: heatmapURL,
-                        probs: [], inCells: 0, outCells: 0
+                        probs: [], inCells: 0, outCells: 0, skippedRows: 0
                     )
+                }
+                if !csvAttributedSkipped {
+                    groupedSummaries[gKey]!.skippedRows += parsed.skippedRowCount
+                    csvAttributedSkipped = true
                 }
                 groupedSummaries[gKey]!.probs.append(row.prob)
                 if cellID != nil {
                     groupedSummaries[gKey]!.inCells += 1
-                } else if maskPlane != nil {
+                } else if hasLiveMask {
                     groupedSummaries[gKey]!.outCells += 1
                 }
             }
@@ -474,15 +585,16 @@ public enum SpotiflowReader {
                 medianProbability: medianP,
                 meanProbability: meanP,
                 spotsInCells: acc.inCells,
-                spotsOutsideCells: acc.outCells
+                spotsOutsideCells: acc.outCells,
+                skippedRowCount: acc.skippedRows
             ))
         }
 
         guard !allSpots.isEmpty else { return nil }
 
         // Per-cell counts + dense cluster finder (64×64 px bins)
-        var perCell: [UInt16: [Int: Int]] = [:]
-        var totalPerCell: [UInt16: Int] = [:]
+        var perCell: [UInt32: [Int: Int]] = [:]
+        var totalPerCell: [UInt32: Int] = [:]
         let binSize = 64.0
         var bins: [Int64: (count: Int, sumX: Double, sumY: Double)] = [:]
 
@@ -529,7 +641,42 @@ public enum SpotiflowReader {
             spotsPerCell: perCell,
             totalSpotsPerCell: totalPerCell,
             denseCluster: denseCluster,
-            modelName: modelName
+            modelName: modelName,
+            skippedRowCount: totalSkippedRows
+        )
+    }
+
+    public struct EmptyCSVDiagnostic: Sendable, Equatable {
+        public let recognizedHeaderCount: Int
+        public let skippedRowCount: Int
+    }
+
+    /// Diagnoses why `load(csvURLs:...)` returned `nil`: distinguishes a header-only CSV (0 spots detected)
+    /// from CSVs whose data rows were all malformed or outside the image bounds (`skippedRowCount > 0`).
+    public static func diagnoseEmptyLoad(
+        csvURLs: [URL],
+        width: Int,
+        height: Int,
+        overviewScaleX: Double = 1.0,
+        overviewScaleY: Double = 1.0
+    ) -> EmptyCSVDiagnostic {
+        var recognizedHeaders = 0
+        var totalSkipped = 0
+        for url in csvURLs {
+            if let parsed = parseCSV(
+                url: url,
+                width: width,
+                height: height,
+                overviewScaleX: overviewScaleX,
+                overviewScaleY: overviewScaleY
+            ) {
+                recognizedHeaders += 1
+                totalSkipped += parsed.skippedRowCount
+            }
+        }
+        return EmptyCSVDiagnostic(
+            recognizedHeaderCount: recognizedHeaders,
+            skippedRowCount: totalSkipped
         )
     }
 
@@ -560,7 +707,7 @@ public enum SpotiflowReader {
         var bins = [Int](repeating: 0, count: binCount)
         var perChTotal: [String: Int] = [:]
         var perChPassing: [String: Int] = [:]
-        var perCell: [UInt16: Int] = [:]
+        var perCell: [UInt32: Int] = [:]
         var totalInScope = 0
         var passingCount = 0
 
@@ -681,11 +828,14 @@ public enum SpotiflowReader {
         cellFilterMode: Int = 0,
         radiusPx: Double = 2.5,
         physicalSizeXUm: Double? = nil,
+        physicalSizeYUm: Double? = nil,
         topK: Int = 300
     ) -> SpotiflowColocalizationSummary {
         let r = max(0.5, radiusPx)
         let r2 = r * r
         let cellSize = r
+        let validPxX: Double? = physicalSizeXUm.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let validPxY: Double? = physicalSizeYUm.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil } ?? validPxX
 
         let threshA = perChannelThresholds[channelALabel] ?? threshold
         let threshB = perChannelThresholds[channelBLabel] ?? threshold
@@ -735,7 +885,7 @@ public enum SpotiflowReader {
         var usedA = [Bool](repeating: false, count: spotsA.count)
         var usedB = [Bool](repeating: false, count: spotsB.count)
         var colocalizedIDs = Set<Int>()
-        var perCell: [UInt16: Int] = [:]
+        var perCell: [UInt32: Int] = [:]
         var distances: [Double] = []
         var pairs: [SpotiflowColocalizedPair] = []
         let limit = max(1, topK)
@@ -753,12 +903,18 @@ public enum SpotiflowReader {
             let cid = a.cellID ?? b.cellID
             if let cid, cid > 0 { perCell[cid, default: 0] += 1 }
             if pairs.count < limit {
+                let ddx = a.xPx - b.xPx
+                let ddy = a.yPx - b.yPx
+                let distNm: Double? = {
+                    guard let sx = validPxX, let sy = validPxY else { return nil }
+                    return hypot(ddx * sx, ddy * sy) * 1000.0
+                }()
                 pairs.append(SpotiflowColocalizedPair(
                     id: pairs.count + 1,
                     spotA: a,
                     spotB: b,
                     distancePx: d,
-                    distanceNm: physicalSizeXUm.map { d * $0 * 1000.0 },
+                    distanceNm: distNm,
                     cellID: cid
                 ))
             }
@@ -978,16 +1134,25 @@ public enum SpotiflowReader {
     }
 
     /// Exports filtered spots (including Cell ID and peak 16-bit intensity) to CSV.
-    public static func exportFilteredCSV(spots: [SpotiflowSpot], to url: URL) throws {
+    public static func exportFilteredCSV(
+        spots: [SpotiflowSpot],
+        overviewScaleX: Double = 1.0,
+        overviewScaleY: Double = 1.0,
+        to url: URL
+    ) throws {
         var lines = ["spot_id,channel,wavelength_nm,x_px,y_px,z_px,probability,cell_id,peak_uint16"]
         lines.reserveCapacity(spots.count + 1)
+        let sx = (overviewScaleX.isFinite && overviewScaleX > 0) ? overviewScaleX : 1.0
+        let sy = (overviewScaleY.isFinite && overviewScaleY > 0) ? overviewScaleY : 1.0
         for s in spots {
             let nm = s.wavelengthNm.map(String.init) ?? ""
             let z = s.zPx.map { String(format: "%.3f", $0) } ?? ""
             let cid = s.cellID.map(String.init) ?? "0"
             let peak = s.peakIntensity.map(String.init) ?? ""
             let ch = s.channelLabel.replacingOccurrences(of: ",", with: " ")
-            lines.append(String(format: "%d,%@,%@,%.3f,%.3f,%@,%.5f,%@,%@", s.id, ch, nm, s.xPx, s.yPx, z, s.probability, cid, peak))
+            let xOut = sx == 1.0 ? s.xPx : ((s.xPx + 0.5) * sx - 0.5)
+            let yOut = sy == 1.0 ? s.yPx : ((s.yPx + 0.5) * sy - 0.5)
+            lines.append(String(format: "%d,%@,%@,%.3f,%.3f,%@,%.5f,%@,%@", s.id, ch, nm, xOut, yOut, z, s.probability, cid, peak))
         }
         try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
     }
@@ -995,6 +1160,7 @@ public enum SpotiflowReader {
     // MARK: - Universal Spot CSV Parsing (Spotiflow, RS-FISH, TrackMate, Big-FISH, AirLocalize)
 
     private struct ParsedRow {
+        let spotID: Int?
         let x: Double
         let y: Double
         let z: Double?
@@ -1005,7 +1171,7 @@ public enum SpotiflowReader {
         let wavelengthNm: Int?
         let channelIndex: Int?
         let channelRaw: String?
-        let cellID: UInt16?
+        let cellID: UInt32?
     }
 
     private struct ParsedCSV {
@@ -1013,6 +1179,7 @@ public enum SpotiflowReader {
         let detectedSourceName: String?
         let minChannelIndex: Int?
         let distinctChannelIndices: Set<Int>
+        let skippedRowCount: Int
     }
 
     private static func splitCSVRow(_ line: Substring, delimiter: Character) -> [String] {
@@ -1033,7 +1200,13 @@ public enum SpotiflowReader {
         return fields
     }
 
-    private static func parseCSV(url: URL, width: Int, height: Int) -> ParsedCSV? {
+    private static func parseCSV(
+        url: URL,
+        width: Int,
+        height: Int,
+        overviewScaleX: Double = 1.0,
+        overviewScaleY: Double = 1.0
+    ) -> ParsedCSV? {
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         let lines = text.split(whereSeparator: \.isNewline)
         guard lines.count >= 2 else { return nil }
@@ -1088,6 +1261,7 @@ public enum SpotiflowReader {
 
         guard let xIdx = xCol, let yIdx = yCol else { return nil }
 
+        let spotIDCol = header.firstIndex { ["spot_id", "spotid"].contains($0) }
         let pCol = header.firstIndex { ["confidence", "prob", "probability", "score", "p"].contains($0) }
         let qValCol = header.firstIndex { ["q_value", "qvalue", "fdr", "bh_q", "padj", "p_adj"].contains($0) }
         let qualityCol = header.firstIndex { ["quality", "snr", "snr_ch1", "local_snr", "peak_snr"].contains($0) }
@@ -1117,6 +1291,83 @@ public enum SpotiflowReader {
             return nil
         }()
 
+        let allowCommaDecimal = (delimiter != ",")
+
+        // When delimiter is `,`, distinguish genuine quoted German decimal commas (e.g. `"10,5"`, `"0,91"`,
+        // `"14,25"`) from ambiguous English thousands-grouped integers like `"1,234"`. If NO numeric field in
+        // the file shows a non-thousands decimal comma (single comma where trailing digit count != 3 or leading 0),
+        // skip ambiguous `"1,234"` tokens rather than misreading them as `1.234`.
+        func isAmbiguousThousandsCommaToken(_ trimmed: String) -> Bool {
+            var s = trimmed
+            if s.hasPrefix("+") || s.hasPrefix("-") || s.hasPrefix("\u{2212}") {
+                s.removeFirst()
+            }
+            guard !s.contains("."), !s.contains("e"), !s.contains("E") else { return false }
+            let parts = s.split(separator: ",", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let lhs = parts.first, let rhs = parts.last,
+                  !lhs.isEmpty, lhs.first != "0",
+                  rhs.count == 3,
+                  lhs.allSatisfy(\.isASCII), lhs.allSatisfy(\.isNumber),
+                  rhs.allSatisfy(\.isASCII), rhs.allSatisfy(\.isNumber) else {
+                return false
+            }
+            return true
+        }
+        func isUnambiguousGermanDecimalCommaToken(_ trimmed: String) -> Bool {
+            guard trimmed.contains(",") else { return false }
+            var s = trimmed
+            if s.hasPrefix("+") || s.hasPrefix("-") || s.hasPrefix("\u{2212}") {
+                s.removeFirst()
+            }
+            let parts = s.split(separator: ",", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let lhs = parts.first, let rhs = parts.last,
+                  !lhs.isEmpty, !rhs.isEmpty,
+                  lhs.allSatisfy(\.isASCII), lhs.allSatisfy(\.isNumber),
+                  rhs.allSatisfy(\.isASCII), rhs.allSatisfy(\.isNumber) else {
+                return false
+            }
+            return rhs.count != 3 || lhs == "0"
+        }
+
+        let commaCSVHasDecimalCommaEvidence: Bool = {
+            guard !allowCommaDecimal else { return true }
+            let numCols = [xIdx, yIdx] + [zCol, pCol, qValCol, qualityCol, intensityCol].compactMap { $0 }
+            let probeLimit = min(lines.count, 500)
+            for idx in 1..<probeLimit {
+                let rawLine = lines[idx]
+                guard rawLine.contains("\"") else { continue }
+                let f = splitCSVRow(rawLine, delimiter: delimiter)
+                for c in numCols where c < f.count {
+                    let t = f[c].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if isUnambiguousGermanDecimalCommaToken(t) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }()
+
+        func parseNumeric(_ raw: String) -> Double? {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            // Accept locale-formatted decimals for non-comma delimiters (`;`, `\t`) AND for comma-delimited
+            // CSV fields that were quoted to embed a decimal comma (e.g. `"10,5","20,5","0,91"`), while
+            // rejecting ambiguous English thousands like `"1,234"` when the file shows no decimal-comma evidence.
+            if allowCommaDecimal {
+                return LocaleSafeNumberParser.parseDouble(trimmed)
+            }
+            if trimmed.contains(",") {
+                if !commaCSVHasDecimalCommaEvidence && isAmbiguousThousandsCommaToken(trimmed) {
+                    return nil
+                }
+                return LocaleSafeNumberParser.parseDouble(trimmed)
+            }
+            guard let v = Double(trimmed), v.isFinite else { return nil }
+            return v
+        }
+
         // TrackMate exports include up to 3 leading metadata lines (human labels, short labels, units like `(pixel)`).
         // Skip any leading non-numeric metadata rows cleanly while preserving header-only TrackMate CSVs.
         var dataStartIndex = 1
@@ -1124,8 +1375,8 @@ public enum SpotiflowReader {
             let maxMetaProbe = min(lines.count, 4)
             while dataStartIndex < maxMetaProbe {
                 let probeFields = splitCSVRow(lines[dataStartIndex], delimiter: delimiter)
-                let xParsable = xIdx < probeFields.count && Double(probeFields[xIdx]) != nil
-                let yParsable = yIdx < probeFields.count && Double(probeFields[yIdx]) != nil
+                let xParsable = xIdx < probeFields.count && parseNumeric(probeFields[xIdx]) != nil
+                let yParsable = yIdx < probeFields.count && parseNumeric(probeFields[yIdx]) != nil
                 if xParsable && yParsable {
                     break
                 }
@@ -1137,45 +1388,79 @@ public enum SpotiflowReader {
         rows.reserveCapacity(max(0, lines.count - dataStartIndex))
         var distinctChannelIndices = Set<Int>()
         var minChannelIndex: Int?
+        var skippedRowCount = 0
 
-        let maxX = Double(width) + 2.0
-        let maxY = Double(height) + 2.0
+        let sx = (overviewScaleX.isFinite && overviewScaleX > 0) ? overviewScaleX : 1.0
+        let sy = (overviewScaleY.isFinite && overviewScaleY > 0) ? overviewScaleY : 1.0
+        let maxX = Double(width) * sx + 2.0
+        let maxY = Double(height) * sy + 2.0
 
         for lineIdx in dataStartIndex..<lines.count {
+            if lines[lineIdx].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
             let fields = splitCSVRow(lines[lineIdx], delimiter: delimiter)
-            guard fields.count > max(xIdx, yIdx) else { continue }
-            guard let x = Double(fields[xIdx]),
-                  let y = Double(fields[yIdx]),
-                  x.isFinite, y.isFinite,
-                  x >= -1, y >= -1, x <= maxX, y <= maxY else { continue }
+            guard fields.count > max(xIdx, yIdx) else {
+                skippedRowCount += 1
+                continue
+            }
+            guard let rawX = parseNumeric(fields[xIdx]),
+                  let rawY = parseNumeric(fields[yIdx]),
+                  rawX.isFinite, rawY.isFinite,
+                  rawX >= -1, rawY >= -1, rawX <= maxX, rawY <= maxY else {
+                skippedRowCount += 1
+                continue
+            }
+            let x = (sx == 1.0) ? rawX : ((rawX + 0.5) / sx - 0.5)
+            let y = (sy == 1.0) ? rawY : ((rawY + 0.5) / sy - 0.5)
 
-            let z: Double? = zCol.flatMap { c in
-                guard c < fields.count, let v = Double(fields[c]), v.isFinite else { return nil }
-                return v
-            }
-            let rawP: Double? = pCol.flatMap { c in
-                guard c < fields.count, let v = Double(fields[c]), v.isFinite else { return nil }
-                return v
-            }
-            let qVal: Double? = qValCol.flatMap { c in
-                guard c < fields.count, let v = Double(fields[c]), v.isFinite, v >= 0, v <= 1 else { return nil }
-                return v
-            }
-            let intensityVal: Double? = intensityCol.flatMap { c in
-                guard c < fields.count, let v = Double(fields[c]), v.isFinite else { return nil }
-                return v
-            }
-            let qualityVal: Double? = qualityCol.flatMap { c in
-                guard c < fields.count, let v = Double(fields[c]), v.isFinite else { return nil }
-                return v
-            }
-            let rowCellID: UInt16? = cellCol.flatMap { c in
+            let rowSpotID: Int? = spotIDCol.flatMap { c in
                 guard c < fields.count else { return nil }
                 let s = fields[c].trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !s.isEmpty else { return nil }
-                if let n = Int(s), n > 0, n <= Int(UInt16.max) { return UInt16(n) }
-                if let d = Double(s), d.isFinite, d >= 1, d <= Double(UInt16.max), abs(d - d.rounded()) < 1e-6 {
-                    return UInt16(d.rounded())
+                if let n = Int(s) { return n }
+                if let d = parseNumeric(s), d.isFinite, abs(d) <= Double(Int.max / 2), abs(d - d.rounded()) < 1e-6 {
+                    return Int(d.rounded())
+                }
+                return nil
+            }
+            let z: Double? = zCol.flatMap { c in
+                guard c < fields.count, let v = parseNumeric(fields[c]), v.isFinite else { return nil }
+                return v
+            }
+            // Never turn a present-but-unparseable probability value into 1.0:
+            // default to 1.0 only when there is no probability column or the cell is empty.
+            let rawP: Double?
+            if let c = pCol, c < fields.count {
+                let pText = fields[c].trimmingCharacters(in: .whitespacesAndNewlines)
+                if pText.isEmpty {
+                    rawP = nil
+                } else if let v = parseNumeric(pText), v.isFinite {
+                    rawP = v
+                } else {
+                    skippedRowCount += 1
+                    continue
+                }
+            } else {
+                rawP = nil
+            }
+            let qVal: Double? = qValCol.flatMap { c in
+                guard c < fields.count, let v = parseNumeric(fields[c]), v.isFinite, v >= 0, v <= 1 else { return nil }
+                return v
+            }
+            let intensityVal: Double? = intensityCol.flatMap { c in
+                guard c < fields.count, let v = parseNumeric(fields[c]), v.isFinite else { return nil }
+                return v
+            }
+            let qualityVal: Double? = qualityCol.flatMap { c in
+                guard c < fields.count, let v = parseNumeric(fields[c]), v.isFinite else { return nil }
+                return v
+            }
+            let rowCellID: UInt32? = cellCol.flatMap { c in
+                guard c < fields.count else { return nil }
+                let s = fields[c].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !s.isEmpty else { return nil }
+                if let n = UInt32(s), n > 0 { return n }
+                if let d = parseNumeric(s), d.isFinite, d >= 1, d <= Double(UInt32.max), abs(d - d.rounded()) < 1e-6 {
+                    return UInt32(d.rounded())
                 }
                 return nil
             }
@@ -1211,7 +1496,7 @@ public enum SpotiflowReader {
                 }
                 if rowNm == nil {
                     // Integer channel index (e.g. RS-FISH `c` column: 0-based or 1-based, or `ch0` / `C1`)
-                    let parsedIdx: Int? = Int(rawChStr) ?? Double(rawChStr).flatMap { d in
+                    let parsedIdx: Int? = Int(rawChStr) ?? parseNumeric(rawChStr).flatMap { d in
                         guard d.isFinite, abs(d - d.rounded()) < 1e-6 else { return nil }
                         return Int(d.rounded())
                     } ?? {
@@ -1230,6 +1515,7 @@ public enum SpotiflowReader {
             }
 
             rows.append(ParsedRow(
+                spotID: rowSpotID,
                 x: x,
                 y: y,
                 z: z,
@@ -1304,7 +1590,8 @@ public enum SpotiflowReader {
             rows: rows,
             detectedSourceName: detectedSourceName,
             minChannelIndex: minChannelIndex,
-            distinctChannelIndices: distinctChannelIndices
+            distinctChannelIndices: distinctChannelIndices,
+            skippedRowCount: skippedRowCount
         )
     }
 
@@ -1374,6 +1661,14 @@ public enum SpotiflowReader {
             return Int(m.output.1)
         }
         return ChannelLoader.parseWavelengthNm(from: name)
+    }
+
+    private static func parseChannelIndexFromFilename(_ name: String) -> Int? {
+        if let m = name.lowercased().firstMatch(of: /(?:^|[_\-\s])c(\d+)(?:$|[_\-\s.])/),
+           let idx = Int(m.output.1), idx >= 0 {
+            return idx
+        }
+        return nil
     }
 
     private static func findHeatmapURL(for csvURL: URL, fileManager: FileManager) -> URL? {
@@ -1645,5 +1940,20 @@ public enum SpotiflowReader {
             )
         }
         return nil
+    }
+}
+
+extension SpotiflowDataset {
+    /// Maps legacy 1-based row-order excluded spot IDs (saved before `csv_spot_id`) onto current `SpotiflowSpot.id` values.
+    public func resolveLegacyExcludedSpotIDs(_ rawIDs: Set<Int>) -> Set<Int> {
+        var mapped = Set<Int>()
+        mapped.reserveCapacity(rawIDs.count)
+        for oldID in rawIDs where oldID >= 1 {
+            let idx = oldID - 1
+            if spots.indices.contains(idx) {
+                mapped.insert(spots[idx].id)
+            }
+        }
+        return mapped
     }
 }

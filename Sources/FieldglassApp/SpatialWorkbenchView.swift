@@ -4,6 +4,46 @@ import FieldglassCore
 
 // MARK: - Spatial Imaging (Native Resizable Subwindow · 3 Tabs)
 
+private struct SpatialPointsAnalyticsCache: Equatable, Sendable {
+    let generation: Int
+    let bundleURL: URL?
+    let totalPoints: Int
+    let reassignedCount: Int
+    let zConflictCount: Int
+    let meanStability: Double
+    let stabilityBins: [Int]
+    let reassignedBins: [Int]
+    let zConflictBins: [Int]
+    let reassignedZConflictBins: [Int]
+    let derivedFragileCells: [SpatialFragileCell]
+
+    static let empty = SpatialPointsAnalyticsCache(
+        generation: -1,
+        bundleURL: nil,
+        totalPoints: 0,
+        reassignedCount: 0,
+        zConflictCount: 0,
+        meanStability: 1.0,
+        stabilityBins: Array(repeating: 0, count: 50),
+        reassignedBins: Array(repeating: 0, count: 50),
+        zConflictBins: Array(repeating: 0, count: 50),
+        reassignedZConflictBins: Array(repeating: 0, count: 50),
+        derivedFragileCells: []
+    )
+}
+
+private struct SpatialFilteredStabilityState: Equatable, Sendable {
+    let bins: [Int]
+    let activeCount: Int
+    let totalCount: Int
+
+    static let empty = SpatialFilteredStabilityState(
+        bins: Array(repeating: 0, count: 50),
+        activeCount: 0,
+        totalCount: 0
+    )
+}
+
 struct SpatialWorkbenchView: View {
     let model: AppModel
     @ViewState private var geneSearch: String = ""
@@ -17,12 +57,15 @@ struct SpatialWorkbenchView: View {
     @ViewState private var selectedFragileID: String? = nil
     @ViewState private var priorityROISortSpec: ScientificSortSpec? = nil
     @ViewState private var pointsAnalytics: SpatialPointsAnalyticsCache = .empty
+    @ViewState private var analyticsToken: Int = 0
+    @ViewState private var analyticsTask: Task<Void, Never>? = nil
+    @ViewState private var filteredStabilityState: SpatialFilteredStabilityState = .empty
+    @ViewState private var filteredBinsToken: Int = 0
+    @ViewState private var filteredBinsTask: Task<Void, Never>? = nil
 
     var body: some View {
         VStack(spacing: 0) {
             headerBar
-            Rectangle().fill(Darkroom.hairline).frame(height: 1)
-            tabOrientationStrip
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
             Group {
@@ -43,8 +86,32 @@ struct SpatialWorkbenchView: View {
         .onAppear {
             refreshPointsAnalyticsIfNeeded()
         }
+        .onDisappear {
+            analyticsTask?.cancel()
+            analyticsTask = nil
+            filteredBinsTask?.cancel()
+            filteredBinsTask = nil
+        }
         .onChange(of: model.spatialGeneration) { _, _ in
             refreshPointsAnalyticsIfNeeded()
+        }
+        .onChange(of: model.spatialMinQV) { _, _ in
+            scheduleFilteredStabilityBinsRefresh(debounceMs: 80)
+        }
+        .onChange(of: model.spatialMinStability) { _, _ in
+            scheduleFilteredStabilityBinsRefresh(debounceMs: 50)
+        }
+        .onChange(of: model.spatialMaxStability) { _, _ in
+            scheduleFilteredStabilityBinsRefresh(debounceMs: 50)
+        }
+        .onChange(of: model.spatialOnlyReassigned) { _, _ in
+            scheduleFilteredStabilityBinsRefresh(debounceMs: 30)
+        }
+        .onChange(of: model.spatialOnlyZConflict) { _, _ in
+            scheduleFilteredStabilityBinsRefresh(debounceMs: 30)
+        }
+        .onChange(of: model.spatialHiddenGeneIDs) { _, _ in
+            scheduleFilteredStabilityBinsRefresh(debounceMs: 60)
         }
         .onChange(of: model.selectedPriorityROIID) { _, _ in
             verdictNote = ""
@@ -71,8 +138,8 @@ struct SpatialWorkbenchView: View {
         }
     }
 
-    private var activeTabOrientationHint: String {
-        switch model.activeSpatialTab {
+    private func tabOrientationHint(for tab: SpatialWorkbenchTab) -> String {
+        switch tab {
         case .registration:
             return "Align cross-modality partner channels, refine BigWarp landmarks, and audit local registration error."
         case .segmentation:
@@ -82,31 +149,40 @@ struct SpatialWorkbenchView: View {
         }
     }
 
-    private var tabOrientationStrip: some View {
-        HStack(spacing: 8) {
-            Text(verbatim: model.activeSpatialTab.rawValue)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Darkroom.text)
-            Text("·")
-                .font(.system(size: 11))
-                .foregroundStyle(Darkroom.tertiary)
-            Text(verbatim: activeTabOrientationHint)
-                .font(.system(size: 11))
-                .foregroundStyle(Darkroom.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Spacer(minLength: 0)
+    private func pointColorModeTitle(_ mode: SpatialPointColorMode) -> String {
+        switch mode {
+        case .gene: return "Gene"
+        case .stabilityTraffic: return "Stability (Tier)"
+        case .reassignment: return "Reassigned"
+        case .stabilityViridis: return "Stability (Viridis)"
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .background(Darkroom.canvas)
+    }
+
+    private static let smcHelpText = "Transcript assignment stability across competing masks (1.0 = identical)"
+
+    private static let mergedClassColor = Color(red: 0.96, green: 0.50, blue: 0.32)
+
+    private static func matchClassBadge(for rawClass: String) -> ScientificCellBadge {
+        switch rawClass.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "1:1":
+            return ScientificCellBadge("1:1", color: WorkbenchPalette.emerald)
+        case "split":
+            return ScientificCellBadge("Split", color: WorkbenchPalette.amber)
+        case "merge", "merged":
+            return ScientificCellBadge("Merged", color: mergedClassColor)
+        case "unmatched":
+            return ScientificCellBadge("Unmatched", color: WorkbenchPalette.red)
+        default:
+            let label = rawClass.isEmpty ? "1:1" : rawClass.prefix(1).uppercased() + rawClass.dropFirst()
+            return ScientificCellBadge(label, color: WorkbenchPalette.amber)
+        }
     }
 
     private var headerBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "point.3.filled.connected.trianglepath.dotted")
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.00))
+                .foregroundStyle(Darkroom.secondary)
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: model.spatialBundle?.manifest.studyName ?? model.bundle?.title ?? "Spatial Imaging")
                     .font(.system(size: 13, weight: .semibold))
@@ -131,27 +207,53 @@ struct SpatialWorkbenchView: View {
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 2) {
-                ForEach(SpatialWorkbenchTab.allCases) { tab in
-                    let isSelected = model.activeSpatialTab == tab
+                ForEach(SpatialWorkbenchTab.allCases, id: \.self) { tab in
+                    let isSelected = (model.activeSpatialTab == tab)
                     Button {
-                        model.activeSpatialTab = tab
+                        if !isSelected { model.activeSpatialTab = tab }
                     } label: {
-                        Label(shortTabTitle(tab), systemImage: tab.systemImage)
-                            .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
-                            .foregroundStyle(isSelected ? Color.white.opacity(0.96) : Darkroom.secondary)
-                            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl - 1).fill(isSelected ? Color.white.opacity(0.15) : Color.clear))
-                            .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl - 1).strokeBorder(isSelected ? Color.white.opacity(0.32) : Color.clear))
-                            .contentShape(Rectangle())
+                        HStack(spacing: 5) {
+                            Image(systemName: tab.systemImage)
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text(verbatim: shortTabTitle(tab))
+                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(isSelected ? Color.white.opacity(0.96) : Darkroom.secondary)
+                        .padding(.horizontal, 7)
+                        .frame(maxHeight: .infinity)
+                        .background(
+                            RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                                .fill(isSelected ? Color.white.opacity(0.16) : Color.clear)
+                                .shadow(color: isSelected ? Color.black.opacity(0.35) : .clear, radius: 1, y: 0.5)
+                        )
+                        .overlay {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                                    .strokeBorder(
+                                        LinearGradient(
+                                            colors: [Color.white.opacity(0.14), .clear],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        ),
+                                        lineWidth: 0.5
+                                    )
+                            }
+                        }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help(tab.rawValue)
+                    .help(tabOrientationHint(for: tab))
                 }
             }
             .padding(2)
-            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard - 1).fill(Color.black.opacity(0.28)))
-            .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard - 1).strokeBorder(Darkroom.hairline))
+            .frame(height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                    .fill(Darkroom.well)
+            )
+            .animation(.easeOut(duration: 0.12), value: model.activeSpatialTab)
 
             Divider().frame(height: 18).overlay(Darkroom.hairline)
 
@@ -166,7 +268,7 @@ struct SpatialWorkbenchView: View {
             WorkbenchWindowTrailingControls(model: model, kind: .spatialCompanion, showPin: true, onClose: nil)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .background(Darkroom.sidebar)
     }
 
@@ -175,69 +277,8 @@ struct SpatialWorkbenchView: View {
     private var registrationTab: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                // Cross-modality partner compare card
-                sectionCard(title: "Partner Compare", icon: "rectangle.split.2x1") {
-                    HStack(spacing: 6) {
-                        compareModeButton("Off", mode: .off)
-                        compareModeButton("Wipe", mode: .wipe)
-                        compareModeButton("Residual", mode: .difference)
-                        compareModeButton("Anaglyph (C/M)", mode: .anaglyph)
-                        compareModeButton("Overlay", mode: .partnerOverlay)
-                        Spacer(minLength: 8)
-                        Button {
-                            model.presentComparePartnerPanel()
-                        } label: {
-                            Label("Compare with… ⌃⌘D", systemImage: "doc.badge.plus")
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: model.spatialBundle == nil && model.compareSource != .externalPartner))
-                        if model.compareSource == .externalPartner {
-                            Button("Clear") {
-                                model.clearExternalPartnerCompare()
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                        }
-                    }
-
-                    if model.activeCompare == .anaglyph {
-                        HStack(spacing: 12) {
-                            legendDot(Color(red: 0.14, green: 0.92, blue: 1.00), "Cyan: \(model.compareLabels.current)")
-                            legendDot(Color(red: 1.00, green: 0.22, blue: 0.88), "Magenta: \(model.compareLabels.partner)")
-                            legendDot(.white, "White: Aligned")
-                        }
-                        .font(.system(size: 10, design: .monospaced))
-                        .padding(.top, 2)
-                    } else if model.activeCompare == .partnerOverlay {
-                        HStack(spacing: 8) {
-                            Text("Partner Composite Opacity")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(Darkroom.secondary)
-                            Slider(value: Binding(
-                                get: { Double(model.partnerOverlayOpacity) },
-                                set: { model.partnerOverlayOpacity = Float($0); model.requestRedraw() }
-                            ), in: 0.05...1.0)
-                            .frame(width: 150)
-                            Text(verbatim: "\(Int((model.partnerOverlayOpacity * 100).rounded()))%")
-                                .font(Darkroom.mono)
-                                .foregroundStyle(Darkroom.text)
-                                .frame(width: 40, alignment: .trailing)
-                        }
-                        .padding(.top, 2)
-                    } else if model.activeCompare == .difference {
-                        HStack(spacing: 8) {
-                            Text("Residual Gain")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(Darkroom.secondary)
-                            Slider(value: Binding(
-                                get: { Double(model.diffGain) },
-                                set: { model.setDiffGain(Float($0)) }
-                            ), in: 1...10, step: 1)
-                            .frame(width: 140)
-                            Text(verbatim: "\(Int(model.diffGain))×")
-                                .font(Darkroom.mono)
-                                .foregroundStyle(Darkroom.text)
-                        }
-                    }
-                }
+                registrationStudioCard
+                partnerCompareCard
 
                 // Multi-Channel Partner Controls (e.g. 405 DAPI / 488 γH2AX / 561 PML / 637 ALT-FISH over Xenium)
                 if !model.partnerChannelStates.isEmpty {
@@ -309,92 +350,12 @@ struct SpatialWorkbenchView: View {
                     }
                 }
 
-                // Live Registration Alignment panel
+                // Live 60 fps GPU Warp & Alignment panel
                 if model.compareSource == .externalPartner {
-                    sectionCard(title: "Live Alignment Adjustment", icon: "slider.horizontal.3") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 12) {
-                                nudgeSlider(
-                                    label: "ΔX px",
-                                    value: Binding(
-                                        get: { model.partnerNudge.dxPx },
-                                        set: { model.partnerNudge.dxPx = $0; model.requestRedraw() }
-                                    ),
-                                    range: -250...250,
-                                    step: 0.5,
-                                    format: "%+.1f px"
-                                )
-                                nudgeSlider(
-                                    label: "ΔY px",
-                                    value: Binding(
-                                        get: { model.partnerNudge.dyPx },
-                                        set: { model.partnerNudge.dyPx = $0; model.requestRedraw() }
-                                    ),
-                                    range: -250...250,
-                                    step: 0.5,
-                                    format: "%+.1f px"
-                                )
-                            }
-                            HStack(spacing: 12) {
-                                nudgeSlider(
-                                    label: "Δθ °",
-                                    value: Binding(
-                                        get: { model.partnerNudge.dthetaDeg },
-                                        set: { model.partnerNudge.dthetaDeg = $0; model.requestRedraw() }
-                                    ),
-                                    range: -180...180,
-                                    step: 0.25,
-                                    format: "%+.2f°"
-                                )
-                                nudgeSlider(
-                                    label: "Scale",
-                                    value: Binding(
-                                        get: { model.partnerNudge.dscale },
-                                        set: { model.partnerNudge.dscale = $0; model.requestRedraw() }
-                                    ),
-                                    range: 0.75...1.25,
-                                    step: 0.002,
-                                    format: "%.3f×"
-                                )
-                            }
-                            HStack(spacing: 8) {
-                                Button {
-                                    model.partnerNudge.flipX.toggle()
-                                    model.requestRedraw()
-                                } label: {
-                                    Label("Flip H", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.partnerNudge.flipX))
-
-                                Button {
-                                    model.partnerNudge.flipY.toggle()
-                                    model.requestRedraw()
-                                } label: {
-                                    Label("Flip V", systemImage: "arrow.up.and.down.righttriangle.up.righttriangle.down")
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.partnerNudge.flipY))
-
-                                Spacer(minLength: 8)
-
-                                Button("Reset Alignment") {
-                                    model.resetPartnerNudge()
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
-                                .disabled(model.partnerNudge.isIdentity)
-
-                                Button {
-                                    model.savePartnerNudgeToBundle()
-                                } label: {
-                                    Label("Save to Bundle", systemImage: "square.and.arrow.down")
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true))
-                                .disabled(model.spatialBundle == nil)
-                            }
-                        }
-                    }
+                    liveGPUWarpCard
                 }
 
-                // BigWarp Interactive Landmark Editor (2 clean grouped rows — zero overflow at 900w!)
+                // BigWarp Interactive Landmark Editor
                 sectionCard(title: "BigWarp Landmarks (Fiji CSV)", icon: "mappin.and.ellipse") {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
@@ -415,30 +376,31 @@ struct SpatialWorkbenchView: View {
                                     systemImage: "plus.viewfinder"
                                 )
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: model.isPlacingLandmark, active: model.isPlacingLandmark))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isPlacingLandmark))
                             .disabled(model.bundle == nil)
 
-                            Button {
-                                model.launchFijiBigWarp()
-                            } label: {
-                                Label("Fiji BigWarp…", systemImage: "arrow.up.forward.app")
+                            if model.hasExternalPartnerChannels {
+                                Button {
+                                    model.activateSideBySideCompare()
+                                } label: {
+                                    Label("Side-by-Side", systemImage: "rectangle.split.2x1")
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSideBySideCompareActive))
+                                .help("Pair Fixed (left) and Moving (right) landmarks cleanly side-by-side")
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .disabled(model.bundle == nil)
-                            .help("Open Primary & Partner in Fiji BigWarp for interactive TPS/affine landmark refinement")
 
                             Spacer(minLength: 4)
 
                             Button {
-                                model.refitRegistrationViaDipsSpatial()
+                                model.runAutoRegisterPartnerWithDIPSSpatial(backend: model.registrationBackend.rawValue)
                             } label: {
                                 Label(
-                                    model.isRefittingRegistration ? "Re-fitting…" : "Re-fit via dips-spatial",
-                                    systemImage: "wand.and.stars"
+                                    model.isRefittingRegistration ? "Registering…" : "Apply via dips-spatial",
+                                    systemImage: "viewfinder"
                                 )
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: model.spatialBundle != nil))
-                            .disabled(model.isRefittingRegistration || model.spatialBundle == nil)
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .disabled(model.isRefittingRegistration || !model.hasExternalPartnerChannels)
                         }
 
                         HStack(spacing: 6) {
@@ -500,30 +462,28 @@ struct SpatialWorkbenchView: View {
 
                     if model.isPlacingLandmark {
                         Text(verbatim: model.pendingFixedPoint.map {
-                            String(format: "Fixed point set at (%.1f, %.1f) px — click the matching Moving nucleus on the canvas (Esc cancels).", $0.x, $0.y)
-                        } ?? "Click a Fixed nucleus on the Primary canvas, then click its matching Moving nucleus on the Partner image.")
+                            String(format: "Fixed point set at (%.1f, %.1f) px — click the matching Moving nucleus%@ (Esc cancels).",
+                                   $0.x, $0.y,
+                                   model.isSideBySideCompareActive ? " on the right Partner pane" : " on the canvas")
+                        } ?? (model.isSideBySideCompareActive
+                              ? "Side-by-Side Landmark Mode: click a Fixed nucleus on the Left (Primary) pane, then its matching Moving nucleus on the Right (Partner) pane."
+                              : "Click a Fixed nucleus on the Primary image, then click its matching Moving nucleus on the Partner image (switch to Side-by-Side if shapes differ)."))
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(Darkroom.amber)
                     }
 
-                    if let status = model.lastRefitStatus {
-                        Text(verbatim: status)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.00))
-                    }
-
                     if let fit = model.lastAffineFit {
                         HStack(spacing: 8) {
-                            metricChip("Active Pts", "\(fit.activeCount)", accent: Color(red: 0.14, green: 0.92, blue: 1.00))
-                            metricChip("Affine Median", String(format: "%.3f µm", fit.medianResidualUm), accent: fit.medianResidualUm <= 1.0 ? WorkbenchPalette.emerald : Darkroom.amber)
-                            metricChip("Affine P95", String(format: "%.3f µm", fit.p95ResidualUm), accent: fit.p95ResidualUm <= 2.0 ? WorkbenchPalette.emerald : WorkbenchPalette.orange)
+                            metricChip("Active Pts", "\(fit.activeCount)", accent: Darkroom.text)
+                            metricChip("Affine Median", String(format: "%.3f µm", fit.medianResidualUm), accent: fit.medianResidualUm > 1.0 ? Darkroom.amber : Darkroom.text)
+                            metricChip("Affine P95", String(format: "%.3f µm", fit.p95ResidualUm), accent: fit.p95ResidualUm > 2.0 ? Darkroom.amber : Darkroom.text)
                             metricChip("Rotation", String(format: "%+.2f°", fit.rotationDeg), accent: Darkroom.text)
-                            metricChip("Scale X/Y", String(format: "%.3f / %.3f", fit.scaleX, fit.scaleY), accent: Darkroom.secondary)
+                            metricChip("Scale X/Y", String(format: "%.3f / %.3f", fit.scaleX, fit.scaleY), accent: Darkroom.text)
                         }
                     }
 
                     if model.bigWarpLandmarks.isEmpty {
-                        Text("No BigWarp landmarks loaded. Click “Place Landmark” to pair nuclei interactively on the canvas or import a Fiji BigWarp CSV.")
+                        Text("No BigWarp landmarks loaded. Click “Place Landmark” (great in Side-by-Side or Anaglyph mode) to pair nuclei interactively, import a Fiji BigWarp CSV, or run Auto-Register above.")
                             .font(.system(size: 11))
                             .foregroundStyle(Darkroom.tertiary)
                     } else {
@@ -640,12 +600,12 @@ struct SpatialWorkbenchView: View {
                 }
 
                 // 3D Z-Alignment & Automatic Global Pose card (when present in registration.json)
-                if let reg = model.spatialBundle?.registration,
+                if let reg = model.activeRegistrationReport,
                    (reg.zAlignment != nil || reg.detectedRotationDeg != nil || reg.wholeSlideBboxPx != nil || reg.detectedFlipX == true || reg.detectedFlipY == true) {
                     sectionCard(title: "Global Pose & 3D Axial Z-Alignment", icon: "cube.transparent") {
                         HStack(spacing: 8) {
                             if let m = reg.effectiveMethod {
-                                metricChip("Method", m, accent: Color(red: 0.14, green: 0.92, blue: 1.00))
+                                metricChip("Method", m, accent: Darkroom.text)
                             }
                             if let rot = reg.detectedRotationDeg {
                                 metricChip("Detected Rot", String(format: "%+.2f°", rot), accent: Darkroom.text)
@@ -654,23 +614,23 @@ struct SpatialWorkbenchView: View {
                                 let fx = reg.detectedFlipX == true
                                 let fy = reg.detectedFlipY == true
                                 let flipStr = (fx && fy) ? "Flip H+V" : (fx ? "Flip H" : (fy ? "Flip V" : "None"))
-                                metricChip("Mirror", flipStr, accent: (fx || fy) ? Darkroom.amber : WorkbenchPalette.emerald)
+                                metricChip("Mirror", flipStr, accent: (fx || fy) ? Darkroom.amber : Darkroom.text)
                             }
                             if let sc = reg.detectedScaleRatio {
-                                metricChip("Scale Ratio", String(format: "%.4f×", sc), accent: Darkroom.secondary)
+                                metricChip("Scale Ratio", String(format: "%.4f×", sc), accent: Darkroom.text)
                             }
                             if let bbox = reg.wholeSlideBboxPx, bbox.count >= 4 {
-                                metricChip("Whole-Slide ROI", String(format: "[%.0f, %.0f, %.0f×%.0f]", bbox[0], bbox[1], bbox[2], bbox[3]), accent: WorkbenchPalette.emerald)
+                                metricChip("Whole-Slide ROI", String(format: "[%.0f, %.0f, %.0f×%.0f]", bbox[0], bbox[1], bbox[2], bbox[3]), accent: Darkroom.text)
                             }
                         }
                         if let z = reg.zAlignment {
                             HStack(spacing: 8) {
-                                metricChip("Z Offset", String(format: "%+.2f µm", z.zOffsetUm), accent: Color(red: 0.14, green: 0.92, blue: 1.00))
+                                metricChip("Z Offset", String(format: "%+.2f µm", z.zOffsetUm), accent: Darkroom.text)
                                 metricChip("Z Tilt X / Y", String(format: "%.4f / %.4f", z.zTiltX, z.zTiltY), accent: Darkroom.text)
-                                metricChip("Z Correlation", String(format: "r = %.3f", z.zCorrelation), accent: z.zCorrelation >= 0.7 ? WorkbenchPalette.emerald : Darkroom.amber)
+                                metricChip("Z Correlation", String(format: "r = %.3f", z.zCorrelation), accent: z.zCorrelation < 0.7 ? Darkroom.amber : Darkroom.text)
                                 if let mz = z.movingZStepUm {
                                     let fzStr = z.fixedZStepUm.map { String(format: " / %.2f µm", $0) } ?? ""
-                                    metricChip("Z Step (Mov/Fix)", String(format: "%.2f µm%@", mz, fzStr), accent: Darkroom.secondary)
+                                    metricChip("Z Step (Mov/Fix)", String(format: "%.2f µm%@", mz, fzStr), accent: Darkroom.text)
                                 }
                             }
                             .padding(.top, 2)
@@ -693,7 +653,7 @@ struct SpatialWorkbenchView: View {
                         }
                     }
 
-                    if let em = model.spatialBundle?.errorMap {
+                    if let em = model.activeErrorMap {
                         HStack(spacing: 10) {
                             DarkroomEyeToggle(
                                 isVisible: model.showRegistrationErrorHeatmap,
@@ -743,14 +703,18 @@ struct SpatialWorkbenchView: View {
                             .foregroundStyle(Darkroom.tertiary)
                     }
 
-                    if let reg = model.spatialBundle?.registration {
+                    if let reg = model.activeRegistrationReport {
+                        let medErrAccent: Color = (reg.medianErrorUm ?? 0) > 1.0 ? Darkroom.amber : Darkroom.text
+                        let p95ErrAccent: Color = (reg.p95ErrorUm ?? 0) > 2.0 ? Darkroom.amber : Darkroom.text
+                        let ambigAccent: Color = (reg.ambiguousNuclei ?? 0) > 0 ? WorkbenchPalette.red : Darkroom.text
+                        let unresolvedAccent: Color = (reg.unresolvedFraction ?? 0) > 0.10 ? Darkroom.amber : Darkroom.text
                         HStack(spacing: 8) {
-                            metricChip("Median Err", reg.medianErrorUm.map { String(format: "%.3f µm", $0) } ?? "—", accent: WorkbenchPalette.emerald)
-                            metricChip("P95 Err", reg.p95ErrorUm.map { String(format: "%.3f µm", $0) } ?? "—", accent: Darkroom.amber)
-                            metricChip("Matched Nuclei", reg.matchedNuclei.map(Fmt.grouped) ?? "—", accent: Color(red: 0.14, green: 0.92, blue: 1.00))
-                            metricChip("Unmatched", reg.unmatchedNuclei.map(Fmt.grouped) ?? "—", accent: WorkbenchPalette.orange)
-                            metricChip("Ambiguous", reg.ambiguousNuclei.map(Fmt.grouped) ?? "—", accent: WorkbenchPalette.red)
-                            metricChip("Unresolved", reg.unresolvedFraction.map { String(format: "%.1f%%", $0 * 100) } ?? "—", accent: Color.purple)
+                            metricChip("Median Err", reg.medianErrorUm.map { String(format: "%.3f µm", $0) } ?? "—", accent: medErrAccent)
+                            metricChip("P95 Err", reg.p95ErrorUm.map { String(format: "%.3f µm", $0) } ?? "—", accent: p95ErrAccent)
+                            metricChip("Matched Nuclei", reg.matchedNuclei.map(Fmt.grouped) ?? "—", accent: Darkroom.text)
+                            metricChip("Unmatched", reg.unmatchedNuclei.map(Fmt.grouped) ?? "—", accent: Darkroom.text)
+                            metricChip("Ambiguous", reg.ambiguousNuclei.map(Fmt.grouped) ?? "—", accent: ambigAccent)
+                            metricChip("Unresolved", reg.unresolvedFraction.map { String(format: "%.1f%%", $0 * 100) } ?? "—", accent: unresolvedAccent)
                         }
                         .padding(.top, 4)
 
@@ -835,11 +799,11 @@ struct SpatialWorkbenchView: View {
                 sectionCard(title: "Tile Coordinates & Stitch Audit", icon: "map") {
                     if let overlay = model.bundle?.stitchOverlay {
                         HStack(spacing: 8) {
-                            metricChip("Schema", "v\(overlay.schemaVersion)", accent: overlay.isAuthoritativeV2 ? WorkbenchPalette.emerald : Darkroom.amber)
+                            metricChip("Schema", "v\(overlay.schemaVersion)", accent: overlay.isAuthoritativeV2 ? Darkroom.text : Darkroom.amber)
                             metricChip("Grid", "\(overlay.gridCols)×\(overlay.gridRows) (\(overlay.tileCount) tiles)", accent: Darkroom.text)
-                            metricChip("Accepted Seams", "\(overlay.seams.count)", accent: WorkbenchPalette.emerald)
-                            metricChip("Rejected Seams", "\(overlay.rejectedSeams.count)", accent: overlay.rejectedSeams.isEmpty ? Darkroom.secondary : WorkbenchPalette.red)
-                            metricChip("Mean Residual", String(format: "%.2f px", overlay.meanResidualPx), accent: Darkroom.secondary)
+                            metricChip("Accepted Seams", "\(overlay.seams.count)", accent: Darkroom.text)
+                            metricChip("Rejected Seams", "\(overlay.rejectedSeams.count)", accent: overlay.rejectedSeams.isEmpty ? Darkroom.text : WorkbenchPalette.red)
+                            metricChip("Mean Residual", String(format: "%.2f px", overlay.meanResidualPx), accent: overlay.meanResidualPx > 2.5 ? Darkroom.amber : Darkroom.text)
                         }
                         if let p = model.cursor, let prov = model.pixelProvenance(at: p) {
                             VStack(alignment: .leading, spacing: 3) {
@@ -886,391 +850,474 @@ struct SpatialWorkbenchView: View {
             } else {
                 HStack(spacing: 0) {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 8) {
                             // Dual-Mask Picker & Disagreement Overlay
                             sectionCard(title: "Dual-Mask Comparison", icon: "square.on.square.dashed") {
                                 if let sb = model.spatialBundle, !sb.maskDescriptors.isEmpty {
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("Mask A (Cyan Outline)")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(Color(red: 0.14, green: 0.92, blue: 1.00))
-                                    Picker("Mask A", selection: Binding(
-                                        get: { model.spatialMaskAId ?? "" },
-                                        set: { model.selectSpatialMaskA(id: $0.isEmpty ? nil : $0) }
-                                    )) {
-                                        Text("None").tag("")
-                                        ForEach(sb.maskDescriptors) { desc in
-                                            Text(verbatim: "\(desc.label) [\(desc.tool)] (\(Fmt.grouped(desc.cellCount)))").tag(desc.id)
+                                    let maskOptions: [(value: String, title: String)] =
+                                        [(value: "", title: "None")]
+                                        + sb.maskDescriptors.map { desc in
+                                            (value: desc.id, title: "\(desc.label) [\(desc.tool)] (\(Fmt.grouped(desc.cellCount)))")
                                         }
-                                    }
-                                    .labelsHidden()
-                                    .frame(maxWidth: .infinity)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("Mask B (Gold Outline)")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(WorkbenchPalette.gold)
-                                    Picker("Mask B", selection: Binding(
-                                        get: { model.spatialMaskBId ?? "" },
-                                        set: { model.selectSpatialMaskB(id: $0.isEmpty ? nil : $0) }
-                                    )) {
-                                        Text("None").tag("")
-                                        ForEach(sb.maskDescriptors) { desc in
-                                            Text(verbatim: "\(desc.label) [\(desc.tool)] (\(Fmt.grouped(desc.cellCount)))").tag(desc.id)
+                                    HStack(spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text("Mask A (Cyan Outline)")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(Color(hex: 0x56B4D3))
+                                            DarkroomPopUp(
+                                                options: maskOptions,
+                                                selection: model.spatialMaskAId ?? "",
+                                                compact: true,
+                                                fill: true
+                                            ) { next in
+                                                model.selectSpatialMaskA(id: next.isEmpty ? nil : next)
+                                            }
                                         }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text("Mask B (Gold Outline)")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(WorkbenchPalette.gold)
+                                            DarkroomPopUp(
+                                                options: maskOptions,
+                                                selection: model.spatialMaskBId ?? "",
+                                                compact: true,
+                                                fill: true
+                                            ) { next in
+                                                model.selectSpatialMaskB(id: next.isEmpty ? nil : next)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     }
-                                    .labelsHidden()
-                                    .frame(maxWidth: .infinity)
+
+                                    HStack(spacing: 10) {
+                                        DarkroomEyeToggle(
+                                            isVisible: model.showDualMaskOverlay,
+                                            label: "Dual-Mask Disagreement",
+                                            helpText: "Show or hide dual-mask disagreement overlay"
+                                        ) {
+                                            model.toggleDualMaskOverlay()
+                                        }
+                                        .disabled(!model.canShowDualMask)
+
+                                        legendDot(Color(red: 1.00, green: 0.28, blue: 0.52), "Disagreement")
+                                        Spacer(minLength: 0)
+                                    }
+                                    .font(.system(size: 10, design: .monospaced))
+                                } else {
+                                    Text("No spatial segmentation masks loaded. Open a .fgspatial bundle to compare vendor Zarr, Cellpose, Proseg, Baysor, StarDist, or InstanSeg masks.")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Darkroom.tertiary)
                                 }
-                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
 
-                            HStack(spacing: 10) {
-                                DarkroomEyeToggle(
-                                    isVisible: model.showDualMaskOverlay,
-                                    label: "Dual-Mask Disagreement",
-                                    helpText: "Show or hide dual-mask disagreement overlay"
-                                ) {
-                                    model.toggleDualMaskOverlay()
+                            // Unified 5-column instrument readout strip (borderless Darkroom.card + 0.5 pt hairlines)
+                            if let diff = model.spatialBundle?.maskDiff {
+                                if model.isSpatialMaskDiffStaleForActiveSelection {
+                                    staleMaskDiffNoticeBadge
                                 }
-                                .disabled(!model.canShowDualMask)
-
-                                legendDot(Color(red: 0.14, green: 0.92, blue: 1.00), "Mask A")
-                                legendDot(WorkbenchPalette.gold, "Mask B")
-                                legendDot(Color(red: 1.00, green: 0.28, blue: 0.52), "Disagreement")
+                                instrumentReadoutStrip([
+                                    (
+                                        label: "Reassigned",
+                                        value: "\(Fmt.grouped(diff.reassignedTranscripts)) (\(String(format: "%.1f%%", diff.reassignedFraction * 100)))",
+                                        accent: diff.reassignedTranscripts > 0 ? Darkroom.amber : Darkroom.text,
+                                        help: nil
+                                    ),
+                                    (
+                                        label: "1:1 Match",
+                                        value: Fmt.grouped(diff.matched1to1),
+                                        accent: Darkroom.text,
+                                        help: nil
+                                    ),
+                                    (
+                                        label: "Splits",
+                                        value: Fmt.grouped(diff.splitCount),
+                                        accent: Darkroom.text,
+                                        help: nil
+                                    ),
+                                    (
+                                        label: "Merges",
+                                        value: Fmt.grouped(diff.mergeCount),
+                                        accent: Darkroom.text,
+                                        help: nil
+                                    ),
+                                    (
+                                        label: "Mean Sₘc",
+                                        value: diff.meanStability.map { String(format: "%.3f", $0) } ?? "—",
+                                        accent: Darkroom.text,
+                                        help: Self.smcHelpText
+                                    ),
+                                ])
                             }
-                            .font(.system(size: 10, design: .monospaced))
-                        } else {
-                            Text("No spatial segmentation masks loaded. Open a .fgspatial bundle to compare vendor Zarr, Cellpose, Proseg, Baysor, StarDist, or InstanSeg masks.")
-                                .font(.system(size: 11))
-                                .foregroundStyle(Darkroom.tertiary)
-                        }
 
-                        if let diff = model.spatialBundle?.maskDiff {
-                            HStack(spacing: 8) {
-                                metricChip(
-                                    "Reassigned",
-                                    "\(Fmt.grouped(diff.reassignedTranscripts)) (\(String(format: "%.1f%%", diff.reassignedFraction * 100)))",
-                                    accent: diff.reassignedTranscripts > 0 ? Darkroom.amber : Darkroom.text
-                                )
-                                metricChip("1:1 Match", Fmt.grouped(diff.matched1to1), accent: Darkroom.text)
-                                metricChip("Splits", Fmt.grouped(diff.splitCount), accent: Darkroom.text)
-                                metricChip("Merges", Fmt.grouped(diff.mergeCount), accent: Darkroom.text)
-                                metricChip("Mean S_mc", diff.meanStability.map { String(format: "%.3f", $0) } ?? "—", accent: Darkroom.text)
-                            }
-                            .padding(.top, 4)
-                        }
-                    }
+                            // Transcript Point Cloud Controls
+                            sectionCard(title: "Transcript Point Cloud", icon: "dot.scope") {
+                                HStack(spacing: 8) {
+                                    DarkroomEyeToggle(
+                                        isVisible: model.showSpatialPoints && model.canShowSpatialPoints,
+                                        label: "Points",
+                                        helpText: "Show or hide spatial transcript points on the canvas"
+                                    ) {
+                                        model.toggleSpatialPoints()
+                                    }
+                                    .disabled(!model.canShowSpatialPoints)
 
-                    // Transcript Point Cloud Controls
-                    sectionCard(title: "Transcript Point Cloud", icon: "sparkles") {
-                        HStack(spacing: 8) {
-                            DarkroomEyeToggle(
-                                isVisible: model.showSpatialPoints && model.canShowSpatialPoints,
-                                label: "Points",
-                                helpText: "Show or hide spatial transcript points on the canvas"
-                            ) {
-                                model.toggleSpatialPoints()
-                            }
-                            .disabled(!model.canShowSpatialPoints)
-
-                            HStack(spacing: 4) {
-                                ForEach(SpatialPointColorMode.allCases) { mode in
-                                    Button(mode.label) {
+                                    DarkroomSegmentedSwitch(
+                                        options: SpatialPointColorMode.allCases.map { (value: $0, title: pointColorModeTitle($0)) },
+                                        selection: model.spatialPointColorMode,
+                                        compact: true,
+                                        helpText: Self.smcHelpText
+                                    ) { mode in
                                         model.spatialPointColorMode = mode
                                         model.requestRedraw()
                                     }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spatialPointColorMode == mode))
+                                    Spacer(minLength: 0)
                                 }
-                            }
-                            Spacer()
-                        }
 
-                        HStack(spacing: 14) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(verbatim: String(format: "Min QV: %.1f", model.spatialMinQV))
-                                    .font(Darkroom.mono).foregroundStyle(Darkroom.secondary)
-                                Slider(value: Binding(
-                                    get: { model.spatialMinQV },
-                                    set: { model.spatialMinQV = $0; model.requestRedraw() }
-                                ), in: 0...40, step: 0.5)
-                            }
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(verbatim: String(format: "S_mc Min: %.2f", model.spatialMinStability))
-                                    .font(Darkroom.mono).foregroundStyle(Darkroom.secondary)
-                                Slider(value: Binding(
-                                    get: { model.spatialMinStability },
-                                    set: {
-                                        model.spatialMinStability = min($0, model.spatialMaxStability)
-                                        model.requestRedraw()
+                                // Smooth continuous sliders (zero stepped tick clutter) rounding cleanly on set
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(verbatim: String(format: "Min QV: %.1f", model.spatialMinQV))
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .monospacedDigit()
+                                            .foregroundStyle(Darkroom.secondary)
+                                        Slider(value: Binding(
+                                            get: { model.spatialMinQV },
+                                            set: {
+                                                model.spatialMinQV = ($0 * 2.0).rounded() / 2.0
+                                                model.requestRedraw()
+                                            }
+                                        ), in: 0...40)
+                                        .controlSize(.small)
                                     }
-                                ), in: 0...1, step: 0.02)
-                            }
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(verbatim: String(format: "S_mc Max: %.2f", model.spatialMaxStability))
-                                    .font(Darkroom.mono).foregroundStyle(Darkroom.secondary)
-                                Slider(value: Binding(
-                                    get: { model.spatialMaxStability },
-                                    set: {
-                                        model.spatialMaxStability = max($0, model.spatialMinStability)
-                                        model.requestRedraw()
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(verbatim: String(format: "Sₘc Min: %.2f", model.spatialMinStability))
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .monospacedDigit()
+                                            .foregroundStyle(Darkroom.secondary)
+                                            .help(Self.smcHelpText)
+                                        Slider(value: Binding(
+                                            get: { model.spatialMinStability },
+                                            set: {
+                                                let rounded = ($0 * 50.0).rounded() / 50.0
+                                                model.spatialMinStability = min(rounded, model.spatialMaxStability)
+                                                model.requestRedraw()
+                                            }
+                                        ), in: 0...1)
+                                        .controlSize(.small)
                                     }
-                                ), in: 0...1, step: 0.02)
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 14) {
-                                Toggle("Only Reassigned (Mask A ≠ Mask B)", isOn: Binding(
-                                    get: { model.spatialOnlyReassigned },
-                                    set: { model.spatialOnlyReassigned = $0; model.requestRedraw() }
-                                ))
-                                .toggleStyle(.checkbox)
-
-                                Toggle("Only Z-Conflict", isOn: Binding(
-                                    get: { model.spatialOnlyZConflict },
-                                    set: { model.spatialOnlyZConflict = $0; model.requestRedraw() }
-                                ))
-                                .toggleStyle(.checkbox)
-
-                                Spacer(minLength: 0)
-                            }
-
-                            HStack(spacing: 10) {
-                                Text("Size").font(.system(size: 10.5)).foregroundStyle(Darkroom.secondary)
-                                Slider(value: Binding(
-                                    get: { Double(model.spatialPointRadiusPx) },
-                                    set: { model.spatialPointRadiusPx = Float($0); model.requestRedraw() }
-                                ), in: 1.5...8.0)
-                                .frame(width: 96)
-                                Text(verbatim: String(format: "%.1f px", model.spatialPointRadiusPx))
-                                    .font(Darkroom.mono)
-                                    .monospacedDigit()
-                                    .foregroundStyle(Darkroom.text)
-                                    .frame(width: 42, alignment: .trailing)
-
-                                Text("Alpha").font(.system(size: 10.5)).foregroundStyle(Darkroom.secondary)
-                                Slider(value: Binding(
-                                    get: { Double(model.spatialPointOpacity) },
-                                    set: { model.spatialPointOpacity = Float($0); model.requestRedraw() }
-                                ), in: 0.15...1.0)
-                                .frame(width: 96)
-                                Text(verbatim: "\(Int((model.spatialPointOpacity * 100).rounded()))%")
-                                    .font(Darkroom.mono)
-                                    .monospacedDigit()
-                                    .foregroundStyle(Darkroom.text)
-                                    .frame(width: 36, alignment: .trailing)
-
-                                Spacer(minLength: 0)
-                            }
-                        }
-                        .font(.system(size: 11))
-                    }
-
-                    // Primary Live Visual Card: Transcript Stability & Assignment Breakdown
-                    transcriptStabilityBreakdownCard
-
-                    // High-Fragility & Mixed-State Cells (bundle summary or fast cached point-derived fallback!)
-                    let bundleFragile = model.spatialBundle?.maskDiff?.topFragileCells ?? []
-                    let fragile = !bundleFragile.isEmpty ? bundleFragile : pointsAnalytics.derivedFragileCells
-                    let isDerivedFragile = bundleFragile.isEmpty && !fragile.isEmpty
-                    if !fragile.isEmpty {
-                        sectionCard(
-                            title: isDerivedFragile
-                                ? "High-Fragility & Mixed-State Cells (\(Fmt.grouped(fragile.count)) · from points)"
-                                : "High-Fragility & Mixed-State Cells (\(Fmt.grouped(fragile.count)))",
-                            icon: "exclamationmark.triangle"
-                        ) {
-                            let fCols: [ScientificTableColumn] = [
-                                ScientificTableColumn(id: "cell", title: "Cell", width: .fixed(92), alignment: .leading),
-                                ScientificTableColumn(id: "class", title: "Class", width: .fixed(96), alignment: .leading),
-                                ScientificTableColumn(id: "reass", title: "Reassigned", width: .fixed(84), alignment: .trailing),
-                                ScientificTableColumn(id: "smc", title: "Mean S_mc", width: .fixed(80), alignment: .trailing),
-                                ScientificTableColumn(id: "tx", title: "Transcripts", width: .flexible(min: 76, ideal: 90), alignment: .trailing),
-                            ]
-                            let fLookup = Dictionary(uniqueKeysWithValues: fragile.map { (String($0.cellId), $0) })
-                            let fRows: [ScientificTableRow] = fragile.map { cell in
-                                let key = String(cell.cellId)
-                                return ScientificTableRow(
-                                    id: key,
-                                    cells: [
-                                        "cell": ScientificCellContent(
-                                            "#\(cell.cellId)",
-                                            textColor: Darkroom.text,
-                                            isMonospaced: true,
-                                            isBold: true,
-                                            sortNumber: Double(cell.cellId)
-                                        ),
-                                        "class": ScientificCellContent(
-                                            cell.matchClass,
-                                            badge: ScientificCellBadge(cell.matchClass, color: WorkbenchPalette.amber),
-                                            sortText: cell.matchClass
-                                        ),
-                                        "reass": ScientificCellContent(
-                                            String(format: "%.1f%%", cell.reassignedFraction * 100),
-                                            textColor: cell.reassignedFraction > 0.3 ? Darkroom.amber : Darkroom.secondary,
-                                            isMonospaced: true,
-                                            sortNumber: cell.reassignedFraction
-                                        ),
-                                        "smc": ScientificCellContent(
-                                            String(format: "%.3f", cell.meanStability),
-                                            textColor: cell.meanStability < 0.5 ? WorkbenchPalette.red : Color(red: 0.14, green: 0.92, blue: 1.00),
-                                            isMonospaced: true,
-                                            sortNumber: cell.meanStability
-                                        ),
-                                        "tx": ScientificCellContent(
-                                            Fmt.grouped(cell.transcriptCount),
-                                            textColor: Darkroom.secondary,
-                                            isMonospaced: true,
-                                            sortNumber: Double(cell.transcriptCount)
-                                        ),
-                                    ]
-                                )
-                            }
-                            let fHeight = min(300, max(120, CGFloat(fRows.count) * 25 + 32))
-                            ScientificDataTable(
-                                columns: fCols,
-                                rows: fRows,
-                                sortSpec: $fragileSortSpec,
-                                selectedRowID: selectedFragileID,
-                                onSelectRow: { row in selectedFragileID = row.id },
-                                onDoubleClickRow: { row in
-                                    if let c = fLookup[row.id] {
-                                        model.flyToSpatialPoint(x: c.xPx, y: c.yPx, cellID: c.cellId, scale: 3.5)
-                                    }
-                                },
-                                emptyTitle: "No fragile cells"
-                            ) { row in
-                                if let c = fLookup[row.id] {
-                                    Button("Inspect Cell #\(c.cellId)") {
-                                        model.flyToSpatialPoint(x: c.xPx, y: c.yPx, cellID: c.cellId, scale: 3.5)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(verbatim: String(format: "Sₘc Max: %.2f", model.spatialMaxStability))
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .monospacedDigit()
+                                            .foregroundStyle(Darkroom.secondary)
+                                            .help(Self.smcHelpText)
+                                        Slider(value: Binding(
+                                            get: { model.spatialMaxStability },
+                                            set: {
+                                                let rounded = ($0 * 50.0).rounded() / 50.0
+                                                model.spatialMaxStability = max(rounded, model.spatialMinStability)
+                                                model.requestRedraw()
+                                            }
+                                        ), in: 0...1)
+                                        .controlSize(.small)
                                     }
                                 }
-                            }
-                            .frame(height: fHeight)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
-                            if let sel = selectedFragileID, let c = fLookup[sel] {
-                                HStack {
-                                    Text(verbatim: "Cell #\(c.cellId) · (\(Int(c.xPx)), \(Int(c.yPx))) px")
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(Darkroom.secondary)
-                                    Spacer()
-                                    Button("Inspect on Canvas") {
-                                        model.flyToSpatialPoint(x: c.xPx, y: c.yPx, cellID: c.cellId, scale: 3.5)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 12) {
+                                        DarkroomSwitchToggle("Only Reassigned (A ≠ B)", isOn: Binding(
+                                            get: { model.spatialOnlyReassigned },
+                                            set: { model.spatialOnlyReassigned = $0; model.requestRedraw() }
+                                        ), compact: true, fill: true)
+
+                                        DarkroomSwitchToggle("Only Z-Conflict", isOn: Binding(
+                                            get: { model.spatialOnlyZConflict },
+                                            set: { model.spatialOnlyZConflict = $0; model.requestRedraw() }
+                                        ), compact: true, fill: true)
                                     }
-                                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                                }
-                            }
-                        }
-                    }
-                }
-                .padding(14)
-            }
 
-            Rectangle().fill(Darkroom.hairline).frame(width: 1)
-
-            // Right rail: GPU Gene Palette & Visibility Bitmask Filter
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Text("Genes")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Darkroom.text)
-                    Spacer()
-                    Button("All") { model.setAllSpatialGenesVisible(true) }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                    Button("None") { model.setAllSpatialGenesVisible(false) }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                }
-                TextField("Filter genes…", text: $geneSearch)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
-                    .focused($isGeneFilterFocused)
-                    .onSubmit {
-                        isGeneFilterFocused = false
-                        NSApp.keyWindow?.makeFirstResponder(nil)
-                    }
-                    .onExitCommand {
-                        isGeneFilterFocused = false
-                        NSApp.keyWindow?.makeFirstResponder(nil)
-                    }
-
-                let allGenes = model.spatialBundle?.genes ?? []
-                let needle = geneSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let shownGenes = needle.isEmpty ? allGenes : allGenes.filter { $0.name.lowercased().contains(needle) }
-                let maxGeneCount = max(1, allGenes.map(\.totalCount).max() ?? 1)
-                let activeGenesCount = allGenes.reduce(0) { $0 + (model.spatialHiddenGeneIDs.contains($1.id) ? 0 : 1) }
-                let activeGeneTxCount = allGenes.reduce(0) { $0 + (model.spatialHiddenGeneIDs.contains($1.id) ? 0 : $1.totalCount) }
-
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(shownGenes) { gene in
-                            let visible = !model.spatialHiddenGeneIDs.contains(gene.id)
-                            let barFrac = min(1.0, max(0.0, CGFloat(gene.totalCount) / CGFloat(maxGeneCount)))
-                            let geneColor = Color(hex: gene.colorHex)
-                            Button {
-                                model.toggleSpatialGene(id: gene.id)
-                            } label: {
-                                HStack(spacing: 7) {
-                                    Image(systemName: visible ? "eye" : "eye.slash")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(visible ? Darkroom.text : Darkroom.tertiary)
-                                        .frame(width: 14)
-                                    Circle()
-                                        .fill(geneColor)
-                                        .frame(width: 8, height: 8)
-                                    Text(verbatim: gene.name)
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(visible ? Darkroom.text : Darkroom.tertiary)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text(verbatim: Fmt.grouped(gene.totalCount))
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .monospacedDigit()
-                                        .foregroundStyle(Darkroom.secondary)
-                                }
-                                .padding(.horizontal, 6).padding(.vertical, 4)
-                                .background {
-                                    ZStack(alignment: .leading) {
-                                        RoundedRectangle(cornerRadius: 5)
-                                            .fill(visible ? Darkroom.card.opacity(0.65) : Color.clear)
-                                        GeometryReader { barGeo in
-                                            RoundedRectangle(cornerRadius: 5)
-                                                .fill(geneColor.opacity(visible ? 0.18 : 0.05))
-                                                .frame(width: max(2, barGeo.size.width * barFrac))
+                                    HStack(spacing: 14) {
+                                        HStack(spacing: 8) {
+                                            Text("Size").font(.system(size: 10.5)).foregroundStyle(Darkroom.secondary)
+                                            Slider(value: Binding(
+                                                get: { Double(model.spatialPointRadiusPx) },
+                                                set: { model.spatialPointRadiusPx = Float($0); model.requestRedraw() }
+                                            ), in: 1.5...8.0)
+                                            .controlSize(.small)
+                                            .frame(width: 92)
+                                            Text(verbatim: String(format: "%.1f px", model.spatialPointRadiusPx))
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .monospacedDigit()
+                                                .foregroundStyle(Darkroom.text)
+                                                .frame(width: 40, alignment: .trailing)
                                         }
-                                        .clipShape(RoundedRectangle(cornerRadius: 5))
+
+                                        Divider()
+                                            .frame(height: 12)
+
+                                        HStack(spacing: 8) {
+                                            Text("Alpha").font(.system(size: 10.5)).foregroundStyle(Darkroom.secondary)
+                                            Slider(value: Binding(
+                                                get: { Double(model.spatialPointOpacity) },
+                                                set: { model.spatialPointOpacity = Float($0); model.requestRedraw() }
+                                            ), in: 0.15...1.0)
+                                            .controlSize(.small)
+                                            .frame(width: 92)
+                                            Text(verbatim: "\(Int((model.spatialPointOpacity * 100).rounded()))%")
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .monospacedDigit()
+                                                .foregroundStyle(Darkroom.text)
+                                                .frame(width: 34, alignment: .trailing)
+                                        }
+
+                                        Spacer(minLength: 0)
                                     }
                                 }
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+
+                            // Primary Live Visual Card: Transcript Stability & Assignment Breakdown
+                            transcriptStabilityBreakdownCard
+
+                            // High-Fragility & Mixed-State Cells (bundle summary or fast cached point-derived fallback!)
+                            let bundleFragile = model.spatialBundle?.maskDiff?.topFragileCells ?? []
+                            let fragile = !bundleFragile.isEmpty ? bundleFragile : pointsAnalytics.derivedFragileCells
+                            let isDerivedFragile = bundleFragile.isEmpty && !fragile.isEmpty
+                            if !fragile.isEmpty {
+                                sectionCard(
+                                    title: isDerivedFragile
+                                        ? "High-Fragility & Mixed-State Cells (\(Fmt.grouped(fragile.count)) · from points)"
+                                        : "High-Fragility & Mixed-State Cells (\(Fmt.grouped(fragile.count)))",
+                                    icon: "exclamationmark.triangle"
+                                ) {
+                                    if model.isSpatialMaskDiffStaleForActiveSelection {
+                                        staleMaskDiffNoticeBadge
+                                    }
+                                    let fCols: [ScientificTableColumn] = [
+                                        ScientificTableColumn(id: "cell", title: "Cell", width: .flexible(min: 84, ideal: 110), alignment: .leading),
+                                        ScientificTableColumn(id: "class", title: "Class", width: .flexible(min: 92, ideal: 120), alignment: .leading),
+                                        ScientificTableColumn(id: "reass", title: "Reassigned", width: .flexible(min: 84, ideal: 110), alignment: .trailing),
+                                        ScientificTableColumn(id: "smc", title: "Mean Sₘc", width: .flexible(min: 80, ideal: 105), alignment: .trailing, help: Self.smcHelpText),
+                                        ScientificTableColumn(id: "tx", title: "Transcripts", width: .flexible(min: 80, ideal: 105), alignment: .trailing),
+                                    ]
+                                    let fLookup = Dictionary(uniqueKeysWithValues: fragile.map { (String($0.cellId), $0) })
+                                    let fRows: [ScientificTableRow] = fragile.map { cell in
+                                        let key = String(cell.cellId)
+                                        return ScientificTableRow(
+                                            id: key,
+                                            cells: [
+                                                "cell": ScientificCellContent(
+                                                    "#\(cell.cellId)",
+                                                    textColor: Darkroom.text,
+                                                    isMonospaced: true,
+                                                    isBold: true,
+                                                    sortNumber: Double(cell.cellId)
+                                                ),
+                                                "class": ScientificCellContent(
+                                                    "",
+                                                    badge: Self.matchClassBadge(for: cell.matchClass),
+                                                    sortText: cell.matchClass
+                                                ),
+                                                "reass": ScientificCellContent(
+                                                    String(format: "%.1f%%", cell.reassignedFraction * 100),
+                                                    textColor: cell.reassignedFraction > 0.3 ? Darkroom.amber : Darkroom.secondary,
+                                                    isMonospaced: true,
+                                                    sortNumber: cell.reassignedFraction
+                                                ),
+                                                "smc": ScientificCellContent(
+                                                    String(format: "%.3f", cell.meanStability),
+                                                    textColor: cell.meanStability < 0.5 ? WorkbenchPalette.red : Darkroom.text,
+                                                    isMonospaced: true,
+                                                    sortNumber: cell.meanStability
+                                                ),
+                                                "tx": ScientificCellContent(
+                                                    Fmt.grouped(cell.transcriptCount),
+                                                    textColor: Darkroom.secondary,
+                                                    isMonospaced: true,
+                                                    sortNumber: Double(cell.transcriptCount)
+                                                ),
+                                            ]
+                                        )
+                                    }
+                                    let rawTableH = CGFloat(fRows.count) * 25 + 32
+                                    let fHeight = min(182, max(150, rawTableH))
+                                    let tableOverflows = rawTableH > fHeight
+                                    ScientificDataTable(
+                                        columns: fCols,
+                                        rows: fRows,
+                                        sortSpec: $fragileSortSpec,
+                                        selectedRowID: selectedFragileID,
+                                        onSelectRow: { row in selectedFragileID = row.id },
+                                        onDoubleClickRow: { row in
+                                            if let c = fLookup[row.id] {
+                                                model.flyToSpatialPoint(x: c.xPx, y: c.yPx, cellID: c.cellId, scale: 3.5)
+                                            }
+                                        },
+                                        emptyTitle: "No fragile cells"
+                                    ) { row in
+                                        if let c = fLookup[row.id] {
+                                            Button("Inspect Cell #\(c.cellId)") {
+                                                model.flyToSpatialPoint(x: c.xPx, y: c.yPx, cellID: c.cellId, scale: 3.5)
+                                            }
+                                        }
+                                    }
+                                    .frame(height: fHeight)
+                                    .overlay(alignment: .bottom) {
+                                        if tableOverflows {
+                                            LinearGradient(
+                                                colors: [Darkroom.card.opacity(0), Darkroom.card.opacity(0.92)],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            )
+                                            .frame(height: 14)
+                                            .allowsHitTesting(false)
+                                        }
+                                    }
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .padding(.bottom, 14)
+                                    if let sel = selectedFragileID, let c = fLookup[sel] {
+                                        HStack {
+                                            Text(verbatim: "Cell #\(c.cellId) · (\(Int(c.xPx)), \(Int(c.yPx))) px")
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .foregroundStyle(Darkroom.secondary)
+                                            Spacer()
+                                            Button("Inspect on Canvas") {
+                                                model.flyToSpatialPoint(x: c.xPx, y: c.yPx, cellID: c.cellId, scale: 3.5)
+                                            }
+                                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .padding(.bottom, 14)
+                    }
+                    .mask {
+                        VStack(spacing: 0) {
+                            Color.black
+                            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                                .frame(height: 14)
                         }
                     }
-                }
 
-                Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                    Rectangle().fill(Darkroom.hairline).frame(width: 1)
 
-                HStack(spacing: 6) {
-                    Text(verbatim: "\(Fmt.grouped(activeGenesCount)) / \(Fmt.grouped(allGenes.count)) genes")
-                        .foregroundStyle(Darkroom.text)
-                    Text("·")
-                        .foregroundStyle(Darkroom.tertiary)
-                    Text(verbatim: "\(Fmt.grouped(activeGeneTxCount)) tx active")
-                        .foregroundStyle(WorkbenchPalette.emerald)
-                    Spacer(minLength: 0)
+                    // Right rail: Calm hairline-divided Gene Palette & Visibility Bitmask Filter
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Text("Genes")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Darkroom.text)
+                            Spacer()
+                            Button("All") { model.setAllSpatialGenesVisible(true) }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                            Button("None") { model.setAllSpatialGenesVisible(false) }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                        }
+                        TextField("Filter genes…", text: $geneSearch)
+                            .font(.system(size: 11))
+                            .darkroomField(height: 24)
+                            .focused($isGeneFilterFocused)
+                            .onSubmit {
+                                isGeneFilterFocused = false
+                                NSApp.keyWindow?.makeFirstResponder(nil)
+                            }
+                            .onExitCommand {
+                                isGeneFilterFocused = false
+                                NSApp.keyWindow?.makeFirstResponder(nil)
+                            }
+
+                        let allGenes = model.spatialBundle?.genes ?? []
+                        let needle = geneSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let shownGenes = needle.isEmpty ? allGenes : allGenes.filter { $0.name.lowercased().contains(needle) }
+                        let maxGeneCount = max(1, allGenes.map(\.totalCount).max() ?? 1)
+                        let activeGenesCount = allGenes.reduce(0) { $0 + (model.spatialHiddenGeneIDs.contains($1.id) ? 0 : 1) }
+                        let activeGeneTxCount = allGenes.reduce(0) { $0 + (model.spatialHiddenGeneIDs.contains($1.id) ? 0 : $1.totalCount) }
+
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(shownGenes) { gene in
+                                    let visible = !model.spatialHiddenGeneIDs.contains(gene.id)
+                                    let barFrac = min(1.0, max(0.0, CGFloat(gene.totalCount) / CGFloat(maxGeneCount)))
+                                    let geneColor = Color(hex: gene.colorHex)
+                                    Button {
+                                        model.toggleSpatialGene(id: gene.id)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 7) {
+                                                Image(systemName: visible ? "eye" : "eye.slash")
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundStyle(visible ? Darkroom.secondary : Darkroom.tertiary)
+                                                    .frame(width: 14)
+                                                Circle()
+                                                    .fill(geneColor.opacity(visible ? 1.0 : 0.35))
+                                                    .frame(width: 8, height: 8)
+                                                Text(verbatim: gene.name)
+                                                    .font(.system(size: 11.5, weight: .medium))
+                                                    .foregroundStyle(visible ? Darkroom.text : Darkroom.tertiary)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                                Spacer(minLength: 6)
+                                                Text(verbatim: Fmt.grouped(gene.totalCount))
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .monospacedDigit()
+                                                    .foregroundStyle(visible ? Darkroom.secondary : Darkroom.tertiary)
+                                            }
+                                            GeometryReader { barGeo in
+                                                ZStack(alignment: .leading) {
+                                                    Capsule()
+                                                        .fill(Color.white.opacity(0.05))
+                                                    Capsule()
+                                                        .fill(Color.white.opacity(visible ? 0.18 : 0.06))
+                                                        .frame(width: max(2, barGeo.size.width * barFrac))
+                                                }
+                                            }
+                                            .frame(height: 2)
+                                        }
+                                        .padding(.horizontal, 6)
+                                        .padding(.top, 6)
+                                        .padding(.bottom, 5)
+                                        .overlay(alignment: .bottom) {
+                                            Rectangle()
+                                                .fill(Darkroom.hairline)
+                                                .frame(height: 0.5)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.bottom, 14)
+                        }
+                        .mask {
+                            VStack(spacing: 0) {
+                                Color.black
+                                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                                    .frame(height: 12)
+                            }
+                        }
+
+                        Rectangle().fill(Darkroom.hairline).frame(height: 1)
+
+                        HStack(spacing: 6) {
+                            Text(verbatim: "\(Fmt.grouped(activeGenesCount)) / \(Fmt.grouped(allGenes.count)) genes")
+                                .foregroundStyle(Darkroom.text)
+                            Text("·")
+                                .foregroundStyle(Darkroom.tertiary)
+                            Text(verbatim: "\(Fmt.grouped(activeGeneTxCount)) tx active")
+                                .foregroundStyle(Darkroom.secondary)
+                            Spacer(minLength: 0)
+                        }
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .padding(.top, 2)
+                    }
+                    .padding(12)
+                    .frame(width: 280)
+                    .background(Darkroom.sidebar)
                 }
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .monospacedDigit()
-                .padding(.top, 2)
-            }
-            .padding(12)
-            .frame(width: 280)
-            .background(Darkroom.sidebar)
-        }
             }
         }
     }
@@ -1325,12 +1372,18 @@ struct SpatialWorkbenchView: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Button {
+                        func sanitizeTSV(_ text: String) -> String {
+                            text
+                                .replacingOccurrences(of: "\t", with: " ")
+                                .replacingOccurrences(of: "\r", with: " ")
+                                .replacingOccurrences(of: "\n", with: " ")
+                        }
                         var lines = ["rank\troi_id\tx_px\ty_px\tw_px\th_px\tu_score\tambiguity\treason"]
                         for r in rois {
                             let rc = r.rectPx
                             lines.append(String(format: "%d\t%@\t%.1f\t%.1f\t%.1f\t%.1f\t%.4f\t%.4f\t%@",
-                                                r.rank, r.id, rc.x, rc.y, rc.width, rc.height,
-                                                r.uScore, r.ambiguity ?? 0, r.reason))
+                                                r.rank, sanitizeTSV(r.id), rc.x, rc.y, rc.width, rc.height,
+                                                r.uScore, r.ambiguity ?? 0, sanitizeTSV(r.reason)))
                         }
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(lines.joined(separator: "\n") + "\n", forType: .string)
@@ -1420,7 +1473,7 @@ struct SpatialWorkbenchView: View {
                                 ),
                                 "uScore": ScientificCellContent(
                                     String(format: "%.3f", roi.uScore),
-                                    textColor: Color(red: 0.14, green: 0.92, blue: 1.00),
+                                    textColor: Darkroom.text,
                                     isMonospaced: true,
                                     isBold: true,
                                     sortNumber: roi.uScore
@@ -1470,8 +1523,8 @@ struct SpatialWorkbenchView: View {
                             }
                         }
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
+                    .clipShape(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl))
+                    .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(Darkroom.hairline))
 
                     HStack(spacing: 6) {
                         if let roi = selectedROI {
@@ -1480,7 +1533,7 @@ struct SpatialWorkbenchView: View {
                             } label: {
                                 Label("Fly to #\(roi.rank) \(roi.id)", systemImage: "scope")
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: true))
                         }
                         Spacer(minLength: 4)
                         if model.isDIPSStudioInstalled {
@@ -1554,8 +1607,8 @@ struct SpatialWorkbenchView: View {
                     }
 
                     TextField("Optional note (e.g. stacked nuclei in Z)…", text: $verdictNote)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.small)
+                        .font(.system(size: 11))
+                        .darkroomField(height: 24)
                         .onSubmit { NSApp.keyWindow?.makeFirstResponder(nil) }
                         .onExitCommand { NSApp.keyWindow?.makeFirstResponder(nil) }
 
@@ -1624,7 +1677,7 @@ struct SpatialWorkbenchView: View {
                                         }
                                     }
                                     .padding(6)
-                                    .background(RoundedRectangle(cornerRadius: 5).fill(Darkroom.canvas.opacity(0.65)))
+                                    .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Darkroom.canvas.opacity(0.65)))
                                 }
                             }
                         }
@@ -1643,40 +1696,18 @@ struct SpatialWorkbenchView: View {
 
     // MARK: - Transcript Stability & Assignment Breakdown (Cached Single-Pass Analytics)
 
-    private struct SpatialPointsAnalyticsCache: Equatable {
-        let generation: Int
-        let bundleURL: URL?
-        let totalPoints: Int
-        let reassignedCount: Int
-        let zConflictCount: Int
-        let meanStability: Double
-        let stabilityBins: [Int]
-        let reassignedBins: [Int]
-        let zConflictBins: [Int]
-        let reassignedZConflictBins: [Int]
-        let derivedFragileCells: [SpatialFragileCell]
-
-        static let empty = SpatialPointsAnalyticsCache(
-            generation: -1,
-            bundleURL: nil,
-            totalPoints: 0,
-            reassignedCount: 0,
-            zConflictCount: 0,
-            meanStability: 1.0,
-            stabilityBins: Array(repeating: 0, count: 50),
-            reassignedBins: Array(repeating: 0, count: 50),
-            zConflictBins: Array(repeating: 0, count: 50),
-            reassignedZConflictBins: Array(repeating: 0, count: 50),
-            derivedFragileCells: []
-        )
-    }
-
     private func refreshPointsAnalyticsIfNeeded() {
         let gen = model.spatialGeneration
         let url = model.spatialBundle?.bundleURL
         if pointsAnalytics.generation == gen && pointsAnalytics.bundleURL == url {
+            scheduleFilteredStabilityBinsRefresh(debounceMs: 0)
             return
         }
+        analyticsTask?.cancel()
+        analyticsTask = nil
+        analyticsToken &+= 1
+        let token = analyticsToken
+
         guard let mapped = model.spatialBundle?.points, mapped.pointCount > 0 else {
             pointsAnalytics = SpatialPointsAnalyticsCache(
                 generation: gen,
@@ -1691,154 +1722,236 @@ struct SpatialWorkbenchView: View {
                 reassignedZConflictBins: Array(repeating: 0, count: 50),
                 derivedFragileCells: []
             )
+            filteredBinsTask?.cancel()
+            filteredBinsTask = nil
+            filteredStabilityState = .empty
             return
         }
 
-        let binCount = 50
-        var allBins = [Int](repeating: 0, count: binCount)
-        var reassBins = [Int](repeating: 0, count: binCount)
-        var zBins = [Int](repeating: 0, count: binCount)
-        var bothBins = [Int](repeating: 0, count: binCount)
-        var reassignedTotal = 0
-        var zConflictTotal = 0
-        var stabSum = 0.0
-
-        struct CellAccum {
-            var count: Int = 0
-            var reassigned: Int = 0
-            var sumStab: Double = 0
-            var sumX: Double = 0
-            var sumY: Double = 0
-            var firstCellB: UInt32 = 0
-            var multiCellB: Bool = false
-        }
-
         let needDerivedFragile = (model.spatialBundle?.maskDiff?.topFragileCells.isEmpty ?? true)
-        var cells: [UInt32: CellAccum] = [:]
-        if needDerivedFragile {
-            cells.reserveCapacity(min(8192, max(64, mapped.pointCount / 16)))
-        }
-        let cellStride = mapped.pointCount > 1_000_000 ? max(1, mapped.pointCount / 500_000) : 1
+        analyticsTask = Task {
+            let worker = Task.detached(priority: .userInitiated) { () -> SpatialPointsAnalyticsCache? in
+                if Task.isCancelled { return nil }
+                let binCount = 50
+                var allBins = [Int](repeating: 0, count: binCount)
+                var reassBins = [Int](repeating: 0, count: binCount)
+                var zBins = [Int](repeating: 0, count: binCount)
+                var bothBins = [Int](repeating: 0, count: binCount)
+                var reassignedTotal = 0
+                var zConflictTotal = 0
+                var stabSum = 0.0
 
-        mapped.withRawPointBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            let n = min(mapped.pointCount, raw.count / SpatialMappedPoints.recordSize)
-            for i in 0..<n {
-                let p = base.advanced(by: i * SpatialMappedPoints.recordSize)
-                let cellA = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 16, as: UInt32.self))
-                let cellB = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 20, as: UInt32.self))
-                let stab1000 = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 24, as: UInt16.self))
-                let flags = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 26, as: UInt16.self))
-
-                let clampedStab = min(1000, Int(stab1000))
-                let stab = Double(clampedStab) / 1000.0
-                stabSum += stab
-                let bi = min(binCount - 1, max(0, clampedStab / 20))
-                let isReass = (flags & SpatialPointGPU.flagReassigned) != 0 || cellA != cellB
-                let isZConf = (flags & SpatialPointGPU.flagVerticalZConflict) != 0
-
-                allBins[bi] += 1
-                if isReass {
-                    reassignedTotal += 1
-                    reassBins[bi] += 1
-                }
-                if isZConf {
-                    zConflictTotal += 1
-                    zBins[bi] += 1
-                }
-                if isReass && isZConf {
-                    bothBins[bi] += 1
+                struct CellAccum {
+                    var count: Int = 0
+                    var reassigned: Int = 0
+                    var sumStab: Double = 0
+                    var sumX: Double = 0
+                    var sumY: Double = 0
+                    var unassignedBCount: Int = 0
+                    var cellBCounts: [UInt32: Int] = [:]
                 }
 
-                if needDerivedFragile && cellA > 0 && (cellStride == 1 || i % cellStride == 0) {
-                    let xBits = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
-                    let yBits = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
-                    let px = Double(Float(bitPattern: xBits))
-                    let py = Double(Float(bitPattern: yBits))
-                    var acc = cells[cellA] ?? CellAccum()
-                    acc.count += 1
-                    if isReass { acc.reassigned += 1 }
-                    acc.sumStab += stab
-                    acc.sumX += px
-                    acc.sumY += py
-                    if cellB > 0 {
-                        if acc.firstCellB == 0 {
-                            acc.firstCellB = cellB
-                        } else if acc.firstCellB != cellB {
-                            acc.multiCellB = true
+                var cells: [UInt32: CellAccum] = [:]
+                if needDerivedFragile {
+                    cells.reserveCapacity(min(8192, max(64, mapped.pointCount / 16)))
+                }
+                let cellStride = mapped.pointCount > 1_000_000 ? max(1, mapped.pointCount / 500_000) : 1
+                var aborted = false
+
+                mapped.withRawPointBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    let n = min(mapped.pointCount, raw.count / SpatialMappedPoints.recordSize)
+                    for i in 0..<n {
+                        if (i & 0x3FFF) == 0 && Task.isCancelled {
+                            aborted = true
+                            return
+                        }
+                        let p = base.advanced(by: i * SpatialMappedPoints.recordSize)
+                        let cellA = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 16, as: UInt32.self))
+                        let cellB = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 20, as: UInt32.self))
+                        let stab1000 = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 24, as: UInt16.self))
+                        let flags = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 26, as: UInt16.self))
+
+                        let clampedStab = min(1000, Int(stab1000))
+                        let stab = Double(clampedStab) / 1000.0
+                        stabSum += stab
+                        let bi = min(binCount - 1, max(0, clampedStab / 20))
+                        let isReass = (flags & SpatialPointGPU.flagReassigned) != 0 || cellA != cellB
+                        let isZConf = (flags & SpatialPointGPU.flagVerticalZConflict) != 0
+
+                        allBins[bi] += 1
+                        if isReass {
+                            reassignedTotal += 1
+                            reassBins[bi] += 1
+                        }
+                        if isZConf {
+                            zConflictTotal += 1
+                            zBins[bi] += 1
+                        }
+                        if isReass && isZConf {
+                            bothBins[bi] += 1
+                        }
+
+                        if needDerivedFragile && cellA > 0 && (cellStride == 1 || i % cellStride == 0) {
+                            let xBits = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
+                            let yBits = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
+                            let px = Double(Float(bitPattern: xBits))
+                            let py = Double(Float(bitPattern: yBits))
+                            var acc = cells[cellA] ?? CellAccum()
+                            acc.count += 1
+                            if isReass { acc.reassigned += 1 }
+                            acc.sumStab += stab
+                            acc.sumX += px
+                            acc.sumY += py
+                            if cellB > 0 {
+                                acc.cellBCounts[cellB, default: 0] += 1
+                            } else {
+                                acc.unassignedBCount += 1
+                            }
+                            cells[cellA] = acc
                         }
                     }
-                    cells[cellA] = acc
                 }
-            }
-        }
 
-        var derived: [SpatialFragileCell] = []
-        if needDerivedFragile && !cells.isEmpty {
-            derived.reserveCapacity(cells.count)
-            for (cid, acc) in cells where acc.count > 0 {
-                let cDouble = Double(acc.count)
-                let rFrac = Double(acc.reassigned) / cDouble
-                let mStab = acc.sumStab / cDouble
-                let matchClass: String
-                if acc.multiCellB {
-                    matchClass = "Split"
-                } else if rFrac >= 0.25 {
-                    matchClass = "Reassigned"
-                } else if mStab < 0.70 {
-                    matchClass = "Fragile"
-                } else {
-                    matchClass = "1:1"
-                }
-                derived.append(
-                    SpatialFragileCell(
-                        cellId: cid,
-                        xPx: acc.sumX / cDouble,
-                        yPx: acc.sumY / cDouble,
-                        matchClass: matchClass,
-                        reassignedFraction: rFrac,
-                        meanStability: mStab,
-                        transcriptCount: acc.count * cellStride
+                if aborted || Task.isCancelled { return nil }
+
+                var derived: [SpatialFragileCell] = []
+                if needDerivedFragile && !cells.isEmpty {
+                    // Two-pass bipartite classification so Split, Merged, Unmatched, and 1:1 reflect true cell correspondence.
+                    var primaryBByA: [UInt32: UInt32] = [:]
+                    var sigTargetCountByA: [UInt32: Int] = [:]
+                    var aCountPerPrimaryB: [UInt32: Int] = [:]
+                    primaryBByA.reserveCapacity(cells.count)
+                    sigTargetCountByA.reserveCapacity(cells.count)
+
+                    for (cid, acc) in cells where acc.count > 0 {
+                        let unassignedFrac = Double(acc.unassignedBCount) / Double(acc.count)
+                        guard !acc.cellBCounts.isEmpty, unassignedFrac < 0.85 else { continue }
+                        let sigMin = max(1, Int(ceil(Double(acc.count) * 0.15)))
+                        let sigCount = acc.cellBCounts.values.reduce(0) { $0 + ($1 >= sigMin ? 1 : 0) }
+                        sigTargetCountByA[cid] = sigCount
+                        if let primaryB = acc.cellBCounts.max(by: { lhs, rhs in
+                            lhs.value != rhs.value ? lhs.value < rhs.value : lhs.key > rhs.key
+                        })?.key {
+                            primaryBByA[cid] = primaryB
+                            aCountPerPrimaryB[primaryB, default: 0] += 1
+                        }
+                    }
+
+                    derived.reserveCapacity(cells.count)
+                    for (cid, acc) in cells where acc.count > 0 {
+                        let cDouble = Double(acc.count)
+                        let rFrac = Double(acc.reassigned) / cDouble
+                        let mStab = acc.sumStab / cDouble
+                        let matchClass: String
+                        if let primaryB = primaryBByA[cid] {
+                            let sigCount = sigTargetCountByA[cid] ?? 0
+                            if sigCount >= 2 {
+                                matchClass = "Split"
+                            } else if (aCountPerPrimaryB[primaryB] ?? 0) >= 2 {
+                                matchClass = "Merged"
+                            } else {
+                                matchClass = "1:1"
+                            }
+                        } else {
+                            matchClass = "Unmatched"
+                        }
+                        derived.append(
+                            SpatialFragileCell(
+                                cellId: cid,
+                                xPx: acc.sumX / cDouble,
+                                yPx: acc.sumY / cDouble,
+                                matchClass: matchClass,
+                                reassignedFraction: rFrac,
+                                meanStability: mStab,
+                                transcriptCount: acc.count * cellStride
+                            )
+                        )
+                    }
+                    let nonTrivial = derived.filter {
+                        $0.matchClass != "1:1" || $0.reassignedFraction > 0 || $0.meanStability < 0.70
+                    }
+                    let pool = nonTrivial.isEmpty ? derived : nonTrivial
+                    derived = Array(
+                        pool.sorted { a, b in
+                            if abs(a.reassignedFraction - b.reassignedFraction) > 1e-6 {
+                                return a.reassignedFraction > b.reassignedFraction
+                            }
+                            if abs(a.meanStability - b.meanStability) > 1e-6 {
+                                return a.meanStability < b.meanStability
+                            }
+                            if a.transcriptCount != b.transcriptCount {
+                                return a.transcriptCount > b.transcriptCount
+                            }
+                            return a.cellId < b.cellId
+                        }
+                        .prefix(200)
                     )
+                }
+
+                if Task.isCancelled { return nil }
+                let total = mapped.pointCount
+                return SpatialPointsAnalyticsCache(
+                    generation: gen,
+                    bundleURL: url,
+                    totalPoints: total,
+                    reassignedCount: reassignedTotal,
+                    zConflictCount: zConflictTotal,
+                    meanStability: total > 0 ? (stabSum / Double(total)) : 1.0,
+                    stabilityBins: allBins,
+                    reassignedBins: reassBins,
+                    zConflictBins: zBins,
+                    reassignedZConflictBins: bothBins,
+                    derivedFragileCells: derived
                 )
             }
-            let nonTrivial = derived.filter { $0.reassignedFraction > 0 || $0.meanStability < 0.98 }
-            let pool = nonTrivial.isEmpty ? derived : nonTrivial
-            derived = Array(
-                pool.sorted { a, b in
-                    if abs(a.reassignedFraction - b.reassignedFraction) > 1e-6 {
-                        return a.reassignedFraction > b.reassignedFraction
-                    }
-                    if abs(a.meanStability - b.meanStability) > 1e-6 {
-                        return a.meanStability < b.meanStability
-                    }
-                    if a.transcriptCount != b.transcriptCount {
-                        return a.transcriptCount > b.transcriptCount
-                    }
-                    return a.cellId < b.cellId
-                }
-                .prefix(200)
-            )
+            let computed = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, token == analyticsToken, let computed else { return }
+            pointsAnalytics = computed
+            scheduleFilteredStabilityBinsRefresh(debounceMs: 0)
         }
+    }
 
-        let total = mapped.pointCount
-        pointsAnalytics = SpatialPointsAnalyticsCache(
-            generation: gen,
-            bundleURL: url,
-            totalPoints: total,
-            reassignedCount: reassignedTotal,
-            zConflictCount: zConflictTotal,
-            meanStability: total > 0 ? (stabSum / Double(total)) : 1.0,
-            stabilityBins: allBins,
-            reassignedBins: reassBins,
-            zConflictBins: zBins,
-            reassignedZConflictBins: bothBins,
-            derivedFragileCells: derived
+    private nonisolated static func sumActiveStabilityBins(
+        _ baseBins: [Int],
+        minS: Double,
+        maxS: Double,
+        total: Int
+    ) -> SpatialFilteredStabilityState {
+        let binCount = baseBins.count
+        var activeCount = 0
+        for i in 0..<binCount {
+            let center = (Double(i) + 0.5) / Double(max(1, binCount))
+            let inside = (center >= minS - 1e-6 && center <= maxS + 1e-6)
+                || (minS == 0 && maxS == 0 && i == 0)
+            if inside {
+                activeCount += baseBins[i]
+            }
+        }
+        return SpatialFilteredStabilityState(
+            bins: baseBins,
+            activeCount: min(total, activeCount),
+            totalCount: total
         )
     }
 
-    private func liveFilteredStabilityBins() -> (bins: [Int], activeCount: Int, totalCount: Int) {
-        let binCount = 50
+    private func scheduleFilteredStabilityBinsRefresh(debounceMs: Int) {
+        filteredBinsTask?.cancel()
+        filteredBinsTask = nil
+        filteredBinsToken &+= 1
+        let token = filteredBinsToken
+
+        let analytics = pointsAnalytics
+        let total = analytics.totalPoints
+        guard total > 0 else {
+            filteredStabilityState = .empty
+            return
+        }
+
         let minS = model.spatialMinStability
         let maxS = model.spatialMaxStability
         let minQV = model.spatialMinQV
@@ -1846,71 +1959,89 @@ struct SpatialWorkbenchView: View {
         let onlyZ = model.spatialOnlyZConflict
         let hiddenGenes = model.spatialHiddenGeneIDs
 
-        let total = pointsAnalytics.totalPoints
-        guard total > 0 else {
-            return (Array(repeating: 0, count: binCount), 0, 0)
+        // Fast O(50) cached-bin path when no QV or gene mask filter requires scanning points.
+        if minQV <= 0.001 && hiddenGenes.isEmpty {
+            let baseBins: [Int]
+            if onlyReass && onlyZ {
+                baseBins = analytics.reassignedZConflictBins
+            } else if onlyReass {
+                baseBins = analytics.reassignedBins
+            } else if onlyZ {
+                baseBins = analytics.zConflictBins
+            } else {
+                baseBins = analytics.stabilityBins
+            }
+            filteredStabilityState = Self.sumActiveStabilityBins(baseBins, minS: minS, maxS: maxS, total: total)
+            return
         }
 
-        let baseBins: [Int]
-        if minQV <= 0.001 && hiddenGenes.isEmpty {
-            if onlyReass && onlyZ {
-                baseBins = pointsAnalytics.reassignedZConflictBins
-            } else if onlyReass {
-                baseBins = pointsAnalytics.reassignedBins
-            } else if onlyZ {
-                baseBins = pointsAnalytics.zConflictBins
-            } else {
-                baseBins = pointsAnalytics.stabilityBins
+        guard let mapped = model.spatialBundle?.points, mapped.pointCount > 0 else {
+            filteredStabilityState = Self.sumActiveStabilityBins(analytics.stabilityBins, minS: minS, maxS: maxS, total: total)
+            return
+        }
+
+        filteredBinsTask = Task {
+            if debounceMs > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMs))
             }
-        } else if let mapped = model.spatialBundle?.points, mapped.pointCount > 0 {
-            var filtered = [Int](repeating: 0, count: binCount)
-            let qvMin100 = UInt16(clamping: Int((minQV * 100.0).rounded()))
-            let strideStep = mapped.pointCount > 250_000 ? max(1, mapped.pointCount / 250_000) : 1
-            mapped.withRawPointBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                let n = min(mapped.pointCount, raw.count / SpatialMappedPoints.recordSize)
-                var i = 0
-                while i < n {
-                    let p = base.advanced(by: i * SpatialMappedPoints.recordSize)
-                    let geneId = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 12, as: UInt16.self))
-                    if !hiddenGenes.contains(geneId) {
-                        let qv100 = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 14, as: UInt16.self))
-                        if qv100 >= qvMin100 {
-                            let cellA = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 16, as: UInt32.self))
-                            let cellB = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 20, as: UInt32.self))
-                            let flags = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 26, as: UInt16.self))
-                            let isReass = (flags & SpatialPointGPU.flagReassigned) != 0 || cellA != cellB
-                            let isZConf = (flags & SpatialPointGPU.flagVerticalZConflict) != 0
-                            if (!onlyReass || isReass) && (!onlyZ || isZConf) {
-                                let stab1000 = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 24, as: UInt16.self))
-                                let bi = min(binCount - 1, max(0, min(1000, Int(stab1000)) / 20))
-                                filtered[bi] += strideStep
+            guard !Task.isCancelled, token == filteredBinsToken else { return }
+
+            let worker = Task.detached(priority: .userInitiated) { () -> SpatialFilteredStabilityState? in
+                if Task.isCancelled { return nil }
+                let binCount = 50
+                var filtered = [Int](repeating: 0, count: binCount)
+                let qvMin100 = UInt16(clamping: Int((minQV * 100.0).rounded()))
+                let strideStep = mapped.pointCount > 250_000 ? max(1, mapped.pointCount / 250_000) : 1
+                var aborted = false
+
+                mapped.withRawPointBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    let n = min(mapped.pointCount, raw.count / SpatialMappedPoints.recordSize)
+                    var i = 0
+                    var iter = 0
+                    while i < n {
+                        if (iter & 0x3FFF) == 0 && Task.isCancelled {
+                            aborted = true
+                            return
+                        }
+                        let p = base.advanced(by: i * SpatialMappedPoints.recordSize)
+                        let geneId = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 12, as: UInt16.self))
+                        if !hiddenGenes.contains(geneId) {
+                            let qv100 = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 14, as: UInt16.self))
+                            if qv100 >= qvMin100 {
+                                let cellA = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 16, as: UInt32.self))
+                                let cellB = UInt32(littleEndian: p.loadUnaligned(fromByteOffset: 20, as: UInt32.self))
+                                let flags = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 26, as: UInt16.self))
+                                let isReass = (flags & SpatialPointGPU.flagReassigned) != 0 || cellA != cellB
+                                let isZConf = (flags & SpatialPointGPU.flagVerticalZConflict) != 0
+                                if (!onlyReass || isReass) && (!onlyZ || isZConf) {
+                                    let stab1000 = UInt16(littleEndian: p.loadUnaligned(fromByteOffset: 24, as: UInt16.self))
+                                    let bi = min(binCount - 1, max(0, min(1000, Int(stab1000)) / 20))
+                                    filtered[bi] += strideStep
+                                }
                             }
                         }
+                        i += strideStep
+                        iter += 1
                     }
-                    i += strideStep
                 }
+                if aborted || Task.isCancelled { return nil }
+                return Self.sumActiveStabilityBins(filtered, minS: minS, maxS: maxS, total: total)
             }
-            baseBins = filtered
-        } else {
-            baseBins = pointsAnalytics.stabilityBins
-        }
-
-        var activeCount = 0
-        for i in 0..<binCount {
-            let center = (Double(i) + 0.5) / Double(binCount)
-            let inside = (center >= minS - 1e-6 && center <= maxS + 1e-6)
-                || (minS == 0 && maxS == 0 && i == 0)
-            if inside {
-                activeCount += baseBins[i]
+            let computed = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
             }
+            guard !Task.isCancelled, token == filteredBinsToken, let computed else { return }
+            filteredStabilityState = computed
         }
-        return (baseBins, min(total, activeCount), total)
     }
 
     private var transcriptStabilityBreakdownCard: some View {
         let diff = model.spatialBundle?.maskDiff
-        let cyan = Color(red: 0.14, green: 0.92, blue: 1.00)
+        let splitColor = WorkbenchPalette.amber
+        let mergedColor = Self.mergedClassColor
         let reassignedColor = Color(red: 1.00, green: 0.52, blue: 0.24)
 
         let match1to1 = diff?.matched1to1 ?? 0
@@ -1922,64 +2053,91 @@ struct SpatialWorkbenchView: View {
         let reassignedTx = (diff?.totalTranscripts ?? 0) > 0 ? (diff?.reassignedTranscripts ?? 0) : pointsAnalytics.reassignedCount
         let invariantTx = max(0, totalTx - reassignedTx)
 
-        let liveHist = liveFilteredStabilityBins()
+        let liveHist = filteredStabilityState
         let shownPct = liveHist.totalCount > 0
             ? (Double(liveHist.activeCount) / Double(liveHist.totalCount)) * 100.0
             : 0.0
 
         return sectionCard(title: "Transcript Stability & Assignment Breakdown", icon: "chart.bar.xaxis") {
-            if totalCells > 0 {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 8) {
-                        Text("Cell Match")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(Darkroom.secondary)
-                        Spacer(minLength: 4)
-                        HStack(spacing: 10) {
-                            legendDot(WorkbenchPalette.emerald, "1:1 \(Fmt.grouped(match1to1)) (\(String(format: "%.0f%%", Double(match1to1) / Double(totalCells) * 100)))")
-                            legendDot(cyan, "Splits \(Fmt.grouped(splits))")
-                            legendDot(Darkroom.amber, "Merges \(Fmt.grouped(merges))")
-                        }
-                        .font(.system(size: 10, design: .monospaced))
-                        .monospacedDigit()
-                    }
-                    stackedProportionalBar(segments: [
-                        (Double(match1to1), WorkbenchPalette.emerald),
-                        (Double(splits), cyan),
-                        (Double(merges), Darkroom.amber),
-                    ])
-                }
+            if diff != nil && model.isSpatialMaskDiffStaleForActiveSelection {
+                staleMaskDiffNoticeBadge
             }
-
-            if totalTx > 0 {
-                let invPct = Double(invariantTx) / Double(totalTx) * 100.0
-                let reassPct = Double(reassignedTx) / Double(totalTx) * 100.0
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 8) {
-                        Text("Assignment")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(Darkroom.secondary)
-                        Spacer(minLength: 4)
-                        HStack(spacing: 10) {
-                            legendDot(WorkbenchPalette.emerald, "Invariant \(Fmt.grouped(invariantTx)) (\(String(format: "%.1f%%", invPct)))")
-                            legendDot(reassignedColor, "Reassigned \(Fmt.grouped(reassignedTx)) (\(String(format: "%.1f%%", reassPct)))")
+            if totalCells > 0 || totalTx > 0 {
+                HStack(alignment: .top, spacing: 24) {
+                    if totalCells > 0 {
+                        let match1to1Pct = Double(match1to1) / Double(totalCells) * 100.0
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text("Cell Match")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(Darkroom.secondary)
+                                    .fixedSize()
+                                Spacer(minLength: 4)
+                                HStack(spacing: 5) {
+                                    legendDot(
+                                        WorkbenchPalette.emerald,
+                                        "1:1 \(Fmt.grouped(match1to1)) (\(String(format: "%.0f%%", match1to1Pct)))"
+                                    )
+                                    Text("·").foregroundStyle(Darkroom.tertiary)
+                                    legendDot(splitColor, "Split \(Fmt.grouped(splits))")
+                                    Text("·").foregroundStyle(Darkroom.tertiary)
+                                    legendDot(mergedColor, "Merged \(Fmt.grouped(merges))")
+                                }
+                                .font(.system(size: 10, design: .monospaced))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                            }
+                            stackedProportionalBar(segments: [
+                                (Double(match1to1), WorkbenchPalette.emerald),
+                                (Double(splits), splitColor),
+                                (Double(merges), mergedColor),
+                            ])
                         }
-                        .font(.system(size: 10, design: .monospaced))
-                        .monospacedDigit()
+                        .frame(maxWidth: .infinity)
                     }
-                    stackedProportionalBar(segments: [
-                        (Double(invariantTx), WorkbenchPalette.emerald),
-                        (Double(reassignedTx), reassignedColor),
-                    ])
+
+                    if totalTx > 0 {
+                        let invPct = Double(invariantTx) / Double(totalTx) * 100.0
+                        let reassPct = Double(reassignedTx) / Double(totalTx) * 100.0
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text("Assignment")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(Darkroom.secondary)
+                                Spacer(minLength: 4)
+                                HStack(spacing: 7) {
+                                    legendDot(WorkbenchPalette.emerald, "Invariant \(String(format: "%.1f%%", invPct))")
+                                    legendDot(reassignedColor, "Reassigned \(String(format: "%.1f%%", reassPct))")
+                                }
+                                .font(.system(size: 10, design: .monospaced))
+                                .monospacedDigit()
+                            }
+                            stackedProportionalBar(segments: [
+                                (Double(invariantTx), WorkbenchPalette.emerald),
+                                (Double(reassignedTx), reassignedColor),
+                            ])
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+                .overlay(alignment: .center) {
+                    if totalCells > 0 && totalTx > 0 {
+                        Rectangle()
+                            .fill(Darkroom.hairline)
+                            .frame(width: 1)
+                            .padding(.vertical, 1)
+                            .allowsHitTesting(false)
+                    }
                 }
             }
 
             if pointsAnalytics.totalPoints > 0 {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text("S_mc Stability Histogram")
+                        Text("Sₘc Stability Histogram")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(Darkroom.secondary)
+                            .help(Self.smcHelpText)
                         Spacer(minLength: 4)
                         Text(verbatim: String(
                             format: "Showing %@ / %@ tx (%.1f%%)",
@@ -1989,7 +2147,7 @@ struct SpatialWorkbenchView: View {
                         ))
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundStyle(cyan)
+                        .foregroundStyle(Darkroom.text)
                     }
 
                     SpatialStabilityHistogramCanvas(
@@ -1997,11 +2155,11 @@ struct SpatialWorkbenchView: View {
                         minStability: model.spatialMinStability,
                         maxStability: model.spatialMaxStability
                     )
-                    .frame(height: 92)
+                    .frame(height: 64)
+                    .help(Self.smcHelpText)
                 }
-                .padding(.top, 2)
             } else {
-                Text("No mapped transcript points in this bundle. Load a .fgspatial bundle containing points.fgpts to inspect the live S_mc stability distribution.")
+                Text("No mapped transcript points in this bundle. Load a .fgspatial bundle containing points.fgpts to inspect the live Sₘc stability distribution.")
                     .font(.system(size: 11))
                     .foregroundStyle(Darkroom.tertiary)
             }
@@ -2025,21 +2183,414 @@ struct SpatialWorkbenchView: View {
                 }
             }
             .frame(width: w, height: geo.size.height, alignment: .leading)
-            .background(Color.black.opacity(0.38))
-            .clipShape(RoundedRectangle(cornerRadius: 4))
-            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.7))
+            .background(Darkroom.well)
+            .clipShape(RoundedRectangle(cornerRadius: 3.5))
         }
-        .frame(height: 10)
+        .frame(height: 7)
+    }
+
+    // MARK: - Registration Studio Subviews
+
+    private var registrationStudioCard: some View {
+        let hasPartner = model.compareSource == .externalPartner && model.compareBundle != nil
+        let activeLMCount = model.bigWarpLandmarks.filter(\.active).count
+        return sectionCard(title: "Registration Studio", icon: "viewfinder") {
+            VStack(alignment: .leading, spacing: 8) {
+                // Row 1: Primary 1-Click Workflow Strip
+                HStack(spacing: 6) {
+                    Button {
+                        model.presentComparePartnerPanel()
+                    } label: {
+                        Label("Load Partner (⌃⌘D)", systemImage: "doc.badge.plus")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: !hasPartner))
+                    .disabled(model.bundle == nil)
+                    .help("Load any TIFF, OME-TIFF, or Imaris .ims partner image (any dimensions supported)")
+
+                    Button {
+                        model.runAutoRegisterPartnerWithDIPSSpatial(backend: model.registrationBackend.rawValue)
+                    } label: {
+                        Label(
+                            model.isRefittingRegistration ? "Registering…" : "Auto-Register (dips-spatial)",
+                            systemImage: "dot.scope"
+                        )
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: hasPartner))
+                    .disabled(!hasPartner || model.isRefittingRegistration)
+                    .help("Run dips-spatial registration on Primary + Partner using calibrated pixel sizes and selected backend")
+
+                    if model.isRefittingRegistration {
+                        Button("Cancel") {
+                            model.cancelSpatialRegistration()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Terminate running dips-spatial registration subprocess")
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        model.presentExportSpatialBundlePanel()
+                    } label: {
+                        Label("Save .fgspatial…", systemImage: "archivebox")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(model.bundle == nil)
+                    .help("Export Primary, Partner, landmarks, error map, and registration report as a .fgspatial bundle")
+                }
+
+                // Row 2: Backend Picker + Explicit Landmarks-Only Toggle
+                HStack(spacing: 8) {
+                    Text("Backend")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Darkroom.secondary)
+                    DarkroomSegmentedSwitch(
+                        options: RegistrationBackendOption.allCases.map { ($0, $0.displayName) },
+                        selection: model.registrationBackend,
+                        compact: true,
+                        helpText: "Registration solver backend passed to dips-spatial register"
+                    ) { next in
+                        model.registrationBackend = next
+                    }
+                    if activeLMCount >= 3 {
+                        DarkroomTogglePill(
+                            "Landmarks Only",
+                            isOn: model.registrationLandmarksOnly,
+                            compact: true,
+                            helpText: "When ON, passes --landmarks-only to fit directly from BigWarp landmarks without automatic refinement"
+                        ) {
+                            model.registrationLandmarksOnly.toggle()
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                // Row 3: Fiji BigWarp & bUnwarpJ Bridges + Partner Dimensions Badge
+                HStack(spacing: 6) {
+                    Button {
+                        model.launchFijiBigWarp()
+                    } label: {
+                        Label("Fiji BigWarp…", systemImage: "arrow.up.forward.app")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(!hasPartner)
+                    .help("Open Primary & Partner in Fiji BigWarp for interactive landmark refinement")
+
+                    Button {
+                        model.launchFijiBUnwarpJ()
+                    } label: {
+                        Label("Fiji bUnwarpJ…", systemImage: "grid")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(!hasPartner)
+                    .help("Open Primary & Partner in Fiji bUnwarpJ and watch for saved *_direct_transf.txt transforms")
+
+                    Button {
+                        model.presentImportBUnwarpJTransformPanel()
+                    } label: {
+                        Label("Import bUnwarpJ .txt…", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(model.bundle == nil)
+                    .help("Load any Fiji bUnwarpJ raw dense or cubic B-spline transform .txt into live 60 fps GPU warp")
+
+                    Spacer(minLength: 4)
+
+                    if let primary = model.bundle, let partner = model.compareBundle, model.compareSource == .externalPartner {
+                        let mismatch = (partner.width != primary.width || partner.height != primary.height)
+                        Text(verbatim: mismatch
+                             ? "\(partner.width)×\(partner.height) → \(primary.width)×\(primary.height)"
+                             : "\(partner.width)×\(partner.height) · \(partner.channels.count) ch")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(mismatch ? Darkroom.amber : Darkroom.secondary)
+                        Button("Clear") {
+                            model.clearExternalPartnerCompare()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                    }
+                }
+
+                if let status = model.spatialRefitStatus ?? model.lastRefitStatus {
+                    HStack(spacing: 6) {
+                        if model.isRefittingRegistration {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.75)
+                        }
+                        Text(verbatim: status)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(Darkroom.secondary)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.top, 1)
+                }
+            }
+        }
+    }
+
+    private var partnerCompareCard: some View {
+        sectionCard(title: "Compare Mode", icon: "rectangle.split.2x1") {
+            HStack(spacing: 6) {
+                compareModeButton("Off", mode: .off)
+                compareModeButton("Wipe", mode: .wipe)
+                compareModeButton("Residual", mode: .difference)
+                compareModeButton("Anaglyph (C/M)", mode: .anaglyph)
+                compareModeButton("Overlay", mode: .partnerOverlay)
+                Button {
+                    model.activateSideBySideCompare()
+                } label: {
+                    Text("Side-by-Side")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSideBySideCompareActive))
+                .disabled(!model.hasExternalPartnerChannels)
+                .help("2-Up synchronized Primary (left) & Partner (right) view for landmark placement")
+                Spacer(minLength: 4)
+            }
+
+            if model.isSideBySideCompareActive {
+                HStack(spacing: 10) {
+                    legendDot(Color(hex: 0x56B4D3), "Left: Fixed (\(model.compareLabels.current))")
+                    legendDot(Color(red: 1.00, green: 0.22, blue: 0.88), "Right: Moving (\(model.compareLabels.partner))")
+                }
+                .font(.system(size: 10, design: .monospaced))
+                .padding(.top, 2)
+            } else if model.activeCompare == .anaglyph {
+                HStack(spacing: 12) {
+                    legendDot(Color(hex: 0x56B4D3), "Cyan: \(model.compareLabels.current)")
+                    legendDot(Color(red: 1.00, green: 0.22, blue: 0.88), "Magenta: \(model.compareLabels.partner)")
+                    legendDot(.white, "White: Aligned")
+                }
+                .font(.system(size: 10, design: .monospaced))
+                .padding(.top, 2)
+            } else if model.activeCompare == .partnerOverlay {
+                HStack(spacing: 8) {
+                    Text("Partner Composite Opacity")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Darkroom.secondary)
+                    Slider(value: Binding(
+                        get: { Double(model.partnerOverlayOpacity) },
+                        set: { model.partnerOverlayOpacity = Float($0); model.requestRedraw() }
+                    ), in: 0.05...1.0)
+                    .frame(width: 150)
+                    Text(verbatim: "\(Int((model.partnerOverlayOpacity * 100).rounded()))%")
+                        .font(Darkroom.mono)
+                        .foregroundStyle(Darkroom.text)
+                        .frame(width: 40, alignment: .trailing)
+                }
+                .padding(.top, 2)
+            } else if model.activeCompare == .difference {
+                HStack(spacing: 8) {
+                    Text("Residual Gain")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Darkroom.secondary)
+                    Slider(value: Binding(
+                        get: { Double(model.diffGain) },
+                        set: { model.setDiffGain(Float($0)) }
+                    ), in: 1...10, step: 1)
+                    .frame(width: 140)
+                    Text(verbatim: "\(Int(model.diffGain))×")
+                        .font(Darkroom.mono)
+                        .foregroundStyle(Darkroom.text)
+                }
+            }
+        }
+    }
+
+    private var liveGPUWarpCard: some View {
+        let activePts = model.bigWarpLandmarks.filter(\.active).count
+        let disabledModes: Set<PartnerLiveWarpMode> = {
+            var set: Set<PartnerLiveWarpMode> = []
+            if activePts < 3 && model.partnerLiveWarpMode != .landmarkAffine { set.insert(.landmarkAffine) }
+            if activePts < 4 && model.partnerLiveWarpMode != .landmarkTPS { set.insert(.landmarkTPS) }
+            return set
+        }()
+        let maxShift = max(250.0, Double(max(model.bundle?.width ?? 512, model.bundle?.height ?? 512)) * 0.5)
+
+        return sectionCard(title: "Live 60 fps GPU Warp & Alignment", icon: "slider.horizontal.3") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    DarkroomSegmentedSwitch(
+                        options: PartnerLiveWarpMode.allCases.map { ($0, $0.shortLabel) },
+                        selection: model.partnerLiveWarpMode,
+                        compact: true,
+                        disabledValues: disabledModes,
+                        helpText: "Switch live 60 fps Metal GPU transform: Manual Nudge, Live Affine (≥3 pts), Live TPS (≥4 pts), or Fiji bUnwarpJ field"
+                    ) { mode in
+                        model.setPartnerLiveWarpMode(mode)
+                    }
+
+                    liveWarpResidualBadge
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        model.runAutoRegisterPartnerWithDIPSSpatial(backend: model.registrationBackend.rawValue)
+                    } label: {
+                        Label("Apply to Partner (dips-spatial)", systemImage: "checkmark.circle")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .disabled(model.isRefittingRegistration)
+                    .help("Bake multi-channel 16-bit warped Partner TIFF and dense error map via dips-spatial")
+                }
+
+                if model.partnerLiveWarpMode == .manualNudge {
+                    HStack(spacing: 12) {
+                        nudgeSlider(
+                            label: "ΔX px",
+                            value: Binding(
+                                get: { model.partnerNudge.dxPx },
+                                set: { model.partnerNudge.dxPx = $0; model.requestRedraw() }
+                            ),
+                            range: -maxShift...maxShift,
+                            step: 0.5,
+                            format: "%+.1f px"
+                        )
+                        nudgeSlider(
+                            label: "ΔY px",
+                            value: Binding(
+                                get: { model.partnerNudge.dyPx },
+                                set: { model.partnerNudge.dyPx = $0; model.requestRedraw() }
+                            ),
+                            range: -maxShift...maxShift,
+                            step: 0.5,
+                            format: "%+.1f px"
+                        )
+                    }
+                    HStack(spacing: 12) {
+                        nudgeSlider(
+                            label: "Δθ °",
+                            value: Binding(
+                                get: { model.partnerNudge.dthetaDeg },
+                                set: { model.partnerNudge.dthetaDeg = $0; model.requestRedraw() }
+                            ),
+                            range: -180...180,
+                            step: 0.25,
+                            format: "%+.2f°"
+                        )
+                        nudgeSlider(
+                            label: "Scale",
+                            value: Binding(
+                                get: { model.partnerNudge.dscale },
+                                set: { model.partnerNudge.dscale = $0; model.requestRedraw() }
+                            ),
+                            range: 0.10...4.0,
+                            step: 0.002,
+                            format: "%.3f×"
+                        )
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            model.partnerNudge.flipX.toggle()
+                            model.requestRedraw()
+                        } label: {
+                            Label("Flip H", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.partnerNudge.flipX))
+
+                        Button {
+                            model.partnerNudge.flipY.toggle()
+                            model.requestRedraw()
+                        } label: {
+                            Label("Flip V", systemImage: "arrow.up.and.down.righttriangle.up.righttriangle.down")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.partnerNudge.flipY))
+
+                        Spacer(minLength: 8)
+
+                        Button("Reset Alignment") {
+                            model.resetPartnerNudge()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .disabled(model.partnerNudge.isIdentity)
+
+                        Button {
+                            model.savePartnerNudgeToBundle()
+                        } label: {
+                            Label("Save to Bundle", systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .disabled(model.spatialBundle == nil)
+                    }
+                } else if model.partnerLiveWarpMode == .externalField {
+                    HStack(spacing: 8) {
+                        Text(verbatim: model.loadedBUnwarpJURL.map { "Active field: \($0.lastPathComponent)" } ?? "No bUnwarpJ transform loaded yet.")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Darkroom.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button("Load Different .txt…") {
+                            model.presentImportBUnwarpJTransformPanel()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                    }
+                } else {
+                    Text(verbatim: model.partnerLiveWarpMode == .landmarkTPS
+                         ? "Live 60 fps Thin-Plate Spline GPU warp recomputes automatically as you add, toggle, or remove landmarks."
+                         : "Live 60 fps 2D Affine GPU warp updates automatically from your active BigWarp landmarks (≥ 3 pts).")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Darkroom.tertiary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var liveWarpResidualBadge: some View {
+        switch model.partnerLiveWarpMode {
+        case .manualNudge:
+            if !model.partnerNudge.isIdentity {
+                Text(verbatim: String(format: "Δ%.0f,%.0f · %.2f×", model.partnerNudge.dxPx, model.partnerNudge.dyPx, model.partnerNudge.dscale))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Darkroom.amber)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Capsule().fill(Darkroom.amber.opacity(0.14)))
+            }
+        case .landmarkAffine:
+            if let fit = model.lastAffineFit {
+                let good = fit.medianResidualUm <= 1.0
+                Text(verbatim: String(format: "Med %.2f µm · P95 %.2f µm", fit.medianResidualUm, fit.p95ResidualUm))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(good ? WorkbenchPalette.emerald : Darkroom.amber)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Capsule().fill((good ? WorkbenchPalette.emerald : Darkroom.amber).opacity(0.14)))
+            } else {
+                Text("Need ≥ 3 pts")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+        case .landmarkTPS:
+            if let field = model.activeWarpField {
+                Text(verbatim: "\(field.sourceLabel) · \(field.gridWidth)×\(field.gridHeight)")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Darkroom.text)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Capsule().fill(Color.white.opacity(0.08)))
+            } else {
+                Text("Need ≥ 4 pts")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Darkroom.amber)
+            }
+        case .externalField:
+            if let field = model.activeWarpField {
+                Text(verbatim: "\(field.gridWidth)×\(field.gridHeight) GPU Field")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(WorkbenchPalette.emerald)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
+            }
+        }
     }
 
     // MARK: - Small UI Helpers
 
     private func compareModeButton(_ title: String, mode: StageCompareMode) -> some View {
         Button(title) {
-            model.setCompare(mode)
+            model.selectRegistrationCompareMode(mode)
         }
-        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.activeCompare == mode))
-        .disabled(mode != .off && !model.canCompare)
+        .buttonStyle(DarkroomButtonStyle(compact: true, active: !model.isSideBySideCompareActive && model.activeCompare == mode))
+        .disabled(mode != .off && !model.hasPartnerAvailable)
     }
 
     private func nudgeSlider(
@@ -2062,11 +2613,58 @@ struct SpatialWorkbenchView: View {
         }
     }
 
+    private var staleMaskDiffNoticeBadge: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(Darkroom.amber)
+            Text("Stats reflect original bundle mask pair")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(Darkroom.amber)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Darkroom.amber.opacity(0.12)))
+    }
+
     private func legendDot(_ color: Color, _ label: String) -> some View {
         HStack(spacing: 4) {
             Circle().fill(color).frame(width: 7, height: 7)
             Text(verbatim: label).foregroundStyle(Darkroom.secondary)
         }
+    }
+
+    private func instrumentReadoutStrip(
+        _ items: [(label: String, value: String, accent: Color, help: String?)]
+    ) -> some View {
+        HStack(spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                if idx > 0 {
+                    Rectangle()
+                        .fill(Darkroom.hairline)
+                        .frame(width: 0.5)
+                        .padding(.vertical, 6)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: item.label)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .lineLimit(1)
+                    Text(verbatim: item.value)
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(item.accent)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(item.help ?? item.label)
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private func metricChip(_ label: String, _ value: String, accent: Color) -> some View {
@@ -2085,7 +2683,7 @@ struct SpatialWorkbenchView: View {
     }
 
     private func sectionCard<Content: View>(title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.system(size: 11, weight: .semibold))
@@ -2096,10 +2694,9 @@ struct SpatialWorkbenchView: View {
             }
             content()
         }
-        .padding(12)
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 9).fill(Darkroom.card.opacity(0.85)))
-        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 }
 
@@ -2112,7 +2709,7 @@ private struct SpatialStabilityHistogramCanvas: View {
         Canvas { ctx, size in
             let bgRect = CGRect(origin: .zero, size: size)
             let bgPath = Path(roundedRect: bgRect, cornerRadius: 6)
-            ctx.fill(bgPath, with: .color(Color.black.opacity(0.45)))
+            ctx.fill(bgPath, with: .color(Darkroom.well))
 
             let padL: CGFloat = 40
             let padR: CGFloat = 10
@@ -2122,7 +2719,7 @@ private struct SpatialStabilityHistogramCanvas: View {
             let plotH = max(1, size.height - padT - padB)
             let binCount = max(1, bins.count)
             let maxCount = max(1, bins.max() ?? 1)
-            let cyan = Color(red: 0.14, green: 0.92, blue: 1.00)
+            let midTone = Color.white.opacity(0.58)
 
             // Subtle horizontal gridlines
             for frac in [0.5, 1.0] {
@@ -2139,17 +2736,18 @@ private struct SpatialStabilityHistogramCanvas: View {
             if xHi > xLo {
                 ctx.fill(
                     Path(CGRect(x: xLo, y: padT, width: xHi - xLo, height: plotH)),
-                    with: .color(cyan.opacity(0.11))
+                    with: .color(Color.white.opacity(0.07))
                 )
             }
 
-            // Histogram bars
+            // Histogram bars (strict >= 2 pt minimum height for non-zero bins so small counts remain visible next to 2.8k)
             let barW = plotW / CGFloat(binCount)
+            let minNonZeroBarH: CGFloat = 2.0
             for i in 0..<binCount {
                 let c = bins[i]
                 guard c > 0 else { continue }
                 let frac = CGFloat(c) / CGFloat(maxCount)
-                let h = max(2, frac * plotH)
+                let h = max(minNonZeroBarH, frac * plotH)
                 let center = (Double(i) + 0.5) / Double(binCount)
                 let inside = (center >= minStability - 1e-6 && center <= maxStability + 1e-6)
                     || (minStability == 0 && maxStability == 0 && i == 0)
@@ -2157,7 +2755,7 @@ private struct SpatialStabilityHistogramCanvas: View {
                 if center < 0.40 {
                     activeColor = Darkroom.amber
                 } else if center < 0.75 {
-                    activeColor = cyan
+                    activeColor = midTone
                 } else {
                     activeColor = WorkbenchPalette.emerald
                 }
@@ -2167,23 +2765,24 @@ private struct SpatialStabilityHistogramCanvas: View {
                     width: max(1.2, barW - 1.2),
                     height: h
                 )
+                let barCorner: CGFloat = h <= 2.5 ? 0.6 : 1.2
                 ctx.fill(
-                    Path(roundedRect: rect, cornerRadius: 1.2),
-                    with: .color(inside ? activeColor.opacity(0.86) : Color.white.opacity(0.16))
+                    Path(roundedRect: rect, cornerRadius: barCorner),
+                    with: .color(inside ? activeColor.opacity(0.90) : Color.white.opacity(0.18))
                 )
             }
 
-            // Baseline axis
+            // Baseline axis placed cleanly beneath non-zero bars so 2 pt bars are never clipped
             var basePath = Path()
-            basePath.move(to: CGPoint(x: padL, y: padT + plotH))
-            basePath.addLine(to: CGPoint(x: padL + plotW, y: padT + plotH))
+            basePath.move(to: CGPoint(x: padL, y: padT + plotH + 0.5))
+            basePath.addLine(to: CGPoint(x: padL + plotW, y: padT + plotH + 0.5))
             ctx.stroke(basePath, with: .color(Color.white.opacity(0.18)), lineWidth: 0.8)
 
             // Active S_mc min/max vertical markers
             var loLine = Path()
             loLine.move(to: CGPoint(x: xLo, y: padT - 2))
             loLine.addLine(to: CGPoint(x: xLo, y: padT + plotH))
-            ctx.stroke(loLine, with: .color(cyan.opacity(0.92)), lineWidth: 1.5)
+            ctx.stroke(loLine, with: .color(Color.white.opacity(0.85)), lineWidth: 1.5)
 
             var hiLine = Path()
             hiLine.move(to: CGPoint(x: xHi, y: padT - 2))

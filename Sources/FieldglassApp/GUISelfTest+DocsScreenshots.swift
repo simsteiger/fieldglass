@@ -988,13 +988,19 @@ extension GUISelfTest {
 
             // 12. fg_12_spots_min_width.png — Spots (Layers & Table) at 960x680 with 3-ch spots + Compartments + Overlap
             model.activeSpotsTab = .layers
+            let spotsTableFlag = PreviewReadyFlag()
             await captureWindowPNG(
-                SpotManagerView(model: model),
+                SpotManagerView(
+                    model: model,
+                    onTableReady: { spotsTableFlag.ready = true }
+                ),
                 size: CGSize(width: 960, height: 680),
-                waitMs: 560,
+                waitMs: 240,
+                maxWaitMs: 3_000,
+                readyCheck: { spotsTableFlag.ready },
                 to: outDir.appendingPathComponent("fg_12_spots_min_width.png")
             )
-            print("  AUDIT [12/14] fg_12_spots_min_width.png")
+            print("  AUDIT [12/14] fg_12_spots_min_width.png (ready=\(spotsTableFlag.ready))")
 
             // 13. fg_13_export_measurements.png — Export Studio (1180x760) on Measurements tab (Custom Summary Table)
             model.sharedSummaryConfig = .publication
@@ -1178,11 +1184,12 @@ extension GUISelfTest {
                         if r2 < 1.0 {
                             let core = 1.0 - r2
                             let tex = 0.86 + 0.14 * sin(xf * 0.24 + Double(nIdx)) * cos(yf * 0.21 + zf * 0.7)
-                            // Dark nucleolus cavity inside primary nucleus
+                            // Smooth nucleolus cavity with soft radial falloff inside primary nucleus
                             let ndx = (xf - (nuc.cx - 10.0)) / 9.5
                             let ndy = (yf - (nuc.cy - 5.0)) / 8.5
                             let ndz = (zf - nuc.cz) / 1.7
-                            let nucleolus = (nIdx == 0 && (ndx * ndx + ndy * ndy + ndz * ndz) < 1.0) ? 0.45 : 1.0
+                            let nr2 = ndx * ndx + ndy * ndy + ndz * ndz
+                            let nucleolus = (nIdx == 0) ? (1.0 - 0.52 * exp(-nr2 * 1.65)) : 1.0
                             dVal = max(dVal, 220.0 + 25_000.0 * core * tex * nucleolus)
                         }
                         // 3D cytoplasmic actin shell & cortical arcs

@@ -1004,6 +1004,16 @@ public enum SummaryTableEngine {
             let showMedianCol = metrics.contains(.median)
             let showMinCol = metrics.contains(.min)
             let showMaxCol = metrics.contains(.max)
+            let chHasCorrMean = Set(orderedChannelLabels.filter { chLabel in
+                normalizedROIs.contains { r in
+                    r.channels.contains { $0.label == chLabel && $0.stat.correctedMean != nil }
+                }
+            })
+            let chHasCTCF = Set(orderedChannelLabels.filter { chLabel in
+                normalizedROIs.contains { r in
+                    r.channels.contains { $0.label == chLabel && $0.stat.ctcf != nil }
+                }
+            })
             let channelsWithSpots: [String] = {
                 guard config.includeSpots, hasROISpots, isMultiChannel else { return [] }
                 return orderedChannelLabels.filter { chLabel in
@@ -1058,6 +1068,12 @@ public enum SummaryTableEngine {
                     }
                     if config.includeIntDen {
                         pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_intden", title: "\(chLabel) IntDen", isNumeric: true))
+                    }
+                    if chHasCorrMean.contains(chLabel) {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_corr_mean", title: "\(chLabel) Corr Mean", isNumeric: true))
+                    }
+                    if chHasCTCF.contains(chLabel) {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_ctcf", title: "\(chLabel) CTCF", isNumeric: true))
                     }
                 }
             }
@@ -1155,16 +1171,54 @@ public enum SummaryTableEngine {
                                 sortValues.append(ch.median.isFinite ? ch.median : nil)
                             }
                             if showMinCol {
-                                cells.append(String(ch.minValue))
-                                sortValues.append(Double(ch.minValue))
+                                if ch.minPhysical.isFinite {
+                                    let str = abs(ch.minPhysical - Double(ch.minValue)) > 1e-6
+                                        ? (abs(ch.minPhysical) > 0 && (abs(ch.minPhysical) < 1e-2 || abs(ch.minPhysical) >= 1e7)
+                                            ? String(format: "%.6g", ch.minPhysical)
+                                            : String(format: "%.3f", ch.minPhysical))
+                                        : String(ch.minValue)
+                                    cells.append(str)
+                                    sortValues.append(ch.minPhysical)
+                                } else {
+                                    cells.append(String(ch.minValue))
+                                    sortValues.append(Double(ch.minValue))
+                                }
                             }
                             if showMaxCol {
-                                cells.append(String(ch.maxValue))
-                                sortValues.append(Double(ch.maxValue))
+                                if ch.maxPhysical.isFinite {
+                                    let str = abs(ch.maxPhysical - Double(ch.maxValue)) > 1e-6
+                                        ? (abs(ch.maxPhysical) > 0 && (abs(ch.maxPhysical) < 1e-2 || abs(ch.maxPhysical) >= 1e7)
+                                            ? String(format: "%.6g", ch.maxPhysical)
+                                            : String(format: "%.3f", ch.maxPhysical))
+                                        : String(ch.maxValue)
+                                    cells.append(str)
+                                    sortValues.append(ch.maxPhysical)
+                                } else {
+                                    cells.append(String(ch.maxValue))
+                                    sortValues.append(Double(ch.maxValue))
+                                }
                             }
                             if config.includeIntDen {
                                 cells.append(ch.intDen.isFinite ? String(format: "%.1f", ch.intDen) : "")
                                 sortValues.append(ch.intDen.isFinite ? ch.intDen : nil)
+                            }
+                            if chHasCorrMean.contains(chLabel) {
+                                if let cm = ch.correctedMean, cm.isFinite {
+                                    cells.append(String(format: "%.2f", cm))
+                                    sortValues.append(cm)
+                                } else {
+                                    cells.append("")
+                                    sortValues.append(nil)
+                                }
+                            }
+                            if chHasCTCF.contains(chLabel) {
+                                if let ctcf = ch.ctcf, ctcf.isFinite {
+                                    cells.append(String(format: "%.1f", ctcf))
+                                    sortValues.append(ctcf)
+                                } else {
+                                    cells.append("")
+                                    sortValues.append(nil)
+                                }
                             }
                         } else {
                             cells.append(""); sortValues.append(nil)
@@ -1173,6 +1227,8 @@ public enum SummaryTableEngine {
                             if showMinCol { cells.append(""); sortValues.append(nil) }
                             if showMaxCol { cells.append(""); sortValues.append(nil) }
                             if config.includeIntDen { cells.append(""); sortValues.append(nil) }
+                            if chHasCorrMean.contains(chLabel) { cells.append(""); sortValues.append(nil) }
+                            if chHasCTCF.contains(chLabel) { cells.append(""); sortValues.append(nil) }
                         }
                     }
                 }
@@ -1291,15 +1347,17 @@ public enum SummaryTableEngine {
         func appendChannelIntensityAndSpots(
             idPrefix: String,
             groupLabel: String,
-            matching: [ChannelROIMeasurement]
+            matching: [(isBackground: Bool, stat: ChannelROIMeasurement)],
+            excludeBackgroundForCorrected: Bool = true
         ) {
             guard !matching.isEmpty else { return }
+            let stats = matching.map(\.stat)
             if config.includeIntensity {
                 rows.append(makeDistributionRow(
                     id: "\(idPrefix).mean",
                     groupLabel: groupLabel,
                     metricLabel: "Mean Intensity",
-                    values: matching.map(\.mean),
+                    values: stats.map(\.mean),
                     metrics: metrics,
                     decimals: 2
                 ))
@@ -1307,7 +1365,7 @@ public enum SummaryTableEngine {
                     id: "\(idPrefix).median",
                     groupLabel: groupLabel,
                     metricLabel: "Median Intensity",
-                    values: matching.map(\.median),
+                    values: stats.map(\.median),
                     metrics: metrics,
                     decimals: 1
                 ))
@@ -1315,7 +1373,7 @@ public enum SummaryTableEngine {
                     id: "\(idPrefix).sd",
                     groupLabel: groupLabel,
                     metricLabel: "StdDev Intensity",
-                    values: matching.map(\.stdDev),
+                    values: stats.map(\.stdDev),
                     metrics: metrics,
                     decimals: 2
                 ))
@@ -1323,13 +1381,41 @@ public enum SummaryTableEngine {
                     id: "\(idPrefix).intden",
                     groupLabel: groupLabel,
                     metricLabel: "IntDen",
-                    values: matching.map(\.intDen),
+                    values: stats.map(\.intDen),
                     metrics: metrics,
                     decimals: 1
                 ))
+                let corrMeans = matching.compactMap { item -> Double? in
+                    if excludeBackgroundForCorrected && item.isBackground { return nil }
+                    return item.stat.correctedMean
+                }
+                if !corrMeans.isEmpty {
+                    rows.append(makeDistributionRow(
+                        id: "\(idPrefix).corr_mean",
+                        groupLabel: groupLabel,
+                        metricLabel: "Corr Mean",
+                        values: corrMeans,
+                        metrics: metrics,
+                        decimals: 2
+                    ))
+                }
+                let ctcfs = matching.compactMap { item -> Double? in
+                    if excludeBackgroundForCorrected && item.isBackground { return nil }
+                    return item.stat.ctcf
+                }
+                if !ctcfs.isEmpty {
+                    rows.append(makeDistributionRow(
+                        id: "\(idPrefix).ctcf",
+                        groupLabel: groupLabel,
+                        metricLabel: "CTCF",
+                        values: ctcfs,
+                        metrics: metrics,
+                        decimals: 1
+                    ))
+                }
             }
             if config.includeSpots {
-                let chSpots = matching.compactMap { $0.spotCount.map(Double.init) }
+                let chSpots = stats.compactMap { $0.spotCount.map(Double.init) }
                 if !chSpots.isEmpty {
                     rows.append(makeDistributionRow(
                         id: "\(idPrefix).spots",
@@ -1348,14 +1434,18 @@ public enum SummaryTableEngine {
         case .byChannel:
             appendGeometryAndTotalSpots(idPrefix: "roi.dedup", groupLabel: "All ROIs", subset: normalizedROIs)
             for chLabel in orderedChannelLabels {
-                let matching = normalizedROIs.flatMap { r in r.channels.filter { $0.label == chLabel }.map(\.stat) }
+                let matching = normalizedROIs.flatMap { r in
+                    r.channels.filter { $0.label == chLabel }.map { (isBackground: r.result.isBackground, stat: $0.stat) }
+                }
                 appendChannelIntensityAndSpots(idPrefix: "roi.ch.\(chLabel)", groupLabel: chLabel, matching: matching)
             }
 
         case .overall:
             appendGeometryAndTotalSpots(idPrefix: "roi.overall", groupLabel: "Overall", subset: normalizedROIs)
             for chLabel in orderedChannelLabels {
-                let matching = normalizedROIs.flatMap { r in r.channels.filter { $0.label == chLabel }.map(\.stat) }
+                let matching = normalizedROIs.flatMap { r in
+                    r.channels.filter { $0.label == chLabel }.map { (isBackground: r.result.isBackground, stat: $0.stat) }
+                }
                 let chGroup = isMultiChannel ? "Overall · \(chLabel)" : "Overall"
                 appendChannelIntensityAndSpots(idPrefix: "roi.overall.\(chLabel)", groupLabel: chGroup, matching: matching)
             }
@@ -1372,7 +1462,8 @@ public enum SummaryTableEngine {
                     appendChannelIntensityAndSpots(
                         idPrefix: "\(prefix).\(ch.label)",
                         groupLabel: chGroup,
-                        matching: [ch.stat]
+                        matching: [(isBackground: r.result.isBackground, stat: ch.stat)],
+                        excludeBackgroundForCorrected: false
                     )
                 }
             }
@@ -1388,7 +1479,9 @@ public enum SummaryTableEngine {
                 guard !subset.isEmpty else { continue }
                 appendGeometryAndTotalSpots(idPrefix: idPrefix, groupLabel: flagLabel, subset: subset)
                 for chLabel in orderedChannelLabels {
-                    let matching = subset.flatMap { r in r.channels.filter { $0.label == chLabel }.map(\.stat) }
+                    let matching = subset.flatMap { r in
+                        r.channels.filter { $0.label == chLabel }.map { (isBackground: r.result.isBackground, stat: $0.stat) }
+                    }
                     let chGroup = isMultiChannel ? "\(flagLabel) · \(chLabel)" : flagLabel
                     appendChannelIntensityAndSpots(idPrefix: "\(idPrefix).\(chLabel)", groupLabel: chGroup, matching: matching)
                 }
@@ -1527,6 +1620,22 @@ public enum SummaryTableEngine {
         let hasCalibratedArea = allObjects.contains { $0.areaUm2 != nil }
         let hasAnyMaskSpots = allObjects.contains { $0.spotCount != nil }
         let hasAnyFlaggedMask = allObjects.contains(where: \.isFlagged)
+        let maskChHasCorrMean = Set(orderedChannelLabels.filter { chLabel in
+            allObjects.contains { obj in
+                obj.channels.contains {
+                    normalizeChannelLabel($0.channelLabel, index: $0.channelIndex) == chLabel
+                        && $0.correctedMean != nil
+                }
+            }
+        })
+        let maskChHasCTCF = Set(orderedChannelLabels.filter { chLabel in
+            allObjects.contains { obj in
+                obj.channels.contains {
+                    normalizeChannelLabel($0.channelLabel, index: $0.channelIndex) == chLabel
+                        && $0.ctcf != nil
+                }
+            }
+        })
 
         if effectiveGrouping == .perMaskLayerPivot {
             let showMedianCol = metrics.contains(.median)
@@ -1572,6 +1681,12 @@ public enum SummaryTableEngine {
                     }
                     if config.includeIntDen {
                         pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_intden", title: "\(chLabel) IntDen", isNumeric: true))
+                    }
+                    if maskChHasCorrMean.contains(chLabel) {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_corr_mean", title: "\(chLabel) Corr Mean", isNumeric: true))
+                    }
+                    if maskChHasCTCF.contains(chLabel) {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_ctcf", title: "\(chLabel) CTCF", isNumeric: true))
                     }
                 }
             }
@@ -1661,9 +1776,16 @@ public enum SummaryTableEngine {
                         cells.append(String(format: "%.2f", meanSpots)); sortValues.append(meanSpots)
                         cells.append(String(format: "%.1f", pctPos)); sortValues.append(pctPos)
                         if config.includeSpotDensity && hasCalibratedArea {
-                            let totalArea = areaUmValues.reduce(0.0, +)
-                            if totalArea > 0 {
-                                let dens = (Double(totalSpots) / totalArea) * 100.0
+                            // Sum spots and calibrated area strictly over objects with non-nil spot counts.
+                            var measuredSpots = 0
+                            var measuredArea = 0.0
+                            for obj in sub {
+                                guard let sc = obj.spotCount, let area = obj.areaUm2, area.isFinite, area > 0 else { continue }
+                                measuredSpots += sc
+                                measuredArea += area
+                            }
+                            if measuredArea > 0 {
+                                let dens = (Double(measuredSpots) / measuredArea) * 100.0
                                 cells.append(String(format: "%.2f", dens)); sortValues.append(dens)
                             } else {
                                 cells.append(""); sortValues.append(nil)
@@ -1713,11 +1835,29 @@ public enum SummaryTableEngine {
                                     cells.append(""); sortValues.append(nil)
                                 }
                             }
+                            if maskChHasCorrMean.contains(chLabel) {
+                                let corrStats = computeStats(chStats.compactMap(\.correctedMean))
+                                if let mCM = corrStats.mean {
+                                    cells.append(String(format: "%.2f", mCM)); sortValues.append(mCM)
+                                } else {
+                                    cells.append(""); sortValues.append(nil)
+                                }
+                            }
+                            if maskChHasCTCF.contains(chLabel) {
+                                let ctcfStats = computeStats(chStats.compactMap(\.ctcf))
+                                if let mCTCF = ctcfStats.mean {
+                                    cells.append(String(format: "%.1f", mCTCF)); sortValues.append(mCTCF)
+                                } else {
+                                    cells.append(""); sortValues.append(nil)
+                                }
+                            }
                         } else {
                             cells.append(""); sortValues.append(nil)
                             if config.includeSpreadMetrics { cells.append(""); sortValues.append(nil) }
                             if showMedianCol { cells.append(""); sortValues.append(nil) }
                             if config.includeIntDen { cells.append(""); sortValues.append(nil) }
+                            if maskChHasCorrMean.contains(chLabel) { cells.append(""); sortValues.append(nil) }
+                            if maskChHasCTCF.contains(chLabel) { cells.append(""); sortValues.append(nil) }
                         }
                     }
                 }
@@ -1812,6 +1952,12 @@ public enum SummaryTableEngine {
                     if config.includeIntDen {
                         pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_intden", title: "\(chLabel) IntDen", isNumeric: true))
                     }
+                    if maskChHasCorrMean.contains(chLabel) {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_corr_mean", title: "\(chLabel) Corr Mean", isNumeric: true))
+                    }
+                    if maskChHasCTCF.contains(chLabel) {
+                        pivotCols.append(SummaryColumn(id: "ch_\(cIdx)_ctcf", title: "\(chLabel) CTCF", isNumeric: true))
+                    }
                 }
             }
             if hasAnyFlaggedMask {
@@ -1896,16 +2042,54 @@ public enum SummaryTableEngine {
                                 sortValues.append(ch.median.isFinite ? ch.median : nil)
                             }
                             if showMinCol {
-                                cells.append(String(ch.minValue))
-                                sortValues.append(Double(ch.minValue))
+                                if ch.minPhysical.isFinite {
+                                    let str = abs(ch.minPhysical - Double(ch.minValue)) > 1e-6
+                                        ? (abs(ch.minPhysical) > 0 && (abs(ch.minPhysical) < 1e-2 || abs(ch.minPhysical) >= 1e7)
+                                            ? String(format: "%.6g", ch.minPhysical)
+                                            : String(format: "%.3f", ch.minPhysical))
+                                        : String(ch.minValue)
+                                    cells.append(str)
+                                    sortValues.append(ch.minPhysical)
+                                } else {
+                                    cells.append(String(ch.minValue))
+                                    sortValues.append(Double(ch.minValue))
+                                }
                             }
                             if showMaxCol {
-                                cells.append(String(ch.maxValue))
-                                sortValues.append(Double(ch.maxValue))
+                                if ch.maxPhysical.isFinite {
+                                    let str = abs(ch.maxPhysical - Double(ch.maxValue)) > 1e-6
+                                        ? (abs(ch.maxPhysical) > 0 && (abs(ch.maxPhysical) < 1e-2 || abs(ch.maxPhysical) >= 1e7)
+                                            ? String(format: "%.6g", ch.maxPhysical)
+                                            : String(format: "%.3f", ch.maxPhysical))
+                                        : String(ch.maxValue)
+                                    cells.append(str)
+                                    sortValues.append(ch.maxPhysical)
+                                } else {
+                                    cells.append(String(ch.maxValue))
+                                    sortValues.append(Double(ch.maxValue))
+                                }
                             }
                             if config.includeIntDen {
                                 cells.append(ch.intDen.isFinite ? String(format: "%.1f", ch.intDen) : "")
                                 sortValues.append(ch.intDen.isFinite ? ch.intDen : nil)
+                            }
+                            if maskChHasCorrMean.contains(chLabel) {
+                                if let cm = ch.correctedMean, cm.isFinite {
+                                    cells.append(String(format: "%.2f", cm))
+                                    sortValues.append(cm)
+                                } else {
+                                    cells.append("")
+                                    sortValues.append(nil)
+                                }
+                            }
+                            if maskChHasCTCF.contains(chLabel) {
+                                if let ctcf = ch.ctcf, ctcf.isFinite {
+                                    cells.append(String(format: "%.1f", ctcf))
+                                    sortValues.append(ctcf)
+                                } else {
+                                    cells.append("")
+                                    sortValues.append(nil)
+                                }
                             }
                         } else {
                             cells.append(""); sortValues.append(nil)
@@ -1914,6 +2098,8 @@ public enum SummaryTableEngine {
                             if showMinCol { cells.append(""); sortValues.append(nil) }
                             if showMaxCol { cells.append(""); sortValues.append(nil) }
                             if config.includeIntDen { cells.append(""); sortValues.append(nil) }
+                            if maskChHasCorrMean.contains(chLabel) { cells.append(""); sortValues.append(nil) }
+                            if maskChHasCTCF.contains(chLabel) { cells.append(""); sortValues.append(nil) }
                         }
                     }
                 }
@@ -2043,6 +2229,28 @@ public enum SummaryTableEngine {
                     metrics: metrics,
                     decimals: 1
                 ))
+                let corrMeans = chStats.compactMap(\.correctedMean)
+                if !corrMeans.isEmpty {
+                    rows.append(makeDistributionRow(
+                        id: "\(idPrefix).corr_mean",
+                        groupLabel: groupLabel,
+                        metricLabel: "Corr Mean",
+                        values: corrMeans,
+                        metrics: metrics,
+                        decimals: 2
+                    ))
+                }
+                let ctcfs = chStats.compactMap(\.ctcf)
+                if !ctcfs.isEmpty {
+                    rows.append(makeDistributionRow(
+                        id: "\(idPrefix).ctcf",
+                        groupLabel: groupLabel,
+                        metricLabel: "CTCF",
+                        values: ctcfs,
+                        metrics: metrics,
+                        decimals: 1
+                    ))
+                }
             }
             if config.includeSpots {
                 let chSpots = chStats.compactMap { $0.spotCount.map(Double.init) }
@@ -2288,7 +2496,14 @@ public enum SummaryTableEngine {
 
         let validAreaUm2: Double? = (areaUm2 != nil && areaUm2!.isFinite && areaUm2! > 0) ? areaUm2 : nil
         let validPxXUm: Double? = (physicalSizeXUm != nil && physicalSizeXUm!.isFinite && physicalSizeXUm! > 0) ? physicalSizeXUm : nil
-        _ = physicalSizeYUm // retained in API signature for isotropic/anisotropic callers
+        let validPxYUm: Double? = {
+            if let y = physicalSizeYUm, y.isFinite, y > 0 { return y }
+            return validPxXUm
+        }()
+        let effectiveGeoPxUm: Double? = {
+            guard let sx = validPxXUm, let sy = validPxYUm else { return nil }
+            return sqrt(sx * sy)
+        }()
         let hasCellIDs = filteredSpots.contains { $0.spot.cellID != nil }
         let hasRatioScalars = (validAreaUm2 != nil) || hasCellIDs
         let hasAnyRows = !filteredSpots.isEmpty || (effectiveGrouping == .byChannel && !orderedChannels.isEmpty)
@@ -2377,11 +2592,14 @@ public enum SummaryTableEngine {
             }
             let fits = matchedPSFs(for: groupSpots)
             if !fits.isEmpty {
-                let hasNm = (validPxXUm != nil) || fits.contains { $0.fwhmXYNm != nil }
+                let hasNm = (effectiveGeoPxUm != nil) || fits.contains { $0.fwhmXYNm != nil }
                 if hasNm {
                     let fwhmNm = fits.compactMap { fit -> Double? in
-                        if let nm = fit.fwhmXYNm { return nm }
-                        return validPxXUm.map { fit.fwhmXYPx * $0 * 1000.0 }
+                        if fit.physicalSizeYUm != nil, let nm = fit.fwhmXYNm { return nm }
+                        if let geoPx = effectiveGeoPxUm {
+                            return fit.fwhmXYPx * geoPx * 1000.0
+                        }
+                        return fit.fwhmXYNm
                     }
                     if !fwhmNm.isEmpty {
                         rows.append(makeDistributionRow(
@@ -2444,7 +2662,8 @@ public enum SummaryTableEngine {
             }
             guard !groupSpots.isEmpty else { return }
 
-            if hasCellIDs {
+            let groupHasCellIDs = groupSpots.contains { $0.spot.cellID != nil }
+            if groupHasCellIDs {
                 let inCellCount = groupSpots.filter(\.spot.isInsideCell).count
                 let pctInCells = (Double(inCellCount) / Double(groupSpots.count)) * 100.0
                 rows.append(makeScalarRow(
@@ -2640,14 +2859,15 @@ public enum SummaryTableEngine {
                 metrics: metrics,
                 decimals: 2
             ))
+            let hasNonIdentityMax = particles.contains { abs($0.maxPhysical - Double($0.maxIntensity)) > 1e-6 }
             rows.append(makeDistributionRow(
                 id: "particles.max_intensity",
                 groupLabel: group,
                 metricLabel: "Max Intensity",
-                values: particles.map { Double($0.maxIntensity) },
+                values: particles.map(\.maxPhysical),
                 metrics: metrics,
-                decimals: 1,
-                isIntegerQuantity: true
+                decimals: hasNonIdentityMax ? 3 : 1,
+                isIntegerQuantity: !hasNonIdentityMax
             ))
             rows.append(makeDistributionRow(
                 id: "particles.intden",
@@ -2748,9 +2968,7 @@ public enum SummaryTableEngine {
 
         var rows: [SummaryRow] = []
         let totalClusters = filteredClusters.count
-        let spotsInOverlaps: Int = isChannelFiltered
-            ? Set(filteredClusters.flatMap { $0.spots.map(\.id) }).count
-            : result.clusterBySpotID.count
+        let spotsInOverlaps = filteredClusters.reduce(0) { $0 + $1.spots.count }
         let totalSpotsConsidered: Int = {
             guard isChannelFiltered else { return result.totalSpotsConsidered }
             var total = 0

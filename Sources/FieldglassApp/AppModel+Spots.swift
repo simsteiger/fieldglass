@@ -126,7 +126,7 @@ extension AppModel {
     }
 
     func toggleSpotLayerVisibility(_ runID: String) {
-        let willShow = hiddenSpotLayerIDs.contains(runID)
+        let willShow = hiddenSpotLayerIDs.contains(runID) || !showSpotiflowOverlay
         recordUndo(willShow ? "Show Spot Layer" : "Hide Spot Layer")
         withImplicitUndoSuppressed {
             if willShow {
@@ -168,12 +168,17 @@ extension AppModel {
             let removedCustom = customSpotiflowRuns.contains { $0.id == runID }
             if removedCustom {
                 customSpotiflowRuns.removeAll { $0.id == runID }
+                excludedSpotIDsByRunID.removeValue(forKey: runID)
+                manualAddedSpotsByRunID.removeValue(forKey: runID)
+                curatedSpotRunsCache = nil
+                spotCurationVersion &+= 1
             } else {
                 removedSpotLayerIDs.insert(runID)
             }
             hiddenSpotLayerIDs.remove(runID)
             spotLayerColors.removeValue(forKey: runID)
             spotLayerCustomNames.removeValue(forKey: runID)
+            showExcludedSpotsInTable = false
 
             if compareSpotiflowRunID == runID {
                 compareSpotiflowRunID = nil
@@ -286,7 +291,8 @@ extension AppModel {
         }()
 
         let useRaw = showRaw
-        let maskPlane = activeMaskLayer?.effectivePlane() ?? b.maskPlane
+        let maskPlane = activeMaskLayer.map { cachedEffectiveMask16Plane(for: $0) } ?? b.maskPlane
+        let maskPlane32 = activeMask32Plane(for: b) ?? b.maskPlane32
         let token = loadToken
         isRunningInstantSpots = true
 
@@ -299,7 +305,8 @@ extension AppModel {
                     params: params,
                     showRaw: useRaw,
                     rois: rois,
-                    maskPlane: maskPlane
+                    maskPlane: maskPlane,
+                    maskPlane32: maskPlane32
                 )
                 return (detected, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
             }.value
@@ -349,6 +356,7 @@ extension AppModel {
                     self.selectedSpotID = nil
                     self.selectedSpotRunID = nil
                     self.hoveredSpotID = nil
+                    self.showExcludedSpotsInTable = false
                     self.clearSpotColocHighlight()
                     self.spotCompartmentHighlightIDs = []
                     self.spotCompartmentHighlightRunID = nil
@@ -408,11 +416,15 @@ extension AppModel {
             }
         }
         do {
+            let sx = bundle.map { Double($0.originalWidth ?? $0.width) / Double(max(1, $0.width)) } ?? 1.0
+            let sy = bundle.map { Double($0.originalHeight ?? $0.height) / Double(max(1, $0.height)) } ?? 1.0
             try RadialSymmetrySpotCaller.exportRSFishCSV(
                 spots: spotsToExport,
                 to: dest,
                 zIndex: displayZ,
-                channelIndexByLabel: chMap
+                channelIndexByLabel: chMap,
+                overviewScaleX: sx,
+                overviewScaleY: sy
             )
             flashStatus("Exported \(Fmt.grouped(spotsToExport.count)) spots -> \(dest.lastPathComponent)")
         } catch {
@@ -482,7 +494,27 @@ extension AppModel {
         return labels
     }
 
-    /// Recomputes `cellID` and per-cell / in-cell counts on all loaded spot runs against the current active mask plane.
+    private nonisolated static func lookupCellID32(
+        atX x: Double,
+        y: Double,
+        mask16: TIFFPlane?,
+        mask32: MaskPlane?
+    ) -> UInt32? {
+        guard x.isFinite, y.isFinite else { return nil }
+        let ix = Int(x.rounded())
+        let iy = Int(y.rounded())
+        if let m32 = mask32, m32.width > 0, m32.height > 0 {
+            let raw = m32.maskLabel32(atX: ix, y: iy)
+            return raw > 0 ? raw : nil
+        }
+        if let m16 = mask16, m16.width > 0, m16.height > 0 {
+            let raw = m16.maskLabel32(atX: ix, y: iy)
+            return raw > 0 ? raw : nil
+        }
+        return nil
+    }
+
+    /// Recomputes `cellID` (lossless 32-bit) and per-cell / in-cell counts on all loaded spot runs against the current active mask plane.
     /// Runs synchronously for small datasets (`<= 5,000` spots) and off `@MainActor` for large spot clouds to prevent UI hitches.
     func rebindSpotCellIDsToActiveMask() {
         spotMaskRebindTask?.cancel()
@@ -497,7 +529,8 @@ extension AppModel {
             + existingCustomRuns.reduce(0) { $0 + $1.dataset.spots.count }
 
         if totalSpots <= 5_000 {
-            let maskPlane: TIFFPlane? = activeMaskLayer?.effectivePlane()
+            let maskPlane32: MaskPlane? = bundle.flatMap { activeMask32Plane(for: $0) } ?? bundle?.maskPlane32
+            let maskPlane: TIFFPlane? = activeMaskLayer.map { cachedEffectiveMask16Plane(for: $0) }
                 ?? (bundle?.isLabelMask == true ? bundle?.channels.first?.plane : bundle?.maskPlane)
 
             if !existingBundleRuns.isEmpty {
@@ -507,7 +540,7 @@ extension AppModel {
                         name: run.name,
                         modelName: run.modelName,
                         directory: run.directory,
-                        dataset: Self.rebindDataset(run.dataset, to: maskPlane)
+                        dataset: Self.rebindDataset(run.dataset, to: maskPlane, maskPlane32: maskPlane32)
                     )
                 }
                 replaceBundleSpotiflowRuns(reboundBundleRuns)
@@ -520,7 +553,7 @@ extension AppModel {
                         name: run.name,
                         modelName: run.modelName,
                         directory: run.directory,
-                        dataset: Self.rebindDataset(run.dataset, to: maskPlane)
+                        dataset: Self.rebindDataset(run.dataset, to: maskPlane, maskPlane32: maskPlane32)
                     )
                 }
                 withImplicitUndoSuppressed {
@@ -528,6 +561,29 @@ extension AppModel {
                 }
             }
 
+            if !manualAddedSpotsByRunID.isEmpty {
+                var reboundManual: [String: [SpotiflowSpot]] = [:]
+                for (rid, list) in manualAddedSpotsByRunID {
+                    reboundManual[rid] = list.map { sp in
+                        let newCellID = Self.lookupCellID32(atX: sp.xPx, y: sp.yPx, mask16: maskPlane, mask32: maskPlane32)
+                        return SpotiflowSpot(
+                            id: sp.id,
+                            xPx: sp.xPx,
+                            yPx: sp.yPx,
+                            zPx: sp.zPx,
+                            probability: sp.probability,
+                            wavelengthNm: sp.wavelengthNm,
+                            channelLabel: sp.channelLabel,
+                            cellID: newCellID,
+                            peakIntensity: sp.peakIntensity
+                        )
+                    }
+                }
+                manualAddedSpotsByRunID = reboundManual
+            }
+
+            curatedSpotRunsCache = nil
+            spotCurationVersion &+= 1
             spotSpatialIndexCache = nil
             spotCellCountsCache = nil
             spotFilterCache = nil
@@ -540,6 +596,7 @@ extension AppModel {
         let snapLoadToken = loadToken
         let myToken = spotMaskRebindToken
         let snapActiveLayer = activeMaskLayer
+        let snapMask32: MaskPlane? = bundle.flatMap { activeMask32Plane(for: $0) } ?? bundle?.maskPlane32
         let snapFallbackMask: TIFFPlane? = (bundle?.isLabelMask == true ? bundle?.channels.first?.plane : bundle?.maskPlane)
         let snapBundleRuns = existingBundleRuns
         let snapCustomRuns = existingCustomRuns
@@ -553,7 +610,7 @@ extension AppModel {
                         name: run.name,
                         modelName: run.modelName,
                         directory: run.directory,
-                        dataset: Self.rebindDataset(run.dataset, to: resolvedMask)
+                        dataset: Self.rebindDataset(run.dataset, to: resolvedMask, maskPlane32: snapMask32)
                     )
                 }
                 let cRuns = snapCustomRuns.map { run in
@@ -562,7 +619,7 @@ extension AppModel {
                         name: run.name,
                         modelName: run.modelName,
                         directory: run.directory,
-                        dataset: Self.rebindDataset(run.dataset, to: resolvedMask)
+                        dataset: Self.rebindDataset(run.dataset, to: resolvedMask, maskPlane32: snapMask32)
                     )
                 }
                 return (bRuns, cRuns)
@@ -598,6 +655,15 @@ extension AppModel {
                     }
                 }
 
+                if !self.manualAddedSpotsByRunID.isEmpty {
+                    let resolvedMask32 = self.bundle.flatMap { self.activeMask32Plane(for: $0) } ?? self.bundle?.maskPlane32
+                    let resolvedMask = self.activeMaskLayer.map { self.cachedEffectiveMask16Plane(for: $0) }
+                        ?? (self.bundle?.isLabelMask == true ? self.bundle?.channels.first?.plane : self.bundle?.maskPlane)
+                    self.rebindManualSpotsToMask(resolvedMask, maskPlane32: resolvedMask32)
+                }
+
+                self.curatedSpotRunsCache = nil
+                self.spotCurationVersion &+= 1
                 self.spotSpatialIndexCache = nil
                 self.spotCellCountsCache = nil
                 self.spotFilterCache = nil
@@ -608,31 +674,46 @@ extension AppModel {
         }
     }
 
-    private nonisolated static func rebindDataset(_ ds: SpotiflowDataset, to maskPlane: TIFFPlane?) -> SpotiflowDataset {
+    private func rebindManualSpotsToMask(_ maskPlane: TIFFPlane?, maskPlane32: MaskPlane? = nil) {
+        guard !manualAddedSpotsByRunID.isEmpty else { return }
+        var reboundManual: [String: [SpotiflowSpot]] = [:]
+        for (rid, list) in manualAddedSpotsByRunID {
+            reboundManual[rid] = list.map { sp in
+                let newCellID = Self.lookupCellID32(atX: sp.xPx, y: sp.yPx, mask16: maskPlane, mask32: maskPlane32)
+                return SpotiflowSpot(
+                    id: sp.id,
+                    xPx: sp.xPx,
+                    yPx: sp.yPx,
+                    zPx: sp.zPx,
+                    probability: sp.probability,
+                    wavelengthNm: sp.wavelengthNm,
+                    channelLabel: sp.channelLabel,
+                    cellID: newCellID,
+                    peakIntensity: sp.peakIntensity
+                )
+            }
+        }
+        manualAddedSpotsByRunID = reboundManual
+        curatedSpotRunsCache = nil
+        spotCurationVersion &+= 1
+    }
+
+    private nonisolated static func rebindDataset(
+        _ ds: SpotiflowDataset,
+        to maskPlane: TIFFPlane?,
+        maskPlane32: MaskPlane? = nil
+    ) -> SpotiflowDataset {
         var newSpots: [SpotiflowSpot] = []
         newSpots.reserveCapacity(ds.spots.count)
-        var spotsPerCell: [UInt16: [Int: Int]] = [:]
-        var totalSpotsPerCell: [UInt16: Int] = [:]
+        var spotsPerCell: [UInt32: [Int: Int]] = [:]
+        var totalSpotsPerCell: [UInt32: Int] = [:]
         var inCellByChannel: [String: Int] = [:]
         var outCellByChannel: [String: Int] = [:]
 
-        let maskW = maskPlane?.width ?? 0
-        let maskH = maskPlane?.height ?? 0
+        let hasMask = (maskPlane32 != nil) || (maskPlane != nil)
 
         for sp in ds.spots {
-            let newCellID: UInt16?
-            if let mask = maskPlane, maskW > 0, maskH > 0 {
-                let ix = Int(sp.xPx.rounded(.down))
-                let iy = Int(sp.yPx.rounded(.down))
-                if ix >= 0, ix < maskW, iy >= 0, iy < maskH,
-                   let raw = mask.sample(x: ix, y: iy), raw > 0 {
-                    newCellID = raw
-                } else {
-                    newCellID = nil
-                }
-            } else {
-                newCellID = nil
-            }
+            let newCellID = lookupCellID32(atX: sp.xPx, y: sp.yPx, mask16: maskPlane, mask32: maskPlane32)
             let updated = SpotiflowSpot(
                 id: sp.id,
                 xPx: sp.xPx,
@@ -649,7 +730,7 @@ extension AppModel {
                 totalSpotsPerCell[cid, default: 0] += 1
                 spotsPerCell[cid, default: [:]][sp.wavelengthNm ?? 0, default: 0] += 1
                 inCellByChannel[sp.channelLabel, default: 0] += 1
-            } else if maskPlane != nil {
+            } else if hasMask {
                 outCellByChannel[sp.channelLabel, default: 0] += 1
             }
         }
@@ -665,7 +746,8 @@ extension AppModel {
                 medianProbability: ch.medianProbability,
                 meanProbability: ch.meanProbability,
                 spotsInCells: inCellByChannel[ch.label] ?? 0,
-                spotsOutsideCells: outCellByChannel[ch.label] ?? 0
+                spotsOutsideCells: outCellByChannel[ch.label] ?? 0,
+                skippedRowCount: ch.skippedRowCount
             )
         }
 
@@ -677,7 +759,8 @@ extension AppModel {
             spotsPerCell: spotsPerCell,
             totalSpotsPerCell: totalSpotsPerCell,
             denseCluster: ds.denseCluster,
-            modelName: ds.modelName
+            modelName: ds.modelName,
+            skippedRowCount: ds.skippedRowCount
         )
     }
 
@@ -697,13 +780,99 @@ extension AppModel {
         return best
     }
 
+    private nonisolated static func rebindDatasetToTargetChannel(
+        _ ds: SpotiflowDataset,
+        channel: LoadedChannel,
+        showRaw: Bool,
+        maskPlane: TIFFPlane?,
+        maskPlane32: MaskPlane? = nil,
+        width: Int,
+        height: Int,
+        samplePeaks: Bool
+    ) -> SpotiflowDataset {
+        let activePlane = (showRaw ? channel.rawPlane : nil) ?? channel.plane
+        var newSpots: [SpotiflowSpot] = []
+        newSpots.reserveCapacity(ds.spots.count)
+        var spotsPerCell: [UInt32: [Int: Int]] = [:]
+        var totalSpotsPerCell: [UInt32: Int] = [:]
+        var probs: [Double] = []
+        probs.reserveCapacity(ds.spots.count)
+        var inCells = 0
+        var outCells = 0
+        let hasMask = (maskPlane32 != nil) || (maskPlane != nil)
+
+        for sp in ds.spots {
+            let peak: UInt16?
+            if samplePeaks, activePlane.width > 0, activePlane.height > 0, sp.xPx.isFinite, sp.yPx.isFinite {
+                let ix = min(max(Int(sp.xPx.rounded()), 0), max(0, min(width, activePlane.width) - 1))
+                let iy = min(max(Int(sp.yPx.rounded()), 0), max(0, min(height, activePlane.height) - 1))
+                peak = sampleLocalPeak3x3(plane: activePlane, cx: ix, cy: iy)
+            } else {
+                peak = sp.peakIntensity
+            }
+            let updated = SpotiflowSpot(
+                id: sp.id,
+                xPx: sp.xPx,
+                yPx: sp.yPx,
+                zPx: sp.zPx,
+                probability: sp.probability,
+                wavelengthNm: channel.wavelengthNm,
+                channelLabel: channel.label,
+                cellID: sp.cellID,
+                peakIntensity: peak
+            )
+            newSpots.append(updated)
+            probs.append(sp.probability)
+            if let cid = sp.cellID, cid > 0 {
+                totalSpotsPerCell[cid, default: 0] += 1
+                spotsPerCell[cid, default: [:]][channel.wavelengthNm ?? 0, default: 0] += 1
+                inCells += 1
+            } else if hasMask {
+                outCells += 1
+            }
+        }
+
+        probs.sort()
+        let medP = probs.isEmpty ? 0 : probs[probs.count / 2]
+        let meanP = probs.isEmpty ? 0 : probs.reduce(0, +) / Double(probs.count)
+        let origSummary = ds.channels.first
+        let summaryID = channel.wavelengthNm.map { "nm-\($0)" } ?? "lbl-\(channel.label)"
+        let summary = SpotiflowChannelSummary(
+            id: summaryID,
+            wavelengthNm: channel.wavelengthNm,
+            label: channel.label,
+            csvURL: origSummary?.csvURL ?? ds.sourceDirectory,
+            heatmapURL: origSummary?.heatmapURL,
+            totalSpots: newSpots.count,
+            medianProbability: medP,
+            meanProbability: meanP,
+            spotsInCells: inCells,
+            spotsOutsideCells: outCells,
+            skippedRowCount: origSummary?.skippedRowCount ?? ds.skippedRowCount
+        )
+
+        return SpotiflowDataset(
+            sourceDirectory: ds.sourceDirectory,
+            channels: [summary],
+            spots: newSpots,
+            defaultThreshold: ds.defaultThreshold,
+            spotsPerCell: spotsPerCell,
+            totalSpotsPerCell: totalSpotsPerCell,
+            denseCluster: ds.denseCluster,
+            modelName: ds.modelName,
+            skippedRowCount: ds.skippedRowCount
+        )
+    }
+
     private nonisolated static func transformAndRebindDataset(
         _ ds: SpotiflowDataset,
         cropOffset: CGPoint,
         scopeROIs: [ImageJROI],
         channels: [LoadedChannel],
+        forcedChannel: LoadedChannel? = nil,
         showRaw: Bool,
         maskPlane: TIFFPlane?,
+        maskPlane32: MaskPlane? = nil,
         width: Int,
         height: Int
     ) -> SpotiflowDataset? {
@@ -717,10 +886,11 @@ extension AppModel {
         transformed.reserveCapacity(ds.spots.count)
         var nextID = 1
 
-        var spotsPerCell: [UInt16: [Int: Int]] = [:]
-        var totalSpotsPerCell: [UInt16: Int] = [:]
+        var spotsPerCell: [UInt32: [Int: Int]] = [:]
+        var totalSpotsPerCell: [UInt32: Int] = [:]
         var bins: [Int64: (count: Int, sumX: Double, sumY: Double)] = [:]
         let binSize = 64.0
+        let hasMask = (maskPlane32 != nil) || (maskPlane != nil)
 
         var byChannelLabel: [String: (summary: SpotiflowChannelSummary?, probs: [Double], inCells: Int, outCells: Int, nm: Int?)] = [:]
         var channelOrder: [String] = []
@@ -737,22 +907,14 @@ extension AppModel {
                 }
             }
 
-            let ix = Int(nx.rounded(.down))
-            let iy = Int(ny.rounded(.down))
+            let ix = Int(nx.rounded())
+            let iy = Int(ny.rounded())
 
-            let cellID: UInt16?
-            if let mask = maskPlane, mask.width > 0, mask.height > 0 {
-                if ix >= 0, ix < mask.width, iy >= 0, iy < mask.height,
-                   let raw = mask.sample(x: ix, y: iy), raw > 0 {
-                    cellID = raw
-                } else {
-                    cellID = nil
-                }
-            } else {
-                cellID = sp.cellID
-            }
+            let cellID: UInt32? = hasMask
+                ? lookupCellID32(atX: nx, y: ny, mask16: maskPlane, mask32: maskPlane32)
+                : sp.cellID
 
-            let matchedChannel = channels.first(where: { SpotiflowReader.spotMatchesChannel(sp, channel: $0) })
+            let matchedChannel = forcedChannel ?? channels.first(where: { SpotiflowReader.spotMatchesChannel(sp, channel: $0) })
             let peak: UInt16? = {
                 if let ch = matchedChannel {
                     let plane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
@@ -798,7 +960,7 @@ extension AppModel {
             byChannelLabel[sp.channelLabel]!.probs.append(sp.probability)
             if cellID != nil {
                 byChannelLabel[sp.channelLabel]!.inCells += 1
-            } else if maskPlane != nil {
+            } else if hasMask {
                 byChannelLabel[sp.channelLabel]!.outCells += 1
             }
         }
@@ -821,7 +983,8 @@ extension AppModel {
                 medianProbability: medP,
                 meanProbability: meanP,
                 spotsInCells: acc.inCells,
-                spotsOutsideCells: acc.outCells
+                spotsOutsideCells: acc.outCells,
+                skippedRowCount: orig?.skippedRowCount ?? 0
             )
         }.sorted { ($0.wavelengthNm ?? 9999) < ($1.wavelengthNm ?? 9999) }
 
@@ -841,7 +1004,8 @@ extension AppModel {
             spotsPerCell: spotsPerCell,
             totalSpotsPerCell: totalSpotsPerCell,
             denseCluster: denseCluster,
-            modelName: ds.modelName
+            modelName: ds.modelName,
+            skippedRowCount: ds.skippedRowCount
         )
     }
 
@@ -1002,13 +1166,22 @@ extension AppModel {
         preferredName: String? = nil,
         cropOffset: CGPoint = .zero,
         scopeROIs: [ImageJROI] = [],
-        replaceRunID: String? = nil
+        replaceRunID: String? = nil,
+        targetChannel: LoadedChannel? = nil,
+        coordinatesInOverviewSpace: Bool = false
     ) async {
         guard let b = bundle, !urls.isEmpty else { return }
         let channels = b.channels
-        let maskPlane = activeMaskLayer?.effectivePlane() ?? b.maskPlane
+        let maskPlane = activeMaskLayer.map { cachedEffectiveMask16Plane(for: $0) } ?? b.maskPlane
+        let maskPlane32 = activeMask32Plane(for: b) ?? b.maskPlane32
         let width = b.width
         let height = b.height
+        let needsTransform = cropOffset != .zero || !scopeROIs.isEmpty
+        // External full-resolution disk CSVs must scale into the active GPU overview coordinate space;
+        // CSVs computed directly on a staged overview or ROI crop (e.g., Fiji RS-FISH) are already in overview space.
+        let useOverviewCoords = coordinatesInOverviewSpace || needsTransform
+        let overviewScaleX = useOverviewCoords ? 1.0 : Double(b.originalWidth ?? width) / Double(max(1, width))
+        let overviewScaleY = useOverviewCoords ? 1.0 : Double(b.originalHeight ?? height) / Double(max(1, height))
         let useRaw = showRaw
         let token = loadToken
         if replaceRunID == nil {
@@ -1019,6 +1192,7 @@ extension AppModel {
             case loaded(SpotiflowDataset)
             case zeroSpotsInCSV
             case zeroSpotsInROI
+            case allRowsSkipped(Int)
             case parseFailed
         }
 
@@ -1026,24 +1200,55 @@ extension AppModel {
             guard let rawLoaded = SpotiflowReader.load(
                 csvURLs: urls,
                 channels: channels,
-                maskPlane: (cropOffset == .zero && scopeROIs.isEmpty) ? maskPlane : nil,
+                maskPlane: needsTransform ? nil : maskPlane,
+                maskPlane32: needsTransform ? nil : maskPlane32,
                 width: width,
-                height: height
+                height: height,
+                overviewScaleX: overviewScaleX,
+                overviewScaleY: overviewScaleY
             ) else {
-                if urls.allSatisfy({ Self.isHeaderOnlySpotCSV($0) }) {
+                let diag = SpotiflowReader.diagnoseEmptyLoad(
+                    csvURLs: urls,
+                    width: width,
+                    height: height,
+                    overviewScaleX: overviewScaleX,
+                    overviewScaleY: overviewScaleY
+                )
+                if diag.skippedRowCount > 0 {
+                    return .allRowsSkipped(diag.skippedRowCount)
+                }
+                if diag.recognizedHeaderCount > 0 || urls.allSatisfy({ Self.isHeaderOnlySpotCSV($0) }) {
                     return .zeroSpotsInCSV
                 }
                 return .parseFailed
             }
 
-            if cropOffset != .zero || !scopeROIs.isEmpty {
-                if let transformed = Self.transformAndRebindDataset(
+            let channelBound: SpotiflowDataset
+            if let forcedCh = targetChannel {
+                channelBound = Self.rebindDatasetToTargetChannel(
                     rawLoaded,
+                    channel: forcedCh,
+                    showRaw: useRaw,
+                    maskPlane: needsTransform ? nil : maskPlane,
+                    maskPlane32: needsTransform ? nil : maskPlane32,
+                    width: width,
+                    height: height,
+                    samplePeaks: !needsTransform
+                )
+            } else {
+                channelBound = rawLoaded
+            }
+
+            if needsTransform {
+                if let transformed = Self.transformAndRebindDataset(
+                    channelBound,
                     cropOffset: cropOffset,
                     scopeROIs: scopeROIs,
                     channels: channels,
+                    forcedChannel: targetChannel,
                     showRaw: useRaw,
                     maskPlane: maskPlane,
+                    maskPlane32: maskPlane32,
                     width: width,
                     height: height
                 ) {
@@ -1051,7 +1256,7 @@ extension AppModel {
                 }
                 return .zeroSpotsInROI
             }
-            return .loaded(rawLoaded)
+            return .loaded(channelBound)
         }.value
 
         guard self.loadToken == token, let curBundle = self.bundle else { return }
@@ -1091,6 +1296,7 @@ extension AppModel {
                 self.selectedSpotID = nil
                 self.selectedSpotRunID = nil
                 self.hoveredSpotID = nil
+                self.showExcludedSpotsInTable = false
                 self.clearSpotColocHighlight()
                 self.spotCompartmentHighlightIDs = []
                 self.spotCompartmentHighlightRunID = nil
@@ -1101,12 +1307,19 @@ extension AppModel {
             self.showSpotiflowOverlay = true
             self.scheduleReactiveSpotStatsSync()
             self.requestRedraw()
+            let skippedSuffix = loaded.skippedRowCount > 0
+                ? " · \(Fmt.grouped(loaded.skippedRowCount)) \(loaded.skippedRowCount == 1 ? "row" : "rows") skipped"
+                : ""
             let unhidSuffix = unhidden.isEmpty ? "" : " · unhid \(unhidden.joined(separator: ", "))"
-            self.flashStatus("Loaded \(Fmt.grouped(loaded.totalCount)) spots across \(loaded.channels.count) channel(s) from \(runName)\(unhidSuffix)")
+            self.flashStatus("Loaded \(Fmt.grouped(loaded.totalCount)) spots across \(loaded.channels.count) channel(s) from \(runName)\(skippedSuffix)\(unhidSuffix)")
         case .zeroSpotsInCSV:
             self.flashStatus("0 spots detected in \(urls[0].lastPathComponent)")
         case .zeroSpotsInROI:
             self.flashStatus("0 spots fell inside the selected ROI scope")
+        case .allRowsSkipped(let skipped):
+            let fileDesc = urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) CSV files"
+            self.errorMessage = "No valid spots imported from \(fileDesc) — all \(Fmt.grouped(skipped)) \(skipped == 1 ? "row was" : "rows were") malformed or outside image bounds."
+            self.flashStatus("0 spots imported · \(Fmt.grouped(skipped)) \(skipped == 1 ? "row" : "rows") skipped")
         case .parseFailed:
             self.errorMessage = "Could not parse spot coordinates (expected x_px/y_px, x/y, POSITION_X/Y, or axis-0/1 CSV columns)."
         }
@@ -1114,19 +1327,25 @@ extension AppModel {
 
     /// Ingests Spotiflow runs/CSVs directly from `directory` (including custom Spotiflow output paths)
     /// without calling destructive `reload(...)` so masks, ROIs, and display adjustments remain intact.
-    func loadSpotiflowFromDirectory(_ directory: URL) {
-        guard let b = bundle else { return }
+    func loadSpotiflowFromDirectory(_ directory: URL, onResult: ((Bool) -> Void)? = nil) {
+        guard let b = bundle else {
+            onResult?(false)
+            return
+        }
         let channels = b.channels
-        let maskPlane = activeMaskLayer?.effectivePlane() ?? b.maskPlane
+        let maskPlane = activeMaskLayer.map { cachedEffectiveMask16Plane(for: $0) } ?? b.maskPlane
+        let maskPlane32 = activeMask32Plane(for: b) ?? b.maskPlane32
         let width = b.width
         let height = b.height
+        let overviewScaleX = Double(b.originalWidth ?? width) / Double(max(1, width))
+        let overviewScaleY = Double(b.originalHeight ?? height) / Double(max(1, height))
         let sourceURLs = b.sourceURLs.isEmpty ? b.channels.map(\.plane.url) : b.sourceURLs
         let targetDir = directory.standardizedFileURL
         let token = loadToken
         flashStatus("Loading Spotiflow output from \(targetDir.lastPathComponent)…")
 
         Task { [weak self] in
-            let discovered: [SpotiflowRun] = await Task.detached(priority: .userInitiated) {
+            let scanResult: (runs: [SpotiflowRun], allSkippedCount: Int) = await Task.detached(priority: .userInitiated) {
                 let fm = FileManager.default
 
                 func spotCSVs(in dir: URL) -> [URL] {
@@ -1152,20 +1371,26 @@ extension AppModel {
                     return (obj["run_label"] as? String) ?? (obj["label"] as? String) ?? (obj["model"] as? String)
                 }
 
+                var inspectedCandidateCSVs: [URL] = []
+
                 func scanSpotsDir(_ dir: URL) -> [SpotiflowRun] {
                     var isDir: ObjCBool = false
                     guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { return [] }
                     var runs: [SpotiflowRun] = []
 
                     let directCSVs = spotCSVs(in: dir)
+                    inspectedCandidateCSVs.append(contentsOf: directCSVs)
                     if !directCSVs.isEmpty,
                        let ds = SpotiflowReader.load(
                            csvURLs: directCSVs,
                            sourceDirectory: dir,
                            channels: channels,
                            maskPlane: maskPlane,
+                           maskPlane32: maskPlane32,
                            width: width,
-                           height: height
+                           height: height,
+                           overviewScaleX: overviewScaleX,
+                           overviewScaleY: overviewScaleY
                        ) {
                         let label = readSummaryLabel(in: dir) ?? ds.modelName ?? dir.lastPathComponent
                         runs.append(SpotiflowRun(
@@ -1186,14 +1411,18 @@ extension AppModel {
 
                         for sub in subdirs {
                             let subCSVs = spotCSVs(in: sub)
+                            inspectedCandidateCSVs.append(contentsOf: subCSVs)
                             guard !subCSVs.isEmpty,
                                   let ds = SpotiflowReader.load(
                                       csvURLs: subCSVs,
                                       sourceDirectory: sub,
                                       channels: channels,
                                       maskPlane: maskPlane,
+                                      maskPlane32: maskPlane32,
                                       width: width,
-                                      height: height
+                                      height: height,
+                                      overviewScaleX: overviewScaleX,
+                                      overviewScaleY: overviewScaleY
                                   ) else { continue }
                             let label = readSummaryLabel(in: sub) ?? sub.lastPathComponent
                             runs.append(SpotiflowRun(
@@ -1218,17 +1447,41 @@ extension AppModel {
                         for: sourceURLs,
                         channels: channels,
                         maskPlane: maskPlane,
+                        maskPlane32: maskPlane32,
                         width: width,
-                        height: height
+                        height: height,
+                        overviewScaleX: overviewScaleX,
+                        overviewScaleY: overviewScaleY
                     )
                 }
-                return runs
+                let skippedWhenEmpty: Int = {
+                    guard runs.isEmpty, !inspectedCandidateCSVs.isEmpty else { return 0 }
+                    return SpotiflowReader.diagnoseEmptyLoad(
+                        csvURLs: inspectedCandidateCSVs,
+                        width: width,
+                        height: height,
+                        overviewScaleX: overviewScaleX,
+                        overviewScaleY: overviewScaleY
+                    ).skippedRowCount
+                }()
+                return (runs, skippedWhenEmpty)
             }.value
 
             await MainActor.run {
-                guard let self, self.loadToken == token else { return }
+                guard let self, self.loadToken == token else {
+                    onResult?(false)
+                    return
+                }
+                let discovered = scanResult.runs
                 guard !discovered.isEmpty else {
-                    self.flashStatus("No Spotiflow CSVs found in \(targetDir.lastPathComponent)")
+                    if scanResult.allSkippedCount > 0 {
+                        let skipped = scanResult.allSkippedCount
+                        self.errorMessage = "No valid spots imported from \(targetDir.lastPathComponent) — all \(Fmt.grouped(skipped)) \(skipped == 1 ? "row was" : "rows were") malformed or outside image bounds."
+                        self.flashStatus("0 spots imported · \(Fmt.grouped(skipped)) \(skipped == 1 ? "row" : "rows") skipped")
+                    } else {
+                        self.flashStatus("No Spotiflow CSVs found in \(targetDir.lastPathComponent)")
+                    }
+                    onResult?(false)
                     return
                 }
                 let bundleRunsByID = Dictionary(
@@ -1285,6 +1538,7 @@ extension AppModel {
                 self.selectedSpotID = nil
                 self.selectedSpotRunID = nil
                 self.hoveredSpotID = nil
+                self.showExcludedSpotsInTable = false
                 self.clearSpotColocHighlight()
                 self.spotCompartmentHighlightIDs = []
                 self.spotCompartmentHighlightRunID = nil
@@ -1294,50 +1548,596 @@ extension AppModel {
                 self.scheduleReactiveSpotStatsSync()
                 self.requestRedraw()
                 let totalSpots = discovered.reduce(0) { $0 + $1.dataset.totalCount }
+                let totalSkipped = discovered.reduce(0) { $0 + $1.dataset.skippedRowCount }
+                let skippedSuffix = totalSkipped > 0
+                    ? " · \(Fmt.grouped(totalSkipped)) \(totalSkipped == 1 ? "row" : "rows") skipped"
+                    : ""
                 let unhidSuffix = unhiddenAll.isEmpty ? "" : " · unhid \(unhiddenAll.joined(separator: ", "))"
-                self.flashStatus("Loaded \(discovered.count) Spotiflow run\(discovered.count == 1 ? "" : "s") (\(Fmt.grouped(totalSpots)) spots)\(unhidSuffix)")
+                self.flashStatus("Loaded \(discovered.count) Spotiflow run\(discovered.count == 1 ? "" : "s") (\(Fmt.grouped(totalSpots)) spots)\(skippedSuffix)\(unhidSuffix)")
+                onResult?(true)
             }
         }
     }
 
-    /// Watches `csvURL` for up to 180 s after launching Fiji RS-FISH and automatically ingests it as a Spot Layer.
-    /// Requires 2 consecutive 400 ms confirmation polls with identical `(fileSize, modDate)` before importing so
-    /// Java's 4 KB buffered writer flushes never cause partial-row imports, then performs a 1.5 s growth re-check
-    /// replacing the imported run in-place if more rows flushed. Always clears `onStateChange(nil)` on exit.
-    func watchFijiRSFishOutputCSV(
-        _ csvURL: URL,
-        cropOffset: CGPoint = .zero,
-        scopeROIs: [ImageJROI] = [],
-        preferredName: String? = nil,
-        onStateChange: ((String?) -> Void)? = nil
-    ) {
+    // MARK: Non-Destructive Spot Curation (Reject / Restore / Manual Peak-Snapped Add)
+
+    func excludedSpotIDs(inRun runID: String) -> Set<Int> {
+        excludedSpotIDsByRunID[runID] ?? []
+    }
+
+    func excludedSpotCount(inRun runID: String) -> Int {
+        excludedSpotIDsByRunID[runID]?.count ?? 0
+    }
+
+    func manualSpotIDs(inRun runID: String) -> Set<Int> {
+        Set((manualAddedSpotsByRunID[runID] ?? []).map(\.id))
+    }
+
+    /// Returns the original detected spots currently marked rejected for `runID`.
+    func excludedSpots(inRun runID: String) -> [SpotiflowSpot] {
+        guard let excluded = excludedSpotIDsByRunID[runID], !excluded.isEmpty,
+              let rawRun = rawSpotiflowRuns.first(where: { $0.id == runID }) else {
+            return []
+        }
+        return rawRun.dataset.spots.filter { excluded.contains($0.id) }
+    }
+
+    /// Rejects one or more spots in `runID` non-destructively (detected spots are excluded and restorable;
+    /// manually added spots are removed from `manualAddedSpotsByRunID`). Fully undoable (`⌘Z`).
+    func rejectSpots(_ spotIDs: Set<Int>, inRun runID: String) {
+        guard !spotIDs.isEmpty, rawSpotiflowRuns.contains(where: { $0.id == runID }) else { return }
+        let manualList = manualAddedSpotsByRunID[runID] ?? []
+        let manualIDs = Set(manualList.map(\.id))
+        let manualToRemove = spotIDs.intersection(manualIDs)
+        let detectedToExclude = spotIDs.subtracting(manualIDs)
+        let existingExcluded = excludedSpotIDsByRunID[runID] ?? []
+        let newlyExcluded = detectedToExclude.subtracting(existingExcluded)
+        guard !manualToRemove.isEmpty || !newlyExcluded.isEmpty else { return }
+
+        let totalAffected = manualToRemove.count + newlyExcluded.count
+        recordUndo(totalAffected == 1 ? "Reject Spot" : "Reject \(totalAffected) Spots")
+
+        if !manualToRemove.isEmpty {
+            let remaining = manualList.filter { !manualToRemove.contains($0.id) }
+            if remaining.isEmpty {
+                manualAddedSpotsByRunID.removeValue(forKey: runID)
+            } else {
+                manualAddedSpotsByRunID[runID] = remaining
+            }
+        }
+        if !newlyExcluded.isEmpty {
+            var nextSet = existingExcluded
+            nextSet.formUnion(newlyExcluded)
+            excludedSpotIDsByRunID[runID] = nextSet
+        }
+
+        if let selID = selectedSpotID,
+           (selectedSpotRunID == nil || selectedSpotRunID == runID),
+           spotIDs.contains(selID) {
+            selectedSpotID = nil
+            selectedSpotRunID = nil
+        }
+
+        curatedSpotRunsCache = nil
+        spotCurationVersion &+= 1
+        invalidateSpotCaches()
+        scheduleReactiveSpotStatsSync()
+        requestRedraw()
+        flashStatus(totalAffected == 1
+                    ? "Rejected 1 spot (⌘Z to undo)"
+                    : "Rejected \(Fmt.grouped(totalAffected)) spots (⌘Z to undo)")
+    }
+
+    /// Restores specific rejected spots in `runID`. Fully undoable (`⌘Z`).
+    func restoreSpots(_ spotIDs: Set<Int>, inRun runID: String) {
+        guard !spotIDs.isEmpty, var existing = excludedSpotIDsByRunID[runID], !existing.isEmpty else { return }
+        let toRestore = spotIDs.intersection(existing)
+        guard !toRestore.isEmpty else { return }
+
+        recordUndo(toRestore.count == 1 ? "Restore Spot" : "Restore \(toRestore.count) Spots")
+        existing.subtract(toRestore)
+        if existing.isEmpty {
+            excludedSpotIDsByRunID.removeValue(forKey: runID)
+            if activeSpotiflowRun?.id == runID {
+                showExcludedSpotsInTable = false
+            }
+        } else {
+            excludedSpotIDsByRunID[runID] = existing
+        }
+
+        curatedSpotRunsCache = nil
+        spotCurationVersion &+= 1
+        invalidateSpotCaches()
+        scheduleReactiveSpotStatsSync()
+        requestRedraw()
+        flashStatus("Restored \(Fmt.grouped(toRestore.count)) spot\(toRestore.count == 1 ? "" : "s")")
+    }
+
+    /// Restores every rejected spot in `runID`. Fully undoable (`⌘Z`).
+    func restoreAllExcludedSpots(inRun runID: String) {
+        guard let existing = excludedSpotIDsByRunID[runID], !existing.isEmpty else { return }
+        let count = existing.count
+        recordUndo("Restore All Rejected Spots")
+        excludedSpotIDsByRunID.removeValue(forKey: runID)
+        if activeSpotiflowRun?.id == runID {
+            showExcludedSpotsInTable = false
+        }
+        curatedSpotRunsCache = nil
+        spotCurationVersion &+= 1
+        invalidateSpotCaches()
+        scheduleReactiveSpotStatsSync()
+        requestRedraw()
+        flashStatus("Restored all \(Fmt.grouped(count)) rejected spot\(count == 1 ? "" : "s")")
+    }
+
+    /// Snaps a new manual spot to the brightest 3×3 parabolic subpixel peak within `±searchRadiusPx`
+    /// around `point` on `channelIndex`, attaching it to the matching active spot run (or creating a
+    /// `"Manual Spots · <Channel>"` layer if none exists). Fully undoable (`⌘Z`).
+    @discardableResult
+    func addManualSpotAtLocalPeak(near point: CGPoint, channelIndex: Int, searchRadiusPx: Int = 4) -> SpotiflowSpot? {
+        guard let b = bundle, b.channels.indices.contains(channelIndex) else {
+            flashStatus("Open an image to add a manual spot")
+            return nil
+        }
+        let ch = b.channels[channelIndex]
+        let plane = (showRaw ? ch.rawPlane : nil) ?? ch.plane
+        guard let refined = SubpixelPeakRefiner.refinePeak(
+            in: plane,
+            nearX: Double(point.x),
+            nearY: Double(point.y),
+            searchRadiusPx: searchRadiusPx
+        ) else {
+            flashStatus("Could not locate local intensity peak")
+            return nil
+        }
+
+        let maskPlane = activeMaskLayer.map { cachedEffectiveMask16Plane(for: $0) } ?? b.maskPlane
+        let maskPlane32 = activeMask32Plane(for: b) ?? b.maskPlane32
+        let cellID: UInt32? = {
+            if let lid = Self.lookupCellID32(atX: refined.x, y: refined.y, mask16: maskPlane, mask32: maskPlane32) {
+                return lid
+            }
+            if activeMaskLayer == nil {
+                let raw = b.maskLabel32(atX: Int(refined.x.rounded()), y: Int(refined.y.rounded()))
+                return raw > 0 ? raw : nil
+            }
+            return nil
+        }()
+
+        // Resolve target run: prefer active run if it contains this channel (or is a manual run for this channel),
+        // else any run matching this channel, else create a clean "Manual Spots · <ChannelName>" run.
+        let runs = allSpotiflowRuns
+        let targetRun: SpotiflowRun? = {
+            if let active = activeSpotiflowRun {
+                let matchesActive = active.dataset.channels.contains { SpotiflowReader.summaryMatchesChannel($0, channel: ch) }
+                    || (active.modelName == "Manual" && active.name.localizedCaseInsensitiveContains(ch.label))
+                if matchesActive { return active }
+            }
+            if let match = runs.first(where: { run in
+                run.dataset.channels.contains { SpotiflowReader.summaryMatchesChannel($0, channel: ch) }
+            }) {
+                return match
+            }
+            return nil
+        }()
+
+        recordUndo("Add Manual Spot")
+
+        let targetRunID: String
+        if let existing = targetRun {
+            targetRunID = existing.id
+        } else {
+            let newID = "manual-spots-\(ch.index)-\(UUID().uuidString.prefix(8))"
+            let emptyDS = SpotiflowDataset(
+                sourceDirectory: b.sourceDirectory,
+                channels: [],
+                spots: [],
+                defaultThreshold: 0.0,
+                modelName: "Manual"
+            )
+            let newRun = SpotiflowRun(
+                id: newID,
+                name: "Manual Spots · \(ch.label)",
+                modelName: "Manual",
+                directory: b.sourceDirectory,
+                dataset: emptyDS
+            )
+            withImplicitUndoSuppressed {
+                customSpotiflowRuns.append(newRun)
+                activeSpotiflowRunID = newID
+            }
+            targetRunID = newID
+        }
+
+        let rawMaxID = rawSpotiflowRuns.first(where: { $0.id == targetRunID })?.dataset.spots.map(\.id).max() ?? 0
+        let manualMaxID = (manualAddedSpotsByRunID[targetRunID] ?? []).map(\.id).max() ?? 0
+        let nextID = max(rawMaxID, manualMaxID) + 1
+        let matchedSummary = targetRun?.dataset.channels.first { SpotiflowReader.summaryMatchesChannel($0, channel: ch) }
+
+        let zPx: Double? = (b.stackDimensions?.hasZ == true && !isMIP) ? Double(displayZ) : nil
+        let newSpot = SpotiflowSpot(
+            id: nextID,
+            xPx: refined.x,
+            yPx: refined.y,
+            zPx: zPx,
+            probability: 1.0,
+            wavelengthNm: ch.wavelengthNm ?? matchedSummary?.wavelengthNm,
+            channelLabel: matchedSummary?.label ?? ch.label,
+            cellID: cellID,
+            peakIntensity: refined.peakIntensity
+        )
+
+        var list = manualAddedSpotsByRunID[targetRunID] ?? []
+        list.append(newSpot)
+        manualAddedSpotsByRunID[targetRunID] = list
+
+        withImplicitUndoSuppressed {
+            activeSpotiflowRunID = targetRunID
+            hiddenSpotLayerIDs.remove(targetRunID)
+            if let summaryID = matchedSummary?.id {
+                hiddenSpotChannels.remove(summaryID)
+            }
+            if let wl = ch.wavelengthNm {
+                hiddenSpotChannels.remove("nm-\(wl)")
+            }
+            hiddenSpotChannels.remove("lbl-\(ch.label)")
+            if let matchedLabel = matchedSummary?.label {
+                hiddenSpotChannels.remove("lbl-\(matchedLabel)")
+            }
+            if spotSyncWithImageChannels && !ch.display.isVisible {
+                unhideChannelsSilently([channelIndex])
+            }
+        }
+        showExcludedSpotsInTable = false
+        showSpotiflowOverlay = true
+        selectedSpotID = newSpot.id
+        selectedSpotRunID = targetRunID
+
+        curatedSpotRunsCache = nil
+        spotCurationVersion &+= 1
+        invalidateSpotCaches()
+        scheduleReactiveSpotStatsSync()
+        requestRedraw()
+
+        flashStatus(String(
+            format: "Added spot at (%.2f, %.2f) · peak %@",
+            refined.x, refined.y, Fmt.grouped(Int(refined.peakIntensity))
+        ))
+        return newSpot
+    }
+
+    // MARK: Multi-Channel Sequential Auto Fiji RS-FISH Queue
+
+    func cancelFijiRSFISHBatch() {
+        fijiRSFISHBatchToken &+= 1
+        fijiRSFISHBatchTask?.cancel()
+        fijiRSFISHBatchTask = nil
         fijiRSFishWatchCleanup?()
         fijiRSFishWatchCleanup = nil
         fijiRSFishWatchTask?.cancel()
-        fijiRSFishWatchToken += 1
-        let watchToken = fijiRSFishWatchToken
+        fijiRSFishWatchTask = nil
+        if fijiRSFISHQueueProgress != nil {
+            fijiRSFISHQueueProgress = nil
+            flashStatus("Cancelled Fiji RS-FISH queue")
+        }
+    }
 
-        var didClearState = false
-        let clearWatchState: @MainActor () -> Void = { [weak self] in
-            guard !didClearState else { return }
-            didClearState = true
-            onStateChange?(nil)
-            if let self, self.fijiRSFishWatchToken == watchToken {
-                self.fijiRSFishWatchTask = nil
-                self.fijiRSFishWatchCleanup = nil
+    /// Runs Fiji's RS-FISH plugin sequentially across all selected fluorescence channels,
+    /// staging exact cropped or full single-channel 16-bit TIFFs, auto-calibrating DoG/intensity
+    /// thresholds per channel, streaming live queue progress, and auto-importing each channel's CSV
+    /// into its own spot layer. Supports clean cancellation between channels.
+    func runFijiRSFISHBatch(
+        channelIndices: [Int],
+        scope: ROIRunScope,
+        sigma: Double,
+        snr: Double,
+        interactive: Bool,
+        customThreshold: Double?,
+        customSpotMin: Double?,
+        supportRadius: Int,
+        maxError: Double,
+        minInlierRatio: Double,
+        backgroundMethod: FijiRSFishParams.BackgroundMethod,
+        intensityMethod: FijiRSFishParams.IntensityMethod,
+        onError: (@MainActor (String) -> Void)? = nil
+    ) {
+        guard let b = bundle,
+              let firstURL = b.sourceURLs.first ?? b.channels.first?.plane.url else { return }
+        let orderedChannels = channelIndices.filter { b.channels.indices.contains($0) }
+        guard !orderedChannels.isEmpty else {
+            let msg = "Select at least one channel for Fiji RS-FISH"
+            onError?(msg)
+            flashStatus(msg)
+            return
+        }
+        let resolvedScope = resolveROIsForScope(scope)
+        let scopeROIs = resolvedScope.rois
+        if scope != .fullImage && scopeROIs.isEmpty {
+            let msg = "Draw a crop box (X) or select an ROI first, or switch scope to Full Image."
+            onError?(msg)
+            flashStatus(msg)
+            return
+        }
+
+        // Cancel any previous queue or single-channel watcher before starting.
+        fijiRSFISHBatchToken &+= 1
+        fijiRSFISHBatchTask?.cancel()
+        fijiRSFishWatchCleanup?()
+        fijiRSFishWatchCleanup = nil
+        fijiRSFishWatchTask?.cancel()
+        fijiRSFishWatchTask = nil
+
+        let batchToken = fijiRSFISHBatchToken
+        let snapLoadToken = loadToken
+        let total = orderedChannels.count
+        let stem = DIPSInspector.tiffStem(of: firstURL)
+        let handoffDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/Fieldglass/FijiHandoff", isDirectory: true)
+        try? FileManager.default.createDirectory(at: handoffDir, withIntermediateDirectories: true)
+
+        fijiRSFISHQueueProgress = "RS-FISH ch 1/\(total)…"
+
+        fijiRSFISHBatchTask = Task { [weak self] in
+            var completed = 0
+            defer {
+                Task { @MainActor in
+                    guard let self, self.fijiRSFISHBatchToken == batchToken else { return }
+                    self.fijiRSFISHQueueProgress = nil
+                    self.fijiRSFISHBatchTask = nil
+                }
+            }
+
+            for (stepIdx, chIdx) in orderedChannels.enumerated() {
+                guard !Task.isCancelled, let self,
+                      self.loadToken == snapLoadToken,
+                      self.fijiRSFISHBatchToken == batchToken,
+                      let curBundle = self.bundle,
+                      curBundle.channels.indices.contains(chIdx) else { return }
+
+                let targetCh = curBundle.channels[chIdx]
+                let shortCh = targetCh.wavelengthNm.map { "\($0) nm" } ?? targetCh.label
+                let channelToken = targetCh.wavelengthNm.map { "\($0)nm" } ?? "c\(targetCh.index + 1)"
+                let safeCh = targetCh.label.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+                let activePlane = (self.showRaw ? targetCh.rawPlane : nil) ?? targetCh.plane
+
+                self.fijiRSFISHQueueProgress = "RS-FISH ch \(stepIdx + 1)/\(total) (\(shortCh))…"
+
+                var singleBundle = curBundle
+                let singleChannel = LoadedChannel(
+                    id: targetCh.id,
+                    index: 0,
+                    label: targetCh.label,
+                    wavelengthNm: targetCh.wavelengthNm,
+                    plane: activePlane,
+                    stats: targetCh.stats,
+                    rawSiblingURL: nil,
+                    rawPlane: nil,
+                    display: ChannelDisplaySettings(
+                        blackPoint: targetCh.display.blackPoint,
+                        whitePoint: targetCh.display.whitePoint,
+                        gamma: targetCh.display.gamma,
+                        tint: targetCh.display.tint,
+                        lut: targetCh.display.lut,
+                        isVisible: true,
+                        customLUTName: targetCh.display.customLUTName,
+                        customLUTPath: targetCh.display.customLUTPath
+                    )
+                )
+                singleBundle.channels = [singleChannel]
+
+                let launchURL: URL
+                let cropOffset: CGPoint
+                let calibrationPlane: TIFFPlane
+                let preferredName: String
+                let outCSV: URL
+                let persistentCSV: URL
+                let overviewScaleX = Double(curBundle.originalWidth ?? curBundle.width) / Double(max(1, curBundle.width))
+                let overviewScaleY = Double(curBundle.originalHeight ?? curBundle.height) / Double(max(1, curBundle.height))
+                let isOverview = curBundle.overviewDownsampleFactor > 1
+                    || abs(overviewScaleX - 1.0) > 1e-6
+                    || abs(overviewScaleY - 1.0) > 1e-6
+                let persistFullResCSVTo: URL?
+
+                if scope != .fullImage, !scopeROIs.isEmpty {
+                    var unionRect = scopeROIs[0].bounds
+                    for roi in scopeROIs.dropFirst() {
+                        unionRect = unionRect.union(roi.bounds)
+                    }
+                    let x0 = max(0, min(curBundle.width - 1, Int(floor(unionRect.minX))))
+                    let y0 = max(0, min(curBundle.height - 1, Int(floor(unionRect.minY))))
+                    let x1 = max(x0 + 1, min(curBundle.width, Int(ceil(unionRect.maxX))))
+                    let y1 = max(y0 + 1, min(curBundle.height, Int(ceil(unionRect.maxY))))
+                    let cropRect = ExportCropRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+                        .clamped(toWidth: curBundle.width, height: curBundle.height)
+                    let croppedBundle = HeadlessExporter.cropBundle(singleBundle, to: cropRect, recomputeStats: true)
+                    let stagedURL = handoffDir.appendingPathComponent("\(stem)_\(safeCh)_x\(cropRect.x)_y\(cropRect.y)_\(cropRect.width)x\(cropRect.height)_rsfish_input.tif")
+                    do {
+                        try HeadlessExporter.writeRaw16BitTIFF(
+                            bundle: croppedBundle,
+                            to: stagedURL,
+                            showRaw: false,
+                            preserveAllChannels: true
+                        )
+                    } catch {
+                        let msg = "Could not stage cropped TIFF for \(shortCh): \(error.localizedDescription)"
+                        onError?(msg)
+                        self.errorMessage = msg
+                        return
+                    }
+                    launchURL = stagedURL
+                    cropOffset = CGPoint(x: cropRect.x, y: cropRect.y)
+                    calibrationPlane = croppedBundle.channels.first?.plane ?? activePlane
+                    preferredName = "RS-FISH · \(shortCh) · \(resolvedScope.label)"
+                    // Keep crop-local CSV inside handoffDir so reopening the image never auto-loads unshifted crop coordinates;
+                    // after import, persist a full-resolution coordinate copy to `persistentCSV` next to the image.
+                    persistentCSV = curBundle.sourceDirectory.appendingPathComponent("\(stem)_\(channelToken)_roi_rsfish_spots.csv")
+                    outCSV = handoffDir.appendingPathComponent("\(stem)_\(safeCh)_x\(cropRect.x)_y\(cropRect.y)_roi_rsfish_raw.csv")
+                    persistFullResCSVTo = persistentCSV
+                } else {
+                    let targetFilePath = activePlane.url.standardizedFileURL.path
+                    let sharesFileWithOtherChannels = curBundle.channels.filter { $0.plane.url.standardizedFileURL.path == targetFilePath }.count > 1
+                    let ext = activePlane.url.pathExtension.lowercased()
+                    let needsStaging = sharesFileWithOtherChannels
+                        || self.showRaw
+                        || self.isMIP
+                        || (curBundle.stackDimensions?.hasZ == true)
+                        || (curBundle.stackDimensions?.hasT == true)
+                        || curBundle.overviewDownsampleFactor > 1
+                        || (ext != "tif" && ext != "tiff")
+                        || !FileManager.default.fileExists(atPath: targetFilePath)
+                    if needsStaging {
+                        let rawTag = self.showRaw ? "_raw" : ""
+                        let stagedURL = handoffDir.appendingPathComponent("\(stem)_\(safeCh)\(rawTag)_rsfish_input.tif")
+                        do {
+                            try HeadlessExporter.writeRaw16BitTIFF(
+                                bundle: singleBundle,
+                                to: stagedURL,
+                                showRaw: false,
+                                preserveAllChannels: true
+                            )
+                            launchURL = stagedURL
+                        } catch {
+                            let msg = "Could not stage TIFF for \(shortCh): \(error.localizedDescription)"
+                            onError?(msg)
+                            self.errorMessage = msg
+                            return
+                        }
+                    } else {
+                        launchURL = activePlane.url
+                    }
+                    cropOffset = .zero
+                    calibrationPlane = activePlane
+                    preferredName = "RS-FISH · \(shortCh)"
+                    persistentCSV = curBundle.sourceDirectory.appendingPathComponent("\(stem)_\(channelToken)_rsfish_spots.csv")
+                    if isOverview {
+                        // Overview pixels differ from full-res image pixels: keep Fiji's raw overview CSV in handoffDir
+                        // and write full-resolution pixels to `persistentCSV` so reopening never double-scales coordinates.
+                        outCSV = handoffDir.appendingPathComponent("\(stem)_\(safeCh)_overview_rsfish_raw.csv")
+                        persistFullResCSVTo = persistentCSV
+                    } else {
+                        outCSV = persistentCSV
+                        persistFullResCSVTo = nil
+                    }
+                }
+
+                var params = FijiRSFishParams.calibrated(
+                    for: calibrationPlane,
+                    sigma: min(max(sigma, 0.8), 5.0),
+                    snr: min(max(snr, 1.5), 20.0),
+                    interactive: interactive,
+                    backgroundMethod: backgroundMethod,
+                    intensityMethod: intensityMethod
+                )
+                if let customThreshold { params.dogThreshold = min(max(customThreshold, 0.0001), 0.95) }
+                if let customSpotMin { params.spotIntensityThreshold = max(0.0, customSpotMin) }
+                params.supportRadius = max(1, min(10, supportRadius))
+                params.maxError = min(max(maxError, 0.1), 10.0)
+                params.minInlierRatio = min(max(minInlierRatio, 0.01), 0.99)
+
+                let stdURL = outCSV.standardizedFileURL
+                let fm = FileManager.default
+                let existedBefore = fm.fileExists(atPath: stdURL.path)
+                let baselineAttrs = existedBefore ? (try? fm.attributesOfItem(atPath: stdURL.path)) : nil
+                let baselineMod = baselineAttrs?[.modificationDate] as? Date
+                let baselineSize = (baselineAttrs?[.size] as? NSNumber)?.int64Value ?? 0
+
+                let launchError: String? = await withCheckedContinuation { cont in
+                    FijiRSFishLauncher.launch(imageURL: launchURL, outputCSVURL: outCSV, params: params) { msg, isErr in
+                        cont.resume(returning: isErr ? msg : nil)
+                    }
+                }
+                if let launchError {
+                    onError?(launchError)
+                    self.errorMessage = launchError
+                    return
+                }
+
+                let imported = await self.awaitFijiRSFishCSVAndImport(
+                    stdURL: stdURL,
+                    existedBefore: existedBefore,
+                    baselineSize: baselineSize,
+                    baselineMod: baselineMod,
+                    cropOffset: cropOffset,
+                    scopeROIs: scope == .fullImage ? [] : scopeROIs,
+                    preferredName: preferredName,
+                    targetChannel: targetCh,
+                    persistFullResCSVTo: persistFullResCSVTo,
+                    overviewScaleX: overviewScaleX,
+                    overviewScaleY: overviewScaleY,
+                    snapLoadToken: snapLoadToken,
+                    batchToken: batchToken,
+                    progressPrefix: "RS-FISH ch \(stepIdx + 1)/\(total) (\(shortCh))"
+                )
+                if imported {
+                    completed += 1
+                } else if Task.isCancelled {
+                    return
+                } else {
+                    self.flashStatus("Timed out waiting for \(shortCh) RS-FISH CSV — continuing queue")
+                }
+            }
+
+            guard !Task.isCancelled, let self,
+                  self.loadToken == snapLoadToken,
+                  self.fijiRSFISHBatchToken == batchToken else { return }
+            if total > 1 {
+                self.flashStatus("Fiji RS-FISH queue complete (\(completed)/\(total) ch)")
             }
         }
-        fijiRSFishWatchCleanup = clearWatchState
+    }
 
-        let stdURL = csvURL.standardizedFileURL
-        let fm = FileManager.default
-        let existedBefore = fm.fileExists(atPath: stdURL.path)
-        let baselineAttrs = existedBefore ? (try? fm.attributesOfItem(atPath: stdURL.path)) : nil
-        let baselineMod = baselineAttrs?[.modificationDate] as? Date
-        let baselineSize = (baselineAttrs?[.size] as? NSNumber)?.int64Value ?? 0
-        let token = loadToken
-        let watchRunID = "rsfish-\(UUID().uuidString.prefix(8))"
-
+    private func awaitFijiRSFishCSVAndImport(
+        stdURL: URL,
+        existedBefore: Bool,
+        baselineSize: Int64,
+        baselineMod: Date?,
+        cropOffset: CGPoint,
+        scopeROIs: [ImageJROI],
+        preferredName: String,
+        targetChannel: LoadedChannel,
+        persistFullResCSVTo: URL?,
+        overviewScaleX: Double,
+        overviewScaleY: Double,
+        snapLoadToken: Int,
+        batchToken: Int,
+        progressPrefix: String
+    ) async -> Bool {
+        func persistFullResCopyIfNeeded(runID: String) {
+            guard let destURL = persistFullResCSVTo else { return }
+            guard let idx = self.customSpotiflowRuns.firstIndex(where: { $0.id == runID }) else { return }
+            let run = self.customSpotiflowRuns[idx]
+            do {
+                try RadialSymmetrySpotCaller.exportRSFishCSV(
+                    spots: run.dataset.spots,
+                    to: destURL,
+                    zIndex: self.displayZ,
+                    channelIndexByLabel: [targetChannel.label: targetChannel.index + 1],
+                    overviewScaleX: overviewScaleX,
+                    overviewScaleY: overviewScaleY
+                )
+                // Re-anchor run directory to the persistent image folder rather than temp handoffDir.
+                let updatedDataset = SpotiflowDataset(
+                    sourceDirectory: destURL.deletingLastPathComponent(),
+                    channels: run.dataset.channels,
+                    spots: run.dataset.spots,
+                    defaultThreshold: run.dataset.defaultThreshold,
+                    spotsPerCell: run.dataset.spotsPerCell,
+                    totalSpotsPerCell: run.dataset.totalSpotsPerCell,
+                    denseCluster: run.dataset.denseCluster,
+                    modelName: run.dataset.modelName,
+                    skippedRowCount: run.dataset.skippedRowCount
+                )
+                self.customSpotiflowRuns[idx] = SpotiflowRun(
+                    id: run.id,
+                    name: run.name,
+                    modelName: run.modelName,
+                    directory: destURL.deletingLastPathComponent(),
+                    dataset: updatedDataset
+                )
+            } catch {
+                self.flashStatus("Imported RS-FISH spots, but could not save full-res CSV copy: \(error.localizedDescription)")
+            }
+        }
         func fileStamp(at path: String) -> (size: Int64, mod: Date?)? {
             let localFM = FileManager.default
             guard localFM.fileExists(atPath: path),
@@ -1349,100 +2149,88 @@ extension AppModel {
             return (size, mod)
         }
 
-        fijiRSFishWatchTask = Task { [weak self] in
-            defer {
-                Task { @MainActor in
-                    clearWatchState()
-                }
+        let deadline = Date().addingTimeInterval(180.0)
+        var lastStamp: (size: Int64, mod: Date?)? = nil
+        var consecutiveMatches = 0
+        let watchRunID = "rsfish-\(UUID().uuidString.prefix(8))"
+
+        while !Task.isCancelled && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled,
+                  self.loadToken == snapLoadToken,
+                  self.fijiRSFISHBatchToken == batchToken else { return false }
+
+            guard let stamp = fileStamp(at: stdURL.path), stamp.size > 0 else {
+                lastStamp = nil
+                consecutiveMatches = 0
+                continue
             }
-            let deadline = Date().addingTimeInterval(180.0)
-            var lastStamp: (size: Int64, mod: Date?)? = nil
-            var consecutiveMatches = 0
+            let isFresh = !existedBefore || stamp.mod != baselineMod || stamp.size != baselineSize
+            guard isFresh else { continue }
 
-            while !Task.isCancelled && Date() < deadline {
-                try? await Task.sleep(for: .milliseconds(400))
-                guard !Task.isCancelled else { return }
-                let stillSameDataset: Bool = await MainActor.run {
-                    guard let self else { return false }
-                    return self.loadToken == token && self.fijiRSFishWatchToken == watchToken
-                }
-                guard stillSameDataset else { return }
+            if let prev = lastStamp, prev.size == stamp.size, prev.mod == stamp.mod {
+                consecutiveMatches += 1
+            } else {
+                lastStamp = stamp
+                consecutiveMatches = 0
+            }
+            guard consecutiveMatches >= 2 else { continue }
 
-                guard let stamp = fileStamp(at: stdURL.path), stamp.size > 0 else {
-                    lastStamp = nil
-                    consecutiveMatches = 0
-                    continue
-                }
-                let isFresh = !existedBefore || stamp.mod != baselineMod || stamp.size != baselineSize
-                guard isFresh else { continue }
+            let importedSize = stamp.size
+            let importedMod = stamp.mod
+            self.fijiRSFISHQueueProgress = "\(progressPrefix) · Importing…"
+            await self.performLoadSpotiflowCSV(
+                from: [stdURL],
+                preferredName: preferredName,
+                cropOffset: cropOffset,
+                scopeROIs: scopeROIs,
+                replaceRunID: watchRunID,
+                targetChannel: targetChannel,
+                coordinatesInOverviewSpace: true
+            )
+            persistFullResCopyIfNeeded(runID: watchRunID)
 
-                if let prev = lastStamp, prev.size == stamp.size, prev.mod == stamp.mod {
-                    consecutiveMatches += 1
-                } else {
-                    lastStamp = stamp
-                    consecutiveMatches = 0
-                }
-                // Require 2 consecutive 400 ms polls with identical (fileSize, modDate) after initial observation.
-                guard consecutiveMatches >= 2 else { continue }
+            // Single 1.5 s stability re-check: if Fiji flushed additional rows, stabilize and reload in-place.
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled,
+                  self.loadToken == snapLoadToken,
+                  self.fijiRSFISHBatchToken == batchToken else { return false }
 
-                let importedSize = stamp.size
-                let importedMod = stamp.mod
-                await MainActor.run {
-                    guard let self, self.loadToken == token, self.fijiRSFishWatchToken == watchToken else { return }
-                    onStateChange?("Importing \(stdURL.lastPathComponent)…")
+            if let laterStamp = fileStamp(at: stdURL.path),
+               laterStamp.size > importedSize || (laterStamp.size > 0 && laterStamp.mod != importedMod) {
+                var settleStamp = laterStamp
+                var settleMatches = 0
+                let settleDeadline = Date().addingTimeInterval(10.0)
+                while !Task.isCancelled && Date() < settleDeadline && settleMatches < 2 {
+                    try? await Task.sleep(for: .milliseconds(400))
+                    guard !Task.isCancelled,
+                          self.loadToken == snapLoadToken,
+                          self.fijiRSFISHBatchToken == batchToken else { return false }
+                    if let cur = fileStamp(at: stdURL.path), cur.size > 0 {
+                        if cur.size == settleStamp.size && cur.mod == settleStamp.mod {
+                            settleMatches += 1
+                        } else {
+                            settleStamp = cur
+                            settleMatches = 0
+                        }
+                    }
                 }
-                await self?.performLoadSpotiflowCSV(
+                guard !Task.isCancelled,
+                      self.loadToken == snapLoadToken,
+                      self.fijiRSFISHBatchToken == batchToken else { return false }
+                await self.performLoadSpotiflowCSV(
                     from: [stdURL],
                     preferredName: preferredName,
                     cropOffset: cropOffset,
                     scopeROIs: scopeROIs,
-                    replaceRunID: watchRunID
+                    replaceRunID: watchRunID,
+                    targetChannel: targetChannel,
+                    coordinatesInOverviewSpace: true
                 )
-
-                // Single 1.5 s stability re-check: if Fiji flushed additional rows, stabilize and reload in-place.
-                try? await Task.sleep(for: .milliseconds(1500))
-                guard !Task.isCancelled else { return }
-                let stillValidAfterRecheck: Bool = await MainActor.run {
-                    guard let self else { return false }
-                    return self.loadToken == token && self.fijiRSFishWatchToken == watchToken
-                }
-                guard stillValidAfterRecheck else { return }
-
-                if let laterStamp = fileStamp(at: stdURL.path),
-                   laterStamp.size > importedSize || (laterStamp.size > 0 && laterStamp.mod != importedMod) {
-                    var settleStamp = laterStamp
-                    var settleMatches = 0
-                    let settleDeadline = Date().addingTimeInterval(10.0)
-                    while !Task.isCancelled && Date() < settleDeadline && settleMatches < 2 {
-                        try? await Task.sleep(for: .milliseconds(400))
-                        guard !Task.isCancelled else { return }
-                        if let cur = fileStamp(at: stdURL.path), cur.size > 0 {
-                            if cur.size == settleStamp.size && cur.mod == settleStamp.mod {
-                                settleMatches += 1
-                            } else {
-                                settleStamp = cur
-                                settleMatches = 0
-                            }
-                        }
-                    }
-                    guard !Task.isCancelled else { return }
-                    await self?.performLoadSpotiflowCSV(
-                        from: [stdURL],
-                        preferredName: preferredName,
-                        cropOffset: cropOffset,
-                        scopeROIs: scopeROIs,
-                        replaceRunID: watchRunID
-                    )
-                }
-                return
+                persistFullResCopyIfNeeded(runID: watchRunID)
             }
-
-            if !Task.isCancelled {
-                await MainActor.run {
-                    guard let self, self.loadToken == token, self.fijiRSFishWatchToken == watchToken else { return }
-                    self.flashStatus("Timed out waiting for Fiji RS-FISH CSV (\(stdURL.lastPathComponent))")
-                }
-            }
+            return true
         }
+        return false
     }
 }

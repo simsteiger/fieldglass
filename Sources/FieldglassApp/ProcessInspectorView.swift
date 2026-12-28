@@ -35,6 +35,8 @@ struct ProcessInspectorView: View {
     @ViewState private var previewImage: CGImage?
     @ViewState private var isBlinking = false
     @ViewState private var blinkToken = 0
+    @ViewState private var renderToken = 0
+    @ViewState private var renderTask: Task<Void, Never>? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -74,13 +76,18 @@ struct ProcessInspectorView: View {
             if !loading { bootstrap() }
         }
         .onChange(of: viewMode) { renderCurrent() }
-        .onChange(of: sliderValue) { renderCurrent() }
+        .onChange(of: sliderValue) {
+            if !isBlinking { renderCurrent() }
+        }
         .onChange(of: selectedWavelength) { renderCurrent() }
         .onDisappear {
             isBlinking = false
             batchGen += 1
             isBatchRunning = false
             batchProgress = ""
+            renderTask?.cancel()
+            renderTask = nil
+            renderToken += 1
         }
     }
 
@@ -93,6 +100,19 @@ struct ProcessInspectorView: View {
         return analysis.map { [$0] } ?? []
     }
 
+    private func formatTableCell(_ raw: String, separator sep: String) -> String {
+        if sep == "," {
+            if raw.contains(",") || raw.contains("\"") || raw.contains("\n") || raw.contains("\r") {
+                return "\"" + raw.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+            }
+            return raw
+        }
+        return raw
+            .replacingOccurrences(of: "\t", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+    }
+
     private func buildProcessMetricsTable(separator sep: String) -> String {
         let header = [
             "tile", "wavelength_nm", "channel", "shift_x_px", "shift_y_px",
@@ -103,9 +123,9 @@ struct ProcessInspectorView: View {
         for tileAnalysis in exportableTileAnalyses {
             for m in tileAnalysis.metrics {
                 lines.append([
-                    tileAnalysis.tile.label,
+                    formatTableCell(tileAnalysis.tile.label, separator: sep),
                     "\(m.wavelengthNm)",
-                    m.label,
+                    formatTableCell(m.label, separator: sep),
                     String(format: "%.4f", m.shiftX),
                     String(format: "%.4f", m.shiftY),
                     String(format: "%.4f", m.shiftMagnitudePx),
@@ -137,7 +157,7 @@ struct ProcessInspectorView: View {
         let panel = NSSavePanel()
         panel.title = "Export DIPS Process CA & FFC Metrics CSV"
         panel.allowedContentTypes = [.commaSeparatedText]
-        let stem = (context?.experimentName ?? model.bundle?.title ?? "fieldglass").replacingOccurrences(of: " ", with: "_")
+        let stem = FilenameSlugifier.slug(from: context?.experimentName ?? model.bundle?.title ?? "fieldglass", fallback: "fieldglass")
         panel.nameFieldStringValue = "\(stem)_process_qc.csv"
         panel.directoryURL = model.bundle?.sourceDirectory
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -172,19 +192,28 @@ struct ProcessInspectorView: View {
             .frame(minWidth: 0, alignment: .leading)
             Spacer(minLength: 6)
             if let ctx = context, ctx.tiles.count > 1 {
-                Button { runBatchAllTiles(ctx: ctx) } label: {
-                    if isBatchRunning {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text(verbatim: batchProgress.isEmpty ? "Analyzing…" : batchProgress)
+                if isBatchRunning {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text(verbatim: batchProgress.isEmpty ? "Analyzing…" : batchProgress)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(Darkroom.secondary)
+                        Button("Cancel") {
+                            batchGen += 1
+                            isBatchRunning = false
+                            batchProgress = ""
                         }
-                    } else {
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Cancel batch analysis across remaining tiles")
+                    }
+                } else {
+                    Button { runBatchAllTiles(ctx: ctx) } label: {
                         Label("Analyze All \(ctx.tiles.count)", systemImage: "square.grid.3x3.fill")
                     }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Measure chromatic shift & FFC corner boost across every tile in the experiment")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .disabled(isBatchRunning)
-                .help("Measure chromatic shift & FFC corner boost across every tile in the experiment")
             }
             if model.isDIPSStudioInstalled {
                 Button {
@@ -265,11 +294,11 @@ struct ProcessInspectorView: View {
 
             HStack(spacing: 6) {
                 Text(verbatim: String(format: "mean %.1f px · max %.1f px%@", meanMag, maxMag, umSuffix))
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundStyle(WorkbenchPalette.emerald)
                 Spacer()
                 Text(verbatim: "\(a.stitchVectors.count) tiles")
-                    .font(.system(size: 9, design: .monospaced))
+                    .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Darkroom.tertiary)
             }
 
@@ -280,27 +309,25 @@ struct ProcessInspectorView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         HStack(spacing: 3) {
                             Text(verbatim: "F\(v.id)")
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .foregroundStyle(Darkroom.text)
                             Spacer(minLength: 2)
                             Text(verbatim: String(format: "%.1fpx", v.magnitudePx))
-                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(high ? Darkroom.amber : WorkbenchPalette.emerald)
                         }
                         Text(verbatim: String(format: "%+.0f,%+.0f", v.dxPx, v.dyPx))
-                            .font(.system(size: 8.5, design: .monospaced))
+                            .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(Darkroom.tertiary)
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 6).padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.black.opacity(0.24)))
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(high ? Darkroom.amber.opacity(0.35) : Darkroom.hairline))
+                    .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(high ? Darkroom.amber.opacity(0.10) : Darkroom.well))
                 }
             }
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(WorkbenchPalette.emerald.opacity(vectorMode == .stitching ? 0.55 : 0.22)))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private func tileSelectorCard(ctx: ProcessExperimentContext) -> some View {
@@ -312,7 +339,7 @@ struct ProcessInspectorView: View {
                 Spacer()
                 if let a = analysis {
                     Text(verbatim: "\(a.tile.rawSourceLabel) → \(a.tile.correctedSourceLabel)")
-                        .font(.system(size: 9, design: .monospaced))
+                        .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(Darkroom.tertiary)
                 }
             }
@@ -327,13 +354,12 @@ struct ProcessInspectorView: View {
                             .font(.system(size: 11, weight: .semibold))
                         Spacer()
                         Text("Full Mosaic")
-                            .font(.system(size: 9.5, design: .monospaced))
+                            .font(.system(size: 10, design: .monospaced))
                             .opacity(0.85)
                     }
                     .padding(.horizontal, 9).padding(.vertical, 6)
                     .foregroundStyle(on ? Color.black.opacity(0.9) : Darkroom.text)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(on ? WorkbenchPalette.emerald : Color.white.opacity(0.07)))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(on ? WorkbenchPalette.emerald : Darkroom.hairline))
+                    .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(on ? WorkbenchPalette.emerald : Color.white.opacity(0.07)))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -362,7 +388,7 @@ struct ProcessInspectorView: View {
                                 if let tile = byPos["\(c),\(r)"] {
                                     tileGridCell(tile: tile, ctx: ctx)
                                 } else {
-                                    RoundedRectangle(cornerRadius: 5)
+                                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
                                         .fill(Color.white.opacity(0.02))
                                         .frame(minWidth: tileMinW, maxWidth: .infinity)
                                         .frame(height: 44)
@@ -376,8 +402,7 @@ struct ProcessInspectorView: View {
             .frame(height: viewportH)
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private func tileGridCell(tile: ProcessTileEntry, ctx: ProcessExperimentContext) -> some View {
@@ -389,21 +414,25 @@ struct ProcessInspectorView: View {
             VStack(spacing: 2) {
                 Text(verbatim: tile.label)
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(on ? Color.black.opacity(0.92) : Darkroom.text)
+                    .foregroundStyle(Darkroom.text)
                 if let ms = maxShift, let mf = maxFFC {
                     Text(verbatim: String(format: "Δ%.1fpx · %.1f×", ms, mf))
-                        .font(.system(size: 8.5, design: .monospaced))
-                        .foregroundStyle(on ? Color.black.opacity(0.78) : WorkbenchPalette.emerald)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(on ? Darkroom.text : WorkbenchPalette.emerald)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 } else {
                     Text(verbatim: tile.rawIMSURL != nil ? ".ims" : "raw")
-                        .font(.system(size: 8.5, design: .monospaced))
-                        .foregroundStyle(on ? Color.black.opacity(0.65) : Darkroom.tertiary)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(on ? Darkroom.secondary : Darkroom.tertiary)
                 }
             }
             .frame(minWidth: 54, maxWidth: .infinity)
             .frame(height: 44)
-            .background(RoundedRectangle(cornerRadius: 6).fill(on ? Color.white.opacity(0.90) : Color.white.opacity(0.05)))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(on ? Color.white : (cached != nil ? WorkbenchPalette.emerald.opacity(0.35) : Darkroom.hairline)))
+            .background(
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                    .fill(on ? Color.white.opacity(0.18) : (cached != nil ? WorkbenchPalette.emerald.opacity(0.09) : Darkroom.well))
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -426,7 +455,7 @@ struct ProcessInspectorView: View {
                         .foregroundStyle(Darkroom.secondary)
                     if refNm != nil {
                         Text("Shared stitch drift decoupled — switch Vectors to Stitch for tile shifts")
-                            .font(.system(size: 9))
+                            .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
                             .lineLimit(1)
                     }
@@ -464,7 +493,7 @@ struct ProcessInspectorView: View {
                                     .foregroundStyle(m.ffcFitR2 >= 0.95 ? WorkbenchPalette.emerald : Darkroom.tertiary)
                                     .fixedSize()
                             }
-                            .font(.system(size: 9.5, design: .monospaced))
+                            .font(.system(size: 10, design: .monospaced))
 
                             HStack(spacing: 5) {
                                 Text(verbatim: String(format: "FFC %.2f→%.2f× · B₀ %.0f", m.centerGain, m.cornerGain, m.estimatedDarkOffset))
@@ -472,18 +501,17 @@ struct ProcessInspectorView: View {
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
                                 Text(verbatim: String(format: "%.2f× dome", m.cornerToCenterRatio))
-                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                     .lineLimit(1)
                                     .fixedSize()
                                     .padding(.horizontal, 6).padding(.vertical, 1.5)
                                     .foregroundStyle(m.cornerToCenterRatio > 1.25 ? Darkroom.amber : Darkroom.secondary)
                                     .background(Capsule().fill((m.cornerToCenterRatio > 1.25 ? Darkroom.amber : Color.white).opacity(0.12)))
                             }
-                            .font(.system(size: 9.5, design: .monospaced))
+                            .font(.system(size: 10, design: .monospaced))
                         }
                         .padding(8)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(on ? m.tint.color.opacity(0.14) : Color.black.opacity(0.24)))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(on ? m.tint.color.opacity(0.75) : Darkroom.hairline))
+                        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(on ? m.tint.color.opacity(0.14) : Darkroom.well))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -503,8 +531,7 @@ struct ProcessInspectorView: View {
             }
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private func experimentSummaryCard(ctx: ProcessExperimentContext) -> some View {
@@ -525,15 +552,14 @@ struct ProcessInspectorView: View {
                         Text(verbatim: "\(nm) nm").font(.system(size: 10, weight: .semibold, design: .monospaced))
                         Spacer()
                         Text(verbatim: String(format: "dx %+.2f  dy %+.2f px · FFC %.2f×", meanDX, meanDY, meanBoost))
-                            .font(.system(size: 9.5, design: .monospaced))
+                            .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(Darkroom.secondary)
                     }
                 }
             }
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private func provenanceCard(ctx: ProcessExperimentContext) -> some View {
@@ -552,20 +578,19 @@ struct ProcessInspectorView: View {
             }
             if ctx.gainPath == nil && ctx.transformPath == nil {
                 Text("No _run_info.json found; metrics measured directly from raw vs processed pixels.")
-                    .font(.system(size: 9.5))
+                    .font(.system(size: 10))
                     .foregroundStyle(Darkroom.tertiary)
             }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private func provRow(_ k: String, _ v: String) -> some View {
         HStack(spacing: 6) {
-            Text(verbatim: k).font(.system(size: 9.5)).foregroundStyle(Darkroom.tertiary).frame(width: 74, alignment: .leading)
-            Text(verbatim: v).font(.system(size: 9.5, design: .monospaced)).foregroundStyle(Darkroom.secondary).lineLimit(1).truncationMode(.middle)
+            Text(verbatim: k).font(.system(size: 10)).foregroundStyle(Darkroom.tertiary).frame(width: 74, alignment: .leading)
+            Text(verbatim: v).font(.system(size: 10, design: .monospaced)).foregroundStyle(Darkroom.secondary).lineLimit(1).truncationMode(.middle)
         }
     }
 
@@ -778,7 +803,7 @@ struct ProcessInspectorView: View {
                     let labelStr = String(format: "F%d · %.1fpx", v.id, v.magnitudePx)
                     let resolved = ctx.resolve(
                         Text(verbatim: labelStr)
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(col)
                     )
                     let sz = resolved.measure(in: CGSize(width: 140, height: 24))
@@ -929,18 +954,27 @@ struct ProcessInspectorView: View {
     // MARK: - Actions
 
     private func bootstrap() {
+        stopBlink()
         if let initMode = initialVectorMode {
             vectorMode = initMode
             userPickedVectorMode = true
         }
         guard let bundle = model.bundle else {
             batchGen += 1
+            renderTask?.cancel()
+            renderTask = nil
+            renderToken += 1
             context = nil
             tileCache = [:]
             analysis = nil
             previewImage = nil
             isBatchRunning = false
             batchProgress = ""
+            isDiscovering = false
+            isAnalyzing = false
+            selectedTileID = nil
+            selectedWavelength = nil
+            errorText = nil
             return
         }
         if let cached = model.cachedProcessContext {
@@ -948,6 +982,9 @@ struct ProcessInspectorView: View {
             return
         }
         batchGen += 1
+        renderTask?.cancel()
+        renderTask = nil
+        renderToken += 1
         let gen = batchGen
         context = nil
         tileCache = [:]
@@ -955,6 +992,10 @@ struct ProcessInspectorView: View {
         previewImage = nil
         isBatchRunning = false
         batchProgress = ""
+        isAnalyzing = false
+        selectedTileID = nil
+        selectedWavelength = nil
+        errorText = nil
         isDiscovering = true
         Task {
             let discovered = await Task.detached(priority: .userInitiated) {
@@ -972,9 +1013,20 @@ struct ProcessInspectorView: View {
     }
 
     private func applyContext(_ ctx: ProcessExperimentContext) {
+        stopBlink()
         batchGen += 1
+        renderTask?.cancel()
+        renderTask = nil
+        renderToken += 1
         isBatchRunning = false
         batchProgress = ""
+        isDiscovering = false
+        isAnalyzing = false
+        selectedTileID = nil
+        selectedWavelength = nil
+        errorText = nil
+        analysis = nil
+        previewImage = nil
         context = ctx
         tileCache = model.processTileCache
         if let stitch = ctx.stitchTile, ctx.initialTileID == stitch.id {
@@ -1006,6 +1058,9 @@ struct ProcessInspectorView: View {
         }
         isAnalyzing = true
         analysis = nil
+        renderTask?.cancel()
+        renderTask = nil
+        renderToken += 1
         previewImage = nil
         let targetID = tile.id
         let gen = batchGen
@@ -1061,13 +1116,31 @@ struct ProcessInspectorView: View {
 
     private func renderCurrent() {
         guard let a = analysis else { return }
-        previewImage = ProcessCorrectionAnalyzer.renderPreview(
-            analysis: a,
-            mode: viewMode,
-            slider: sliderValue,
-            selectedWavelength: selectedWavelength,
-            maxEdge: 760
-        )
+        let mode = viewMode
+        let slider = sliderValue
+        let wave = selectedWavelength
+        renderToken += 1
+        let myToken = renderToken
+        renderTask?.cancel()
+        renderTask = Task {
+            let worker = Task.detached(priority: .userInitiated) { () -> CGImage? in
+                if Task.isCancelled { return nil }
+                return ProcessCorrectionAnalyzer.renderPreview(
+                    analysis: a,
+                    mode: mode,
+                    slider: slider,
+                    selectedWavelength: wave,
+                    maxEdge: 760
+                )
+            }
+            let cg = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, myToken == renderToken else { return }
+            previewImage = cg
+        }
     }
 
     private func stopBlink() {
@@ -1086,8 +1159,17 @@ struct ProcessInspectorView: View {
         Task { @MainActor in
             var phase = sliderValue >= 0.5
             while isBlinking && token == blinkToken {
+                if let pending = renderTask {
+                    await pending.value
+                }
+                guard isBlinking && token == blinkToken else { break }
                 phase.toggle()
                 sliderValue = phase ? 1.0 : 0.0
+                renderCurrent()
+                if let active = renderTask {
+                    await active.value
+                }
+                guard isBlinking && token == blinkToken else { break }
                 try? await Task.sleep(for: .milliseconds(650))
             }
         }

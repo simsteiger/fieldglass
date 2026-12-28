@@ -92,7 +92,7 @@ enum TIFFBytes {
             Field(tag: 257, type: 4, values: [UInt32(height)]),
             Field(tag: 258, type: 3, values: [UInt32(bitsPerSample)]),
             Field(tag: 259, type: 3, values: [UInt32(compression)]),
-            Field(tag: 262, type: 3, values: [1]),
+            Field(tag: 262, type: 3, values: [samplesPerPixel >= 3 ? 2 : 1]),
             Field(tag: 277, type: 3, values: [UInt32(samplesPerPixel)]),
             Field(tag: tileWidth == nil ? 278 : 323, type: 4, values: [UInt32(rps)]),
         ]

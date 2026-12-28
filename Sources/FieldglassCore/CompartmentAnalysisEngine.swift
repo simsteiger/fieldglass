@@ -108,7 +108,10 @@ public struct CompartmentalizedSpotRecord: Identifiable, Sendable, Equatable {
     public let primaryMaskID: UInt32
     public let secondaryMaskID: UInt32
     public let compartment: String
+    /// Unbounded integer Euclidean distance to the nearest primary cell boundary (ceiling of exact EDT; `1` on boundary pixels, `nil` outside primary mask).
     public let distanceToPrimaryEdgePx: Int?
+    /// Exact unbounded 2D Euclidean distance (px) to the nearest primary cell boundary (`1.0` on boundary pixels, `nil` outside primary mask).
+    public let exactDistanceToPrimaryEdgePx: Double?
     public let roiName: String?
 
     public init(
@@ -119,7 +122,8 @@ public struct CompartmentalizedSpotRecord: Identifiable, Sendable, Equatable {
         secondaryMaskID: UInt32,
         compartment: String,
         distanceToPrimaryEdgePx: Int?,
-        roiName: String?
+        roiName: String?,
+        exactDistanceToPrimaryEdgePx: Double? = nil
     ) {
         self.id = "\(spotLayerID):\(spot.id)"
         self.spotLayerID = spotLayerID
@@ -129,6 +133,7 @@ public struct CompartmentalizedSpotRecord: Identifiable, Sendable, Equatable {
         self.secondaryMaskID = secondaryMaskID
         self.compartment = compartment
         self.distanceToPrimaryEdgePx = distanceToPrimaryEdgePx
+        self.exactDistanceToPrimaryEdgePx = exactDistanceToPrimaryEdgePx ?? distanceToPrimaryEdgePx.map(Double.init)
         self.roiName = roiName
     }
 }
@@ -284,7 +289,7 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
                 sName,
                 String(rec.secondaryMaskID),
                 rec.compartment,
-                rec.distanceToPrimaryEdgePx.map(String.init) ?? "",
+                rec.exactDistanceToPrimaryEdgePx.map { String(format: "%.2f", $0) } ?? "",
             ]
             if includeROI { cols.append(rec.roiName ?? "") }
             lines.append(cols.map { Self.escapeCell($0, delimiter: delimiter) }.joined(separator: delimiter))
@@ -719,100 +724,238 @@ public struct CompartmentAnalysisResult: Sendable, Equatable {
 
 public enum CompartmentAnalysisEngine {
 
-    /// Computes exact 4-connected pixel distance to the nearest boundary for every non-zero labeled pixel
-    /// using a bounded multi-source BFS that halts at `rimWidthPx + 1`.
-    /// - Background pixels (`label == 0`) receive `0`.
-    /// - Boundary pixels (adjacent to image border or a different label) receive `1`.
-    /// - Pixels at depth `<= rimWidthPx` receive their exact Manhattan distance to the nearest boundary (`1...rimWidthPx`).
-    /// - Deeper interior pixels receive `UInt8(rimWidthPx + 1)` (strictly `> rimWidthPx`).
-    public static func computeBoundaryDistanceMap(
-        maskPlane: TIFFPlane,
-        rimWidthPx: Int
-    ) -> [UInt8] {
+    // MARK: - Exact O(W×H) 2D Euclidean Distance Transform (Felzenszwalb-Huttenlocher)
+
+    /// 1D Felzenszwalb-Huttenlocher exact squared Euclidean distance transform on `n` samples.
+    /// Finite sites (`input[q] < 1e29`) form the lower envelope of parabolas `(p - q)² + input[q]`.
+    private static func edt1D(
+        input: UnsafePointer<Float>,
+        count n: Int,
+        output: UnsafeMutablePointer<Float>,
+        v: inout [Int],
+        z: inout [Double]
+    ) {
+        let inf: Float = 1e30
+        var k = -1
+        for q in 0..<n {
+            let fq = Double(input[q])
+            guard fq < 1e29 else { continue }
+            if k < 0 {
+                k = 0
+                v[0] = q
+                z[0] = -.infinity
+                z[1] = .infinity
+                continue
+            }
+            let dq = Double(q)
+            let fqPlusQ2 = fq + dq * dq
+            var s = 0.0
+            while true {
+                let vk = v[k]
+                let dvk = Double(vk)
+                let fvk = Double(input[vk])
+                s = (fqPlusQ2 - (fvk + dvk * dvk)) / (2.0 * (dq - dvk))
+                if s <= z[k] {
+                    k -= 1
+                    if k < 0 { break }
+                } else {
+                    break
+                }
+            }
+            if k < 0 {
+                k = 0
+                v[0] = q
+                z[0] = -.infinity
+                z[1] = .infinity
+            } else {
+                k += 1
+                v[k] = q
+                z[k] = s
+                z[k + 1] = .infinity
+            }
+        }
+        if k < 0 {
+            for q in 0..<n { output[q] = inf }
+            return
+        }
+        var cur = 0
+        for q in 0..<n {
+            let dq = Double(q)
+            while z[cur + 1] < dq {
+                cur += 1
+            }
+            let vc = v[cur]
+            let diff = dq - Double(vc)
+            output[q] = Float(diff * diff + Double(input[vc]))
+        }
+    }
+
+    /// Runs the 2-pass Felzenszwalb-Huttenlocher 2D squared EDT over an initialized seed grid
+    /// (`0` on background & 4-connected cell boundary pixels, `1e30` inside cell interiors)
+    /// and returns unbounded Euclidean edge distance (`0` on background, `1.0` on boundary pixels,
+    /// `sqrt(dx² + dy²) + 1.0` everywhere inside each cell).
+    private static func finishExact2DEDT(
+        seed: [Float],
+        width w: Int,
+        height h: Int,
+        isPositive: (Int) -> Bool
+    ) -> [Float] {
+        let pxCount = w * h
+        guard w > 0, h > 0, seed.count == pxCount else { return [] }
+
+        var horiz = [Float](repeating: 0, count: pxCount)
+        let maxDim = max(w, h)
+        var v = [Int](repeating: 0, count: maxDim)
+        var z = [Double](repeating: 0, count: maxDim + 1)
+
+        // Pass 1: horizontal 1D EDT row-by-row.
+        seed.withUnsafeBufferPointer { sBuf in
+            horiz.withUnsafeMutableBufferPointer { hBuf in
+                guard let sBase = sBuf.baseAddress, let hBase = hBuf.baseAddress else { return }
+                for y in 0..<h {
+                    let rowOff = y * w
+                    edt1D(input: sBase + rowOff, count: w, output: hBase + rowOff, v: &v, z: &z)
+                }
+            }
+        }
+
+        // Pass 2: vertical 1D EDT column-by-column using contiguous scratch buffers for cache locality.
+        var out = [Float](repeating: 0, count: pxCount)
+        var colIn = [Float](repeating: 0, count: h)
+        var colOut = [Float](repeating: 0, count: h)
+
+        horiz.withUnsafeBufferPointer { hBuf in
+            out.withUnsafeMutableBufferPointer { oBuf in
+                colIn.withUnsafeMutableBufferPointer { ciBuf in
+                    colOut.withUnsafeMutableBufferPointer { coBuf in
+                        guard let hBase = hBuf.baseAddress,
+                              let oBase = oBuf.baseAddress,
+                              let ciBase = ciBuf.baseAddress,
+                              let coBase = coBuf.baseAddress else { return }
+                        for x in 0..<w {
+                            for y in 0..<h {
+                                ciBase[y] = hBase[y * w + x]
+                            }
+                            edt1D(input: ciBase, count: h, output: coBase, v: &v, z: &z)
+                            for y in 0..<h {
+                                let idx = y * w + x
+                                if isPositive(idx) {
+                                    let sq = coBase[y]
+                                    oBase[idx] = (sq >= 0 && sq < 1e29) ? (sqrtf(sq) + 1.0) : 1.0
+                                } else {
+                                    oBase[idx] = 0.0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// Computes exact unbounded 2D Euclidean distance to the nearest cell boundary for every pixel
+    /// of a 16-bit label mask in O(W×H) time using the 2-pass Felzenszwalb-Huttenlocher EDT.
+    /// - Background pixels (`label == 0`) receive `0.0`.
+    /// - Boundary pixels (adjacent to background, another cell label, or image border) receive `1.0`.
+    /// - Interior pixels receive exact `sqrt(dx² + dy²) + 1.0` to the nearest boundary pixel of their cell.
+    public static func computeExactEuclideanDistanceMap(maskPlane: TIFFPlane) -> [Float] {
         let w = maskPlane.width
         let h = maskPlane.height
         let pxCount = w * h
         guard w > 0, h > 0, maskPlane.pixels.count == pxCount else { return [] }
 
-        let rim = min(32, max(1, rimWidthPx))
-        let capDist = UInt8(rim + 1)
-        var dist = [UInt8](repeating: 0, count: pxCount)
-        var queue: [Int] = []
-        queue.reserveCapacity(max(64, pxCount / 16))
-
+        let inf: Float = 1e30
+        var seed = [Float](repeating: 0, count: pxCount)
         maskPlane.pixels.withUnsafeBufferPointer { mBuf in
-            guard let m = mBuf.baseAddress else { return }
-            dist.withUnsafeMutableBufferPointer { dBuf in
-                guard let d = dBuf.baseAddress else { return }
+            seed.withUnsafeMutableBufferPointer { sBuf in
+                guard let m = mBuf.baseAddress, let s = sBuf.baseAddress else { return }
                 for y in 0..<h {
                     let row = y * w
                     let isTopOrBottom = (y == 0 || y == h - 1)
                     for x in 0..<w {
                         let idx = row + x
                         let lbl = m[idx]
-                        guard lbl > 0 else { continue }
+                        guard lbl > 0 else {
+                            s[idx] = 0
+                            continue
+                        }
                         let isEdge = isTopOrBottom
                             || x == 0 || x == w - 1
                             || m[idx - 1] != lbl
                             || m[idx + 1] != lbl
                             || m[idx - w] != lbl
                             || m[idx + w] != lbl
-                        if isEdge {
-                            d[idx] = 1
-                            if rim > 1 {
-                                queue.append(idx)
-                            }
-                        } else {
-                            d[idx] = capDist
-                        }
-                    }
-                }
-
-                guard rim > 1 else { return }
-                let rimU8 = UInt8(rim)
-                var head = 0
-                while head < queue.count {
-                    let idx = queue[head]
-                    head += 1
-                    let curD = d[idx]
-                    if curD >= rimU8 { continue }
-                    let nextD = curD &+ 1
-                    let lbl = m[idx]
-                    let x = idx % w
-                    let y = idx / w
-
-                    if x > 0 {
-                        let nIdx = idx - 1
-                        if m[nIdx] == lbl && d[nIdx] > nextD {
-                            d[nIdx] = nextD
-                            if nextD < rimU8 { queue.append(nIdx) }
-                        }
-                    }
-                    if x + 1 < w {
-                        let nIdx = idx + 1
-                        if m[nIdx] == lbl && d[nIdx] > nextD {
-                            d[nIdx] = nextD
-                            if nextD < rimU8 { queue.append(nIdx) }
-                        }
-                    }
-                    if y > 0 {
-                        let nIdx = idx - w
-                        if m[nIdx] == lbl && d[nIdx] > nextD {
-                            d[nIdx] = nextD
-                            if nextD < rimU8 { queue.append(nIdx) }
-                        }
-                    }
-                    if y + 1 < h {
-                        let nIdx = idx + w
-                        if m[nIdx] == lbl && d[nIdx] > nextD {
-                            d[nIdx] = nextD
-                            if nextD < rimU8 { queue.append(nIdx) }
-                        }
+                        s[idx] = isEdge ? 0 : inf
                     }
                 }
             }
         }
-        return dist
+        return finishExact2DEDT(seed: seed, width: w, height: h) { maskPlane.pixels[$0] > 0 }
+    }
+
+    /// 32-bit `MaskPlane` overload of `computeExactEuclideanDistanceMap` supporting whole-slide masks
+    /// with arbitrary `UInt32` cell IDs (>65,535) without 16-bit clamping or label merging.
+    public static func computeExactEuclideanDistanceMap(maskPlane32: MaskPlane) -> [Float] {
+        let w = maskPlane32.width
+        let h = maskPlane32.height
+        let pxCount = w * h
+        guard w > 0, h > 0, maskPlane32.labels.count == pxCount else { return [] }
+
+        let inf: Float = 1e30
+        var seed = [Float](repeating: 0, count: pxCount)
+        maskPlane32.labels.withUnsafeBufferPointer { mBuf in
+            seed.withUnsafeMutableBufferPointer { sBuf in
+                guard let m = mBuf.baseAddress, let s = sBuf.baseAddress else { return }
+                for y in 0..<h {
+                    let row = y * w
+                    let isTopOrBottom = (y == 0 || y == h - 1)
+                    for x in 0..<w {
+                        let idx = row + x
+                        let lbl = m[idx]
+                        guard lbl > 0 else {
+                            s[idx] = 0
+                            continue
+                        }
+                        let isEdge = isTopOrBottom
+                            || x == 0 || x == w - 1
+                            || m[idx - 1] != lbl
+                            || m[idx + 1] != lbl
+                            || m[idx - w] != lbl
+                            || m[idx + w] != lbl
+                        s[idx] = isEdge ? 0 : inf
+                    }
+                }
+            }
+        }
+        return finishExact2DEDT(seed: seed, width: w, height: h) { maskPlane32.labels[$0] > 0 }
+    }
+
+    private static func quantizeEDTToUInt8(_ exactDist: [Float]) -> [UInt8] {
+        var out = [UInt8](repeating: 0, count: exactDist.count)
+        exactDist.withUnsafeBufferPointer { srcBuf in
+            out.withUnsafeMutableBufferPointer { dstBuf in
+                guard let src = srcBuf.baseAddress, let dst = dstBuf.baseAddress else { return }
+                for i in 0..<exactDist.count {
+                    let d = Double(src[i])
+                    if d > 0 {
+                        dst[i] = UInt8(min(255, max(1, Int(ceil(d - 1e-6)))))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// Computes exact 2D Euclidean pixel distance to the nearest boundary for every non-zero labeled pixel,
+    /// quantized to `UInt8` (`0` = background, `1` = boundary, `1...255` = exact ceiling Euclidean distance)
+    /// so `dist <= UInt8(rimWidthPx)` matches `exactEuclideanDist <= Double(rimWidthPx)` identically.
+    public static func computeBoundaryDistanceMap(
+        maskPlane: TIFFPlane,
+        rimWidthPx: Int
+    ) -> [UInt8] {
+        _ = rimWidthPx
+        return quantizeEDTToUInt8(computeExactEuclideanDistanceMap(maskPlane: maskPlane))
     }
 
     /// 32-bit `MaskPlane` overload of `computeBoundaryDistanceMap` supporting whole-slide masks
@@ -821,90 +964,120 @@ public enum CompartmentAnalysisEngine {
         maskPlane32: MaskPlane,
         rimWidthPx: Int
     ) -> [UInt8] {
-        let w = maskPlane32.width
-        let h = maskPlane32.height
-        let pxCount = w * h
-        guard w > 0, h > 0, maskPlane32.labels.count == pxCount else { return [] }
+        _ = rimWidthPx
+        return quantizeEDTToUInt8(computeExactEuclideanDistanceMap(maskPlane32: maskPlane32))
+    }
 
-        let rim = min(32, max(1, rimWidthPx))
-        let capDist = UInt8(rim + 1)
-        var dist = [UInt8](repeating: 0, count: pxCount)
-        var queue: [Int] = []
-        queue.reserveCapacity(max(64, pxCount / 16))
+    // MARK: - Geometric Primary (Cell Body) vs Secondary (Nucleus) Auto-Pairing
 
-        maskPlane32.labels.withUnsafeBufferPointer { mBuf in
-            guard let m = mBuf.baseAddress else { return }
-            dist.withUnsafeMutableBufferPointer { dBuf in
-                guard let d = dBuf.baseAddress else { return }
-                for y in 0..<h {
-                    let row = y * w
-                    let isTopOrBottom = (y == 0 || y == h - 1)
-                    for x in 0..<w {
-                        let idx = row + x
-                        let lbl = m[idx]
-                        guard lbl > 0 else { continue }
-                        let isEdge = isTopOrBottom
-                            || x == 0 || x == w - 1
-                            || m[idx - 1] != lbl
-                            || m[idx + 1] != lbl
-                            || m[idx - w] != lbl
-                            || m[idx + w] != lbl
-                        if isEdge {
-                            d[idx] = 1
-                            if rim > 1 {
-                                queue.append(idx)
-                            }
-                        } else {
-                            d[idx] = capDist
-                        }
-                    }
-                }
+    /// Resolves Primary (enclosing cell body) and Secondary (enclosed nucleus) mask layers.
+    /// Explicit IDs in `config` are always honored verbatim. When both IDs are unspecified and `>= 2`
+    /// masks are eligible, infers geometrically which mask is enclosed (Nuclei: higher fractional
+    /// containment inside the other mask and/or smaller median object area) vs enclosing (Cells).
+    public static func resolvePrimaryAndSecondaryLayers(
+        eligibleMasks: [SegmentationMaskLayer],
+        allMasks: [SegmentationMaskLayer],
+        config: CompartmentSelectionConfig,
+        maskPlanes32ByID: [UUID: MaskPlane] = [:]
+    ) -> (primary: SegmentationMaskLayer?, secondary: SegmentationMaskLayer?) {
+        if let pid = config.primaryMaskLayerID {
+            let primary = eligibleMasks.first(where: { $0.id == pid })
+                ?? allMasks.first(where: { $0.id == pid })
+            let secondary: SegmentationMaskLayer? = {
+                guard let sid = config.secondaryMaskLayerID, sid != primary?.id else { return nil }
+                return eligibleMasks.first(where: { $0.id == sid })
+                    ?? allMasks.first(where: { $0.id == sid })
+            }()
+            return (primary, secondary)
+        }
 
-                guard rim > 1 else { return }
-                let rimU8 = UInt8(rim)
-                var head = 0
-                while head < queue.count {
-                    let idx = queue[head]
-                    head += 1
-                    let curD = d[idx]
-                    if curD >= rimU8 { continue }
-                    let nextD = curD &+ 1
-                    let lbl = m[idx]
-                    let x = idx % w
-                    let y = idx / w
+        if let sid = config.secondaryMaskLayerID {
+            let secondary = eligibleMasks.first(where: { $0.id == sid })
+                ?? allMasks.first(where: { $0.id == sid })
+            let primary = eligibleMasks.first(where: { $0.id != secondary?.id })
+            return (primary, secondary)
+        }
 
-                    if x > 0 {
-                        let nIdx = idx - 1
-                        if m[nIdx] == lbl && d[nIdx] > nextD {
-                            d[nIdx] = nextD
-                            if nextD < rimU8 { queue.append(nIdx) }
-                        }
-                    }
-                    if x + 1 < w {
-                        let nIdx = idx + 1
-                        if m[nIdx] == lbl && d[nIdx] > nextD {
-                            d[nIdx] = nextD
-                            if nextD < rimU8 { queue.append(nIdx) }
-                        }
-                    }
-                    if y > 0 {
-                        let nIdx = idx - w
-                        if m[nIdx] == lbl && d[nIdx] > nextD {
-                            d[nIdx] = nextD
-                            if nextD < rimU8 { queue.append(nIdx) }
-                        }
-                    }
-                    if y + 1 < h {
-                        let nIdx = idx + w
-                        if m[nIdx] == lbl && d[nIdx] > nextD {
-                            d[nIdx] = nextD
-                            if nextD < rimU8 { queue.append(nIdx) }
-                        }
-                    }
-                }
+        guard eligibleMasks.count >= 2 else {
+            return (eligibleMasks.first, nil)
+        }
+
+        let m0 = eligibleMasks[0]
+        let m1 = eligibleMasks[1]
+        let p0_32 = maskPlanes32ByID[m0.id].flatMap { raw -> MaskPlane? in
+            guard raw.width > 0, raw.height > 0, raw.labels.count == raw.width * raw.height else { return nil }
+            return raw.applyingExclusions(m0.excludedCellIDs)
+        }
+        let p0_16: TIFFPlane? = p0_32 == nil ? m0.effectivePlane() : nil
+        let w0 = p0_32?.width ?? p0_16?.width ?? 0
+        let h0 = p0_32?.height ?? p0_16?.height ?? 0
+
+        let p1_32 = maskPlanes32ByID[m1.id].flatMap { raw -> MaskPlane? in
+            guard raw.width == w0, raw.height == h0, raw.labels.count == w0 * h0 else { return nil }
+            return raw.applyingExclusions(m1.excludedCellIDs)
+        }
+        let p1_16: TIFFPlane? = p1_32 == nil ? m1.effectivePlane() : nil
+        let w1 = p1_32?.width ?? p1_16?.width ?? 0
+        let h1 = p1_32?.height ?? p1_16?.height ?? 0
+
+        let pxCount = w0 * h0
+        guard pxCount > 0, w0 == w1, h0 == h1 else {
+            return (m0, m1)
+        }
+
+        var areas0: [UInt32: Int] = [:]
+        var areas1: [UInt32: Int] = [:]
+        var totalPx0 = 0
+        var totalPx1 = 0
+        var overlapPx = 0
+
+        let l0_32 = p0_32?.labels
+        let l0_16 = p0_16?.pixels
+        let l1_32 = p1_32?.labels
+        let l1_16 = p1_16?.pixels
+
+        for idx in 0..<pxCount {
+            let v0: UInt32 = l0_32?[idx] ?? (l0_16.map { UInt32($0[idx]) } ?? 0)
+            let v1: UInt32 = l1_32?[idx] ?? (l1_16.map { UInt32($0[idx]) } ?? 0)
+            if v0 > 0 {
+                areas0[v0, default: 0] += 1
+                totalPx0 += 1
+            }
+            if v1 > 0 {
+                areas1[v1, default: 0] += 1
+                totalPx1 += 1
+            }
+            if v0 > 0 && v1 > 0 {
+                overlapPx += 1
             }
         }
-        return dist
+
+        // Containment of M0 inside M1 vs M1 inside M0:
+        // Nuclei sit inside Cell bodies -> containment(Nuclei in Cells) > containment(Cells in Nuclei).
+        let contain0In1 = totalPx0 > 0 ? Double(overlapPx) / Double(totalPx0) : 0.0
+        let contain1In0 = totalPx1 > 0 ? Double(overlapPx) / Double(totalPx1) : 0.0
+
+        if contain0In1 > contain1In0 + 0.05 {
+            return (primary: m1, secondary: m0)
+        }
+        if contain1In0 > contain0In1 + 0.05 {
+            return (primary: m0, secondary: m1)
+        }
+
+        // Fallback when containment is symmetric: smaller median object area is Nuclei (secondary).
+        func medianArea(_ map: [UInt32: Int]) -> Double {
+            guard !map.isEmpty else { return 0 }
+            let sorted = map.values.sorted()
+            let mid = sorted.count / 2
+            if sorted.count % 2 == 1 { return Double(sorted[mid]) }
+            return 0.5 * Double(sorted[mid - 1] + sorted[mid])
+        }
+        let med0 = medianArea(areas0)
+        let med1 = medianArea(areas1)
+        if med0 > 0 && med1 > 0 && med0 < med1 * 0.90 {
+            return (primary: m1, secondary: m0)
+        }
+        return (primary: m0, secondary: m1)
     }
 
     public static func analyze(
@@ -919,7 +1092,8 @@ public enum CompartmentAnalysisEngine {
         effectiveConfig.rimWidthPx = config.clampedRimWidthPx
         let rimWidth = effectiveConfig.rimWidthPx
 
-        // 1. Resolve Primary & Secondary mask layers honoring selectedMaskLayerIDs and explicit IDs.
+        // 1. Resolve Primary & Secondary mask layers honoring selectedMaskLayerIDs, explicit IDs,
+        //    and geometric cell-vs-nucleus auto-pairing when neither mask ID is explicitly specified.
         let eligibleMasks: [SegmentationMaskLayer] = {
             if let sel = effectiveConfig.selectedMaskLayerIDs {
                 return maskLayers.filter { sel.contains($0.id) }
@@ -927,26 +1101,14 @@ public enum CompartmentAnalysisEngine {
             return maskLayers
         }()
 
-        let primaryLayer: SegmentationMaskLayer? = {
-            if let pid = effectiveConfig.primaryMaskLayerID {
-                return eligibleMasks.first(where: { $0.id == pid })
-                    ?? maskLayers.first(where: { $0.id == pid })
-            }
-            return eligibleMasks.first
-        }()
-
-        let secondaryLayer: SegmentationMaskLayer? = {
-            if let sid = effectiveConfig.secondaryMaskLayerID {
-                guard sid != primaryLayer?.id else { return nil }
-                return eligibleMasks.first(where: { $0.id == sid })
-                    ?? maskLayers.first(where: { $0.id == sid })
-            }
-            // Auto-pair first two eligible masks when caller leaves both mask IDs unspecified.
-            if effectiveConfig.primaryMaskLayerID == nil, eligibleMasks.count >= 2 {
-                return eligibleMasks[1]
-            }
-            return nil
-        }()
+        let resolvedPair = resolvePrimaryAndSecondaryLayers(
+            eligibleMasks: eligibleMasks,
+            allMasks: maskLayers,
+            config: effectiveConfig,
+            maskPlanes32ByID: maskPlanes32ByID
+        )
+        let primaryLayer = resolvedPair.primary
+        let secondaryLayer = resolvedPair.secondary
 
         let primaryPlane32: MaskPlane? = {
             guard let layer = primaryLayer, let raw32 = maskPlanes32ByID[layer.id],
@@ -1038,18 +1200,72 @@ public enum CompartmentAnalysisEngine {
             return spotSources
         }()
 
-        // 4. Compute exact 4-connected boundary distance map on full primary plane (true cell perimeter).
-        let boundaryDistMap: [UInt8] = {
+        // 4. Compute exact unbounded 2D Euclidean distance transform on full primary plane (true cell perimeter).
+        let exactDistMap: [Float] = {
             if let p32 = primaryPlane32 {
-                return computeBoundaryDistanceMap(maskPlane32: p32, rimWidthPx: rimWidth)
+                return computeExactEuclideanDistanceMap(maskPlane32: p32)
             }
             if let pPlane = primaryPlane {
-                return computeBoundaryDistanceMap(maskPlane: pPlane, rimWidthPx: rimWidth)
+                return computeExactEuclideanDistanceMap(maskPlane: pPlane)
             }
             return []
         }()
 
-        // 5. Accumulate per-primary-cell pixel geometry and secondary mask overlap in a single O(W * H) pass.
+        // 4b. Assign each secondary (nuclear) object to its majority-overlapping parent primary (cell)
+        //     object so a 1-px touch from a neighbor's nucleus never pollutes another cell's A∩B compartment.
+        var parentPrimaryOfSecondary: [UInt32: UInt32] = [:]
+        if hasPrimary && hasSecondary && pxCount > 0 {
+            var pairOverlaps: [UInt64: Int] = [:]
+            let sLabels32 = secondaryPlane32?.labels
+            let sPixels16 = secondaryPlane?.pixels
+            if let p32 = primaryPlane32 {
+                p32.labels.withUnsafeBufferPointer { pBuf in
+                    guard let p = pBuf.baseAddress else { return }
+                    for idx in 0..<pxCount {
+                        let pLbl = p[idx]
+                        guard pLbl > 0 else { continue }
+                        let sLbl: UInt32 = sLabels32?[idx] ?? (sPixels16.map { UInt32($0[idx]) } ?? 0)
+                        if sLbl > 0 {
+                            let key = (UInt64(sLbl) << 32) | UInt64(pLbl)
+                            pairOverlaps[key, default: 0] += 1
+                        }
+                    }
+                }
+            } else if let pPlane = primaryPlane {
+                pPlane.pixels.withUnsafeBufferPointer { pBuf in
+                    guard let p = pBuf.baseAddress else { return }
+                    for idx in 0..<pxCount {
+                        let pLbl = UInt32(p[idx])
+                        guard pLbl > 0 else { continue }
+                        let sLbl: UInt32 = sLabels32?[idx] ?? (sPixels16.map { UInt32($0[idx]) } ?? 0)
+                        if sLbl > 0 {
+                            let key = (UInt64(sLbl) << 32) | UInt64(pLbl)
+                            pairOverlaps[key, default: 0] += 1
+                        }
+                    }
+                }
+            }
+
+            var bestCountBySec: [UInt32: (parent: UInt32, count: Int)] = [:]
+            bestCountBySec.reserveCapacity(pairOverlaps.count)
+            for (key, cnt) in pairOverlaps {
+                let sLbl = UInt32(key >> 32)
+                let pLbl = UInt32(key & 0xFFFF_FFFF)
+                if let cur = bestCountBySec[sLbl] {
+                    if cnt > cur.count || (cnt == cur.count && pLbl < cur.parent) {
+                        bestCountBySec[sLbl] = (pLbl, cnt)
+                    }
+                } else {
+                    bestCountBySec[sLbl] = (pLbl, cnt)
+                }
+            }
+            parentPrimaryOfSecondary.reserveCapacity(bestCountBySec.count)
+            for (sLbl, win) in bestCountBySec {
+                parentPrimaryOfSecondary[sLbl] = win.parent
+            }
+        }
+
+        // 5. Accumulate per-primary-cell pixel geometry and majority-assigned secondary overlap in one O(W * H) pass.
         struct CellAccum {
             var areaPx: Int = 0
             var secondaryOverlapAreaPx: Int = 0
@@ -1102,7 +1318,7 @@ public enum CompartmentAnalysisEngine {
                         acc.areaPx += 1
                         acc.recordROI(rCode)
                         let sLbl: UInt32 = sLabels32?[idx] ?? (sPixels16.map { UInt32($0[idx]) } ?? 0)
-                        if sLbl > 0 {
+                        if sLbl > 0 && parentPrimaryOfSecondary[sLbl] == pLbl {
                             acc.secondaryOverlapAreaPx += 1
                             acc.secondaryLabels.insert(sLbl)
                         }
@@ -1121,7 +1337,7 @@ public enum CompartmentAnalysisEngine {
                         acc.areaPx += 1
                         acc.recordROI(rCode)
                         let sLbl: UInt32 = sLabels32?[idx] ?? (sPixels16.map { UInt32($0[idx]) } ?? 0)
-                        if sLbl > 0 {
+                        if sLbl > 0 && parentPrimaryOfSecondary[sLbl] == pLbl {
                             acc.secondaryOverlapAreaPx += 1
                             acc.secondaryLabels.insert(sLbl)
                         }
@@ -1134,7 +1350,8 @@ public enum CompartmentAnalysisEngine {
         // 6. Classify every spot in ROI scope and aggregate per-cell spot counts.
         let useRimClassification = (effectiveConfig.rule == .primaryRim || effectiveConfig.rule == .primaryInterior)
         let roiBoundsCache: [(roi: ImageJROI, expanded: CGRect)] = scopedROIs.map {
-            ($0, $0.bounds.insetBy(dx: -2, dy: -2))
+            let pad = CGFloat(max(2.0, $0.strokeWidth * 0.5 + 1.0))
+            return ($0, $0.bounds.standardized.insetBy(dx: -pad, dy: -pad))
         }
 
         func matchingROIName(for point: CGPoint) -> String? {
@@ -1176,8 +1393,10 @@ public enum CompartmentAnalysisEngine {
 
             for source in activeSpotSources {
                 for spot in source.spots {
-                    let pt = CGPoint(x: spot.xPx, y: spot.yPx)
-                    let roiName: String? = scopedROIs.isEmpty ? nil : matchingROIName(for: pt)
+                    // Pixel-center canvas coordinates (xPx + 0.5, yPx + 0.5) matching ROIMeasurementEngine.
+                    let roiName: String? = (scopedROIs.isEmpty || !spot.xPx.isFinite || !spot.yPx.isFinite)
+                        ? nil
+                        : matchingROIName(for: CGPoint(x: spot.xPx + 0.5, y: spot.yPx + 0.5))
                     if enforceROIFilter && roiName == nil {
                         continue
                     }
@@ -1188,10 +1407,14 @@ public enum CompartmentAnalysisEngine {
                     var labelA: UInt32 = 0
                     var labelB: UInt32 = 0
                     var edgeDist: Int? = nil
+                    var exactEdgeDist: Double? = nil
 
-                    if let pw = primaryWidth, let ph = primaryHeight {
-                        let sx = Int(spot.xPx.rounded(.down))
-                        let sy = Int(spot.yPx.rounded(.down))
+                    if let pw = primaryWidth, let ph = primaryHeight,
+                       spot.xPx.isFinite, spot.yPx.isFinite,
+                       spot.xPx >= -0.5, spot.yPx >= -0.5,
+                       spot.xPx < Double(pw), spot.yPx < Double(ph) {
+                        let sx = Int(spot.xPx.rounded())
+                        let sy = Int(spot.yPx.rounded())
                         if sx >= 0 && sx < pw && sy >= 0 && sy < ph {
                             let idx = sy * pw + sx
                             if let p32 = primaryPlane32 {
@@ -1199,22 +1422,35 @@ public enum CompartmentAnalysisEngine {
                             } else if let pPlane = primaryPlane {
                                 labelA = UInt32(pPlane.pixels[idx])
                             }
+                            var rawLabelB: UInt32 = 0
                             if let s32 = secondaryPlane32 {
-                                labelB = s32.labels[idx]
+                                rawLabelB = s32.labels[idx]
                             } else if let sPlane = secondaryPlane {
-                                labelB = UInt32(sPlane.pixels[idx])
+                                rawLabelB = UInt32(sPlane.pixels[idx])
                             }
-                            if labelA > 0 && idx < boundaryDistMap.count {
-                                edgeDist = Int(boundaryDistMap[idx])
+                            // Only count a secondary (nuclear) object as belonging to labelA when labelA
+                            // is its majority-overlapping parent cell (prevents 1-px neighbor bleed).
+                            if labelA > 0 && rawLabelB > 0 {
+                                labelB = (parentPrimaryOfSecondary[rawLabelB] == labelA) ? rawLabelB : 0
+                            } else {
+                                labelB = rawLabelB
+                            }
+                            if labelA > 0 && idx < exactDistMap.count {
+                                let d = Double(exactDistMap[idx])
+                                exactEdgeDist = d
+                                edgeDist = Int(ceil(d - 1e-6))
                             }
                         }
                     }
+
+                    let rimThreshold = Double(rimWidth) + 1e-6
+                    let isWithinRim = (exactEdgeDist ?? Double.infinity) <= rimThreshold
 
                     let compartment: String
                     if labelA == 0 {
                         compartment = "Outside"
                     } else if useRimClassification {
-                        compartment = ((edgeDist ?? Int.max) <= rimWidth) ? "Rim" : "Interior"
+                        compartment = isWithinRim ? "Rim" : "Interior"
                     } else if hasSecondary {
                         compartment = (labelB > 0) ? "Overlap (A∩B)" : "Cytoplasm (A−B)"
                     } else {
@@ -1229,7 +1465,8 @@ public enum CompartmentAnalysisEngine {
                         secondaryMaskID: labelB,
                         compartment: compartment,
                         distanceToPrimaryEdgePx: edgeDist,
-                        roiName: roiName
+                        roiName: roiName,
+                        exactDistanceToPrimaryEdgePx: exactEdgeDist
                     )
                     allAnnotated.append(record)
                     compartmentCounts[compartment, default: 0] += 1
@@ -1247,9 +1484,9 @@ public enum CompartmentAnalysisEngine {
                     case .both:
                         passesRule = hasSecondary && (labelA > 0 && labelB > 0)
                     case .primaryRim:
-                        passesRule = (labelA > 0 && (edgeDist ?? Int.max) <= rimWidth)
+                        passesRule = (labelA > 0 && isWithinRim)
                     case .primaryInterior:
-                        passesRule = (labelA > 0 && (edgeDist ?? 0) > rimWidth)
+                        passesRule = (labelA > 0 && !isWithinRim)
                     }
                     if passesRule {
                         matching.append(record)
@@ -1268,7 +1505,7 @@ public enum CompartmentAnalysisEngine {
                                 cs.perChCytoplasm[chKey, default: 0] += 1
                             }
                         }
-                        if (edgeDist ?? Int.max) <= rimWidth {
+                        if isWithinRim {
                             cs.rim += 1
                         } else {
                             cs.interior += 1

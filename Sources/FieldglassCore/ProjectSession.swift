@@ -105,6 +105,7 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
 
 public struct FieldglassProjectSession: Codable, Sendable, Equatable {
     public static let currentSchemaVersion = 4
+    public static let currentSpotExclusionIDScheme = "csv_spot_id"
 
     private static let logger = Logger(subsystem: "de.simonsteiger.fieldglass", category: "ProjectSession")
 
@@ -159,6 +160,14 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
     public let activeSpotLayerID: String?
     public let removedSpotLayerIDs: [String]?
     public var removedMaskLayerPaths: [String]? = nil
+    // Schema v4+ calibration override & non-destructive spot curation (all optional for full backward compatibility)
+    public let manualCalibrationXYUm: Double?
+    public let manualCalibrationZUm: Double?
+    public var channelCalibrations: [IntensityCalibration]? = nil
+    public var calibrationExplicitlyCleared: Bool? = nil
+    public let excludedSpotIDsByRunID: [String: [Int]]?
+    public var spotExclusionIDScheme: String?
+    public let manualAddedSpotsByRunID: [String: [SpotiflowSpot]]?
 
     public init(
         schemaVersion: Int = FieldglassProjectSession.currentSchemaVersion,
@@ -203,7 +212,14 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         activeMaskLayerID: UUID? = nil,
         activeSpotLayerID: String? = nil,
         removedSpotLayerIDs: [String]? = nil,
-        removedMaskLayerPaths: [String]? = nil
+        removedMaskLayerPaths: [String]? = nil,
+        manualCalibrationXYUm: Double? = nil,
+        manualCalibrationZUm: Double? = nil,
+        excludedSpotIDsByRunID: [String: [Int]]? = nil,
+        manualAddedSpotsByRunID: [String: [SpotiflowSpot]]? = nil,
+        channelCalibrations: [IntensityCalibration]? = nil,
+        calibrationExplicitlyCleared: Bool? = nil,
+        spotExclusionIDScheme: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.savedAt = savedAt
@@ -248,6 +264,13 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         self.activeSpotLayerID = activeSpotLayerID
         self.removedSpotLayerIDs = removedSpotLayerIDs
         self.removedMaskLayerPaths = removedMaskLayerPaths
+        self.manualCalibrationXYUm = manualCalibrationXYUm
+        self.manualCalibrationZUm = manualCalibrationZUm
+        self.channelCalibrations = channelCalibrations
+        self.calibrationExplicitlyCleared = calibrationExplicitlyCleared
+        self.excludedSpotIDsByRunID = excludedSpotIDsByRunID
+        self.spotExclusionIDScheme = spotExclusionIDScheme
+        self.manualAddedSpotsByRunID = manualAddedSpotsByRunID
     }
 
     public init(from decoder: Decoder) throws {
@@ -295,6 +318,13 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         activeSpotLayerID = try c.decodeIfPresent(String.self, forKey: .activeSpotLayerID)
         removedSpotLayerIDs = try c.decodeIfPresent([String].self, forKey: .removedSpotLayerIDs)
         removedMaskLayerPaths = try c.decodeIfPresent([String].self, forKey: .removedMaskLayerPaths)
+        manualCalibrationXYUm = try c.decodeIfPresent(Double.self, forKey: .manualCalibrationXYUm)
+        manualCalibrationZUm = try c.decodeIfPresent(Double.self, forKey: .manualCalibrationZUm)
+        channelCalibrations = try c.decodeIfPresent([IntensityCalibration].self, forKey: .channelCalibrations)
+        calibrationExplicitlyCleared = try c.decodeIfPresent(Bool.self, forKey: .calibrationExplicitlyCleared)
+        excludedSpotIDsByRunID = try c.decodeIfPresent([String: [Int]].self, forKey: .excludedSpotIDsByRunID)
+        spotExclusionIDScheme = try c.decodeIfPresent(String.self, forKey: .spotExclusionIDScheme)
+        manualAddedSpotsByRunID = try c.decodeIfPresent([String: [SpotiflowSpot]].self, forKey: .manualAddedSpotsByRunID)
     }
 
     /// Saves a single-file `.fgproject` JSON session.
@@ -361,7 +391,17 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
             withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
         }
 
-        let hasCal = (physicalSizeXUm ?? 0) > 0
+        let validCalX: Double? = physicalSizeXUm.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let validCalY: Double? = {
+            if let py = physicalSizeYUm {
+                return (py.isFinite && py > 0) ? py : nil
+            }
+            return validCalX
+        }()
+        let hasCal: Bool = {
+            guard let px = validCalX, let py = validCalY else { return false }
+            return px.isFinite && py.isFinite && px > 0 && py > 0
+        }()
         let descBytes: [UInt8] = hasCal ? Array("ImageJ=1.54p\nimages=1\nunit=um\n\0".utf8) : []
         let softwareBytes = Array("Fieldglass\0".utf8)
 
@@ -416,12 +456,13 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         writeEntry(tag: 339, type: 3, count: 1, value: 1) // SampleFormat = unsigned integer
         appendLE32(0, to: &header) // Next IFD = 0
 
-        if hasCal, let umX = physicalSizeXUm, umX.isFinite, umX > 0 {
-            let umY = (physicalSizeYUm.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }) ?? umX
+        if hasCal, let umX = validCalX, let umY = validCalY {
             header.append(contentsOf: descBytes)
             let denom: UInt32 = 1_000_000
-            let numX = UInt32(clamping: Int64(((1.0 / umX) * Double(denom)).rounded()))
-            let numY = UInt32(clamping: Int64(((1.0 / umY) * Double(denom)).rounded()))
+            let rawX = min(Double(UInt32.max), max(1.0, ((1.0 / umX) * Double(denom)).rounded()))
+            let rawY = min(Double(UInt32.max), max(1.0, ((1.0 / umY) * Double(denom)).rounded()))
+            let numX = UInt32(clamping: Int64(rawX))
+            let numY = UInt32(clamping: Int64(rawY))
             appendLE32(max(1, numX), to: &header)
             appendLE32(denom, to: &header)
             appendLE32(max(1, numY), to: &header)
@@ -482,7 +523,7 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
 
             if !baseSession.managedROIs.isEmpty {
                 let roisZip = tempDir.appendingPathComponent("rois.zip")
-                try? ImageJROICodec.save(baseSession.managedROIs, to: roisZip)
+                try ImageJROICodec.save(baseSession.managedROIs, to: roisZip)
             }
 
             var maskRecords: [SavedMaskLayerRecord] = []
@@ -528,7 +569,9 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                         let maskBundle = ChannelBundle(
                             title: fname, sourceDirectory: masksDir,
                             width: layer.plane.width, height: layer.plane.height,
-                            channels: [ch], physicalSizeXUm: primaryBundle?.physicalSizeXUm,
+                            channels: [ch],
+                            physicalSizeXUm: primaryBundle?.physicalSizeXUm,
+                            physicalSizeYUm: primaryBundle?.physicalSizeYUm,
                             isLabelMask: true, maskCellCount: layer.objectCount
                         )
                         try HeadlessExporter.writeRaw16BitTIFF(bundle: maskBundle, to: dest, showRaw: false, preserveAllChannels: true)
@@ -557,11 +600,17 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                 let spotsDir = tempDir.appendingPathComponent("spots", isDirectory: true)
                 try fm.createDirectory(at: spotsDir, withIntermediateDirectories: true)
                 for (idx, entry) in spotRuns.enumerated() {
-                    let safe = FilenameSlugifier.slug(from: entry.displayName, fallback: "spots")
-                    let fname = String(format: "%02d_%@_spots.csv", idx + 1, safe)
-                    let rel = "spots/\(fname)"
-                    let dest = tempDir.appendingPathComponent(rel)
-                    try SpotiflowReader.exportFilteredCSV(spots: entry.run.dataset.spots, to: dest)
+                    let rel: String?
+                    if !entry.run.dataset.spots.isEmpty {
+                        let safe = FilenameSlugifier.slug(from: entry.displayName, fallback: "spots")
+                        let fname = String(format: "%02d_%@_spots.csv", idx + 1, safe)
+                        let r = "spots/\(fname)"
+                        let dest = tempDir.appendingPathComponent(r)
+                        try SpotiflowReader.exportFilteredCSV(spots: entry.run.dataset.spots, to: dest)
+                        rel = r
+                    } else {
+                        rel = nil
+                    }
                     spotRecords.append(SavedSpotLayerRecord(
                         id: entry.run.id,
                         name: entry.displayName,
@@ -617,7 +666,14 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                 activeMaskLayerID: baseSession.activeMaskLayerID,
                 activeSpotLayerID: baseSession.activeSpotLayerID,
                 removedSpotLayerIDs: baseSession.removedSpotLayerIDs,
-                removedMaskLayerPaths: baseSession.removedMaskLayerPaths
+                removedMaskLayerPaths: baseSession.removedMaskLayerPaths,
+                manualCalibrationXYUm: baseSession.manualCalibrationXYUm,
+                manualCalibrationZUm: baseSession.manualCalibrationZUm,
+                excludedSpotIDsByRunID: baseSession.excludedSpotIDsByRunID,
+                manualAddedSpotsByRunID: baseSession.manualAddedSpotsByRunID,
+                channelCalibrations: baseSession.channelCalibrations,
+                calibrationExplicitlyCleared: baseSession.calibrationExplicitlyCleared,
+                spotExclusionIDScheme: baseSession.spotExclusionIDScheme
             )
 
             let manifestURL = tempDir.appendingPathComponent("project.json")
@@ -660,21 +716,30 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         var maskPlanes32ByID: [UUID: MaskPlane] = [:]
         if let records = session.maskLayerRecords {
             for rec in records {
+                var escapedRelativePath = false
                 let candidateURL: URL? = {
                     if let rel = rec.relativePath {
-                        let u = url.appendingPathComponent(rel)
-                        if fm.fileExists(atPath: u.path) { return u }
+                        if let u = Self.resolveBundleRelativePath(rel, relativeTo: url) {
+                            if fm.fileExists(atPath: u.path) { return u }
+                        } else {
+                            escapedRelativePath = true
+                        }
                     }
                     if let ext = rec.externalPath {
-                        let u = URL(fileURLWithPath: ext)
+                        let u = Self.resolvePath(ext, relativeTo: url)
                         if fm.fileExists(atPath: u.path) { return u }
                     }
                     return nil
                 }()
+                if escapedRelativePath {
+                    warnings.append("Rejected mask layer “\(rec.name)” relative path escaping the project bundle.")
+                }
                 let displayRef = rec.relativePath ?? rec.externalPath ?? rec.name
                 guard let mURL = candidateURL else {
-                    let filename = URL(fileURLWithPath: displayRef).lastPathComponent
-                    warnings.append("Missing mask layer “\(rec.name)” (\(filename)).")
+                    if !escapedRelativePath {
+                        let filename = URL(fileURLWithPath: displayRef).lastPathComponent
+                        warnings.append("Missing mask layer “\(rec.name)” (\(filename)).")
+                    }
                     continue
                 }
                 if let plane = (try? TIFFReader.readMaskUInt32(url: mURL))
@@ -698,29 +763,95 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
         )
     }
 
+    private static func baseDirectory(for projectURL: URL) -> URL {
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: projectURL.path, isDirectory: &isDir), isDir.boolValue {
+            return projectURL.standardizedFileURL
+        }
+        if projectURL.hasDirectoryPath {
+            return projectURL.standardizedFileURL
+        }
+        return projectURL.deletingLastPathComponent().standardizedFileURL
+    }
+
+    private static func canonicalPathResolvingAncestors(_ url: URL, maxDepth: Int = 16) -> String {
+        let fm = FileManager.default
+        var current = url.standardizedFileURL
+        var trailing: [String] = []
+        while (try? fm.attributesOfItem(atPath: current.path)) == nil {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            trailing.append(current.lastPathComponent)
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath().standardizedFileURL
+        if maxDepth > 0, let linkTarget = try? fm.destinationOfSymbolicLink(atPath: current.path) {
+            let targetURL: URL
+            if linkTarget.hasPrefix("/") {
+                targetURL = URL(fileURLWithPath: linkTarget).standardizedFileURL
+            } else {
+                targetURL = current.deletingLastPathComponent().appendingPathComponent(linkTarget).standardizedFileURL
+            }
+            resolved = URL(
+                fileURLWithPath: canonicalPathResolvingAncestors(targetURL, maxDepth: maxDepth - 1)
+            ).standardizedFileURL
+        }
+        for component in trailing.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    /// Resolves a bundle-internal relative path (`embeddedPrimaryRelativePath`, `embeddedPartnerRelativePath`,
+    /// `SavedMaskLayerRecord.relativePath`) and enforces canonical containment strictly inside the `.fgproject`
+    /// bundle root, rejecting absolute paths, tilde paths, `../` escapes, and symlinks leaving the bundle.
+    public static func resolveBundleRelativePath(_ rawPath: String, relativeTo projectURL: URL) -> URL? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        guard !expanded.hasPrefix("/"), !trimmed.hasPrefix("~") else { return nil }
+        let base = baseDirectory(for: projectURL)
+        let candidate = URL(fileURLWithPath: trimmed, relativeTo: base).standardizedFileURL
+        let rawRoot = canonicalPathResolvingAncestors(base)
+        let bundleRootPath = rawRoot.count > 1 && rawRoot.hasSuffix("/") ? String(rawRoot.dropLast()) : rawRoot
+        let rootPrefix = bundleRootPath == "/" ? "/" : (bundleRootPath + "/")
+        let canonicalTarget = canonicalPathResolvingAncestors(candidate)
+        guard canonicalTarget.hasPrefix(rootPrefix) else { return nil }
+        return candidate
+    }
+
+    /// Resolves an absolute, tilde-expanded, or relative path against the `.fgproject` package directory
+    /// or its parent directory (for legacy single-file `.fgproject` JSON), never against CWD.
+    public static func resolvePath(_ rawPath: String, relativeTo projectURL: URL) -> URL {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        if expanded.hasPrefix("/") {
+            return URL(fileURLWithPath: expanded).standardizedFileURL
+        }
+        let base = baseDirectory(for: projectURL)
+        return URL(fileURLWithPath: expanded, relativeTo: base).standardizedFileURL
+    }
+
     /// Resolves embedded or linked primary image URLs for a loaded project.
     public func resolvedPrimaryURLs(projectURL: URL) -> [URL] {
         var isDir: ObjCBool = false
-        FileManager.default.fileExists(atPath: projectURL.path, isDirectory: &isDir)
-        if isDir.boolValue, let rel = embeddedPrimaryRelativePath {
-            let embedded = projectURL.appendingPathComponent(rel)
-            if FileManager.default.fileExists(atPath: embedded.path) {
-                return [embedded]
-            }
+        let existsAsDir = FileManager.default.fileExists(atPath: projectURL.path, isDirectory: &isDir) && isDir.boolValue
+        if existsAsDir, let rel = embeddedPrimaryRelativePath,
+           let embedded = Self.resolveBundleRelativePath(rel, relativeTo: projectURL),
+           FileManager.default.fileExists(atPath: embedded.path) {
+            return [embedded]
         }
-        return primaryPaths.map { URL(fileURLWithPath: $0) }
+        return primaryPaths.map { Self.resolvePath($0, relativeTo: projectURL) }
     }
 
     /// Resolves embedded or linked partner image URL for a loaded project.
     public func resolvedPartnerURL(projectURL: URL) -> URL? {
         var isDir: ObjCBool = false
-        FileManager.default.fileExists(atPath: projectURL.path, isDirectory: &isDir)
-        if isDir.boolValue, let rel = embeddedPartnerRelativePath {
-            let embedded = projectURL.appendingPathComponent(rel)
-            if FileManager.default.fileExists(atPath: embedded.path) {
-                return embedded
-            }
+        let existsAsDir = FileManager.default.fileExists(atPath: projectURL.path, isDirectory: &isDir) && isDir.boolValue
+        if existsAsDir, let rel = embeddedPartnerRelativePath,
+           let embedded = Self.resolveBundleRelativePath(rel, relativeTo: projectURL),
+           FileManager.default.fileExists(atPath: embedded.path) {
+            return embedded
         }
-        return partnerPath.map { URL(fileURLWithPath: $0) }
+        return partnerPath.map { Self.resolvePath($0, relativeTo: projectURL) }
     }
 }

@@ -67,10 +67,36 @@ public struct ZVolumeSource: Sendable {
         self.channelWavelengths = channelWavelengths
     }
 
+    /// Unclamped physical Z/X anisotropy factor (`dz / dx`), or `nil` when uncalibrated.
+    public var rawZAspectRatio: Double? {
+        guard let dx = physicalSizeXUm, let dz = spacingZUm,
+              dx.isFinite, dz.isFinite, dx > 0, dz > 0 else { return nil }
+        return dz / dx
+    }
+
     /// Physical Z/XY anisotropy factor (e.g. `0.375 / 0.1206 = 3.11×`), clamped safely for crisp display.
     public var zAspectRatio: Double {
-        guard let dx = physicalSizeXUm, let dz = spacingZUm, dx > 0, dz > 0 else { return 2.5 }
-        return min(max(dz / dx, 0.5), 8.0)
+        guard let raw = rawZAspectRatio else { return 2.5 }
+        return min(max(raw, 0.5), 8.0)
+    }
+
+    /// True when the raw physical Z/X aspect ratio fell outside `[0.5, 8.0]` and was clamped for display.
+    public var wasZAspectClamped: Bool {
+        guard let raw = rawZAspectRatio else { return false }
+        return raw < 0.5 || raw > 8.0
+    }
+
+    /// Unclamped physical Z/Y anisotropy factor (`dz / dy`), falling back to `dx` when isotropic.
+    public var rawZAspectRatioY: Double? {
+        guard let dy = physicalSizeYUm ?? physicalSizeXUm, let dz = spacingZUm,
+              dy.isFinite, dz.isFinite, dy > 0, dz > 0 else { return nil }
+        return dz / dy
+    }
+
+    /// Physical Z/Y anisotropy factor for YZ cross-sections, clamped safely to `[0.5, 8.0]`.
+    public var zAspectRatioY: Double {
+        guard let raw = rawZAspectRatioY else { return zAspectRatio }
+        return min(max(raw, 0.5), 8.0)
     }
 }
 
@@ -126,6 +152,8 @@ public struct CellZOrthoVolume: Sendable {
         public let isVisible: Bool
         /// Flattened `z * (width * height) + y * width + x`
         public let voxels: [UInt16]
+        /// Shared intensity calibration across all Z planes in `voxels`.
+        public let intensityCalibration: IntensityCalibration
 
         public init(
             id: Int,
@@ -139,7 +167,8 @@ public struct CellZOrthoVolume: Sendable {
             whitePoint: UInt16,
             gamma: Float,
             isVisible: Bool,
-            voxels: [UInt16]
+            voxels: [UInt16],
+            intensityCalibration: IntensityCalibration = .identity
         ) {
             self.id = id
             self.label = label
@@ -153,6 +182,7 @@ public struct CellZOrthoVolume: Sendable {
             self.gamma = gamma
             self.isVisible = isVisible
             self.voxels = voxels
+            self.intensityCalibration = intensityCalibration
         }
 
         /// Baseline overall-image display captured when the volume was extracted.
@@ -181,12 +211,65 @@ public struct CellZOrthoVolume: Sendable {
     public let physicalSizeYUm: Double?
     public let spacingZUm: Double?
     public let zAspectRatio: Double
+    public let wasZAspectClamped: Bool
     public let channels: [ChannelVolume]
     /// Optional 2D Cellpose mask crop (`width × height`) aligned to the volume XY.
     public let maskCrop: [UInt16]?
+    /// Optional lossless 32-bit segmentation label crop (`width × height`) aligned to the volume XY.
+    public let maskCrop32: [UInt32]?
     public let highlightCellID: UInt16?
     /// Spotiflow spots inside this crop (coordinates local to crop `0..<width`, `0..<height`, preserving channel identity).
     public let localSpots: [(x: Double, y: Double, z: Double?, nm: Int?, channelLabel: String, prob: Double)]
+
+    public var effectivePhysicalSizeYUm: Double? {
+        physicalSizeYUm ?? physicalSizeXUm
+    }
+
+    public var zAspectRatioY: Double {
+        guard let dy = effectivePhysicalSizeYUm, let dz = spacingZUm,
+              dy.isFinite, dz.isFinite, dy > 0, dz > 0 else { return zAspectRatio }
+        return min(max(dz / dy, 0.5), 8.0)
+    }
+
+    public init(
+        title: String,
+        subtitle: String,
+        sourceDescription: String,
+        cropX: Int,
+        cropY: Int,
+        width: Int,
+        height: Int,
+        sizeZ: Int,
+        physicalSizeXUm: Double?,
+        physicalSizeYUm: Double?,
+        spacingZUm: Double?,
+        zAspectRatio: Double,
+        wasZAspectClamped: Bool = false,
+        channels: [ChannelVolume],
+        maskCrop: [UInt16]?,
+        maskCrop32: [UInt32]? = nil,
+        highlightCellID: UInt16?,
+        localSpots: [(x: Double, y: Double, z: Double?, nm: Int?, channelLabel: String, prob: Double)]
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.sourceDescription = sourceDescription
+        self.cropX = cropX
+        self.cropY = cropY
+        self.width = width
+        self.height = height
+        self.sizeZ = sizeZ
+        self.physicalSizeXUm = physicalSizeXUm
+        self.physicalSizeYUm = physicalSizeYUm
+        self.spacingZUm = spacingZUm
+        self.zAspectRatio = zAspectRatio
+        self.wasZAspectClamped = wasZAspectClamped
+        self.channels = channels
+        self.maskCrop = maskCrop
+        self.maskCrop32 = maskCrop32
+        self.highlightCellID = highlightCellID
+        self.localSpots = localSpots
+    }
 }
 
 /// Extracted 2D Oblique Line-Z cross-section along an arbitrary ruler line `(start → end)` across all Z planes.
@@ -205,6 +288,38 @@ public struct LineZCrossSection: Sendable {
         public let isVisible: Bool
         /// Flattened `z * lengthPx + step`
         public let pixels: [UInt16]
+        /// Shared intensity calibration across all segments and Z planes in `pixels`.
+        public let intensityCalibration: IntensityCalibration
+
+        public init(
+            id: Int,
+            label: String,
+            wavelengthNm: Int?,
+            tint: ChannelTint,
+            lut: ChannelLUT,
+            customLUTName: String? = nil,
+            customLUTPath: String? = nil,
+            blackPoint: UInt16,
+            whitePoint: UInt16,
+            gamma: Float,
+            isVisible: Bool,
+            pixels: [UInt16],
+            intensityCalibration: IntensityCalibration = .identity
+        ) {
+            self.id = id
+            self.label = label
+            self.wavelengthNm = wavelengthNm
+            self.tint = tint
+            self.lut = lut
+            self.customLUTName = customLUTName
+            self.customLUTPath = customLUTPath
+            self.blackPoint = blackPoint
+            self.whitePoint = whitePoint
+            self.gamma = gamma
+            self.isVisible = isVisible
+            self.pixels = pixels
+            self.intensityCalibration = intensityCalibration
+        }
 
         /// Baseline overall-image display captured when the Line-Z slice was extracted.
         public var overallDisplay: ZChannelDisplayOverride {
@@ -227,9 +342,42 @@ public struct LineZCrossSection: Sendable {
     public let sizeZ: Int
     public let lengthUm: Double?
     public let physicalStepUm: Double?
+    public let physicalSizeXUm: Double?
+    public let physicalSizeYUm: Double?
     public let spacingZUm: Double?
     public let zAspectRatio: Double
+    public let wasZAspectClamped: Bool
     public let channels: [ChannelSlice]
+
+    public init(
+        title: String,
+        sourceDescription: String,
+        lengthPx: Int,
+        lineWidthPx: Int,
+        sizeZ: Int,
+        lengthUm: Double?,
+        physicalStepUm: Double?,
+        physicalSizeXUm: Double? = nil,
+        physicalSizeYUm: Double? = nil,
+        spacingZUm: Double?,
+        zAspectRatio: Double,
+        wasZAspectClamped: Bool = false,
+        channels: [ChannelSlice]
+    ) {
+        self.title = title
+        self.sourceDescription = sourceDescription
+        self.lengthPx = lengthPx
+        self.lineWidthPx = lineWidthPx
+        self.sizeZ = sizeZ
+        self.lengthUm = lengthUm
+        self.physicalStepUm = physicalStepUm
+        self.physicalSizeXUm = physicalSizeXUm
+        self.physicalSizeYUm = physicalSizeYUm
+        self.spacingZUm = spacingZUm
+        self.zAspectRatio = zAspectRatio
+        self.wasZAspectClamped = wasZAspectClamped
+        self.channels = channels
+    }
 }
 
 public enum ZOrthoExtractor {
@@ -242,11 +390,15 @@ public enum ZOrthoExtractor {
     /// 2. 2D DIPS MaxProj tile → finds original `F<k>.ims` at experiment root or `_TIF_Stack` Z-stack.
     /// 3. 2D Stitched Mosaic → checks for stitched Z-stack first, then maps `(targetImagePoint)` via
     ///    `stitchOverlay.tiles` back into the exact containing original `F<k>.ims` tile!
+    /// Checks `isCancelled` before every file/HDF5 inspection and candidate loop iteration so cancelling
+    /// 3D Z-Ortho stops probing immediately and releases `HDF5Bindings.queue`.
     public static func resolveZSource(
         for bundle: ChannelBundle,
         targetImagePoint: CGPoint?,
-        targetRect: CGRect? = nil
+        targetRect: CGRect? = nil,
+        isCancelled: (@Sendable () -> Bool)? = nil
     ) -> ZVolumeSource? {
+        if isCancelled?() == true { return nil }
         let firstSourceURL = bundle.sourceURLs.first ?? bundle.channels.first?.plane.url
         let isOMEZarr = bundle.fileFormat == "OME-Zarr"
             || (firstSourceURL.map(OMEZarrReader.isOMEZarrDirectory) ?? false)
@@ -266,37 +418,42 @@ public enum ZOrthoExtractor {
         }
         func nativePhysicalY(_ sourcePhysY: Double?, scaleY: Double) -> Double? {
             if let s = sourcePhysY, s.isFinite, s > 0 { return s }
-            guard let by = bundle.physicalSizeYUm, by.isFinite, by > 0 else { return nil }
+            guard let by = bundle.physicalSizeYUm ?? bundle.physicalSizeXUm, by.isFinite, by > 0 else { return nil }
             return scaleY > 1.0 ? (by / scaleY) : by
         }
 
         // Case 1: The currently open bundle is ALREADY a 3D Z-stack!
         if let dims = bundle.stackDimensions, dims.sizeZ > 1, let firstURL = bundle.sourceURLs.first {
-            if firstURL.pathExtension.lowercased() == "ims",
-               let idx = try? IMSReader.inspectStack(url: firstURL), idx.sizeZ > 1 {
-                let sX = (downsample > 1 && idx.width != bundle.width)
-                    ? Double(idx.width) / Double(max(1, bundle.width))
-                    : 1.0
-                let sY = (downsample > 1 && idx.height != bundle.height)
-                    ? Double(idx.height) / Double(max(1, bundle.height))
-                    : 1.0
-                return ZVolumeSource(
-                    backend: .ims(idx),
-                    sourceDescription: "Open .ims (\(idx.sizeZ) Z)",
-                    fileURL: firstURL,
-                    width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
-                    physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: sX),
-                    physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: sY),
-                    spacingZUm: idx.spacingZUm ?? dims.spacingZUm,
-                    originOffsetX: 0, originOffsetY: 0,
-                    coordinateScaleX: sX, coordinateScaleY: sY,
-                    channelLabels: idx.channels.enumerated().map { i, c in c.excitation.map { "\($0) nm" } ?? c.name ?? "Ch \(i + 1)" },
-                    channelWavelengths: idx.channels.map(\.excitation)
-                )
+            if firstURL.pathExtension.lowercased() == "ims" {
+                if isCancelled?() == true { return nil }
+                if let idx = try? IMSReader.inspectStack(url: firstURL), idx.sizeZ > 1 {
+                    if isCancelled?() == true { return nil }
+                    let sX = (downsample > 1 && idx.width != bundle.width)
+                        ? Double(idx.width) / Double(max(1, bundle.width))
+                        : 1.0
+                    let sY = (downsample > 1 && idx.height != bundle.height)
+                        ? Double(idx.height) / Double(max(1, bundle.height))
+                        : 1.0
+                    return ZVolumeSource(
+                        backend: .ims(idx),
+                        sourceDescription: "Open .ims (\(idx.sizeZ) Z)",
+                        fileURL: firstURL,
+                        width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
+                        physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: sX),
+                        physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: sY),
+                        spacingZUm: idx.spacingZUm ?? dims.spacingZUm,
+                        originOffsetX: 0, originOffsetY: 0,
+                        coordinateScaleX: sX, coordinateScaleY: sY,
+                        channelLabels: idx.channels.enumerated().map { i, c in c.excitation.map { "\($0) nm" } ?? c.name ?? "Ch \(i + 1)" },
+                        channelWavelengths: idx.channels.map(\.excitation)
+                    )
+                }
             }
+            if isCancelled?() == true { return nil }
             // Guard non-TIFF or single-plane files cleanly by verifying TIFFReader stack geometry first.
             if let idx = try? TIFFReader.inspectStack(url: firstURL),
                idx.sizeZ > 1, idx.width > 0, idx.height > 0 {
+                if isCancelled?() == true { return nil }
                 let sX = (downsample > 1 && idx.width != bundle.width)
                     ? Double(idx.width) / Double(max(1, bundle.width))
                     : 1.0
@@ -320,8 +477,10 @@ public enum ZOrthoExtractor {
             return nil
         }
 
+        if isCancelled?() == true { return nil }
         guard let firstURL = firstSourceURL else { return nil }
         let expRoot = bundle.dipsOverview?.experimentRoot ?? DIPSFiles.experimentRoot(containing: firstURL)
+        if isCancelled?() == true { return nil }
         let fm = FileManager.default
 
         // Case 2: 2D Stitched Mosaic — check for a full multi-Z stitched file first, else map point → original tile `.ims`!
@@ -332,112 +491,157 @@ public enum ZOrthoExtractor {
                     expRoot.appendingPathComponent("_TIF_Stack/_stitched", isDirectory: true),
                     expRoot.appendingPathComponent("_stitched_stack", isDirectory: true)
                 ]
-                for dir in stackStitchCandidates where DIPSFiles.isDirectory(dir) {
-                    if let multi = DIPSFiles.imageTIFFs(dir).first(where: { $0.lastPathComponent.lowercased().contains("fused") || $0.lastPathComponent.lowercased().contains("multichannel") }),
-                       let idx = try? TIFFReader.inspectStack(url: multi),
-                       idx.sizeZ > 1 {
-                        let matchesBundle = (idx.width == bundle.width && idx.height == bundle.height)
-                        let matchesFullRes = downsample > 1
-                            && abs(Double(idx.width) - fullMosaicW) <= Double(downsample)
-                            && abs(Double(idx.height) - fullMosaicH) <= Double(downsample)
-                        if matchesBundle || matchesFullRes {
-                            let sX = matchesBundle ? 1.0 : Double(idx.width) / Double(max(1, bundle.width))
-                            let sY = matchesBundle ? 1.0 : Double(idx.height) / Double(max(1, bundle.height))
-                            return ZVolumeSource(
-                                backend: .tiffStack([multi], sizeC: idx.sizeC, sizeZ: idx.sizeZ, width: idx.width, height: idx.height),
-                                sourceDescription: "Stitched Z-Stack (\(idx.sizeZ) Z)",
-                                fileURL: multi,
-                                width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
-                                physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: sX),
-                                physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: sY),
-                                spacingZUm: idx.spacingZUm,
-                                originOffsetX: 0, originOffsetY: 0,
-                                coordinateScaleX: sX, coordinateScaleY: sY,
-                                channelLabels: bundle.channels.map(\.label),
-                                channelWavelengths: bundle.channels.map(\.wavelengthNm)
-                            )
+                for dir in stackStitchCandidates {
+                    if isCancelled?() == true { return nil }
+                    guard DIPSFiles.isDirectory(dir) else { continue }
+                    if isCancelled?() == true { return nil }
+                    if let multi = DIPSFiles.imageTIFFs(dir).first(where: { $0.lastPathComponent.lowercased().contains("fused") || $0.lastPathComponent.lowercased().contains("multichannel") }) {
+                        if isCancelled?() == true { return nil }
+                        if let idx = try? TIFFReader.inspectStack(url: multi),
+                           idx.sizeZ > 1 {
+                            if isCancelled?() == true { return nil }
+                            let matchesBundle = (idx.width == bundle.width && idx.height == bundle.height)
+                            let matchesFullRes = downsample > 1
+                                && abs(Double(idx.width) - fullMosaicW) <= Double(downsample)
+                                && abs(Double(idx.height) - fullMosaicH) <= Double(downsample)
+                            if matchesBundle || matchesFullRes {
+                                let sX = matchesBundle ? 1.0 : Double(idx.width) / Double(max(1, bundle.width))
+                                let sY = matchesBundle ? 1.0 : Double(idx.height) / Double(max(1, bundle.height))
+                                return ZVolumeSource(
+                                    backend: .tiffStack([multi], sizeC: idx.sizeC, sizeZ: idx.sizeZ, width: idx.width, height: idx.height),
+                                    sourceDescription: "Stitched Z-Stack (\(idx.sizeZ) Z)",
+                                    fileURL: multi,
+                                    width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
+                                    physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: sX),
+                                    physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: sY),
+                                    spacingZUm: idx.spacingZUm,
+                                    originOffsetX: 0, originOffsetY: 0,
+                                    coordinateScaleX: sX, coordinateScaleY: sY,
+                                    channelLabels: bundle.channels.map(\.label),
+                                    channelWavelengths: bundle.channels.map(\.wavelengthNm)
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // 2b. Map target point / full cell bounding rect on the stitched mosaic to the containing raw tile `F<k>.ims`
+            if isCancelled?() == true { return nil }
+            // 2b. Map target point / full cell bounding rect on the stitched mosaic to the containing raw tile `F<k>.ims` or `_TIF_Stack`
             let pt = targetImagePoint ?? targetRect.map { CGPoint(x: $0.midX, y: $0.midY) }
                 ?? CGPoint(x: Double(bundle.width) / 2, y: Double(bundle.height) / 2)
             let tile = bestContainingTile(in: overlay, point: pt, rect: targetRect, mosaicW: bundle.width, mosaicH: bundle.height)
             if let tile, let expRoot {
-                if let imsURL = findIMSFile(fieldID: tile.id, in: expRoot, fm: fm),
-                   let idx = try? IMSReader.inspectStack(url: imsURL), idx.sizeZ > 1 {
-                    let tileOriginX = tile.normX * fullMosaicW
-                    let tileOriginY = tile.normY * fullMosaicH
+                if isCancelled?() == true { return nil }
+                let tileOriginX = tile.normX * fullMosaicW
+                let tileOriginY = tile.normY * fullMosaicH
+                if let imsURL = findIMSFile(fieldID: tile.id, in: expRoot, fm: fm, isCancelled: isCancelled) {
+                    if isCancelled?() == true { return nil }
+                    if let idx = try? IMSReader.inspectStack(url: imsURL), idx.sizeZ > 1 {
+                        if isCancelled?() == true { return nil }
+                        return ZVolumeSource(
+                            backend: .ims(idx),
+                            sourceDescription: "Original Tile F\(tile.id) · \(imsURL.lastPathComponent) (\(idx.sizeZ) Z)",
+                            fileURL: imsURL,
+                            width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
+                            physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: overviewScaleX),
+                            physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: overviewScaleY),
+                            spacingZUm: idx.spacingZUm,
+                            originOffsetX: tileOriginX,
+                            originOffsetY: tileOriginY,
+                            coordinateScaleX: overviewScaleX,
+                            coordinateScaleY: overviewScaleY,
+                            channelLabels: idx.channels.enumerated().map { i, c in c.excitation.map { "\($0) nm" } ?? c.name ?? "Ch \(i + 1)" },
+                            channelWavelengths: idx.channels.map(\.excitation)
+                        )
+                    }
+                }
+                if isCancelled?() == true { return nil }
+                let stackDir = expRoot.appendingPathComponent("_TIF_Stack", isDirectory: true)
+                if DIPSFiles.isDirectory(stackDir),
+                   let stackURL = findMatchingStackTIFF(fieldID: tile.id, in: stackDir, isCancelled: isCancelled) {
+                    if isCancelled?() == true { return nil }
+                    if let idx = try? TIFFReader.inspectStack(url: stackURL), idx.sizeZ > 1 {
+                        if isCancelled?() == true { return nil }
+                        return ZVolumeSource(
+                            backend: .tiffStack([stackURL], sizeC: idx.sizeC, sizeZ: idx.sizeZ, width: idx.width, height: idx.height),
+                            sourceDescription: "Original Tile F\(tile.id) · _TIF_Stack · \(stackURL.lastPathComponent) (\(idx.sizeZ) Z)",
+                            fileURL: stackURL,
+                            width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
+                            physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: overviewScaleX),
+                            physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: overviewScaleY),
+                            spacingZUm: idx.spacingZUm,
+                            originOffsetX: tileOriginX,
+                            originOffsetY: tileOriginY,
+                            coordinateScaleX: overviewScaleX,
+                            coordinateScaleY: overviewScaleY,
+                            channelLabels: bundle.channels.map(\.label),
+                            channelWavelengths: bundle.channels.map(\.wavelengthNm)
+                        )
+                    }
+                }
+            }
+            // Never fall through from a stitched mosaic into Case 3 (which would load an arbitrary tile at origin (0, 0)).
+            return nil
+        }
+
+        if isCancelled?() == true { return nil }
+        // Case 3: 2D DIPS MaxProj tile (e.g. `..._F7.tif`) → find matching `F7.ims` or `_TIF_Stack` Z-stack!
+        if let expRoot {
+            let fieldID = ProcessCorrectionAnalyzer.extractFieldID(from: firstURL.lastPathComponent)
+            if let imsURL = findIMSFile(fieldID: fieldID, in: expRoot, fm: fm, isCancelled: isCancelled) {
+                if isCancelled?() == true { return nil }
+                if let idx = try? IMSReader.inspectStack(url: imsURL), idx.sizeZ > 1 {
+                    if isCancelled?() == true { return nil }
+                    let sX = (downsample > 1 && idx.width != bundle.width)
+                        ? Double(idx.width) / Double(max(1, bundle.width))
+                        : 1.0
+                    let sY = (downsample > 1 && idx.height != bundle.height)
+                        ? Double(idx.height) / Double(max(1, bundle.height))
+                        : 1.0
                     return ZVolumeSource(
                         backend: .ims(idx),
-                        sourceDescription: "Original Tile F\(tile.id) · \(imsURL.lastPathComponent) (\(idx.sizeZ) Z)",
+                        sourceDescription: "Original .ims · \(imsURL.lastPathComponent) (\(idx.sizeZ) Z)",
                         fileURL: imsURL,
                         width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
-                        physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: overviewScaleX),
-                        physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: overviewScaleY),
+                        physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: sX),
+                        physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: sY),
                         spacingZUm: idx.spacingZUm,
-                        originOffsetX: tileOriginX,
-                        originOffsetY: tileOriginY,
-                        coordinateScaleX: overviewScaleX,
-                        coordinateScaleY: overviewScaleY,
+                        originOffsetX: 0, originOffsetY: 0,
+                        coordinateScaleX: sX, coordinateScaleY: sY,
                         channelLabels: idx.channels.enumerated().map { i, c in c.excitation.map { "\($0) nm" } ?? c.name ?? "Ch \(i + 1)" },
                         channelWavelengths: idx.channels.map(\.excitation)
                     )
                 }
             }
-        }
-
-        // Case 3: 2D DIPS MaxProj tile (e.g. `..._F7.tif`) → find matching `F7.ims` or `_TIF_Stack` Z-stack!
-        if let expRoot {
-            let fieldID = ProcessCorrectionAnalyzer.extractFieldID(from: firstURL.lastPathComponent)
-            if let imsURL = findIMSFile(fieldID: fieldID, in: expRoot, fm: fm),
-               let idx = try? IMSReader.inspectStack(url: imsURL), idx.sizeZ > 1 {
-                let sX = (downsample > 1 && idx.width != bundle.width)
-                    ? Double(idx.width) / Double(max(1, bundle.width))
-                    : 1.0
-                let sY = (downsample > 1 && idx.height != bundle.height)
-                    ? Double(idx.height) / Double(max(1, bundle.height))
-                    : 1.0
-                return ZVolumeSource(
-                    backend: .ims(idx),
-                    sourceDescription: "Original .ims · \(imsURL.lastPathComponent) (\(idx.sizeZ) Z)",
-                    fileURL: imsURL,
-                    width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
-                    physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: sX),
-                    physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: sY),
-                    spacingZUm: idx.spacingZUm,
-                    originOffsetX: 0, originOffsetY: 0,
-                    coordinateScaleX: sX, coordinateScaleY: sY,
-                    channelLabels: idx.channels.enumerated().map { i, c in c.excitation.map { "\($0) nm" } ?? c.name ?? "Ch \(i + 1)" },
-                    channelWavelengths: idx.channels.map(\.excitation)
-                )
-            }
+            if isCancelled?() == true { return nil }
             // Fallback: look for `_TIF_Stack` matching tile
             let stackDir = expRoot.appendingPathComponent("_TIF_Stack", isDirectory: true)
             if DIPSFiles.isDirectory(stackDir),
-               let stackURL = findMatchingStackTIFF(fieldID: fieldID, in: stackDir),
-               let idx = try? TIFFReader.inspectStack(url: stackURL), idx.sizeZ > 1 {
-                let sX = (downsample > 1 && idx.width != bundle.width)
-                    ? Double(idx.width) / Double(max(1, bundle.width))
-                    : 1.0
-                let sY = (downsample > 1 && idx.height != bundle.height)
-                    ? Double(idx.height) / Double(max(1, bundle.height))
-                    : 1.0
-                return ZVolumeSource(
-                    backend: .tiffStack([stackURL], sizeC: idx.sizeC, sizeZ: idx.sizeZ, width: idx.width, height: idx.height),
-                    sourceDescription: "DIPS _TIF_Stack · \(stackURL.lastPathComponent) (\(idx.sizeZ) Z)",
-                    fileURL: stackURL,
-                    width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
-                    physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: sX),
-                    physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: sY),
-                    spacingZUm: idx.spacingZUm,
-                    originOffsetX: 0, originOffsetY: 0,
-                    coordinateScaleX: sX, coordinateScaleY: sY,
-                    channelLabels: bundle.channels.map(\.label),
-                    channelWavelengths: bundle.channels.map(\.wavelengthNm)
-                )
+               let stackURL = findMatchingStackTIFF(fieldID: fieldID, in: stackDir, isCancelled: isCancelled) {
+                if isCancelled?() == true { return nil }
+                if let idx = try? TIFFReader.inspectStack(url: stackURL), idx.sizeZ > 1 {
+                    if isCancelled?() == true { return nil }
+                    let sX = (downsample > 1 && idx.width != bundle.width)
+                        ? Double(idx.width) / Double(max(1, bundle.width))
+                        : 1.0
+                    let sY = (downsample > 1 && idx.height != bundle.height)
+                        ? Double(idx.height) / Double(max(1, bundle.height))
+                        : 1.0
+                    return ZVolumeSource(
+                        backend: .tiffStack([stackURL], sizeC: idx.sizeC, sizeZ: idx.sizeZ, width: idx.width, height: idx.height),
+                        sourceDescription: "DIPS _TIF_Stack · \(stackURL.lastPathComponent) (\(idx.sizeZ) Z)",
+                        fileURL: stackURL,
+                        width: idx.width, height: idx.height, sizeZ: idx.sizeZ,
+                        physicalSizeXUm: nativePhysicalX(idx.physicalSizeXUm, scaleX: sX),
+                        physicalSizeYUm: nativePhysicalY(idx.physicalSizeYUm, scaleY: sY),
+                        spacingZUm: idx.spacingZUm,
+                        originOffsetX: 0, originOffsetY: 0,
+                        coordinateScaleX: sX, coordinateScaleY: sY,
+                        channelLabels: bundle.channels.map(\.label),
+                        channelWavelengths: bundle.channels.map(\.wavelengthNm)
+                    )
+                }
             }
         }
         return nil
@@ -536,7 +740,29 @@ public enum ZOrthoExtractor {
 
         // Optional local Cellpose mask crop (inverse-mapped cleanly when bundle is overview-downsampled)
         var maskCrop: [UInt16]? = nil
-        if let mask = bundle.maskPlane {
+        var maskCrop32: [UInt32]? = nil
+        if let mask32 = bundle.maskPlane32 {
+            var crop32 = [UInt32](repeating: 0, count: w * h)
+            var crop16 = [UInt16](repeating: 0, count: w * h)
+            let invScaleX = 1.0 / max(1e-9, scaleX)
+            let invScaleY = 1.0 / max(1e-9, scaleY)
+            for dy in 0..<h {
+                let my = Int(((Double(y0 + dy) + source.originOffsetY) * invScaleY).rounded(.down))
+                guard my >= 0, my < mask32.height else { continue }
+                let cRow = dy * w
+                for dx in 0..<w {
+                    let mx = Int(((Double(x0 + dx) + source.originOffsetX) * invScaleX).rounded(.down))
+                    guard mx >= 0, mx < mask32.width else { continue }
+                    let id32 = mask32.maskLabel32(atX: mx, y: my)
+                    crop32[cRow + dx] = id32
+                    if id32 > 0 {
+                        crop16[cRow + dx] = id32 <= UInt32(UInt16.max) ? UInt16(id32) : UInt16(((id32 - 1) % 65_535) + 1)
+                    }
+                }
+            }
+            maskCrop32 = crop32
+            maskCrop = crop16
+        } else if let mask = bundle.maskPlane {
             var crop = [UInt16](repeating: 0, count: w * h)
             let invScaleX = 1.0 / max(1e-9, scaleX)
             let invScaleY = 1.0 / max(1e-9, scaleY)
@@ -571,11 +797,13 @@ public enum ZOrthoExtractor {
             cropX: x0, cropY: y0,
             width: w, height: h, sizeZ: source.sizeZ,
             physicalSizeXUm: source.physicalSizeXUm,
-            physicalSizeYUm: source.physicalSizeYUm,
+            physicalSizeYUm: source.physicalSizeYUm ?? source.physicalSizeXUm,
             spacingZUm: source.spacingZUm,
             zAspectRatio: source.zAspectRatio,
+            wasZAspectClamped: source.wasZAspectClamped,
             channels: channels,
             maskCrop: maskCrop,
+            maskCrop32: maskCrop32,
             highlightCellID: highlightCellID,
             localSpots: localSpots
         )
@@ -683,10 +911,204 @@ public enum ZOrthoExtractor {
 
         let slices: [LineZCrossSection.ChannelSlice]
         let segmentedThresholdPx = 131_072
-        if case .ims(let imsIdx) = source.backend, cropW * cropH > segmentedThresholdPx {
+        if case .tiffStack(let urls, let sizeC, let sizeZ, _, _) = source.backend {
+            // Direct streaming Line-Z for multi-Z TIFF stacks: allocates ONLY `sizeC × depth × steps` UInt16,
+            // inspecting each TIFF file once up front (never inside `for z`) and sampling `globalSampleCoords`
+            // directly from each decoded 2D plane without materializing a full 3D bounding-box volume.
+            // When Z slices have differing calibrations (e.g. Float32 per-slice normalization), samples are
+            // mapped through `plane.intensityCalibration.physicalValue(forUInt16:)` and re-quantized ONCE
+            // across the full Z-stack with one shared `IntensityCalibration`.
+            guard sizeC > 0, sizeZ > 0, !urls.isEmpty else {
+                throw FieldglassError.exportFailed("No image channels were available in the resolved 3D Z source.")
+            }
+            let clampedDepth = min(depth, sizeZ)
+            var sampledChannels = Array(
+                repeating: [UInt16](repeating: 0, count: depth * steps),
+                count: sizeC
+            )
+            var sampledPhysical = Array<[Double]?>(repeating: nil, count: sizeC)
+            var sliceCals = Array(repeating: [IntensityCalibration](repeating: .identity, count: depth), count: sizeC)
+            var sliceLoaded = Array(repeating: [Bool](repeating: false, count: depth), count: sizeC)
+
+            func samplePlane(_ plane: TIFFPlane, channel c: Int, z: Int, rowBase: Int) {
+                let pw = plane.width
+                let ph = plane.height
+                guard pw > 0, ph > 0, z >= 0, z < depth else { return }
+                let cal = plane.intensityCalibration
+                sliceCals[c][z] = cal
+                sliceLoaded[c][z] = true
+
+                // Lazily promote this channel to exact Double physical accumulation if float32 or calibration differs across Z.
+                if sampledPhysical[c] == nil {
+                    let prevLoadedIdx = (0..<depth).first { $0 != z && sliceLoaded[c][$0] }
+                    let differs = prevLoadedIdx.map { sliceCals[c][$0] != cal } ?? false
+                    if differs || plane.metadata.isFloat32Source {
+                        var phys = [Double](repeating: 0.0, count: depth * steps)
+                        for prevZ in 0..<depth where prevZ != z && sliceLoaded[c][prevZ] {
+                            let prevCal = sliceCals[c][prevZ]
+                            let baseOff = prevZ * steps
+                            for i in 0..<steps {
+                                phys[baseOff + i] = prevCal.physicalValue(forUInt16: sampledChannels[c][baseOff + i])
+                            }
+                        }
+                        sampledPhysical[c] = phys
+                    }
+                }
+
+                plane.pixels.withUnsafeBufferPointer { buf in
+                    guard let base = buf.baseAddress else { return }
+                    let total = buf.count
+                    if sampledPhysical[c] != nil {
+                        for i in 0..<steps {
+                            let pts = globalSampleCoords[i]
+                            var sumPhys = 0.0
+                            var valid = 0
+                            for (px, py) in pts {
+                                let lx = min(max(0, px), pw - 1)
+                                let ly = min(max(0, py), ph - 1)
+                                let flat = ly * pw + lx
+                                if flat < total {
+                                    sumPhys += cal.physicalValue(forUInt16: base[flat])
+                                    valid += 1
+                                }
+                            }
+                            sampledPhysical[c]![rowBase + i] = valid > 0 ? (sumPhys / Double(valid)) : 0.0
+                        }
+                    } else {
+                        for i in 0..<steps {
+                            let pts = globalSampleCoords[i]
+                            var sum = 0
+                            var valid = 0
+                            for (px, py) in pts {
+                                let lx = min(max(0, px), pw - 1)
+                                let ly = min(max(0, py), ph - 1)
+                                let flat = ly * pw + lx
+                                if flat < total {
+                                    sum += Int(base[flat])
+                                    valid += 1
+                                }
+                            }
+                            sampledChannels[c][rowBase + i] = valid > 0 ? UInt16(clamping: sum / valid) : 0
+                        }
+                    }
+                }
+            }
+
+            if urls.count == 1 {
+                try checkCancelled(isCancelled)
+                let idx = try TIFFReader.inspectStack(url: urls[0])
+                let clampedT = min(max(0, tIndex), max(0, idx.sizeT - 1))
+                let maxZ = min(clampedDepth, idx.sizeZ)
+                let maxC = min(sizeC, idx.sizeC)
+                for z in 0..<maxZ {
+                    try checkCancelled(isCancelled)
+                    onProgress?("Reading Z slice \(z + 1)/\(maxZ)…")
+                    let dims = StackDimensions(
+                        sizeC: idx.sizeC, sizeZ: idx.sizeZ, sizeT: idx.sizeT,
+                        currentZ: z, currentT: clampedT, spacingZUm: idx.spacingZUm, isMIP: false
+                    )
+                    let rowBase = z * steps
+                    try TIFFReader.withReader(index: idx, dims: dims) { read in
+                        for c in 0..<maxC {
+                            try checkCancelled(isCancelled)
+                            try autoreleasepool {
+                                let plane = try read(c)
+                                samplePlane(plane, channel: c, z: z, rowBase: rowBase)
+                            }
+                        }
+                    }
+                }
+            } else {
+                let channelURLs = Array(urls.prefix(sizeC))
+                var indices: [TIFFStackIndex] = []
+                indices.reserveCapacity(channelURLs.count)
+                for u in channelURLs {
+                    try checkCancelled(isCancelled)
+                    indices.append(try TIFFReader.inspectStack(url: u))
+                }
+                for z in 0..<clampedDepth {
+                    try checkCancelled(isCancelled)
+                    onProgress?("Reading Z slice \(z + 1)/\(clampedDepth)…")
+                    let rowBase = z * steps
+                    for (c, idx) in indices.enumerated() where z < idx.sizeZ {
+                        try checkCancelled(isCancelled)
+                        let clampedT = min(max(0, tIndex), max(0, idx.sizeT - 1))
+                        let page = idx.pageIndex(c: 0, z: z, t: clampedT)
+                        guard page >= 0 else { continue }
+                        try autoreleasepool {
+                            let plane = try TIFFReader.readPlane(index: idx, pageIndex: page)
+                            samplePlane(plane, channel: c, z: z, rowBase: rowBase)
+                        }
+                    }
+                }
+            }
+
+            var unifiedChannels: [RawChannelVolume] = []
+            unifiedChannels.reserveCapacity(sizeC)
+            for c in 0..<sizeC {
+                if let phys = sampledPhysical[c] {
+                    let quantized = Self.quantizePhysicalSlices(
+                        phys,
+                        sliceCals: sliceCals[c],
+                        sliceLoaded: sliceLoaded[c],
+                        sliceLength: steps
+                    )
+                    unifiedChannels.append(RawChannelVolume(
+                        voxels: quantized.voxels,
+                        calibration: quantized.calibration,
+                        wasRenormalized: true
+                    ))
+                } else {
+                    var u16 = sampledChannels[c]
+                    let reconciled = Self.reconcileSlices(
+                        &u16,
+                        sliceCals: sliceCals[c],
+                        sliceLoaded: sliceLoaded[c],
+                        sliceLength: steps
+                    )
+                    unifiedChannels.append(RawChannelVolume(
+                        voxels: u16,
+                        calibration: reconciled.calibration,
+                        wasRenormalized: reconciled.wasRenormalized
+                    ))
+                }
+            }
+
+            try checkCancelled(isCancelled)
+            onProgress?("Sampling oblique cross-section…")
+            let chVols = try buildChannelVolumes(
+                rawVolumes: unifiedChannels,
+                source: source,
+                bundle: bundle,
+                isCancelled: isCancelled
+            )
+            guard !chVols.isEmpty else {
+                throw FieldglassError.exportFailed("No image channels were available in the resolved 3D Z source.")
+            }
+            slices = chVols.map { ch in
+                let pixels: [UInt16]
+                if ch.voxels.count == depth * steps {
+                    pixels = ch.voxels
+                } else {
+                    var padded = [UInt16](repeating: 0, count: depth * steps)
+                    let copyCount = min(padded.count, ch.voxels.count)
+                    for idx in 0..<copyCount { padded[idx] = ch.voxels[idx] }
+                    pixels = padded
+                }
+                return LineZCrossSection.ChannelSlice(
+                    id: ch.id, label: ch.label, wavelengthNm: ch.wavelengthNm,
+                    tint: ch.tint, lut: ch.lut, customLUTName: ch.customLUTName, customLUTPath: ch.customLUTPath,
+                    blackPoint: ch.blackPoint, whitePoint: ch.whitePoint,
+                    gamma: ch.gamma, isVisible: ch.isVisible,
+                    pixels: pixels,
+                    intensityCalibration: ch.intensityCalibration
+                )
+            }
+        } else if case .ims(let imsIdx) = source.backend, cropW * cropH > segmentedThresholdPx {
             // Fast segmented HDF5 reading for large diagonal bounding boxes:
             // split `steps` into ~96-step chunks and read ONLY each chunk's tight local bounding box,
             // cutting HDF5 I/O & peak RAM by 5×–20× on long diagonal rulers!
+            // Float32 IMS channels keep raw Float values across all segments and normalize ONCE globally.
             let totalChannels = imsIdx.sizeC
             guard totalChannels > 0 else {
                 throw FieldglassError.exportFailed("No image channels were available in the resolved 3D Z source.")
@@ -734,18 +1156,20 @@ public enum ZOrthoExtractor {
                 startStep = endStep
             }
 
-            var sampledChannels: [[UInt16]] = []
+            var sampledChannels: [RawChannelVolume] = []
             sampledChannels.reserveCapacity(totalChannels)
             for c in 0..<totalChannels {
                 try checkCancelled(isCancelled)
                 onProgress?("Reading channel \(c + 1)/\(totalChannels)…")
-                var out = [UInt16](repeating: 0, count: depth * steps)
+                var outU16 = [UInt16](repeating: 0, count: depth * steps)
+                var outFloat: [Float]? = nil
+                var channelCal: IntensityCalibration = .identity
                 for (segIdx, seg) in segments.enumerated() {
                     try checkCancelled(isCancelled)
                     if segments.count > 1 {
                         onProgress?("Reading channel \(c + 1)/\(totalChannels) · segment \(segIdx + 1)/\(segments.count)…")
                     }
-                    let subvol = try IMSReader.readSubvolume(
+                    let rawSubvol = try IMSReader.readSubvolumeRaw(
                         index: imsIdx,
                         channel: c,
                         x: seg.minX,
@@ -755,25 +1179,73 @@ public enum ZOrthoExtractor {
                         tIndex: clampedT
                     )
                     let segPlaneSize = seg.width * seg.height
-                    guard subvol.count >= depth * segPlaneSize else {
-                        throw FieldglassError.fileUnreadable(source.fileURL, "IMS subvolume data truncated while reading Line-Z segment.")
-                    }
-                    for z in 0..<depth {
-                        let zBase = z * segPlaneSize
-                        let rowBase = z * steps
-                        for i in seg.startStep..<seg.endStep {
-                            let pts = globalSampleCoords[i]
-                            var sum = 0
-                            for (px, py) in pts {
-                                let lx = min(max(0, px - seg.minX), seg.width - 1)
-                                let ly = min(max(0, py - seg.minY), seg.height - 1)
-                                sum += Int(subvol[zBase + ly * seg.width + lx])
+                    switch rawSubvol {
+                    case let .float32(subFloats):
+                        guard subFloats.count >= depth * segPlaneSize else {
+                            throw FieldglassError.fileUnreadable(source.fileURL, "IMS subvolume data truncated while reading Line-Z segment.")
+                        }
+                        if outFloat == nil {
+                            outFloat = [Float](repeating: Float.nan, count: depth * steps)
+                        }
+                        for z in 0..<depth {
+                            let zBase = z * segPlaneSize
+                            let rowBase = z * steps
+                            for i in seg.startStep..<seg.endStep {
+                                let pts = globalSampleCoords[i]
+                                var sum = 0.0
+                                var valid = 0
+                                for (px, py) in pts {
+                                    let lx = min(max(0, px - seg.minX), seg.width - 1)
+                                    let ly = min(max(0, py - seg.minY), seg.height - 1)
+                                    let v = subFloats[zBase + ly * seg.width + lx]
+                                    if v.isFinite {
+                                        sum += Double(v)
+                                        valid += 1
+                                    }
+                                }
+                                outFloat![rowBase + i] = valid > 0 ? Float(sum / Double(valid)) : Float.nan
                             }
-                            out[rowBase + i] = UInt16(clamping: sum / max(1, pts.count))
+                        }
+                    case let .uint16(subvol, cal):
+                        guard subvol.count >= depth * segPlaneSize else {
+                            throw FieldglassError.fileUnreadable(source.fileURL, "IMS subvolume data truncated while reading Line-Z segment.")
+                        }
+                        channelCal = cal
+                        for z in 0..<depth {
+                            let zBase = z * segPlaneSize
+                            let rowBase = z * steps
+                            for i in seg.startStep..<seg.endStep {
+                                let pts = globalSampleCoords[i]
+                                var sum = 0
+                                for (px, py) in pts {
+                                    let lx = min(max(0, px - seg.minX), seg.width - 1)
+                                    let ly = min(max(0, py - seg.minY), seg.height - 1)
+                                    sum += Int(subvol[zBase + ly * seg.width + lx])
+                                }
+                                outU16[rowBase + i] = UInt16(clamping: sum / max(1, pts.count))
+                            }
                         }
                     }
                 }
-                sampledChannels.append(out)
+                if let floatLine = outFloat {
+                    let (normalized, range) = PixelReduction.normalize(floatLine)
+                    let cal: IntensityCalibration
+                    if let range {
+                        let lo = Double(range.lowerBound)
+                        let hi = Double(range.upperBound)
+                        let span = hi - lo
+                        cal = IntensityCalibration(
+                            scale: span > 0 ? span / 65535.0 : 0.0,
+                            offset: lo,
+                            sourceType: "float32"
+                        )
+                    } else {
+                        cal = IntensityCalibration(scale: 0.0, offset: 0.0, sourceType: "float32")
+                    }
+                    sampledChannels.append(RawChannelVolume(voxels: normalized, calibration: cal, wasRenormalized: true))
+                } else {
+                    sampledChannels.append(RawChannelVolume(voxels: outU16, calibration: channelCal, wasRenormalized: false))
+                }
             }
 
             try checkCancelled(isCancelled)
@@ -802,7 +1274,8 @@ public enum ZOrthoExtractor {
                     tint: ch.tint, lut: ch.lut, customLUTName: ch.customLUTName, customLUTPath: ch.customLUTPath,
                     blackPoint: ch.blackPoint, whitePoint: ch.whitePoint,
                     gamma: ch.gamma, isVisible: ch.isVisible,
-                    pixels: pixels
+                    pixels: pixels,
+                    intensityCalibration: ch.intensityCalibration
                 )
             }
         } else {
@@ -853,7 +1326,8 @@ public enum ZOrthoExtractor {
                     tint: ch.tint, lut: ch.lut, customLUTName: ch.customLUTName, customLUTPath: ch.customLUTPath,
                     blackPoint: ch.blackPoint, whitePoint: ch.whitePoint,
                     gamma: ch.gamma, isVisible: ch.isVisible,
-                    pixels: out
+                    pixels: out,
+                    intensityCalibration: ch.intensityCalibration
                 ))
             }
             slices = builtSlices
@@ -866,10 +1340,15 @@ public enum ZOrthoExtractor {
             lengthUm = nil
         }
         let stepUm = lengthUm.map { $0 / Double(max(1, steps - 1)) }
-        let aspect: Double = {
-            guard let sUm = stepUm, let dz = source.spacingZUm, sUm > 0, dz > 0 else { return source.zAspectRatio }
-            return min(max(dz / sUm, 0.5), 8.0)
+        let rawAspect: Double? = {
+            if let sUm = stepUm, let dz = source.spacingZUm,
+               sUm.isFinite, dz.isFinite, sUm > 0, dz > 0 {
+                return dz / sUm
+            }
+            return source.rawZAspectRatio
         }()
+        let aspect: Double = rawAspect.map { min(max($0, 0.5), 8.0) } ?? source.zAspectRatio
+        let wasClamped: Bool = rawAspect.map { $0 < 0.5 || $0 > 8.0 } ?? source.wasZAspectClamped
 
         let lenLabel = lengthUm.map { String(format: "%.1f µm", $0) } ?? "\(steps) px"
         let resolvedSourceDescription = clipped.clipped
@@ -883,8 +1362,11 @@ public enum ZOrthoExtractor {
             sizeZ: depth,
             lengthUm: lengthUm,
             physicalStepUm: stepUm,
+            physicalSizeXUm: source.physicalSizeXUm,
+            physicalSizeYUm: source.physicalSizeYUm ?? source.physicalSizeXUm,
             spacingZUm: source.spacingZUm,
             zAspectRatio: aspect,
+            wasZAspectClamped: wasClamped,
             channels: slices
         )
     }
@@ -1205,6 +1687,47 @@ public enum ZOrthoExtractor {
         return CGRect(x: x0, y: y0, width: max(1, x1 - x0), height: max(1, y1 - y0))
     }
 
+    /// 32-bit `MaskPlane` overload computing the same generous centered square bounding box
+    /// for full 32-bit cell IDs (>65,535) without 16-bit truncation.
+    public static func cellBoundingRect(in mask: MaskPlane, cellID: UInt32, padPx: Int = 40) -> CGRect? {
+        guard cellID > 0, mask.width > 0, mask.height > 0, mask.labels.count >= mask.width * mask.height else {
+            return nil
+        }
+        let w = mask.width, h = mask.height
+        var minX = w, maxX = -1, minY = h, maxY = -1
+        mask.labels.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for y in 0..<h {
+                let row = y * w
+                for x in 0..<w where base[row + x] == cellID {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return nil }
+        let cellW = maxX - minX + 1
+        let cellH = maxY - minY + 1
+        let dynamicPad = max(padPx, Int((Double(max(cellW, cellH)) * 0.45).rounded()))
+        let side = min(max(cellW, cellH) + dynamicPad * 2, max(w, h))
+        let cx = Double(minX + maxX + 1) * 0.5
+        let cy = Double(minY + maxY + 1) * 0.5
+        let half = Double(side) * 0.5
+        var x0 = Int(floor(cx - half))
+        var y0 = Int(floor(cy - half))
+        var x1 = x0 + side
+        var y1 = y0 + side
+        if x0 < 0 { x1 = min(w, x1 - x0); x0 = 0 }
+        if y0 < 0 { y1 = min(h, y1 - y0); y0 = 0 }
+        if x1 > w { x0 = max(0, x0 - (x1 - w)); x1 = w }
+        if y1 > h { y0 = max(0, y0 - (y1 - h)); y1 = h }
+        x0 = min(x0, minX); y0 = min(y0, minY)
+        x1 = max(x1, min(w, maxX + 1)); y1 = max(y1, min(h, maxY + 1))
+        return CGRect(x: x0, y: y0, width: max(1, x1 - x0), height: max(1, y1 - y0))
+    }
+
     // MARK: - Private helpers
 
     @inline(__always)
@@ -1290,6 +1813,129 @@ public enum ZOrthoExtractor {
         return true
     }
 
+    private struct RawChannelVolume {
+        let voxels: [UInt16]
+        let calibration: IntensityCalibration
+        let wasRenormalized: Bool
+    }
+
+    /// Re-quantizes a channel whose Z-slices had differing calibrations (e.g. Float32 per-slice normalization)
+    /// onto ONE global `[min, max]` across all loaded Z-slices, returning the shared `IntensityCalibration`.
+    private static func reconcileSlices(
+        _ voxels: inout [UInt16],
+        sliceCals: [IntensityCalibration],
+        sliceLoaded: [Bool],
+        sliceLength: Int
+    ) -> (calibration: IntensityCalibration, wasRenormalized: Bool) {
+        let loadedIndices = sliceLoaded.indices.filter { sliceLoaded[$0] }
+        guard let firstIdx = loadedIndices.first, sliceLength > 0 else {
+            return (.identity, false)
+        }
+        let firstCal = sliceCals[firstIdx]
+        let differs = loadedIndices.contains { sliceCals[$0] != firstCal }
+        guard differs else {
+            return (firstCal, false)
+        }
+        let allInverted = loadedIndices.allSatisfy { sliceCals[$0].isInverted }
+        var lo = Double.infinity
+        var hi = -Double.infinity
+        for z in loadedIndices {
+            let cal = sliceCals[z]
+            let base = z * sliceLength
+            let end = min(voxels.count, base + sliceLength)
+            for idx in base..<end {
+                let v = cal.physicalValue(forUInt16: voxels[idx])
+                if v.isFinite {
+                    if v < lo { lo = v }
+                    if v > hi { hi = v }
+                }
+            }
+        }
+        guard lo.isFinite && hi.isFinite else {
+            return (IntensityCalibration(scale: 0.0, offset: 0.0, sourceType: firstCal.sourceType, isInverted: allInverted), true)
+        }
+        let span = hi - lo
+        let invSpan = span > 0 ? (65535.0 / span) : 0.0
+        for z in loadedIndices {
+            let cal = sliceCals[z]
+            let base = z * sliceLength
+            let end = min(voxels.count, base + sliceLength)
+            for idx in base..<end {
+                let v = cal.physicalValue(forUInt16: voxels[idx])
+                guard v.isFinite else {
+                    voxels[idx] = 0
+                    continue
+                }
+                let scaled = span > 0
+                    ? UInt16(clamping: Int(min(65535.0, max(0.0, ((v - lo) * invSpan).rounded()))))
+                    : 0
+                voxels[idx] = allInverted ? ~scaled : scaled
+            }
+        }
+        let sharedCal = IntensityCalibration(
+            scale: span > 0 ? span / 65535.0 : 0.0,
+            offset: lo,
+            sourceType: firstCal.sourceType,
+            isInverted: allInverted
+        )
+        return (sharedCal, true)
+    }
+
+    private static func quantizePhysicalSlices(
+        _ phys: [Double],
+        sliceCals: [IntensityCalibration],
+        sliceLoaded: [Bool],
+        sliceLength: Int
+    ) -> (voxels: [UInt16], calibration: IntensityCalibration) {
+        let loadedIndices = sliceLoaded.indices.filter { sliceLoaded[$0] }
+        let firstCal = loadedIndices.first.map { sliceCals[$0] } ?? .identity
+        let allInverted = !loadedIndices.isEmpty && loadedIndices.allSatisfy { sliceCals[$0].isInverted }
+        var out = [UInt16](repeating: 0, count: phys.count)
+        guard !loadedIndices.isEmpty, sliceLength > 0 else {
+            return (out, firstCal)
+        }
+        var lo = Double.infinity
+        var hi = -Double.infinity
+        for z in loadedIndices {
+            let base = z * sliceLength
+            let end = min(phys.count, base + sliceLength)
+            for idx in base..<end {
+                let v = phys[idx]
+                if v.isFinite {
+                    if v < lo { lo = v }
+                    if v > hi { hi = v }
+                }
+            }
+        }
+        guard lo.isFinite && hi.isFinite else {
+            return (out, IntensityCalibration(scale: 0.0, offset: 0.0, sourceType: firstCal.sourceType, isInverted: allInverted))
+        }
+        let span = hi - lo
+        let invSpan = span > 0 ? (65535.0 / span) : 0.0
+        for z in loadedIndices {
+            let base = z * sliceLength
+            let end = min(phys.count, base + sliceLength)
+            for idx in base..<end {
+                let v = phys[idx]
+                guard v.isFinite else {
+                    out[idx] = 0
+                    continue
+                }
+                let scaled = span > 0
+                    ? UInt16(clamping: Int(min(65535.0, max(0.0, ((v - lo) * invSpan).rounded()))))
+                    : 0
+                out[idx] = allInverted ? ~scaled : scaled
+            }
+        }
+        let sharedCal = IntensityCalibration(
+            scale: span > 0 ? span / 65535.0 : 0.0,
+            offset: lo,
+            sourceType: firstCal.sourceType,
+            isInverted: allInverted
+        )
+        return (out, sharedCal)
+    }
+
     private static func readAllChannelsSubvolume(
         source: ZVolumeSource,
         x: Int,
@@ -1299,26 +1945,34 @@ public enum ZOrthoExtractor {
         tIndex: Int = 0,
         isCancelled: (@Sendable () -> Bool)? = nil,
         onProgress: (@Sendable (String) -> Void)? = nil
-    ) throws -> [[UInt16]] {
+    ) throws -> [RawChannelVolume] {
         try checkCancelled(isCancelled)
         switch source.backend {
         case .ims(let idx):
             let total = idx.sizeC
             guard total > 0 else { return [] }
             let clampedT = min(max(0, tIndex), max(0, idx.sizeT - 1))
-            var result: [[UInt16]] = []
+            var result: [RawChannelVolume] = []
             result.reserveCapacity(total)
             for c in 0..<total {
                 try checkCancelled(isCancelled)
                 onProgress?("Reading channel \(c + 1)/\(total)…")
-                let subvol = try IMSReader.readSubvolume(index: idx, channel: c, x: x, y: y, width: width, height: height, tIndex: clampedT)
-                result.append(subvol)
+                let subvol = try IMSReader.readSubvolumeCalibrated(
+                    index: idx, channel: c, x: x, y: y, width: width, height: height, tIndex: clampedT
+                )
+                result.append(RawChannelVolume(
+                    voxels: subvol.voxels,
+                    calibration: subvol.calibration,
+                    wasRenormalized: subvol.calibration.sourceType == "float32"
+                ))
             }
             return result
         case .tiffStack(let urls, let sizeC, let sizeZ, _, _):
             guard sizeC > 0, sizeZ > 0, !urls.isEmpty else { return [] }
             let planeSize = width * height
-            var result = Array(repeating: [UInt16](repeating: 0, count: sizeZ * planeSize), count: sizeC)
+            var rawBuffers = Array(repeating: [UInt16](repeating: 0, count: sizeZ * planeSize), count: sizeC)
+            var sliceCals = Array(repeating: [IntensityCalibration](repeating: .identity, count: sizeZ), count: sizeC)
+            var sliceLoaded = Array(repeating: [Bool](repeating: false, count: sizeZ), count: sizeC)
             if urls.count == 1 {
                 try checkCancelled(isCancelled)
                 let idx = try TIFFReader.inspectStack(url: urls[0])
@@ -1334,7 +1988,9 @@ public enum ZOrthoExtractor {
                         for c in 0..<maxC {
                             try checkCancelled(isCancelled)
                             let plane = try read(c)
-                            copyCrop(from: plane, x: x, y: y, width: width, height: height, into: &result[c], zOffset: z * planeSize)
+                            sliceCals[c][z] = plane.intensityCalibration
+                            sliceLoaded[c][z] = true
+                            copyCrop(from: plane, x: x, y: y, width: width, height: height, into: &rawBuffers[c], zOffset: z * planeSize)
                         }
                     }
                 }
@@ -1356,9 +2012,27 @@ public enum ZOrthoExtractor {
                         let page = idx.pageIndex(c: 0, z: z, t: clampedT)
                         guard page >= 0 else { continue }
                         let plane = try TIFFReader.readPlane(index: idx, pageIndex: page)
-                        copyCrop(from: plane, x: x, y: y, width: width, height: height, into: &result[c], zOffset: z * planeSize)
+                        sliceCals[c][z] = plane.intensityCalibration
+                        sliceLoaded[c][z] = true
+                        copyCrop(from: plane, x: x, y: y, width: width, height: height, into: &rawBuffers[c], zOffset: z * planeSize)
                     }
                 }
+            }
+            var result: [RawChannelVolume] = []
+            result.reserveCapacity(sizeC)
+            for c in 0..<sizeC {
+                var buf = rawBuffers[c]
+                let reconciled = Self.reconcileSlices(
+                    &buf,
+                    sliceCals: sliceCals[c],
+                    sliceLoaded: sliceLoaded[c],
+                    sliceLength: planeSize
+                )
+                result.append(RawChannelVolume(
+                    voxels: buf,
+                    calibration: reconciled.calibration,
+                    wasRenormalized: reconciled.wasRenormalized
+                ))
             }
             return result
         }
@@ -1383,7 +2057,7 @@ public enum ZOrthoExtractor {
     }
 
     private static func buildChannelVolumes(
-        rawVolumes: [[UInt16]],
+        rawVolumes: [RawChannelVolume],
         source: ZVolumeSource,
         bundle: ChannelBundle,
         isCancelled: (@Sendable () -> Bool)? = nil
@@ -1394,7 +2068,8 @@ public enum ZOrthoExtractor {
 
         var channels: [CellZOrthoVolume.ChannelVolume] = []
         channels.reserveCapacity(rawVolumes.count)
-        for (idx, voxels) in rawVolumes.enumerated() {
+        for (idx, raw) in rawVolumes.enumerated() {
+            let voxels = raw.voxels
             try checkCancelled(isCancelled)
             let nm = idx < source.channelWavelengths.count ? source.channelWavelengths[idx] : nil
             let label = idx < source.channelLabels.count ? source.channelLabels[idx] : "Channel \(idx + 1)"
@@ -1413,10 +2088,15 @@ public enum ZOrthoExtractor {
 
             // Use the main window's exact overall-image B/W when viewing the same 3D stack, or when the
             // matched 16-bit bundle channel already shares the raw .ims dynamic range (avoiding redundant
-            // HDF5 locks). Only sample the .ims pyramid overview when raw .ims dynamic range differs.
+            // HDF5 locks). When the 3D volume was globally re-normalized from Float32 / differing slice
+            // calibrations, derive B/W from the globally normalized voxels so it never clips to one Z slice.
             let isSameOpen = bundle.stackDimensions?.sizeZ == source.sizeZ
             let bw: (UInt16, UInt16)
-            if isSameOpen, let m = matched, m.display.whitePoint > m.display.blackPoint {
+            if raw.wasRenormalized {
+                let stats = HistogramMath.computeStats(pixels: voxels)
+                let w = HistogramMath.defaultWindow(for: stats)
+                bw = (w.black, max(w.white, w.black &+ 1))
+            } else if isSameOpen, let m = matched, m.display.whitePoint > m.display.blackPoint {
                 bw = (m.display.blackPoint, max(m.display.whitePoint, m.display.blackPoint &+ 1))
             } else if let m = matched,
                       displayWindowMatchesRawRange(m.display, metadata: m.plane.metadata, samplePixels: voxels) {
@@ -1458,7 +2138,8 @@ public enum ZOrthoExtractor {
                 whitePoint: bw.1,
                 gamma: matched?.display.gamma ?? 1.0,
                 isVisible: matched?.display.isVisible ?? true,
-                voxels: voxels
+                voxels: voxels,
+                intensityCalibration: raw.calibration
             ))
         }
         return channels
@@ -1508,28 +2189,44 @@ public enum ZOrthoExtractor {
         }
     }
 
-    private static func findIMSFile(fieldID: Int?, in expRoot: URL, fm: FileManager) -> URL? {
+    private static func findIMSFile(
+        fieldID: Int?,
+        in expRoot: URL,
+        fm: FileManager,
+        isCancelled: (@Sendable () -> Bool)? = nil
+    ) -> URL? {
+        if isCancelled?() == true { return nil }
         guard let items = try? fm.contentsOfDirectory(at: expRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return nil }
+        if isCancelled?() == true { return nil }
         let ims = items.filter { !$0.lastPathComponent.hasPrefix("._") && $0.pathExtension.lowercased() == "ims" }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         if let fid = fieldID, let exact = ims.first(where: { ProcessCorrectionAnalyzer.extractFieldID(from: $0.lastPathComponent) == fid }) {
             return exact
         }
-        return ims.count == 1 ? ims[0] : nil
+        return (fieldID == nil && ims.count == 1) ? ims[0] : nil
     }
 
-    private static func findMatchingStackTIFF(fieldID: Int?, in stackDir: URL) -> URL? {
+    private static func findMatchingStackTIFF(
+        fieldID: Int?,
+        in stackDir: URL,
+        isCancelled: (@Sendable () -> Bool)? = nil
+    ) -> URL? {
         let subdirs = [
             stackDir.appendingPathComponent("_multichannel", isDirectory: true),
             stackDir.appendingPathComponent("_corrected/_multichannel", isDirectory: true),
             stackDir
         ]
-        for dir in subdirs where DIPSFiles.isDirectory(dir) {
+        for dir in subdirs {
+            if isCancelled?() == true { return nil }
+            guard DIPSFiles.isDirectory(dir) else { continue }
             let tiffs = DIPSFiles.imageTIFFs(dir)
+            if isCancelled?() == true { return nil }
             if let fid = fieldID, let match = tiffs.first(where: { ProcessCorrectionAnalyzer.extractFieldID(from: $0.lastPathComponent) == fid }) {
                 return match
             }
-            if let first = tiffs.first { return first }
+            if fieldID == nil && tiffs.count == 1, let sole = tiffs.first {
+                return sole
+            }
         }
         return nil
     }

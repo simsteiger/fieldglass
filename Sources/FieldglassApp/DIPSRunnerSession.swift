@@ -27,7 +27,10 @@ final class DIPSRunnerSession {
     var spotiflowRuns: [SpotiflowRunConfig] = []
     var spotiflowOutputPath = ""
     var spotiflowROIScope: ROIRunScope = .fullImage
+    var autoAttachSpotiflowResults = true
+    var lastSpotiflowDidAutoAttach = false
     private(set) var lastSpotiflowOutputURL: URL?
+    private(set) var lastSpotiflowLoadToken: Int?
     private(set) var spotiflowPythonOverride = UserDefaults.standard.string(forKey: DIPSRunnerSession.spotiflowPythonKey) ?? ""
 
     // MARK: Standalone Cellpose (Any Image / Single ROI / Batch Multi-ROI) State
@@ -77,6 +80,7 @@ final class DIPSRunnerSession {
 
     @ObservationIgnored private let stagedTempTIFFHolder = StagedTempFileHolder()
     @ObservationIgnored var onCellposeSucceeded: (@MainActor (URL, CellposeOutputMode, String, String, String, Int?) -> Void)?
+    @ObservationIgnored var onSpotiflowSucceeded: (@MainActor (URL, Int) -> Void)?
 
     deinit {
         stagedTempTIFFHolder.clearAndDelete()
@@ -92,12 +96,17 @@ final class DIPSRunnerSession {
     private(set) var launchError: String?
     @ObservationIgnored private var process: DIPSRunningProcess?
     @ObservationIgnored private var runToken = 0
+    @ObservationIgnored private var pendingDatasetReset = false
 
     var succeeded: Bool { exitCode == 0 && !wasCancelled }
 
     /// Clears stale per-dataset Spotiflow channel lists & previous run results when opening a new image.
     func resetForNewDataset() {
-        guard !isRunning else { return }
+        guard !isRunning else {
+            pendingDatasetReset = true
+            return
+        }
+        pendingDatasetReset = false
         inputPath = ""
         lastSuggested = ""
         lastSuggestedSpotsOut = ""
@@ -105,6 +114,8 @@ final class DIPSRunnerSession {
         spotiflowOutputPath = ""
         spotiflowROIScope = .fullImage
         lastSpotiflowOutputURL = nil
+        lastSpotiflowDidAutoAttach = false
+        lastSpotiflowLoadToken = nil
         cellposeConfig.roiScope = .fullImage
         cellposeConfig.secondaryChannelIndex = nil
         cellposeOutputMaskPath = ""
@@ -370,6 +381,10 @@ final class DIPSRunnerSession {
     /// Pre-selects a step and fills sensible input/output paths (never overwriting an active run).
     func prepare(kind newKind: DIPSCommandKind, bundle: ChannelBundle?) {
         guard !isRunning else { return }
+        if pendingDatasetReset {
+            resetForNewDataset()
+        }
+        pendingDatasetReset = false
         kind = newKind
         if newKind == .stitch {
             refreshStitchOptionSupportIfNeeded()
@@ -529,6 +544,7 @@ final class DIPSRunnerSession {
 
     func start(
         bundle: ChannelBundle? = nil,
+        showRaw: Bool = false,
         currentZ: Int? = nil,
         isMIP: Bool = false,
         activeROIRect: CGRect? = nil,
@@ -545,9 +561,11 @@ final class DIPSRunnerSession {
         if kind == .spots {
             startSpotiflowBatch(
                 bundle: bundle,
+                showRaw: showRaw,
                 currentZ: currentZ,
                 isMIP: isMIP,
                 roiGeometries: spotiflowROIs,
+                loadToken: loadToken,
                 currentT: resolvedT
             )
             return
@@ -555,6 +573,7 @@ final class DIPSRunnerSession {
         if kind == .cellpose {
             startCellpose(
                 bundle: bundle,
+                showRaw: showRaw,
                 currentZ: currentZ,
                 isMIP: isMIP,
                 activeROIRect: activeROIRect,
@@ -587,9 +606,11 @@ final class DIPSRunnerSession {
 
     private func startSpotiflowBatch(
         bundle: ChannelBundle?,
+        showRaw: Bool,
         currentZ: Int?,
         isMIP: Bool,
         roiGeometries: [ROIScopeGeometry],
+        loadToken: Int?,
         currentT: Int?
     ) {
         guard let b = bundle else {
@@ -616,10 +637,12 @@ final class DIPSRunnerSession {
         let outDir = spotiflowOutputPath.trimmingCharacters(in: .whitespaces).isEmpty
             ? SpotiflowRunner.defaultSpotsDirectory(for: b, fallbackDirectory: b.sourceDirectory)
             : spotiflowOutputURL
+        lastSpotiflowDidAutoAttach = false
+        lastSpotiflowLoadToken = loadToken
         lastSpotiflowOutputURL = outDir
         let staged: (bundle: ChannelBundle, isStaged2D: Bool)
         do {
-            staged = try stageBundleToTempTIFFIfNeeded(b)
+            staged = try stageBundleToTempTIFFIfNeeded(b, showRaw: showRaw)
         } catch {
             launchError = "Could not stage image as 16-bit TIFF for Spotiflow: \(error.localizedDescription)"
             return
@@ -644,6 +667,7 @@ final class DIPSRunnerSession {
 
     private func startCellpose(
         bundle: ChannelBundle?,
+        showRaw: Bool,
         currentZ: Int?,
         isMIP: Bool,
         activeROIRect: CGRect?,
@@ -682,7 +706,7 @@ final class DIPSRunnerSession {
         lastCellposeScopeLabel = roiGeometries.isEmpty ? "Full Image" : (roiGeometries.count == 1 ? roiGeometries[0].name : "\(roiGeometries.count) ROIs")
         let staged: (bundle: ChannelBundle, isStaged2D: Bool)
         do {
-            staged = try stageBundleToTempTIFFIfNeeded(b)
+            staged = try stageBundleToTempTIFFIfNeeded(b, showRaw: showRaw)
         } catch {
             launchError = "Could not stage image as 16-bit TIFF for Cellpose: \(error.localizedDescription)"
             return
@@ -717,12 +741,13 @@ final class DIPSRunnerSession {
     }
 
     /// Stages non-Python-readable image formats (`.zarr`, `.nrrd`, `.czi`, `.nd2`, `.lif`, `.lsm`, `.oib`, `.oif`, `.vsi`,
-    /// `.heic`, `.heif`, `.webp`, `.jp2`, or directory sources) to a clean temporary multi-channel 16-bit TIFF so Cellpose
-    /// and Spotiflow always read exact loaded 16-bit planes without crashing on proprietary/directory inputs.
-    private func stageBundleToTempTIFFIfNeeded(_ bundle: ChannelBundle) throws -> (bundle: ChannelBundle, isStaged2D: Bool) {
+    /// `.heic`, `.heif`, `.webp`, `.jp2`, or directory sources) — or displayed Raw sibling planes when `showRaw` is active —
+    /// to a clean temporary multi-channel 16-bit TIFF so Cellpose and Spotiflow always read the exact displayed 16-bit pixels.
+    private func stageBundleToTempTIFFIfNeeded(_ bundle: ChannelBundle, showRaw: Bool = false) throws -> (bundle: ChannelBundle, isStaged2D: Bool) {
         cleanupStagedTempTIFF()
         let fm = FileManager.default
-        let needsStaging = bundle.channels.contains { ch in
+        let forceRawStaging = showRaw && bundle.channels.contains(where: { $0.rawPlane != nil })
+        let needsStaging = forceRawStaging || bundle.channels.contains { ch in
             let url = ch.plane.url
             var isDir: ObjCBool = false
             let exists = fm.fileExists(atPath: url.path, isDirectory: &isDir)
@@ -734,11 +759,12 @@ final class DIPSRunnerSession {
         let stageDir = fm.temporaryDirectory.appendingPathComponent("FieldglassMLStaging", isDirectory: true)
         try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
         let stagedURL = stageDir.appendingPathComponent("fieldglass-ml-stage-\(UUID().uuidString.prefix(8)).tif")
-        try HeadlessExporter.writeRaw16BitTIFF(bundle: bundle, to: stagedURL, showRaw: false, preserveAllChannels: true)
+        try HeadlessExporter.writeRaw16BitTIFF(bundle: bundle, to: stagedURL, showRaw: forceRawStaging, preserveAllChannels: true)
         stagedTempTIFFHolder.replace(with: stagedURL)
 
         let stagedChannels: [LoadedChannel] = bundle.channels.map { ch in
-            let plane = TIFFPlane(url: stagedURL, metadata: ch.plane.metadata, pixels: ch.plane.pixels)
+            let sourcePlane = (forceRawStaging ? ch.rawPlane : nil) ?? ch.plane
+            let plane = TIFFPlane(url: stagedURL, metadata: sourcePlane.metadata, pixels: sourcePlane.pixels)
             return LoadedChannel(
                 id: ch.id,
                 index: ch.index,
@@ -801,6 +827,9 @@ final class DIPSRunnerSession {
             finishedAt = Date()
             cleanupStagedTempTIFF()
             launchError = error.localizedDescription
+            if pendingDatasetReset {
+                resetForNewDataset()
+            }
         }
     }
 
@@ -840,7 +869,14 @@ final class DIPSRunnerSession {
         cleanupStagedTempTIFF()
         if code == 0, !wasCancelled {
             ChannelLoader.invalidateCaches()
-            if completedKind == .cellpose {
+            if completedKind == .spots {
+                if autoAttachSpotiflowResults,
+                   let outDir = resolvedSpotiflowOutputURL(),
+                   let cb = onSpotiflowSucceeded {
+                    let sourceToken = lastSpotiflowLoadToken ?? lastRunSourceLoadToken ?? -1
+                    cb(outDir, sourceToken)
+                }
+            } else if completedKind == .cellpose {
                 // If Python's own non-overwrite guard redirected the output path, pick up the exact written path from the Done line.
                 if let redirected = Self.parseWrittenCellposeMaskPath(from: console),
                    FileManager.default.fileExists(atPath: redirected.path) {
@@ -863,6 +899,9 @@ final class DIPSRunnerSession {
                     )
                 }
             }
+        }
+        if pendingDatasetReset {
+            resetForNewDataset()
         }
     }
 
@@ -887,6 +926,35 @@ final class DIPSRunnerSession {
             }
         }
         return nil
+    }
+
+    private func resolvedSpotiflowOutputURL() -> URL? {
+        let candidate: URL? = {
+            if let captured = lastSpotiflowOutputURL { return captured }
+            let trimmed = spotiflowOutputPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : spotiflowOutputURL
+        }()
+        guard let dir = candidate else { return nil }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { return nil }
+        if let entries = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            if entries.contains(where: { $0.pathExtension.lowercased() == "csv" }) {
+                return dir
+            }
+            for entry in entries {
+                if (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                   let subEntries = try? fm.contentsOfDirectory(at: entry, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]),
+                   subEntries.contains(where: { $0.pathExtension.lowercased() == "csv" }) {
+                    return dir
+                }
+            }
+        }
+        return dir
     }
 
     private static func parseWrittenCellposeMaskPath(from log: String) -> URL? {

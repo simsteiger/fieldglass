@@ -192,6 +192,15 @@ public enum HistogramMath {
             p999: p999,
             hasDetachedZeroPadding: detachedZeros
         )
+        let bg = estimateBackgroundAndSNR(
+            counts: counts,
+            total: pixels.count,
+            minValue: minimum,
+            maxValue: maximum,
+            median: values[3],
+            p99: p99,
+            hasDetachedZeroPadding: detachedZeros
+        )
         return ChannelStats(
             minValue: minimum, maxValue: maximum,
             p001: values[1], p01: p01, median: values[3], p99: p99, p999: p999,
@@ -205,8 +214,109 @@ public enum HistogramMath {
             hasDetachedZeroPadding: detachedZeros,
             smartBlack: smart.black,
             smartWhite: smart.white,
-            smartGamma: smart.gamma
+            smartGamma: smart.gamma,
+            bgMode: bg.bgMode,
+            bgSigma: bg.bgSigma,
+            estimatedSNR: bg.estimatedSNR
         )
+    }
+
+    /// Computes background mode (peak bin of the lower 50% of the histogram), robust lower-half
+    /// MAD-scaled sigma around `bgMode`, and `estimatedSNR = max(0, (p99 - bgMode) / max(bgSigma, 1.0))`
+    /// in O(65536) right inside the histogram pass with zero extra pixel scan.
+    private static func estimateBackgroundAndSNR(
+        counts: [Int],
+        total: Int,
+        minValue: UInt16,
+        maxValue: UInt16,
+        median: UInt16,
+        p99: UInt16,
+        hasDetachedZeroPadding: Bool
+    ) -> (bgMode: Double, bgSigma: Double, estimatedSNR: Double) {
+        guard total > 0 else { return (0, 0, 0) }
+        guard maxValue > minValue else { return (Double(minValue), 0, 0) }
+
+        var validMin = Int(minValue)
+        if hasDetachedZeroPadding {
+            validMin = 1
+            while validMin < Int(maxValue), counts[validMin] == 0 { validMin += 1 }
+        }
+        let medianInt = Int(median)
+        let loSearch = min(validMin, medianInt)
+        let hiSearch = max(loSearch, medianInt)
+
+        // Peak bin in the lower 50% of the histogram using a [1, 2, 1] triangular kernel
+        // restricted to populated bins so both continuous 16-bit and promoted 8-bit data hit exact modes.
+        var modeBin = loSearch
+        var bestWeight = -1
+        for level in loSearch...hiSearch {
+            let c = counts[level]
+            guard c > 0 else { continue }
+            var w = c &* 2
+            if level > loSearch { w &+= counts[level - 1] }
+            if level < hiSearch { w &+= counts[level + 1] }
+            if w > bestWeight {
+                bestWeight = w
+                modeBin = level
+            }
+        }
+
+        // Robust lower-half MAD around `modeBin` (`Phi^-1(0.75) = 0.6744897501960817`).
+        let invHalfNormalMedian = 1.0 / 0.6744897501960817
+        let halfMode = 0.5 * Double(counts[modeBin])
+        var belowStrict = 0
+        if modeBin > validMin {
+            for level in validMin..<modeBin { belowStrict &+= counts[level] }
+        }
+
+        var bgSigma = 0.0
+        if belowStrict > 0 {
+            let belowMass = Double(belowStrict) + halfMode
+            let target = 0.5 * belowMass
+            if target <= halfMode && halfMode > 0 {
+                bgSigma = (0.5 * (target / halfMode)) * invHalfNormalMedian
+            } else {
+                var acc = halfMode
+                for m in 1...(modeBin - validMin) {
+                    let c = Double(counts[modeBin - m])
+                    if acc + c >= target {
+                        let frac = c > 0 ? (target - acc) / c : 0.0
+                        let d = (Double(m) - 0.5) + frac
+                        bgSigma = d * invHalfNormalMedian
+                        break
+                    }
+                    acc += c
+                }
+            }
+        } else if medianInt > modeBin {
+            // Clamped-at-floor background (e.g. background-subtracted image peaked at 0):
+            // estimate robust spread across the upper-to-median slice of the lower 50%.
+            var aboveStrict = 0
+            for level in (modeBin + 1)...medianInt { aboveStrict &+= counts[level] }
+            if aboveStrict > 0 {
+                let upperMass = Double(aboveStrict) + halfMode
+                let target = 0.5 * upperMass
+                if target <= halfMode && halfMode > 0 {
+                    bgSigma = (0.5 * (target / halfMode)) * invHalfNormalMedian
+                } else {
+                    var acc = halfMode
+                    for m in 1...(medianInt - modeBin) {
+                        let c = Double(counts[modeBin + m])
+                        if acc + c >= target {
+                            let frac = c > 0 ? (target - acc) / c : 0.0
+                            let d = (Double(m) - 0.5) + frac
+                            bgSigma = d * invHalfNormalMedian
+                            break
+                        }
+                        acc += c
+                    }
+                }
+            }
+        }
+
+        let bgMode = Double(modeBin)
+        let snr = max(0.0, (Double(p99) - bgMode) / max(bgSigma, 1.0))
+        return (bgMode, bgSigma, snr)
     }
 
     public static func defaultWindow(for stats: ChannelStats) -> (black: UInt16, white: UInt16) {

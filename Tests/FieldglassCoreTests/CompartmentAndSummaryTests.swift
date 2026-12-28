@@ -1528,12 +1528,14 @@ struct CompartmentAndSpotOverlapTests {
         #expect(tagged.objects.count == 1)
         #expect(tagged.objects[0].roiName == "ROI_Large")
 
-        // ROI-clipped perimeter: clipping 10×10 cell to left half (5×10 = 50 px) must have boundary edges = 2*(5+10) = 30
+        // ROI-clipped perimeter: clipping 10×10 cell to left half (5×10 = 50 px) gives exact 2×2 Marching Squares
+        // contour perimeter = 2*(4 + 9) straight segments + 4*(sqrt(2)/2) exterior corners = 26 + 2*sqrt(2) ≈ 28.8284
         let roiClip = ImageJROI.rectangle(name: "LeftHalf", rect: CGRect(x: 4, y: 4, width: 5, height: 10))
         let clipped = MaskStatsEngine.extract(maskPlane32: mask32, layerName: "WholeSlide32", bundle: bundle, scopeROIs: [roiClip])
         #expect(clipped.objects.count == 1)
         #expect(clipped.objects[0].areaPx == 50)
-        #expect(abs(clipped.objects[0].perimeterPx - (30.0 * 0.7854)) < 1e-4)
+        let expectedClippedPerim = 26.0 + 2.0 * sqrt(2.0)
+        #expect(abs(clipped.objects[0].perimeterPx - expectedClippedPerim) < 1e-4)
     }
 
     @Test func compartmentCytoplasmWithoutSecondaryIsEmptyAndROIFlaggedExport() throws {
@@ -1604,10 +1606,10 @@ struct CompartmentAndSpotOverlapTests {
         let ensemble = SpotPSFAnalyzer.analyzeEnsemble(spots: [unmatchedSpot], channels: [dapiCh], physicalSizeXUm: 0.1)
         #expect(ensemble.channels.isEmpty && ensemble.totalFitted == 0)
 
-        // 2. SpotiflowReader.load uses floor rounding & rejects out-of-bounds spots from edge clamping
+        // 2. SpotiflowReader.load uses pixel-center nearest-pixel rounding & rejects out-of-bounds spots from edge clamping
         var maskPx = [UInt16](repeating: 0, count: w * h)
-        maskPx[3 * w + 3] = 10   // pixel (3, 3) -> covers [3.0, 4.0) × [3.0, 4.0)
-        maskPx[4 * w + 4] = 20   // pixel (4, 4)
+        maskPx[3 * w + 3] = 10   // pixel (3, 3) centered at (3.0, 3.0)
+        maskPx[4 * w + 4] = 20   // pixel (4, 4) centered at (4.0, 4.0)
         maskPx[5 * w + 0] = 30   // left-edge cell at x = 0, y = 5
         let maskPlane = TIFFPlane(url: tmp.url.appendingPathComponent("m.tif"), metadata: meta, pixels: maskPx)
         let csvURL = tmp.url.appendingPathComponent("405nm_F0_spots.csv")
@@ -1621,7 +1623,7 @@ struct CompartmentAndSpotOverlapTests {
         let loadedDSOpt = SpotiflowReader.load(csvURLs: [csvURL], channels: [dapiCh], maskPlane: maskPlane, width: w, height: h)
         let loadedDS = try #require(loadedDSOpt)
         #expect(loadedDS.spots.count == 3)
-        #expect(loadedDS.spots[0].cellID == 10)  // floor(3.9) == 3, NOT round(3.9) == 4!
+        #expect(loadedDS.spots[0].cellID == 20)  // pixel-center round(3.9) == 4, NOT floor(3.9) == 3!
         #expect(loadedDS.spots[1].cellID == nil) // x = -0.6 rejected, NOT clamped onto edge cell 30!
         #expect(loadedDS.spots[2].cellID == nil) // x = 32.4 rejected!
 
@@ -2213,7 +2215,8 @@ struct CompartmentAndSpotOverlapTests {
         #expect(stitchDict["param.gpu"] == "false")
         #expect(stitchDict["param.diagnostics"] == "false")
         #expect(stitchDict["param.qc"] == "false")
-        #expect(stitchDict["param.crop_black_borders"] == "false")
+        // Legacy `crop_black_borders` is omitted when disabled (only emitted when enabled & supported).
+        #expect(stitchDict["param.crop_black_borders"] == nil)
 
         let statsLinkOpt = DIPSRunner.dipsStudioDeepLink(path: expDir, stage: .stats, singleStageOnly: true, options: opts)
         let statsLink = try #require(statsLinkOpt)

@@ -1,15 +1,17 @@
 import AppKit
 import CoreGraphics
 import ImageIO
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 import FieldglassCore
 
-// MARK: - Analysis Studio (Threshold & Particles + 2D Colocalization)
+// MARK: - Analysis Studio (Threshold & Particles + 2D Colocalization + Batch & Conditions)
 
 enum AnalysisStudioTab: String, CaseIterable, Identifiable {
     case threshold = "Threshold & Particles"
     case colocalization = "2D Colocalization"
+    case batchQC = "Batch & Conditions"
     var id: String { rawValue }
 }
 
@@ -19,6 +21,7 @@ struct AnalysisToolsView: View {
     // Threshold & Particle controls
     @ViewState private var minParticleAreaPx: Int = 8
     @ViewState private var maxParticleAreaText: String = ""
+    @ViewState private var lastCommittedMaxParticleAreaText: String = ""
     @ViewState private var excludeEdgeParticles: Bool = false
     @ViewState private var liveAutoCount: Bool = true
     @ViewState private var didInitLiveAutoCount: Bool = false
@@ -35,6 +38,8 @@ struct AnalysisToolsView: View {
     @ViewState private var rawThresholdStatsCache: (key: String, stats: ChannelStats)? = nil
     @ViewState private var rawStatsTask: Task<Void, Never>? = nil
     @ViewState private var thresholdFullDomain: Bool = false
+    @ViewState private var suspendedThresholdForTab: Bool = false
+    @ViewState private var lastScopedROIGeometrySignature: String = ""
 
     // 2D Colocalization controls
     @ViewState private var colocChannelA: Int = 0
@@ -44,20 +49,68 @@ struct AnalysisToolsView: View {
     @ViewState private var colocManualThresholds: Bool = false
     @ViewState private var manualThreshAText: String = ""
     @ViewState private var manualThreshBText: String = ""
+    @ViewState private var lastCommittedColocManualThresholds: (a: UInt16, b: UInt16)? = nil
     @ViewState private var isComputingColoc: Bool = false
     @ViewState private var activeColocRunToken: Int = 0
     @ViewState private var suppressColocChangeTriggers: Bool = false
 
+    private enum FocusedNumericField: Hashable {
+        case thresholdLower
+        case thresholdUpper
+        case maxParticleArea
+        case colocManualA
+        case colocManualB
+    }
+    @FocusState private var focusedField: FocusedNumericField?
+
     // Chrome popovers
     @ViewState private var showROIScopePopover: Bool = false
     @ViewState private var showToolsPopover: Bool = false
+    @ViewState private var showColocCopyPopover: Bool = false
+    @ViewState private var showColocExportPopover: Bool = false
 
     private static let liveCountPixelLimit = 4_500_000
 
+    private static func parseClampedUInt16(_ raw: String) -> UInt16? {
+        guard let value = LocaleSafeNumberParser.parseDouble(raw) else { return nil }
+        if value.isInfinite {
+            return value > 0 ? UInt16.max : 0
+        }
+        if value <= 0 { return 0 }
+        if value >= Double(UInt16.max) { return UInt16.max }
+        return UInt16(clamping: Int(value.rounded()))
+    }
+
+    private static func parsePositiveAreaPx(_ raw: String) -> Int? {
+        guard let value = LocaleSafeNumberParser.parseDouble(raw) else { return nil }
+        if value.isInfinite {
+            return value > 0 ? Int.max : nil
+        }
+        guard value > 0 else { return nil }
+        let rounded = value.rounded()
+        if rounded >= Double(Int.max / 2) { return Int.max }
+        return max(1, Int(rounded))
+    }
+
     private var effectiveMaxAreaPx: Int {
-        let trimmed = maxParticleAreaText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let parsed = Int(trimmed), parsed > 0 else { return Int.max }
+        guard let parsed = Self.parsePositiveAreaPx(maxParticleAreaText) else { return Int.max }
         return max(minParticleAreaPx, parsed)
+    }
+
+    private func scopedROIGeometrySignature(for id: UUID) -> String {
+        guard let roi = model.managedROIs.first(where: { $0.id == id }) else {
+            return "missing:\(id.uuidString)"
+        }
+        let b = roi.bounds
+        let boundsSig = String(format: "%.3f,%.3f,%.3f,%.3f", b.origin.x, b.origin.y, b.size.width, b.size.height)
+        let lineSig: String = {
+            if let s = roi.lineStart, let e = roi.lineEnd {
+                return String(format: "%.3f,%.3f-%.3f,%.3f", s.x, s.y, e.x, e.y)
+            }
+            return ""
+        }()
+        let ptsSig = roi.points.map { String(format: "%.3f,%.3f", $0.x, $0.y) }.joined(separator: ";")
+        return "\(roi.id.uuidString)|\(roi.type.rawValue)|\(boundsSig)|\(lineSig)|\(ptsSig)"
     }
 
     private var activeScopePixelCount: Int {
@@ -77,6 +130,12 @@ struct AnalysisToolsView: View {
         return "\(b.width) × \(b.height) px · \(b.channels.count) ch"
     }
 
+    private var calibrationSignature: String {
+        let x = model.bundle?.physicalSizeXUm.map { String(format: "%.6g", $0) } ?? "none"
+        let y = model.bundle?.physicalSizeYUm.map { String(format: "%.6g", $0) } ?? "none"
+        return "\(x)|\(y)"
+    }
+
     private var currentParticleInputSignature: String {
         let scopeTag: String = {
             switch model.analysisScope {
@@ -86,10 +145,10 @@ struct AnalysisToolsView: View {
                 let r = model.spotROIRect.map { "\(Int($0.minX)),\(Int($0.minY)),\(Int($0.width)),\(Int($0.height))" } ?? "none"
                 return "crop:\(r)"
             case .roi(let id):
-                return "roi:\(id.uuidString):\(model.roiGeometryRevision)"
+                return "roi:\(scopedROIGeometrySignature(for: id))"
             }
         }()
-        return "\(model.imagePixelGeneration)|\(model.showRaw ? 1 : 0)|\(model.thresholdChannelIndex)|\(model.thresholdLower)|\(model.thresholdUpper)|\(minParticleAreaPx)|\(effectiveMaxAreaPx)|\(excludeEdgeParticles ? 1 : 0)|\(scopeTag)"
+        return "\(model.imagePixelGeneration)|\(model.showRaw ? 1 : 0)|\(calibrationSignature)|\(model.thresholdChannelIndex)|\(model.thresholdLower)|\(model.thresholdUpper)|\(minParticleAreaPx)|\(effectiveMaxAreaPx)|\(excludeEdgeParticles ? 1 : 0)|\(scopeTag)"
     }
 
     private var isParticleCountStale: Bool {
@@ -139,14 +198,16 @@ struct AnalysisToolsView: View {
     }
 
     var body: some View {
-        attachSecondaryObservers(attachPrimaryObservers(rootContent))
+        attachTertiaryObservers(attachSecondaryObservers(attachPrimaryObservers(rootContent)))
     }
 
     private var rootContent: some View {
         VStack(spacing: 0) {
             topTabBar
             Divider().overlay(Darkroom.hairline)
-            if model.bundle == nil {
+            if model.analysisStudioTab == .batchQC {
+                BatchQCConditionsPane(model: model)
+            } else if model.bundle == nil {
                 emptyState
             } else {
                 unifiedScopeBar
@@ -166,15 +227,26 @@ struct AnalysisToolsView: View {
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
         .onAppear {
+            if model.pendingOpenBatchQC {
+                model.pendingOpenBatchQC = false
+                model.analysisStudioTab = .batchQC
+            }
             syncThresholdTextFields()
             initializeSmartDefaults()
+            reconcileChannelIndices()
+            reconcileScopedROI()
+            if case .roi(let id) = model.analysisScope {
+                lastScopedROIGeometrySignature = scopedROIGeometrySignature(for: id)
+            } else {
+                lastScopedROIGeometrySignature = ""
+            }
             refreshRawThresholdStatsIfNeeded()
             if model.lastParticleSummary != nil && lastCountedParticleSignature.isEmpty {
                 lastCountedParticleSignature = currentParticleInputSignature
             }
             if model.analysisStudioTab == .colocalization {
                 recomputeColocalization()
-            } else if liveAutoCount && model.lastParticleSummary == nil && activeScopePixelCount <= Self.liveCountPixelLimit && !model.isDepthColorProjectionActive {
+            } else if model.analysisStudioTab == .threshold && liveAutoCount && model.lastParticleSummary == nil && activeScopePixelCount <= Self.liveCountPixelLimit && !model.isDepthColorProjectionActive {
                 scheduleLiveParticleCount(immediate: true)
             }
         }
@@ -185,17 +257,48 @@ struct AnalysisToolsView: View {
             rawStatsTask = nil
             isCountingParticles = false
             isComputingColoc = false
+            suspendedThresholdForTab = false
         }
     }
 
     private func attachPrimaryObservers<V: View>(_ content: V) -> some View {
         content
-            .onChange(of: model.analysisStudioTab) { _, tab in
+            .onChange(of: model.analysisStudioTab) { oldTab, tab in
+                if oldTab == .threshold && tab != .threshold {
+                    if model.thresholdEnabled {
+                        suspendedThresholdForTab = true
+                        model.thresholdEnabled = false
+                        model.requestRedraw()
+                    }
+                } else if tab == .threshold && oldTab != .threshold {
+                    if suspendedThresholdForTab {
+                        suspendedThresholdForTab = false
+                        if !model.isDepthColorProjectionActive {
+                            model.thresholdEnabled = true
+                            model.requestRedraw()
+                        }
+                    }
+                }
                 if tab == .colocalization {
                     initializeSmartDefaults()
                     recomputeColocalization()
-                } else if liveAutoCount && model.lastParticleSummary == nil && activeScopePixelCount <= Self.liveCountPixelLimit {
+                } else if tab == .threshold && liveAutoCount && model.lastParticleSummary == nil && activeScopePixelCount <= Self.liveCountPixelLimit && !model.isDepthColorProjectionActive {
                     scheduleLiveParticleCount(immediate: true)
+                }
+            }
+            .onChange(of: focusedField) { prev, next in
+                guard prev != next else { return }
+                switch prev {
+                case .thresholdLower:
+                    commitLowerField()
+                case .thresholdUpper:
+                    commitUpperField()
+                case .maxParticleArea:
+                    commitMaxParticleAreaField(immediate: true)
+                case .colocManualA, .colocManualB:
+                    commitColocManualFieldsIfNeeded(force: false)
+                case nil:
+                    break
                 }
             }
             .onChange(of: model.thresholdLower) { _, _ in
@@ -210,19 +313,26 @@ struct AnalysisToolsView: View {
                     scheduleLiveParticleCount(immediate: false)
                 }
             }
-            .onChange(of: model.analysisScope) { _, _ in
+            .onChange(of: model.analysisScope) { _, scope in
+                if case .roi(let id) = scope {
+                    lastScopedROIGeometrySignature = scopedROIGeometrySignature(for: id)
+                } else {
+                    lastScopedROIGeometrySignature = ""
+                }
                 refreshAfterDataChange()
             }
             .onChange(of: model.imagePixelGeneration) { _, _ in
                 invalidateThresholdCache(clearSummaryWhenManual: true)
+                initializeSmartDefaults()
                 reconcileChannelIndices()
+                reconcileScopedROI()
                 refreshRawThresholdStatsIfNeeded()
                 if activeScopePixelCount > Self.liveCountPixelLimit {
                     liveAutoCount = false
                 }
                 if model.analysisStudioTab == .colocalization {
                     recomputeColocalization()
-                } else {
+                } else if model.analysisStudioTab == .threshold {
                     scheduleLiveParticleCount(immediate: true)
                 }
             }
@@ -231,7 +341,10 @@ struct AnalysisToolsView: View {
     private func attachSecondaryObservers<V: View>(_ content: V) -> some View {
         content
             .onChange(of: model.roiGeometryRevision) { _, _ in
-                guard case .roi = model.analysisScope else { return }
+                guard case .roi(let id) = model.analysisScope else { return }
+                let nextSig = scopedROIGeometrySignature(for: id)
+                guard nextSig != lastScopedROIGeometrySignature else { return }
+                lastScopedROIGeometrySignature = nextSig
                 refreshAfterDataChange()
             }
             .onChange(of: model.showRaw) { _, _ in
@@ -251,11 +364,8 @@ struct AnalysisToolsView: View {
                     scheduleLiveParticleCount(immediate: true)
                 }
             }
-            .onChange(of: model.managedROIs.count) { _, _ in
-                if case .roi(let id) = model.analysisScope,
-                   !model.managedROIs.contains(where: { $0.id == id }) {
-                    model.setAnalysisScope(.fullImage)
-                }
+            .onChange(of: model.managedROIs.map(\.id)) { _, _ in
+                reconcileScopedROI()
             }
             .onChange(of: model.spotROIRect) { _, _ in
                 guard model.analysisScope == .quickCrop else { return }
@@ -267,11 +377,46 @@ struct AnalysisToolsView: View {
             }
     }
 
+    private func attachTertiaryObservers<V: View>(_ content: V) -> some View {
+        content
+            .onChange(of: calibrationSignature) { _, _ in
+                lastCountedParticleSignature = ""
+                if liveAutoCount && model.analysisStudioTab == .threshold
+                    && activeScopePixelCount <= Self.liveCountPixelLimit
+                    && !model.isDepthColorProjectionActive {
+                    scheduleLiveParticleCount(immediate: true)
+                }
+            }
+            .onChange(of: model.activePartnerSamplingTransform) { _, _ in
+                if colocUsePartnerB && model.analysisStudioTab == .colocalization {
+                    recomputeColocalization()
+                }
+            }
+            .onChange(of: model.pendingOpenBatchQC) { _, pending in
+                if pending {
+                    model.pendingOpenBatchQC = false
+                    model.analysisStudioTab = .batchQC
+                }
+            }
+            .onChange(of: model.loadToken) { _, _ in
+                suspendedThresholdForTab = false
+                didInitColocDefaults = false
+                colocManualThresholds = false
+                lastCommittedColocManualThresholds = nil
+                manualThreshAText = ""
+                manualThreshBText = ""
+                if !model.isLoading && model.analysisStudioTab == .colocalization {
+                    initializeSmartDefaults()
+                    recomputeColocalization()
+                }
+            }
+    }
+
     private func refreshAfterDataChange() {
         invalidateThresholdCache()
         if model.analysisStudioTab == .colocalization {
             recomputeColocalization()
-        } else {
+        } else if model.analysisStudioTab == .threshold {
             scheduleLiveParticleCount(immediate: true)
         }
     }
@@ -286,21 +431,49 @@ struct AnalysisToolsView: View {
     }
 
     private func commitLowerField() {
-        let digits = lowerText.filter(\.isNumber)
-        if let parsed = Int(digits) {
-            let clamped = UInt16(clamping: min(max(0, parsed), 65535))
-            model.setManualThreshold(lower: clamped, upper: max(clamped, model.thresholdUpper))
+        if let clamped = Self.parseClampedUInt16(lowerText) {
+            let nextUpper = max(clamped, model.thresholdUpper)
+            if clamped != model.thresholdLower || nextUpper != model.thresholdUpper {
+                model.setManualThreshold(lower: clamped, upper: nextUpper)
+            }
         }
         syncThresholdTextFields()
     }
 
     private func commitUpperField() {
-        let digits = upperText.filter(\.isNumber)
-        if let parsed = Int(digits) {
-            let clamped = UInt16(clamping: min(max(0, parsed), 65535))
-            model.setManualThreshold(lower: min(clamped, model.thresholdLower), upper: clamped)
+        if let clamped = Self.parseClampedUInt16(upperText) {
+            let nextLower = min(clamped, model.thresholdLower)
+            if nextLower != model.thresholdLower || clamped != model.thresholdUpper {
+                model.setManualThreshold(lower: nextLower, upper: clamped)
+            }
         }
         syncThresholdTextFields()
+    }
+
+    private func reconcileScopedROI() {
+        if case .roi(let id) = model.analysisScope,
+           !model.managedROIs.contains(where: { $0.id == id }) {
+            model.setAnalysisScope(.fullImage)
+        }
+    }
+
+    private func commitMaxParticleAreaField(immediate: Bool) {
+        let trimmed = maxParticleAreaText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitized: String
+        if trimmed.isEmpty {
+            sanitized = ""
+        } else if let parsed = Self.parsePositiveAreaPx(trimmed), parsed != Int.max {
+            sanitized = "\(max(minParticleAreaPx, parsed))"
+        } else {
+            sanitized = ""
+        }
+        lastCommittedMaxParticleAreaText = sanitized
+        if maxParticleAreaText != sanitized {
+            maxParticleAreaText = sanitized
+        }
+        if lastCountedParticleSignature != currentParticleInputSignature {
+            scheduleLiveParticleCount(immediate: immediate)
+        }
     }
 
     private func invalidateThresholdCache(clearSummaryWhenManual: Bool = false) {
@@ -377,6 +550,9 @@ struct AnalysisToolsView: View {
             colocUsePartnerB = false
         }
         if let b = model.bundle, !b.channels.isEmpty {
+            if !b.channels.indices.contains(model.thresholdChannelIndex) {
+                model.thresholdChannelIndex = 0
+            }
             if colocChannelA >= b.channels.count { colocChannelA = 0 }
             if !colocUsePartnerB {
                 if b.channels.count >= 2 {
@@ -499,15 +675,23 @@ struct AnalysisToolsView: View {
     }
 
     private func parseClampedManualThreshold(_ raw: String, fallback: UInt16) -> (value: UInt16, text: String) {
-        let digits = raw.filter(\.isNumber)
-        guard !digits.isEmpty else {
+        guard let clamped = Self.parseClampedUInt16(raw) else {
             return (fallback, "\(fallback)")
         }
-        if let parsed = Int(digits) {
-            let clamped = UInt16(clamping: min(max(0, parsed), 65535))
-            return (clamped, "\(clamped)")
+        return (clamped, "\(clamped)")
+    }
+
+    private func commitColocManualFieldsIfNeeded(force: Bool) {
+        guard colocManualThresholds else { return }
+        let fallbackA = lastCommittedColocManualThresholds?.a ?? model.lastColocalization?.thresholdA ?? 0
+        let fallbackB = lastCommittedColocManualThresholds?.b ?? model.lastColocalization?.thresholdB ?? 0
+        let parsedA = parseClampedManualThreshold(manualThreshAText, fallback: fallbackA)
+        let parsedB = parseClampedManualThreshold(manualThreshBText, fallback: fallbackB)
+        if manualThreshAText != parsedA.text { manualThreshAText = parsedA.text }
+        if manualThreshBText != parsedB.text { manualThreshBText = parsedB.text }
+        if force || lastCommittedColocManualThresholds?.a != parsedA.value || lastCommittedColocManualThresholds?.b != parsedB.value {
+            recomputeColocalization()
         }
-        return (UInt16.max, "\(UInt16.max)")
     }
 
     private func recomputeColocalization() {
@@ -527,15 +711,19 @@ struct AnalysisToolsView: View {
         let manualA: UInt16?
         let manualB: UInt16?
         if colocManualThresholds {
-            let parsedA = parseClampedManualThreshold(manualThreshAText, fallback: model.lastColocalization?.thresholdA ?? 0)
-            let parsedB = parseClampedManualThreshold(manualThreshBText, fallback: model.lastColocalization?.thresholdB ?? 0)
+            let fallbackA = lastCommittedColocManualThresholds?.a ?? model.lastColocalization?.thresholdA ?? 0
+            let fallbackB = lastCommittedColocManualThresholds?.b ?? model.lastColocalization?.thresholdB ?? 0
+            let parsedA = parseClampedManualThreshold(manualThreshAText, fallback: fallbackA)
+            let parsedB = parseClampedManualThreshold(manualThreshBText, fallback: fallbackB)
             if manualThreshAText != parsedA.text { manualThreshAText = parsedA.text }
             if manualThreshBText != parsedB.text { manualThreshBText = parsedB.text }
             manualA = parsedA.value
             manualB = parsedB.value
+            lastCommittedColocManualThresholds = (parsedA.value, parsedB.value)
         } else {
             manualA = nil
             manualB = nil
+            lastCommittedColocManualThresholds = nil
         }
 
         activeColocRunToken &+= 1
@@ -584,20 +772,20 @@ struct AnalysisToolsView: View {
                 Image(systemName: "waveform.path.ecg.rectangle")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Darkroom.secondary)
-                Text("Analysis")
+                Text("Analysis Studio")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
             }
 
-            HStack(spacing: 3) {
-                ForEach(AnalysisStudioTab.allCases) { tab in
-                    Button(tab.rawValue) { model.analysisStudioTab = tab }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: model.analysisStudioTab == tab))
-                }
-            }
-            .padding(2)
-            .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.28)))
-            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
+            DarkroomSegmentedSwitch(
+                options: AnalysisStudioTab.allCases.map { (value: $0, title: $0.rawValue) },
+                selection: Binding(
+                    get: { model.analysisStudioTab },
+                    set: { model.analysisStudioTab = $0 }
+                ),
+                compact: true
+            )
+            .fixedSize()
 
             Spacer(minLength: 8)
 
@@ -606,7 +794,7 @@ struct AnalysisToolsView: View {
             } label: {
                 HStack(spacing: 4) {
                     Text("Tools")
-                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
                 }
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, active: showToolsPopover || model.showPixelMatrix))
@@ -628,6 +816,7 @@ struct AnalysisToolsView: View {
                 .padding(8)
                 .frame(width: 220)
                 .background(Darkroom.card)
+                .preferredColorScheme(.dark)
             }
 
             WorkbenchWindowTrailingControls(model: model, kind: .analysisStudio, showPin: true, onClose: nil)
@@ -734,7 +923,7 @@ struct AnalysisToolsView: View {
                 Image(systemName: "selection.pin.in.out").font(.system(size: 10))
                 Text(verbatim: isROIScope ? model.analysisScopeDisplayLabel : "ROI (\(model.managedROIs.count))")
                     .font(.system(size: 11.5, weight: .medium))
-                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
             }
         }
         .buttonStyle(DarkroomButtonStyle(compact: true, active: isROIScope || showROIScopePopover))
@@ -832,21 +1021,16 @@ struct AnalysisToolsView: View {
                     model.toggleThresholdOverlay()
                 }
 
-                Picker("", selection: Binding(
-                    get: { model.thresholdChannelIndex },
-                    set: {
-                        model.thresholdChannelIndex = $0
-                        model.thresholdPrefixCache = nil
-                        model.requestRedraw()
-                    }
-                )) {
-                    ForEach(channels) { ch in
-                        Text(verbatim: "Ch \(ch.index + 1) · \(ch.label)").tag(ch.index)
-                    }
+                DarkroomPopUp(
+                    options: channels.map { (value: $0.index, title: "Ch \($0.index + 1) · \($0.label)") },
+                    selection: model.thresholdChannelIndex,
+                    compact: true,
+                    fill: true
+                ) { next in
+                    model.thresholdChannelIndex = next
+                    model.thresholdPrefixCache = nil
+                    model.requestRedraw()
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(maxWidth: .infinity)
             }
 
             if isChannelHidden {
@@ -870,18 +1054,20 @@ struct AnalysisToolsView: View {
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.amber.opacity(0.28)))
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Text("Style")
                     .font(.system(size: 11.5))
                     .foregroundStyle(Darkroom.secondary)
-                ForEach([(0, "Red Fill"), (1, "Over/Under"), (2, "Outline")], id: \.0) { code, title in
-                    Button(title) {
-                        model.thresholdOverlayMode = code
-                        model.requestRedraw()
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.thresholdOverlayMode == code))
+                    .frame(width: 48, alignment: .leading)
+                DarkroomSegmentedSwitch(
+                    options: [(value: 0, title: "Red Fill"), (value: 1, title: "Over/Under"), (value: 2, title: "Outline")],
+                    selection: model.thresholdOverlayMode,
+                    compact: true,
+                    fill: true
+                ) { code in
+                    model.thresholdOverlayMode = code
+                    model.requestRedraw()
                 }
-                Spacer(minLength: 0)
             }
 
             HStack(spacing: 8) {
@@ -902,8 +1088,7 @@ struct AnalysisToolsView: View {
             }
         }
         .padding(11)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private func thresholdRangeCard(activeCh: LoadedChannel?, cov: (foreground: Int, total: Int, percent: Double)) -> some View {
@@ -955,22 +1140,13 @@ struct AnalysisToolsView: View {
                         .help("Histogram displays full-image intensity distribution while area coverage and object counts use the active ROI/Crop scope")
                     }
                     Spacer(minLength: 4)
-                    HStack(spacing: 2) {
-                        Button("Data") {
-                            thresholdFullDomain = false
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: !thresholdFullDomain))
-                        .help("Fit histogram and both Lower/Upper sliders to the channel's active data range")
-
-                        Button("Full") {
-                            thresholdFullDomain = true
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, active: thresholdFullDomain))
-                        .help("Show full 16-bit range (0–65,535) on histogram and both sliders")
-                    }
-                    .padding(2)
-                    .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Color.black.opacity(0.28)))
-                    .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(Darkroom.hairline))
+                    DarkroomSegmentedSwitch(
+                        options: [(value: false, title: "Data"), (value: true, title: "Full")],
+                        selection: $thresholdFullDomain,
+                        compact: true,
+                        helpText: "Switch histogram and sliders between active data range and full 16-bit (0–65,535)"
+                    )
+                    .fixedSize()
                 }
 
                 ThresholdHistogramView(
@@ -1011,16 +1187,20 @@ struct AnalysisToolsView: View {
                 ), in: sliderMin...sliderMax)
                 .controlSize(.mini)
                 TextField("0", text: $lowerText)
-                    .textFieldStyle(.roundedBorder)
                     .font(Darkroom.mono)
+                    .foregroundStyle(Darkroom.text)
                     .multilineTextAlignment(.trailing)
+                    .darkroomField(height: 24)
                     .frame(width: 68)
+                    .focused($focusedField, equals: .thresholdLower)
                     .onSubmit {
                         commitLowerField()
+                        focusedField = nil
                         NSApp.keyWindow?.makeFirstResponder(nil)
                     }
                     .onExitCommand {
                         syncThresholdTextFields()
+                        focusedField = nil
                         NSApp.keyWindow?.makeFirstResponder(nil)
                     }
             }
@@ -1040,16 +1220,20 @@ struct AnalysisToolsView: View {
                 ), in: sliderMin...sliderMax)
                 .controlSize(.mini)
                 TextField("65535", text: $upperText)
-                    .textFieldStyle(.roundedBorder)
                     .font(Darkroom.mono)
+                    .foregroundStyle(Darkroom.text)
                     .multilineTextAlignment(.trailing)
+                    .darkroomField(height: 24)
                     .frame(width: 68)
+                    .focused($focusedField, equals: .thresholdUpper)
                     .onSubmit {
                         commitUpperField()
+                        focusedField = nil
                         NSApp.keyWindow?.makeFirstResponder(nil)
                     }
                     .onExitCommand {
                         syncThresholdTextFields()
+                        focusedField = nil
                         NSApp.keyWindow?.makeFirstResponder(nil)
                     }
             }
@@ -1057,7 +1241,7 @@ struct AnalysisToolsView: View {
             HStack(spacing: 6) {
                 Text(verbatim: String(format: "Area %.2f%%", cov.percent))
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Color(red: 0.22, green: 0.86, blue: 0.98))
+                    .foregroundStyle(Darkroom.secondary)
                 Text(verbatim: "· \(Fmt.grouped(cov.foreground)) / \(Fmt.grouped(cov.total)) px")
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Darkroom.tertiary)
@@ -1065,8 +1249,7 @@ struct AnalysisToolsView: View {
             }
         }
         .padding(11)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private var particleFilterCard: some View {
@@ -1076,26 +1259,7 @@ struct AnalysisToolsView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
                 Spacer()
-                if isParticleCountStale {
-                    Button {
-                        runManualParticleCount()
-                    } label: {
-                        HStack(spacing: 3.5) {
-                            Image(systemName: "clock.arrow.circlepath")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text("Stale — click Count")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        .foregroundStyle(Darkroom.amber)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2)
-                        .background(Darkroom.amber.opacity(0.14), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Darkroom.amber.opacity(0.35), lineWidth: 0.7))
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                } else if isCountingParticles {
+                if isCountingParticles {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.7)
@@ -1125,38 +1289,57 @@ struct AnalysisToolsView: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(Darkroom.secondary)
                     TextField("∞", text: $maxParticleAreaText)
-                        .textFieldStyle(.roundedBorder)
                         .font(Darkroom.mono)
+                        .foregroundStyle(Darkroom.text)
                         .multilineTextAlignment(.trailing)
+                        .darkroomField(height: 24)
                         .frame(width: 68)
+                        .focused($focusedField, equals: .maxParticleArea)
+                        .onChange(of: maxParticleAreaText) { _, next in
+                            let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.isEmpty {
+                                scheduleLiveParticleCount(immediate: false)
+                            } else if let parsed = Self.parsePositiveAreaPx(trimmed), parsed >= minParticleAreaPx {
+                                scheduleLiveParticleCount(immediate: false)
+                            }
+                        }
                         .onSubmit {
-                            scheduleLiveParticleCount(immediate: true)
+                            commitMaxParticleAreaField(immediate: true)
+                            focusedField = nil
                             NSApp.keyWindow?.makeFirstResponder(nil)
                         }
                         .onExitCommand {
+                            let didRevert = maxParticleAreaText != lastCommittedMaxParticleAreaText
+                            maxParticleAreaText = lastCommittedMaxParticleAreaText
+                            focusedField = nil
                             NSApp.keyWindow?.makeFirstResponder(nil)
+                            if didRevert || lastCountedParticleSignature != currentParticleInputSignature {
+                                scheduleLiveParticleCount(immediate: true)
+                            }
                         }
                 }
             }
 
-            HStack(spacing: 12) {
-                Toggle("Exclude edges", isOn: $excludeEdgeParticles)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Darkroom.secondary)
-                    .onChange(of: excludeEdgeParticles) { _, _ in
-                        scheduleLiveParticleCount(immediate: true)
-                    }
-                    .help("Skip objects touching the image or ROI border")
+            HStack(spacing: 6) {
+                DarkroomSwitchToggle(
+                    "Exclude edges",
+                    isOn: $excludeEdgeParticles,
+                    compact: true,
+                    helpText: "Skip objects touching the image or ROI border"
+                )
+                .onChange(of: excludeEdgeParticles) { _, _ in
+                    scheduleLiveParticleCount(immediate: true)
+                }
 
-                Toggle("Live count", isOn: $liveAutoCount)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Darkroom.secondary)
-                    .onChange(of: liveAutoCount) { _, on in
-                        if on { scheduleLiveParticleCount(immediate: true) }
-                    }
-                    .help("Automatically recount objects as you adjust threshold or filters")
+                DarkroomSwitchToggle(
+                    "Live count",
+                    isOn: $liveAutoCount,
+                    compact: true,
+                    helpText: "Automatically recount objects as you adjust threshold or filters"
+                )
+                .onChange(of: liveAutoCount) { _, on in
+                    if on { scheduleLiveParticleCount(immediate: true) }
+                }
 
                 Spacer(minLength: 4)
 
@@ -1169,8 +1352,7 @@ struct AnalysisToolsView: View {
             }
         }
         .padding(11)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private func particleOutputActions(count: Int) -> some View {
@@ -1185,7 +1367,7 @@ struct AnalysisToolsView: View {
                 } label: {
                     Label("Create Mask Layer", systemImage: "hexagon.fill")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true, fill: true))
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: !model.isDepthColorProjectionActive, fill: true))
                 .help("Convert these filtered objects into a segmentation mask layer")
 
                 Button {
@@ -1397,7 +1579,7 @@ struct AnalysisToolsView: View {
                         .padding(.vertical, 2.5)
                         .background(Darkroom.amber.opacity(0.14), in: Capsule())
                         .overlay(Capsule().strokeBorder(Darkroom.amber.opacity(0.35), lineWidth: 0.7))
-                        .contentShape(Capsule())
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
@@ -1480,6 +1662,7 @@ struct AnalysisToolsView: View {
                                 availableGroupings: [.overall],
                                 effectiveGrouping: summaryResult.effectiveGrouping,
                                 showCategoryToggles: true,
+                                showSpotsCategoryToggle: false,
                                 showHighlightPills: false,
                                 showSummaryTable: $showParticleSummaryTable,
                                 summarySortSpec: summarySortSpec,
@@ -1518,8 +1701,7 @@ struct AnalysisToolsView: View {
                             )
                         }
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+                    .clipShape(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard))
 
                     HStack {
                         if s.particleCount > s.particles.count {
@@ -1533,15 +1715,30 @@ struct AnalysisToolsView: View {
                     .foregroundStyle(Darkroom.tertiary)
                 }
             } else {
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     Text("Pick an auto-threshold method or drag the histogram markers.")
                         .font(.system(size: 12))
                         .foregroundStyle(Darkroom.secondary)
                     Text(activeScopePixelCount > Self.liveCountPixelLimit
-                         ? "Large image — click Count when ready to segment individual objects."
-                         : "Enable Live count or click Count to inspect individual objects.")
+                         ? "Large image — click Count Objects when ready to segment individual objects."
+                         : "Enable Live count or click Count Objects to inspect individual objects.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Darkroom.tertiary)
+                    Button {
+                        runManualParticleCount()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isCountingParticles {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "viewfinder")
+                            }
+                            Text(isCountingParticles ? "Counting Objects…" : "Count Objects")
+                        }
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: false, prominent: !model.isDepthColorProjectionActive))
+                    .disabled(isCountingParticles || model.isDepthColorProjectionActive)
+                    .padding(.top, 2)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -1576,7 +1773,7 @@ struct AnalysisToolsView: View {
                     } label: {
                         Label("Compare with… (⌃⌘D)", systemImage: "doc.badge.plus")
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true))
+                    .buttonStyle(DarkroomButtonStyle(compact: false, active: true))
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1654,13 +1851,13 @@ struct AnalysisToolsView: View {
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.secondary)
                             .frame(width: 36, alignment: .leading)
-                        Picker("", selection: $colocChannelA) {
-                            ForEach(channels) { ch in
-                                Text(verbatim: "Ch \(ch.index + 1) · \(ch.label)").tag(ch.index)
-                            }
-                        }
-                        .labelsHidden()
-                        .onChange(of: colocChannelA) { _, _ in
+                        DarkroomPopUp(
+                            options: channels.map { (value: $0.index, title: "Ch \($0.index + 1) · \($0.label)") },
+                            selection: colocChannelA,
+                            compact: true,
+                            fill: true
+                        ) { next in
+                            colocChannelA = next
                             guard !suppressColocChangeTriggers else { return }
                             recomputeColocalization()
                         }
@@ -1672,40 +1869,38 @@ struct AnalysisToolsView: View {
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.secondary)
                             .frame(width: 36, alignment: .leading)
-                        Picker("", selection: $colocChannelB) {
-                            if colocUsePartnerB && !partnerChannels.isEmpty {
-                                ForEach(partnerChannels) { ch in
-                                    Text(verbatim: "Partner \(ch.index + 1) · \(ch.label)").tag(ch.index)
-                                }
-                            } else {
-                                ForEach(channels) { ch in
-                                    Text(verbatim: "Ch \(ch.index + 1) · \(ch.label)").tag(ch.index)
-                                }
-                            }
-                        }
-                        .labelsHidden()
-                        .onChange(of: colocChannelB) { _, _ in
+                        DarkroomPopUp(
+                            options: (colocUsePartnerB && !partnerChannels.isEmpty)
+                                ? partnerChannels.map { (value: $0.index, title: "Partner \($0.index + 1) · \($0.label)") }
+                                : channels.map { (value: $0.index, title: "Ch \($0.index + 1) · \($0.label)") },
+                            selection: colocChannelB,
+                            compact: true,
+                            fill: true
+                        ) { next in
+                            colocChannelB = next
                             guard !suppressColocChangeTriggers else { return }
                             recomputeColocalization()
                         }
                     }
 
                     if !partnerChannels.isEmpty {
-                        Toggle("Use partner channel for Y", isOn: $colocUsePartnerB)
-                            .toggleStyle(.checkbox)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Darkroom.secondary)
-                            .onChange(of: colocUsePartnerB) { _, usePartner in
-                                guard !suppressColocChangeTriggers else { return }
-                                suppressColocChangeTriggers = true
-                                if usePartner {
-                                    colocChannelB = 0
-                                } else {
-                                    colocChannelB = channels.count >= 2 ? (colocChannelA == 0 ? 1 : 0) : 0
-                                }
-                                recomputeColocalization()
-                                DispatchQueue.main.async { suppressColocChangeTriggers = false }
+                        DarkroomSwitchToggle(
+                            "Use partner channel for Y",
+                            isOn: $colocUsePartnerB,
+                            compact: true,
+                            fill: true
+                        )
+                        .onChange(of: colocUsePartnerB) { _, usePartner in
+                            guard !suppressColocChangeTriggers else { return }
+                            suppressColocChangeTriggers = true
+                            if usePartner {
+                                colocChannelB = 0
+                            } else {
+                                colocChannelB = channels.count >= 2 ? (colocChannelA == 0 ? 1 : 0) : 0
                             }
+                            recomputeColocalization()
+                            DispatchQueue.main.async { suppressColocChangeTriggers = false }
+                        }
                     }
 
                     if isSameChannel {
@@ -1722,8 +1917,7 @@ struct AnalysisToolsView: View {
                     }
                 }
                 .padding(11)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
 
                 // Costes vs Manual threshold selector
                 VStack(alignment: .leading, spacing: 8) {
@@ -1732,22 +1926,19 @@ struct AnalysisToolsView: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(Darkroom.text)
                         Spacer()
-                        HStack(spacing: 3) {
-                            Button("Costes Auto") {
-                                colocManualThresholds = false
-                                recomputeColocalization()
+                        DarkroomSegmentedSwitch(
+                            options: [(value: false, title: "Costes Auto"), (value: true, title: "Manual")],
+                            selection: colocManualThresholds,
+                            compact: true
+                        ) { isManual in
+                            if isManual, let r = model.lastColocalization {
+                                manualThreshAText = "\(r.thresholdA)"
+                                manualThreshBText = "\(r.thresholdB)"
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: !colocManualThresholds))
-                            Button("Manual") {
-                                if let r = model.lastColocalization {
-                                    manualThreshAText = "\(r.thresholdA)"
-                                    manualThreshBText = "\(r.thresholdB)"
-                                }
-                                colocManualThresholds = true
-                                recomputeColocalization()
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: colocManualThresholds))
+                            colocManualThresholds = isManual
+                            recomputeColocalization()
                         }
+                        .fixedSize()
                     }
 
                     if colocManualThresholds {
@@ -1755,46 +1946,58 @@ struct AnalysisToolsView: View {
                             HStack(spacing: 5) {
                                 Text("tA").font(Darkroom.mono).foregroundStyle(Darkroom.secondary)
                                 TextField("0", text: $manualThreshAText)
-                                    .textFieldStyle(.roundedBorder)
                                     .font(Darkroom.mono)
+                                    .foregroundStyle(Darkroom.text)
                                     .multilineTextAlignment(.trailing)
+                                    .darkroomField(height: 24)
+                                    .focused($focusedField, equals: .colocManualA)
                                     .onSubmit {
-                                        recomputeColocalization()
+                                        commitColocManualFieldsIfNeeded(force: true)
+                                        focusedField = nil
                                         NSApp.keyWindow?.makeFirstResponder(nil)
                                     }
                                     .onExitCommand {
+                                        let revert = lastCommittedColocManualThresholds?.a ?? model.lastColocalization?.thresholdA ?? 0
+                                        manualThreshAText = "\(revert)"
+                                        focusedField = nil
                                         NSApp.keyWindow?.makeFirstResponder(nil)
                                     }
                             }
                             HStack(spacing: 5) {
                                 Text("tB").font(Darkroom.mono).foregroundStyle(Darkroom.secondary)
                                 TextField("0", text: $manualThreshBText)
-                                    .textFieldStyle(.roundedBorder)
                                     .font(Darkroom.mono)
+                                    .foregroundStyle(Darkroom.text)
                                     .multilineTextAlignment(.trailing)
+                                    .darkroomField(height: 24)
+                                    .focused($focusedField, equals: .colocManualB)
                                     .onSubmit {
-                                        recomputeColocalization()
+                                        commitColocManualFieldsIfNeeded(force: true)
+                                        focusedField = nil
                                         NSApp.keyWindow?.makeFirstResponder(nil)
                                     }
                                     .onExitCommand {
+                                        let revert = lastCommittedColocManualThresholds?.b ?? model.lastColocalization?.thresholdB ?? 0
+                                        manualThreshBText = "\(revert)"
+                                        focusedField = nil
                                         NSApp.keyWindow?.makeFirstResponder(nil)
                                     }
                             }
-                            Button("Apply") { recomputeColocalization() }
+                            Button("Apply") { commitColocManualFieldsIfNeeded(force: true) }
                                 .buttonStyle(DarkroomButtonStyle(compact: true))
                         }
                     } else if let r = model.lastColocalization {
                         HStack {
-                            Text(verbatim: "Costes tA = \(Fmt.grouped(r.thresholdA))   ·   tB = \(Fmt.grouped(r.thresholdB))")
+                            Text(verbatim: "\(r.thresholdMethodUsed)  tA = \(Fmt.grouped(r.thresholdA))   ·   tB = \(Fmt.grouped(r.thresholdB))")
                                 .font(Darkroom.mono)
                                 .foregroundStyle(Darkroom.secondary)
+                                .lineLimit(2)
                             Spacer()
                         }
                     }
                 }
                 .padding(11)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
 
                 // Metrics
                 if let r = model.lastColocalization {
@@ -1809,28 +2012,48 @@ struct AnalysisToolsView: View {
                     }
                     .padding(.horizontal, 10).padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(interp.color.opacity(0.10)))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(interp.color.opacity(0.28)))
+                    .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(interp.color.opacity(0.10)))
 
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                        tonalMetricWell("Pearson r", value: String(format: "%.3f", r.pearsonR))
-                        tonalMetricWell("Pearson (>Thr)", value: String(format: "%.3f", r.pearsonAboveThreshold))
-                        tonalMetricWell("Manders M1 (A in B)", value: String(format: "%.3f", r.mandersM1), dotColor: channelDotColor(for: chA))
-                        tonalMetricWell("Manders M2 (B in A)", value: String(format: "%.3f", r.mandersM2), dotColor: channelDotColor(for: chB))
-                        tonalMetricWell("Li's ICQ", value: String(format: "%+.3f", r.liICQ))
-                        tonalMetricWell("A+B+ Overlap", value: String(format: "%.1f%%", r.doublePositivePercent))
+                    // Unified borderless 2-column hairline-divided instrument readout panel
+                    VStack(spacing: 0) {
+                        HStack(spacing: 0) {
+                            instrumentKPICell("Pearson r", value: String(format: "%.3f", r.pearsonR))
+                            Rectangle().fill(Darkroom.hairline).frame(width: 1)
+                            instrumentKPICell("Pearson (>Thr)", value: String(format: "%.3f", r.pearsonAboveThreshold))
+                        }
+                        Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                        HStack(spacing: 0) {
+                            instrumentKPICell("Manders M1 (A in B)", value: String(format: "%.3f", r.mandersM1), dotColor: channelDotColor(for: chA))
+                            Rectangle().fill(Darkroom.hairline).frame(width: 1)
+                            instrumentKPICell("Manders M2 (B in A)", value: String(format: "%.3f", r.mandersM2), dotColor: channelDotColor(for: chB))
+                        }
+                        Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                        HStack(spacing: 0) {
+                            instrumentKPICell("Li's ICQ", value: String(format: "%+.3f", r.liICQ))
+                            Rectangle().fill(Darkroom.hairline).frame(width: 1)
+                            instrumentKPICell(
+                                "A+B+ Overlap",
+                                value: String(format: "%.1f%%", r.doublePositivePercent),
+                                detail: String(format: "IoU %.1f%%", r.jaccardOverlapPercent)
+                            )
                             .help(String(format: "Double-positive pixels: %.2f%% of total · %.1f%% Jaccard IoU among above-threshold pixels",
                                          r.doublePositivePercent, r.jaccardOverlapPercent))
+                        }
                     }
+                    .background(
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard)
+                            .fill(Darkroom.card)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard))
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: String(format: "Quadrants · A+B+ %.1f%%  ·  A+B− %.1f%%  ·  A−B+ %.1f%%  (IoU %.1f%%)",
-                                              r.doublePositivePercent, r.aOnlyPercent, r.bOnlyPercent, r.jaccardOverlapPercent))
-                        Text(verbatim: String(format: "Regression · B = %.3f·A %@ %.1f   ·   %@",
+                        Text(verbatim: String(format: "Single-positive · A+B− %.1f%% · A−B+ %.1f%%",
+                                              r.aOnlyPercent, r.bOnlyPercent))
+                        Text(verbatim: "Sampled · \(Fmt.grouped(r.pixelCount)) px")
+                        Text(verbatim: String(format: "Regression · B = %.3f·A %@ %.1f",
                                               r.regressionSlope,
                                               r.regressionIntercept >= 0 ? "+" : "−",
-                                              abs(r.regressionIntercept),
-                                              "\(Fmt.grouped(r.pixelCount)) px"))
+                                              abs(r.regressionIntercept)))
                     }
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Darkroom.tertiary)
@@ -1849,12 +2072,12 @@ struct AnalysisToolsView: View {
 
         let legend = HStack(spacing: 10) {
             Text("— Regression").foregroundStyle(Darkroom.amber)
-            Text("┄ Threshold").foregroundStyle(Color(red: 0.22, green: 0.86, blue: 0.98))
+            Text("┄ Threshold").foregroundStyle(Color(hex: 0x56B4D3))
         }
         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
         .fixedSize()
 
-        let showPlotReady = !model.isDepthColorProjectionActive && !isComputingColoc && (model.lastColocalization != nil)
+        let showPlotReady = !model.isDepthColorProjectionActive && (model.lastColocalization != nil)
 
         return VStack(alignment: .leading, spacing: 9) {
             ViewThatFits(in: .horizontal) {
@@ -1916,12 +2139,20 @@ struct AnalysisToolsView: View {
                     Button("Switch to Max (MIP)") {
                         model.setZProjectionMode(.max)
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
                 }
                 .padding(20)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.65)))
-                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Darkroom.hairline))
+                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.well))
+            } else if let r = model.lastColocalization {
+                CytofluorogramCanvas(
+                    result: r,
+                    colorA: channelDotColor(for: chA),
+                    colorB: channelDotColor(for: chB)
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.well))
+                .clipShape(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard))
             } else if isComputingColoc {
                 VStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -1930,17 +2161,7 @@ struct AnalysisToolsView: View {
                         .foregroundStyle(Darkroom.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.65)))
-                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Darkroom.hairline))
-            } else if let r = model.lastColocalization {
-                CytofluorogramCanvas(
-                    result: r,
-                    colorA: channelDotColor(for: chA),
-                    colorB: channelDotColor(for: chB)
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.65)))
-                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Darkroom.hairline))
+                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.well))
             } else {
                 Text("Open a multi-channel image or partner image to compute 2D colocalization.")
                     .font(.system(size: 12))
@@ -1956,8 +2177,8 @@ struct AnalysisToolsView: View {
 
     private func colocalizationInterpretation(_ r: ColocalizationResult) -> (text: String, color: Color) {
         if r.pearsonR >= 0.70 { return ("Strong positive correlation", WorkbenchPalette.emerald) }
-        if r.pearsonR >= 0.35 { return ("Moderate positive overlap", Color(red: 0.22, green: 0.86, blue: 0.98)) }
-        if r.pearsonR >= -0.15 { return ("Weak or independent distribution", Darkroom.amber) }
+        if r.pearsonR >= 0.35 { return ("Moderate positive overlap", Color(hex: 0x56B4D3)) }
+        if r.pearsonR >= -0.15 { return ("Weak or independent distribution", Darkroom.secondary) }
         return ("Mutually exclusive distribution", Color(red: 0.98, green: 0.44, blue: 0.62))
     }
 
@@ -1969,14 +2190,27 @@ struct AnalysisToolsView: View {
     }
 
     private func copyColocalizationTSV(_ r: ColocalizationResult) {
-        let header = "Scope\tChA\tChB\tPixels\tPearson_r\tPearson_thr\tManders_M1\tManders_M2\tLi_ICQ\tCostes_tA\tCostes_tB\tOverlap_Pct\tJaccard_IoU_Pct\tSlope\tIntercept"
-        let row = String(
-            format: "%@\t%@\t%@\t%d\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%u\t%u\t%.2f\t%.2f\t%.4f\t%.2f",
-            model.analysisScopeDisplayLabel, r.channelALabel, r.channelBLabel, r.pixelCount,
-            r.pearsonR, r.pearsonAboveThreshold, r.mandersM1, r.mandersM2, r.liICQ,
-            r.thresholdA, r.thresholdB, r.doublePositivePercent, r.jaccardOverlapPercent,
-            r.regressionSlope, r.regressionIntercept
-        )
+        let header = "Scope\tChA\tChB\tPixels\tPearson_r\tPearson_thr\tManders_M1\tManders_M2\tLi_ICQ\tThreshold_Method\tThreshold_A\tThreshold_B\tOverlap_Pct\tJaccard_IoU_Pct\tSlope\tIntercept"
+        let row = [
+            model.analysisScopeDisplayLabel,
+            r.channelALabel,
+            r.channelBLabel,
+            "\(r.pixelCount)",
+            String(format: "%.4f", r.pearsonR),
+            String(format: "%.4f", r.pearsonAboveThreshold),
+            String(format: "%.4f", r.mandersM1),
+            String(format: "%.4f", r.mandersM2),
+            String(format: "%.4f", r.liICQ),
+            r.thresholdMethodUsed,
+            "\(r.thresholdA)",
+            "\(r.thresholdB)",
+            String(format: "%.2f", r.doublePositivePercent),
+            String(format: "%.2f", r.jaccardOverlapPercent),
+            String(format: "%.4f", r.regressionSlope),
+            String(format: "%.2f", r.regressionIntercept),
+        ]
+        .map { $0.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ") }
+        .joined(separator: "\t")
         ClipboardAndSaveHelper.copyText(
             header + "\n" + row + "\n",
             status: "Copied colocalization metrics (TSV)",
@@ -1986,7 +2220,7 @@ struct AnalysisToolsView: View {
 
     private func exportColocalizationCSV(_ r: ColocalizationResult) {
         let stem = FilenameSlugifier.slug(from: model.bundle?.title ?? "fieldglass", fallback: "fieldglass")
-        let header = "Scope,ChA,ChB,Pixels,Pearson_r,Pearson_thr,Manders_M1,Manders_M2,Li_ICQ,Costes_tA,Costes_tB,Overlap_Pct,Jaccard_IoU_Pct,Slope,Intercept"
+        let header = "Scope,ChA,ChB,Pixels,Pearson_r,Pearson_thr,Manders_M1,Manders_M2,Li_ICQ,Threshold_Method,Threshold_A,Threshold_B,Overlap_Pct,Jaccard_IoU_Pct,Slope,Intercept"
         let row = [
             csvEscape(model.analysisScopeDisplayLabel),
             csvEscape(r.channelALabel),
@@ -1997,6 +2231,7 @@ struct AnalysisToolsView: View {
             String(format: "%.4f", r.mandersM1),
             String(format: "%.4f", r.mandersM2),
             String(format: "%.4f", r.liICQ),
+            csvEscape(r.thresholdMethodUsed),
             "\(r.thresholdA)",
             "\(r.thresholdB)",
             String(format: "%.2f", r.doublePositivePercent),
@@ -2050,36 +2285,111 @@ struct AnalysisToolsView: View {
     @ViewBuilder
     private var colocPlotExportButtons: some View {
         if let r = model.lastColocalization {
-            HStack(spacing: 5) {
-                TableExportToolbarButtons(
-                    showSummary: false,
-                    isDisabled: false,
-                    copyHelp: "Copy 2D colocalization metrics as TSV",
-                    csvHelp: "Export 2D colocalization metrics as CSV",
-                    prominentCopy: false,
-                    onCopyTSV: { copyColocalizationTSV(r) },
-                    onExportCSV: { exportColocalizationCSV(r) }
-                )
+            HStack(spacing: 6) {
+                Button {
+                    showColocCopyPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 10.5))
+                        Text("Copy")
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: showColocCopyPopover))
+                .fixedSize()
+                .help("Copy 2D colocalization metrics (TSV) or cytofluorogram plot (PNG)")
+                .popover(isPresented: $showColocCopyPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        popoverToolRow(title: "Copy Stats TSV", shortcut: "", symbol: "tablecells", active: false) {
+                            showColocCopyPopover = false
+                            copyColocalizationTSV(r)
+                        }
+                        popoverToolRow(title: "Copy Plot PNG", shortcut: "", symbol: "photo", active: false) {
+                            showColocCopyPopover = false
+                            copyCytofluorogramPNG(r)
+                        }
+                    }
+                    .padding(6)
+                    .frame(width: 184)
+                    .background(Darkroom.card)
+                    .preferredColorScheme(.dark)
+                }
 
                 Button {
-                    copyCytofluorogramPNG(r)
+                    showColocExportPopover.toggle()
                 } label: {
-                    Label("Copy Plot", systemImage: "doc.on.doc")
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 10.5))
+                        Text("Export")
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Darkroom.tertiary)
+                    }
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: showColocExportPopover))
                 .fixedSize()
-                .help("Copy publication-ready PNG cytofluorogram to clipboard")
-
-                Button {
-                    exportCytofluorogramPNG(r)
-                } label: {
-                    Label("PNG…", systemImage: "square.and.arrow.up")
+                .help("Save 2D colocalization metrics (CSV) or publication cytofluorogram (PNG)")
+                .popover(isPresented: $showColocExportPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        popoverToolRow(title: "Save Stats CSV…", shortcut: "", symbol: "doc.text", active: false) {
+                            showColocExportPopover = false
+                            exportColocalizationCSV(r)
+                        }
+                        popoverToolRow(title: "Save Plot PNG…", shortcut: "", symbol: "photo.on.rectangle", active: false) {
+                            showColocExportPopover = false
+                            exportCytofluorogramPNG(r)
+                        }
+                    }
+                    .padding(6)
+                    .frame(width: 184)
+                    .background(Darkroom.card)
+                    .preferredColorScheme(.dark)
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .fixedSize()
-                .help("Save publication-ready PNG cytofluorogram")
             }
         }
+    }
+
+    private func instrumentKPICell(
+        _ title: String,
+        value: String,
+        detail: String? = nil,
+        dotColor: Color? = nil
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 6, height: 6)
+                }
+                Text(verbatim: title)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Darkroom.secondary)
+                    .lineLimit(1)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: value)
+                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Darkroom.text)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                if let detail {
+                    Text(verbatim: detail)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
     }
 
     private func tonalMetricWell(_ title: String, value: String, dotColor: Color? = nil) -> some View {
@@ -2105,7 +2415,7 @@ struct AnalysisToolsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.035)))
+        .background(RoundedRectangle(cornerRadius: 7).fill(Darkroom.card))
     }
 }
 
@@ -2120,19 +2430,24 @@ private struct ThresholdHistogramView: View {
     let onDragRange: (UInt16, UInt16) -> Void
     @ViewState private var draggingLower: Bool? = nil
     @ViewState private var hoverX: CGFloat? = nil
+    @ViewState private var dragDomHi: Double? = nil
 
     var body: some View {
         let domLo = useFullDomain ? 0.0 : Double(stats.adaptiveDomainMin)
-        let domHi = useFullDomain
-            ? 65535.0
-            : Double(max(Int(stats.adaptiveDomainMax), Int(stats.adaptiveDomainMin) + 1))
+        let adaptiveHi = Double(max(Int(stats.adaptiveDomainMax), Int(stats.adaptiveDomainMin) + 1))
+        let baseDomHi: Double = {
+            if useFullDomain { return 65535.0 }
+            let upperCeiling = upper < UInt16.max ? Double(upper) : adaptiveHi
+            return max(adaptiveHi, max(Double(lower) + 1.0, upperCeiling))
+        }()
+        let domHi = useFullDomain ? 65535.0 : (dragDomHi ?? baseDomHi)
         let bins = useFullDomain ? stats.displayBins : stats.adaptiveBins
         let linBins = useFullDomain ? stats.displayLinearBins : stats.adaptiveLinearBins
         let isOverUnder = (overlayMode == 1)
         let underBlue = Color(red: 0.14, green: 0.44, blue: 1.0)
         let overRed = Color(red: 1.0, green: 0.22, blue: 0.18)
         let accent: Color = overlayMode == 2
-            ? Color(red: 0.16, green: 0.90, blue: 0.96)
+            ? Color(hex: 0x56B4D3)
             : Color(red: 1.0, green: 0.30, blue: 0.28)
         let loColor = isOverUnder ? underBlue : accent
         let hiColor = isOverUnder ? overRed : Color.white.opacity(0.85)
@@ -2146,12 +2461,17 @@ private struct ThresholdHistogramView: View {
 
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.black.opacity(0.45))
+                    .fill(Darkroom.well)
 
                 Canvas { ctx, size in
                     let n = bins.count
                     guard n > 0 else { return }
-                    let bw = size.width / CGFloat(n)
+                    let binLo = useFullDomain ? 0.0 : Double(stats.adaptiveDomainMin)
+                    let binHi = useFullDomain ? 65535.0 : adaptiveHi
+                    let span = max(1.0, domHi - domLo)
+                    let x0 = CGFloat((binLo - domLo) / span) * size.width
+                    let x1 = CGFloat((binHi - domLo) / span) * size.width
+                    let bw = max(0.5, (x1 - x0) / CGFloat(n))
                     let topReserve: CGFloat = 16
                     let barMaxH = max(8, size.height - topReserve)
 
@@ -2171,7 +2491,7 @@ private struct ThresholdHistogramView: View {
                     }
 
                     for i in 0..<n {
-                        let x = CGFloat(i) * bw
+                        let x = x0 + CGFloat(i) * bw
                         let bx = x + bw * 0.5
                         let logH = CGFloat(bins[i]) * barMaxH
                         if logH > 0.5 {
@@ -2203,7 +2523,7 @@ private struct ThresholdHistogramView: View {
                         var hLine = Path()
                         hLine.move(to: CGPoint(x: hx, y: 0))
                         hLine.addLine(to: CGPoint(x: hx, y: size.height))
-                        ctx.stroke(hLine, with: .color(Color.white.opacity(0.45)),
+                        ctx.stroke(hLine, with: .color(Color.white.opacity(0.35)),
                                    style: StrokeStyle(lineWidth: 1.0, dash: [3, 2]))
 
                         let hoverVal = UInt16(clamping: Int((domLo + Double(hx / max(1, size.width)) * (domHi - domLo)).rounded()))
@@ -2246,23 +2566,23 @@ private struct ThresholdHistogramView: View {
                     var labelLX: CGFloat
                     var labelUX: CGFloat
                     let minSep: CGFloat = 16
-                    if xHi - xLo >= 32 {
-                        labelLX = min(size.width - 10, max(10, xLo + 11))
-                        labelUX = max(10, min(size.width - 10, xHi - 11))
-                    } else if xLo > 22 && xHi < size.width - 22 {
-                        labelLX = xLo - 11
-                        labelUX = xHi + 11
-                    } else if xLo <= 22 {
-                        labelLX = max(12, xLo + 11)
-                        labelUX = min(size.width - 8, labelLX + minSep)
+                    if xHi - xLo >= 36 {
+                        labelLX = min(size.width - 14, max(loGrip.maxX + 6, xLo + 12))
+                        labelUX = max(14, min(hiGrip.minX - 6, xHi - 12))
+                    } else if xLo > 24 && xHi < size.width - 24 {
+                        labelLX = loGrip.minX - 6
+                        labelUX = hiGrip.maxX + 6
+                    } else if xLo <= 24 {
+                        labelLX = max(14, loGrip.maxX + 6)
+                        labelUX = min(size.width - 10, labelLX + minSep)
                     } else {
-                        labelUX = min(size.width - 12, xHi - 11)
-                        labelLX = max(8, labelUX - minSep)
+                        labelUX = min(size.width - 14, hiGrip.minX - 6)
+                        labelLX = max(10, labelUX - minSep)
                     }
                     if labelUX - labelLX < minSep {
                         let mid = (labelLX + labelUX) * 0.5
-                        labelLX = max(8, min(size.width - 8 - minSep, mid - minSep * 0.5))
-                        labelUX = min(size.width - 8, labelLX + minSep)
+                        labelLX = max(10, min(size.width - 10 - minSep, mid - minSep * 0.5))
+                        labelUX = min(size.width - 10, labelLX + minSep)
                     }
                     ctx.draw(
                         Text("L").font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(loColor),
@@ -2286,25 +2606,42 @@ private struct ThresholdHistogramView: View {
                     hoverX = nil
                 }
             }
+            .onDisappear {
+                draggingLower = nil
+                dragDomHi = nil
+                hoverX = nil
+            }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { val in
+                        var curDomHi = useFullDomain ? 65535.0 : (dragDomHi ?? domHi)
+                        if !useFullDomain && dragDomHi == nil {
+                            dragDomHi = curDomHi
+                        }
                         let x = min(max(0, val.location.x), w)
-                        let rawVal = UInt16(clamping: Int((domLo + Double(x / w) * (domHi - domLo)).rounded()))
                         if draggingLower == nil {
                             let distLo = abs(x - xLo)
                             let distHi = abs(x - xHi)
-                            let grabUpper = (distHi < 14 && distHi <= distLo)
-                                || (upper < UInt16.max && distHi < distLo)
+                            let grabUpper = (upper < UInt16.max && distHi < distLo)
+                                || (distHi <= 6 && distHi <= distLo)
                             draggingLower = !grabUpper
                         }
+                        if !useFullDomain, draggingLower == false, val.location.x > w * 0.98, curDomHi < 65535.0 {
+                            let span = max(1.0, curDomHi - domLo)
+                            curDomHi = min(65535.0, curDomHi + max(span * 0.05, 1.0))
+                            dragDomHi = curDomHi
+                        }
+                        let rawVal = UInt16(clamping: Int((domLo + Double(x / w) * (curDomHi - domLo)).rounded()))
                         if draggingLower == true {
                             onDragRange(min(rawVal, upper), upper)
                         } else {
                             onDragRange(lower, max(rawVal, lower))
                         }
                     }
-                    .onEnded { _ in draggingLower = nil }
+                    .onEnded { _ in
+                        draggingLower = nil
+                        dragDomHi = nil
+                    }
             )
         }
     }
@@ -2394,7 +2731,7 @@ private struct CytofluorogramCanvas: View {
             .foregroundStyle(Darkroom.secondary)
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(Color.black.opacity(0.28))
+            .background(Darkroom.sidebar)
         }
         .onAppear {
             cachedLogDenom = Self.solveLogDenom(cyto: result.cytofluorogram, totalPixels: result.pixelCount)
@@ -2437,10 +2774,10 @@ private struct CytofluorogramCanvas: View {
         let n = result.gridSize
         let cw = plotRect.width / CGFloat(n)
         let ch = plotRect.height / CGFloat(n)
-        let threshCyan = Color(red: 0.22, green: 0.86, blue: 0.98)
+        let threshCyan = Color(hex: 0x56B4D3)
 
         // Plot frame background & subtle gridlines
-        ctx.fill(Path(plotRect), with: .color(Color.black.opacity(0.55)))
+        ctx.fill(Path(plotRect), with: .color(Darkroom.canvas))
         var grid = Path()
         for frac in [0.25, 0.5, 0.75] {
             let x = plotRect.minX + plotRect.width * frac
@@ -2467,20 +2804,24 @@ private struct CytofluorogramCanvas: View {
 
         let spanA = max(1.0, Double(Int(result.axisAMax) - Int(result.axisAMin)))
         let spanB = max(1.0, Double(Int(result.axisBMax) - Int(result.axisBMin)))
+        let physSpanA = max(1e-12, result.axisAPhysicalMax - result.axisAPhysicalMin)
+        let physSpanB = max(1e-12, result.axisBPhysicalMax - result.axisBPhysicalMin)
 
-        // Linear regression line (amber) — exact Liang–Barsky line-box clipping against [axisAMin, axisAMax] × [axisBMin, axisBMax]
+        // Linear regression line (amber) — exact Liang–Barsky line-box clipping in physical intensity space
+        var regressionPlotSegment: (CGPoint, CGPoint)? = nil
         if let (p0, p1) = clipRegressionLine(
             slope: result.regressionSlope,
             intercept: result.regressionIntercept,
-            minX: Double(result.axisAMin),
-            maxX: Double(result.axisAMax),
-            minY: Double(result.axisBMin),
-            maxY: Double(result.axisBMax)
+            minX: result.axisAPhysicalMin,
+            maxX: result.axisAPhysicalMax,
+            minY: result.axisBPhysicalMin,
+            maxY: result.axisBPhysicalMax
         ) {
-            let x0 = plotRect.minX + CGFloat((p0.x - Double(result.axisAMin)) / spanA) * plotRect.width
-            let y0 = plotRect.maxY - CGFloat((p0.y - Double(result.axisBMin)) / spanB) * plotRect.height
-            let x1 = plotRect.minX + CGFloat((p1.x - Double(result.axisAMin)) / spanA) * plotRect.width
-            let y1 = plotRect.maxY - CGFloat((p1.y - Double(result.axisBMin)) / spanB) * plotRect.height
+            let x0 = plotRect.minX + CGFloat((p0.x - result.axisAPhysicalMin) / physSpanA) * plotRect.width
+            let y0 = plotRect.maxY - CGFloat((p0.y - result.axisBPhysicalMin) / physSpanB) * plotRect.height
+            let x1 = plotRect.minX + CGFloat((p1.x - result.axisAPhysicalMin) / physSpanA) * plotRect.width
+            let y1 = plotRect.maxY - CGFloat((p1.y - result.axisBPhysicalMin) / physSpanB) * plotRect.height
+            regressionPlotSegment = (CGPoint(x: x0, y: y0), CGPoint(x: x1, y: y1))
             var regPath = Path()
             regPath.move(to: CGPoint(x: x0, y: y0))
             regPath.addLine(to: CGPoint(x: x1, y: y1))
@@ -2519,7 +2860,7 @@ private struct CytofluorogramCanvas: View {
         ctx.stroke(apbpPath, with: .color(Color.white.opacity(0.18)), lineWidth: 0.75)
         ctx.draw(resolvedBadge, at: CGPoint(x: apbpRect.midX, y: apbpRect.midY), anchor: .center)
 
-        // Threshold intersection badges (tA & tB)
+        // Threshold intersection badges (tA & tB), placed clear of the bottom-left regression band
         let tAText = ctx.resolve(
             Text(verbatim: "tA \(compactTick(Int(result.thresholdA)))")
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -2528,8 +2869,18 @@ private struct CytofluorogramCanvas: View {
         let tASz = tAText.measure(in: plotRect.size)
         let tAW = tASz.width + 8
         let tAH = tASz.height + 4
-        let tAX = min(max(plotRect.minX + 4, tx - tAW * 0.5), plotRect.maxX - tAW - 4)
-        let tARect = CGRect(x: tAX, y: plotRect.maxY - tAH - 5, width: tAW, height: tAH)
+        let tACandidates: [CGRect] = [
+            CGRect(x: min(max(plotRect.minX + 6, tx + 5), plotRect.maxX - tAW - 6), y: plotRect.minY + 6, width: tAW, height: tAH),
+            CGRect(x: min(max(plotRect.minX + 6, tx - tAW - 5), plotRect.maxX - tAW - 6), y: plotRect.minY + 6, width: tAW, height: tAH),
+            CGRect(x: min(max(plotRect.minX + 6, tx + 6), plotRect.maxX - tAW - 6), y: plotRect.maxY - tAH - 6, width: tAW, height: tAH),
+            CGRect(x: min(max(plotRect.minX + 6, tx - tAW - 6), plotRect.maxX - tAW - 6), y: plotRect.maxY - tAH - 6, width: tAW, height: tAH),
+        ]
+        let tARect = tACandidates.first { cand in
+            !cand.intersects(apbpRect.insetBy(dx: -4, dy: -4))
+                && !Self.segmentIntersectsRect(regressionPlotSegment, rect: cand.insetBy(dx: -4, dy: -4))
+        } ?? tACandidates.first { cand in
+            !cand.intersects(apbpRect.insetBy(dx: -4, dy: -4))
+        } ?? tACandidates[0]
         let tAPath = Path(roundedRect: tARect, cornerRadius: 4)
         ctx.fill(tAPath, with: .color(Color.black.opacity(0.78)))
         ctx.stroke(tAPath, with: .color(threshCyan.opacity(0.45)), lineWidth: 0.75)
@@ -2543,11 +2894,32 @@ private struct CytofluorogramCanvas: View {
         let tBSz = tBText.measure(in: plotRect.size)
         let tBW = tBSz.width + 8
         let tBH = tBSz.height + 4
-        let tBY = min(max(plotRect.minY + 5, ty - tBH * 0.5), plotRect.maxY - tBH - 5)
-        var tBRect = CGRect(x: plotRect.minX + 5, y: tBY, width: tBW, height: tBH)
-        if tBRect.intersects(tARect) {
-            tBRect.origin.y = max(plotRect.minY + 5, tARect.minY - tBH - 4)
-        }
+        let tBMinY = plotRect.minY + 6
+        let tBMaxY = plotRect.maxY - tBH - 6
+        let tBRightX = plotRect.maxX - tBW - 6
+        let tBMidRightX = min(tBRightX, max(plotRect.midX + 6, tx + 8))
+        let tBLeftClearX = min(tBRightX, plotRect.minX + 14)
+        func clampY(_ y: CGFloat) -> CGFloat { min(max(tBMinY, y), tBMaxY) }
+        // Prefer right-side & mid-right anchors first so tB stays cleanly away from left Y-axis ticks (e.g. min tick) and the regression line
+        let tBCandidates: [CGRect] = [
+            CGRect(x: tBRightX, y: clampY(ty - tBH - 5), width: tBW, height: tBH),
+            CGRect(x: tBRightX, y: clampY(ty + 5), width: tBW, height: tBH),
+            CGRect(x: tBRightX, y: clampY(ty - tBH - 18), width: tBW, height: tBH),
+            CGRect(x: tBMidRightX, y: clampY(ty - tBH - 5), width: tBW, height: tBH),
+            CGRect(x: tBMidRightX, y: clampY(ty + 5), width: tBW, height: tBH),
+            CGRect(x: tBRightX, y: tBMaxY, width: tBW, height: tBH),
+            CGRect(x: tBRightX, y: clampY(max(apbpRect.maxY + 6, ty - tBH - 30)), width: tBW, height: tBH),
+            CGRect(x: tBLeftClearX, y: clampY(ty - tBH - 8), width: tBW, height: tBH),
+            CGRect(x: tBLeftClearX, y: clampY(ty + 8), width: tBW, height: tBH),
+        ]
+        let tBRect = tBCandidates.first { cand in
+            !cand.intersects(apbpRect.insetBy(dx: -4, dy: -4))
+                && !cand.intersects(tARect.insetBy(dx: -4, dy: -4))
+                && !Self.segmentIntersectsRect(regressionPlotSegment, rect: cand.insetBy(dx: -4, dy: -4))
+        } ?? tBCandidates.first { cand in
+            !cand.intersects(apbpRect.insetBy(dx: -4, dy: -4))
+                && !cand.intersects(tARect.insetBy(dx: -4, dy: -4))
+        } ?? tBCandidates[0]
         let tBPath = Path(roundedRect: tBRect, cornerRadius: 4)
         ctx.fill(tBPath, with: .color(Color.black.opacity(0.78)))
         ctx.stroke(tBPath, with: .color(threshCyan.opacity(0.45)), lineWidth: 0.75)
@@ -2640,13 +3012,38 @@ private struct CytofluorogramCanvas: View {
             hc.addLine(to: CGPoint(x: hx, y: plotRect.maxY))
             hc.move(to: CGPoint(x: plotRect.minX, y: hy))
             hc.addLine(to: CGPoint(x: plotRect.maxX, y: hy))
-            ctx.stroke(hc, with: .color(Color.white.opacity(0.45)), lineWidth: 0.9)
+            ctx.stroke(hc, with: .color(Color.white.opacity(0.35)), lineWidth: 0.9)
         }
     }
 
     private func compactTick(_ value: Int) -> String {
-        if value >= 10_000 { return String(format: "%.1fk", Double(value) / 1000.0) }
+        if value >= 1_000 { return String(format: "%.1fk", Double(value) / 1000.0) }
         return "\(value)"
+    }
+
+    private static func segmentIntersectsRect(_ seg: (CGPoint, CGPoint)?, rect: CGRect) -> Bool {
+        guard let (a, b) = seg else { return false }
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let p = [-dx, dx, -dy, dy]
+        let q = [a.x - rect.minX, rect.maxX - a.x, a.y - rect.minY, rect.maxY - a.y]
+        var t0: CGFloat = 0
+        var t1: CGFloat = 1
+        for i in 0..<4 {
+            if abs(p[i]) < 1e-9 {
+                if q[i] < 0 { return false }
+            } else {
+                let r = q[i] / p[i]
+                if p[i] < 0 {
+                    if r > t1 { return false }
+                    if r > t0 { t0 = r }
+                } else {
+                    if r < t0 { return false }
+                    if r < t1 { t1 = r }
+                }
+            }
+        }
+        return t0 <= t1
     }
 }
 
@@ -2703,20 +3100,22 @@ private enum CytofluorogramPNGExporter {
 
         let spanA = max(1.0, Double(Int(result.axisAMax) - Int(result.axisAMin)))
         let spanB = max(1.0, Double(Int(result.axisBMax) - Int(result.axisBMin)))
+        let physSpanA = max(1e-12, result.axisAPhysicalMax - result.axisAPhysicalMin)
+        let physSpanB = max(1e-12, result.axisBPhysicalMax - result.axisBPhysicalMin)
 
-        // Regression line — exact Liang–Barsky clipping against [axisAMin, axisAMax] × [axisBMin, axisBMax]
+        // Regression line — exact Liang–Barsky clipping in physical intensity space
         if let (p0, p1) = clipRegressionLine(
             slope: result.regressionSlope,
             intercept: result.regressionIntercept,
-            minX: Double(result.axisAMin),
-            maxX: Double(result.axisAMax),
-            minY: Double(result.axisBMin),
-            maxY: Double(result.axisBMax)
+            minX: result.axisAPhysicalMin,
+            maxX: result.axisAPhysicalMax,
+            minY: result.axisBPhysicalMin,
+            maxY: result.axisBPhysicalMax
         ) {
-            let x0 = plot.minX + CGFloat((p0.x - Double(result.axisAMin)) / spanA) * plot.width
-            let y0 = plot.minY + CGFloat((p0.y - Double(result.axisBMin)) / spanB) * plot.height
-            let x1 = plot.minX + CGFloat((p1.x - Double(result.axisAMin)) / spanA) * plot.width
-            let y1 = plot.minY + CGFloat((p1.y - Double(result.axisBMin)) / spanB) * plot.height
+            let x0 = plot.minX + CGFloat((p0.x - result.axisAPhysicalMin) / physSpanA) * plot.width
+            let y0 = plot.minY + CGFloat((p0.y - result.axisBPhysicalMin) / physSpanB) * plot.height
+            let x1 = plot.minX + CGFloat((p1.x - result.axisAPhysicalMin) / physSpanA) * plot.width
+            let y1 = plot.minY + CGFloat((p1.y - result.axisBPhysicalMin) / physSpanB) * plot.height
             ctx.setStrokeColor(red: 1.0, green: 0.71, blue: 0.20, alpha: 0.92)
             ctx.setLineWidth(2.4)
             ctx.move(to: CGPoint(x: x0, y: y0))
@@ -2728,14 +3127,14 @@ private enum CytofluorogramPNGExporter {
         let tx = plot.minX + CGFloat(min(1, max(0, Double(Int(result.thresholdA) - Int(result.axisAMin)) / spanA))) * plot.width
         let ty = plot.minY + CGFloat(min(1, max(0, Double(Int(result.thresholdB) - Int(result.axisBMin)) / spanB))) * plot.height
         ctx.saveGState()
-        ctx.setStrokeColor(red: 0.22, green: 0.86, blue: 0.98, alpha: 0.9)
+        ctx.setStrokeColor(red: 86.0 / 255.0, green: 180.0 / 255.0, blue: 211.0 / 255.0, alpha: 0.9)
         ctx.setLineWidth(1.8)
         ctx.setLineDash(phase: 0, lengths: [8, 6])
         ctx.move(to: CGPoint(x: tx, y: plot.minY)); ctx.addLine(to: CGPoint(x: tx, y: plot.maxY))
         ctx.move(to: CGPoint(x: plot.minX, y: ty)); ctx.addLine(to: CGPoint(x: plot.maxX, y: ty))
         ctx.strokePath()
         ctx.restoreGState()
-        ctx.setFillColor(red: 0.22, green: 0.86, blue: 0.98, alpha: 0.95)
+        ctx.setFillColor(red: 86.0 / 255.0, green: 180.0 / 255.0, blue: 211.0 / 255.0, alpha: 0.95)
         ctx.fillEllipse(in: CGRect(x: tx - 4, y: ty - 4, width: 8, height: 8))
 
         // Plot border + crisp 4-px (6-px export) outward axis ticks at 0 / 25 / 50 / 75 / 100%
@@ -2788,7 +3187,7 @@ private enum CytofluorogramPNGExporter {
         ]
         let badgeAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: 13.5, weight: .semibold),
-            .foregroundColor: NSColor(red: 0.22, green: 0.86, blue: 0.98, alpha: 1),
+            .foregroundColor: NSColor(red: 86.0 / 255.0, green: 180.0 / 255.0, blue: 211.0 / 255.0, alpha: 1),
         ]
         let whiteBadgeAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: 13.5, weight: .semibold),
@@ -2844,12 +3243,19 @@ private enum CytofluorogramPNGExporter {
         let apbpRect = CGRect(x: plot.maxX - apbpSz.width - 26, y: plot.maxY - apbpSz.height - 20, width: apbpSz.width + 16, height: apbpSz.height + 10)
         drawExportPill(apbpText, attrs: whiteBadgeAttrs, border: (1, 1, 1, 0.24), rect: apbpRect)
 
+        let tealBorder: (CGFloat, CGFloat, CGFloat, CGFloat) = (
+            CGFloat(86.0 / 255.0),
+            CGFloat(180.0 / 255.0),
+            CGFloat(211.0 / 255.0),
+            CGFloat(0.5)
+        )
+
         let tALabel = "tA \(result.thresholdA)"
         let tASz = (tALabel as NSString).size(withAttributes: badgeAttrs)
         let tAW = tASz.width + 14
         let tAH = tASz.height + 8
         let tARect = CGRect(x: min(max(plot.minX + 8, tx - tAW * 0.5), plot.maxX - tAW - 8), y: plot.minY + 10, width: tAW, height: tAH)
-        drawExportPill(tALabel, attrs: badgeAttrs, border: (0.22, 0.86, 0.98, 0.5), rect: tARect)
+        drawExportPill(tALabel, attrs: badgeAttrs, border: tealBorder, rect: tARect)
 
         let tBLabel = "tB \(result.thresholdB)"
         let tBSz = (tBLabel as NSString).size(withAttributes: badgeAttrs)
@@ -2859,7 +3265,7 @@ private enum CytofluorogramPNGExporter {
         if tBRect.intersects(tARect) {
             tBRect.origin.y = min(plot.maxY - tBH - 10, tARect.maxY + 8)
         }
-        drawExportPill(tBLabel, attrs: badgeAttrs, border: (0.22, 0.86, 0.98, 0.5), rect: tBRect)
+        drawExportPill(tBLabel, attrs: badgeAttrs, border: tealBorder, rect: tBRect)
 
         // X ticks (0 / 25 / 50 / 75 / 100%) & axis title
         for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
@@ -2947,4 +3353,2232 @@ private func clipRegressionLine(
         CGPoint(x: x0 + t0 * dx, y: y0 + t0 * dy),
         CGPoint(x: x0 + t1 * dx, y: y0 + t1 * dy)
     )
+}
+
+
+// MARK: - Tab 3: Batch QC & Condition Statistics
+
+private enum BatchQCScope: String, CaseIterable, Hashable {
+    case all = "All FOVs"
+    case picked = "Picked Only"
+    case nonRejected = "Non-Rejected"
+}
+
+private enum BatchQCStatMethod: String, CaseIterable, Hashable {
+    case welch = "Welch's t"
+    case mannWhitney = "Mann-Whitney U"
+}
+
+private struct BatchPlotFOVPoint: Identifiable, Equatable {
+    let id: String          // canonical standardized path (`record.uniqueKey`)
+    let filename: String
+    let displayName: String // disambiguated label when duplicate filenames exist
+    let condition: String
+    let value: Double
+    let qualityFlag: String
+}
+
+@MainActor
+@Observable
+private final class BatchQCScanRelay {
+    var activeToken: Int = 0
+    var completed: Int = 0
+    var total: Int = 0
+    var currentFilename: String = ""
+    nonisolated init() {}
+}
+
+private struct BatchQCConditionsPane: View {
+    let model: AppModel
+
+    @ViewState private var scope: BatchQCScope = .all
+    @ViewState private var scannedScope: BatchQCScope = .all
+    @ViewState private var userSelectedScope: Bool = false
+    @ViewState private var selectedChannelIndex: Int = 0
+    @ViewState private var selectedMetric: BatchQCMetricKind = .mean
+    @ViewState private var statMethod: BatchQCStatMethod = .welch
+
+    @ViewState private var scanResult: BatchQCResult? = nil
+    @ViewState private var isScanning: Bool = false
+    @ViewState private var scanRelay = BatchQCScanRelay()
+    @ViewState private var scanTask: Task<Void, Never>? = nil
+    @ViewState private var batchTriageSaveTask: Task<Void, Never>? = nil
+
+    @ViewState private var selectedFOVKey: String? = nil
+    @ViewState private var hoveredFOVKey: String? = nil
+    @ViewState private var tableSortSpec: ScientificSortSpec? = ScientificSortSpec(columnID: "fov", direction: .ascending)
+
+    @ViewState private var showExportPopover: Bool = false
+    @ViewState private var showConditionPopover: Bool = false
+    @ViewState private var conditionEditKey: String? = nil
+    @ViewState private var conditionDraft: String = ""
+    @FocusState private var isConditionDraftFocused: Bool
+
+    // MARK: Derived Folder & Live Triage State
+
+    private var allFolderURLs: [URL] {
+        if !model.folderTIFFs.isEmpty {
+            return model.folderTIFFs
+        }
+        if let first = model.bundle?.sourceURLs.first ?? model.bundle?.channels.first?.plane.url {
+            return [first]
+        }
+        return []
+    }
+
+    private var activeFolderURL: URL? {
+        model.activeFolderURL ?? allFolderURLs.first?.deletingLastPathComponent()
+    }
+
+    private var folderDisplayName: String {
+        if let name = activeFolderURL?.lastPathComponent, !name.isEmpty {
+            return name
+        }
+        return model.bundle?.title ?? "Current Folder"
+    }
+
+    private var activeDarkroomStdPath: String? {
+        guard let url = model.bundle?.sourceURLs.first ?? model.bundle?.channels.first?.plane.url else {
+            return nil
+        }
+        return url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    private var duplicateFilenameSet: Set<String> {
+        var pathsByName: [String: Set<String>] = [:]
+        for url in allFolderURLs {
+            pathsByName[url.lastPathComponent, default: []].insert(FolderTriageStore.standardizedPath(for: url))
+        }
+        if let raw = scanResult {
+            for rec in raw.records {
+                pathsByName[rec.filename, default: []].insert(rec.uniqueKey)
+            }
+        }
+        return Set(pathsByName.compactMap { $0.value.count > 1 ? $0.key : nil })
+    }
+
+    private func displayLabel(for url: URL, in records: [BatchFOVRecord]? = nil) -> String {
+        if let records {
+            let labels = BatchQCEngine.disambiguatedDisplayLabels(for: records, relativeTo: activeFolderURL)
+            let key = FolderTriageStore.standardizedPath(for: url)
+            if let hit = labels[key] { return hit }
+        }
+        if duplicateFilenameSet.contains(url.lastPathComponent) {
+            let parent = url.deletingLastPathComponent().lastPathComponent
+            if !parent.isEmpty && parent != "/" {
+                return "\(parent)/\(url.lastPathComponent)"
+            }
+        }
+        return url.lastPathComponent
+    }
+
+    private func resolvedCondition(for url: URL) -> String {
+        let explicit = model.folderTriageManifest.entry(for: url, relativeTo: activeFolderURL).condition?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let explicit, !explicit.isEmpty {
+            return explicit
+        }
+        return FolderTriageStore.inferCondition(for: url, relativeTo: activeFolderURL)
+    }
+
+    private var scopedURLs: [URL] {
+        let manifest = model.folderTriageManifest
+        let folder = activeFolderURL
+        return allFolderURLs.filter { url in
+            let flag = manifest.entry(for: url, relativeTo: folder).flag
+            switch scope {
+            case .all:
+                return true
+            case .picked:
+                return flag == .picked
+            case .nonRejected:
+                return flag != .rejected
+            }
+        }
+    }
+
+    private var triageCounts: (picked: Int, rejected: Int) {
+        let manifest = model.folderTriageManifest
+        let folder = activeFolderURL
+        var picked = 0
+        var rejected = 0
+        for url in allFolderURLs {
+            switch manifest.entry(for: url, relativeTo: folder).flag {
+            case .picked: picked += 1
+            case .rejected: rejected += 1
+            case .none: break
+            }
+        }
+        return (picked, rejected)
+    }
+
+    private var unscannedFOVCountInScope: Int {
+        guard let raw = scanResult else { return 0 }
+        var scannedPaths = Set<String>()
+        scannedPaths.reserveCapacity(raw.records.count)
+        for rec in raw.records {
+            scannedPaths.insert(rec.url.standardizedFileURL.resolvingSymlinksInPath().path)
+        }
+        var failedNames = Set<String>()
+        failedNames.reserveCapacity(raw.failedFiles.count)
+        for failed in raw.failedFiles {
+            failedNames.insert(failed.filename)
+        }
+        var missing = 0
+        for url in scopedURLs {
+            let std = url.standardizedFileURL.resolvingSymlinksInPath().path
+            if !scannedPaths.contains(std) && !failedNames.contains(url.lastPathComponent) {
+                missing += 1
+            }
+        }
+        return missing
+    }
+
+    private var needsRescanForWidenedScope: Bool {
+        !isScanning && scanResult != nil && unscannedFOVCountInScope > 0
+    }
+
+    /// Overlay live `.fieldglass_triage.json` triage flags and condition assignments onto scanned records so
+    /// rejecting an FOV, switching scope, or reassigning a condition updates plots, p-values, table, and exports instantly!
+    private var liveResult: BatchQCResult? {
+        guard let raw = scanResult else { return nil }
+        let manifest = model.folderTriageManifest
+        let folder = raw.folderURL
+        let updatedRecords: [BatchFOVRecord] = raw.records.compactMap { rec in
+            let entry = manifest.entry(for: rec.url, relativeTo: folder)
+            switch scope {
+            case .all:
+                break
+            case .picked:
+                guard entry.flag == .picked else { return nil }
+            case .nonRejected:
+                guard entry.flag != .rejected else { return nil }
+            }
+            var copy = rec
+            let explicit = entry.condition?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let explicit, !explicit.isEmpty {
+                copy.condition = explicit
+            } else {
+                copy.condition = FolderTriageStore.inferCondition(for: rec.url, relativeTo: folder)
+            }
+            return copy
+        }
+        return BatchQCResult(
+            folderURL: raw.folderURL,
+            records: updatedRecords,
+            channelLabels: raw.channelLabels,
+            failedFiles: raw.failedFiles,
+            scannedAt: raw.scannedAt,
+            channelDescriptors: raw.channelDescriptors
+        )
+    }
+
+    private var availableChannelLabels: [String] {
+        if let res = liveResult, !res.channelLabels.isEmpty {
+            return res.channelLabels
+        }
+        if let b = model.bundle, !b.channels.isEmpty {
+            return b.channels.map(\.label)
+        }
+        return ["Channel 1"]
+    }
+
+    private var safeChannelIndex: Int {
+        let count = availableChannelLabels.count
+        guard count > 0 else { return 0 }
+        return min(max(0, selectedChannelIndex), count - 1)
+    }
+
+    private var activeChannelLabel: String {
+        let labels = availableChannelLabels
+        guard labels.indices.contains(safeChannelIndex) else { return "Channel 1" }
+        return labels[safeChannelIndex]
+    }
+
+    private var activeChannelDescriptors: [BatchQCChannelDescriptor] {
+        if let raw = scanResult, !raw.channelDescriptors.isEmpty {
+            return raw.channelDescriptors
+        }
+        if let res = liveResult, !res.channelDescriptors.isEmpty {
+            return res.channelDescriptors
+        }
+        return []
+    }
+
+    private var activeChannelKey: String? {
+        let descriptors = activeChannelDescriptors
+        guard descriptors.indices.contains(safeChannelIndex) else { return nil }
+        return descriptors[safeChannelIndex].id
+    }
+
+    private func matchingChannel(
+        in record: BatchFOVRecord,
+        canonicalKey: String?,
+        fallbackIndex: Int
+    ) -> BatchFOVChannelMetrics? {
+        if let targetKey = canonicalKey, !targetKey.isEmpty {
+            var seenInRecord: [String: Int] = [:]
+            for ch in record.channels {
+                let baseKey = BatchQCEngine.canonicalChannelKey(for: ch)
+                let occ = seenInRecord[baseKey, default: 0]
+                seenInRecord[baseKey] = occ + 1
+                let key = occ == 0 ? baseKey : "\(baseKey)#\(occ + 1)"
+                if key == targetKey {
+                    return ch
+                }
+            }
+            return nil
+        }
+        return record.channels.first(where: { $0.channelIndex == fallbackIndex })
+    }
+
+    private var allFolderConditions: [String] {
+        var names = Set<String>()
+        for url in allFolderURLs {
+            names.insert(resolvedCondition(for: url))
+        }
+        if let res = liveResult {
+            for rec in res.records {
+                let c = rec.condition.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !c.isEmpty { names.insert(c) }
+            }
+        }
+        return ConditionAccentPalette.sortedConditions(names)
+    }
+
+    // MARK: Body
+
+    var body: some View {
+        let effectiveRes = liveResult
+        let chIdx = safeChannelIndex
+        let descriptors = activeChannelDescriptors
+        let chKey = activeChannelKey
+        let summary: (groups: [ConditionGroupSummary], tests: [PairwiseConditionStatTest]) = {
+            guard let res = effectiveRes else { return ([], []) }
+            return BatchQCEngine.summarizeByCondition(
+                records: res.records,
+                channelIndex: chIdx,
+                metric: selectedMetric,
+                channelKey: chKey,
+                channelDescriptors: descriptors.isEmpty ? nil : descriptors
+            )
+        }()
+
+        VStack(spacing: 0) {
+            topControlStrip(result: effectiveRes, groups: summary.groups, tests: summary.tests)
+            Divider().overlay(Darkroom.hairline)
+
+            if let res = effectiveRes {
+                resultsSplitContent(result: res, groups: summary.groups, tests: summary.tests)
+            } else {
+                preScanEmptyView
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Darkroom.canvas)
+        .onAppear {
+            model.reloadFolderTriage()
+            if scanResult == nil && !isScanning && !userSelectedScope {
+                initializeSmartScopeIfNeeded()
+            }
+        }
+        .onDisappear {
+            cancelScan()
+        }
+        .onChange(of: model.activeFolderURL) { _, _ in
+            cancelScan()
+            scanResult = nil
+            scannedScope = .all
+            selectedFOVKey = nil
+            hoveredFOVKey = nil
+            conditionEditKey = nil
+            userSelectedScope = false
+            model.reloadFolderTriage()
+            initializeSmartScopeIfNeeded()
+        }
+        .onChange(of: model.folderTriageManifest) { _, _ in
+            if scanResult == nil && !isScanning && !userSelectedScope {
+                initializeSmartScopeIfNeeded()
+            }
+        }
+    }
+
+    // MARK: Top Control Strip
+
+    private func topControlStrip(
+        result: BatchQCResult?,
+        groups: [ConditionGroupSummary],
+        tests: [PairwiseConditionStatTest]
+    ) -> some View {
+        let chLabels = availableChannelLabels
+        let channelOptions: [(value: Int, title: String)] = chLabels.enumerated().map { idx, lbl in
+            (value: idx, title: lbl)
+        }
+        let metricOptions: [(value: BatchQCMetricKind, title: String)] = BatchQCMetricKind.allCases.map {
+            (value: $0, title: $0.rawValue)
+        }
+        let flaggedCount = result?.records.filter { $0.qualityFlag != "OK" }.count ?? 0
+        let unscannedCount = unscannedFOVCountInScope
+        let showWidenedNotice = needsRescanForWidenedScope
+
+        return VStack(spacing: 7) {
+            HStack(spacing: 8) {
+                DarkroomSegmentedSwitch(
+                    options: BatchQCScope.allCases.map { (value: $0, title: $0.rawValue) },
+                    selection: Binding(
+                        get: { scope },
+                        set: { next in
+                            userSelectedScope = true
+                            scope = next
+                        }
+                    ),
+                    compact: true,
+                    helpText: "Scope folder batch QC to All, Picked Only, or Non-Rejected FOVs"
+                )
+                .fixedSize()
+                .disabled(isScanning)
+
+                if isScanning {
+                    HStack(spacing: 8) {
+                        ProgressView(value: Double(scanRelay.completed), total: Double(max(1, scanRelay.total)))
+                            .progressViewStyle(.linear)
+                            .tint(WorkbenchPalette.emerald)
+                            .frame(width: 96)
+
+                        Text(verbatim: "Scanning \(scanRelay.completed) / \(scanRelay.total)\(scanRelay.currentFilename.isEmpty ? "" : " · \(scanRelay.currentFilename)")")
+                            .font(.system(size: 11, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(Darkroom.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: 260, alignment: .leading)
+
+                        Button("Cancel") {
+                            cancelScan()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .fixedSize()
+                    }
+                } else {
+                    Button {
+                        startScan()
+                    } label: {
+                        Label("Scan Folder (\(scopedURLs.count))", systemImage: "waveform.path.ecg")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: !showWidenedNotice))
+                    .fixedSize()
+                    .disabled(scopedURLs.isEmpty)
+                    .help("Scan \(scopedURLs.count) FOV\(scopedURLs.count == 1 ? "" : "s") for calibrated intensity, SNR, focus, saturation, and condition statistics")
+                }
+
+                Spacer(minLength: 6)
+
+                Button {
+                    showExportPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text("Export")
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: showExportPopover))
+                .fixedSize()
+                .disabled(result == nil || result?.records.isEmpty == true)
+                .popover(isPresented: $showExportPopover, arrowEdge: .bottom) {
+                    if let res = result {
+                        exportPopoverContent(result: res, groups: groups, tests: tests)
+                    }
+                }
+            }
+
+            if showWidenedNotice {
+                HStack(spacing: 8) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.amber)
+                        Text(verbatim: "Showing \(result?.records.count ?? 0) of \(scopedURLs.count) FOVs (scanned \(scannedScope.rawValue); \(unscannedCount) unscanned in \(scope.rawValue))")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Darkroom.amber)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                            .fill(Darkroom.amber.opacity(0.14))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                            .strokeBorder(Darkroom.amber.opacity(0.35), lineWidth: 0.75)
+                    )
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        startScan()
+                    } label: {
+                        Label("Rescan (\(scopedURLs.count))", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                    .fixedSize()
+                    .disabled(scopedURLs.isEmpty)
+                    .help("Rescan all \(scopedURLs.count) FOVs in \(scope.rawValue) scope")
+                }
+            }
+
+            HStack(spacing: 8) {
+                DarkroomPopUp(
+                    options: channelOptions,
+                    selection: Binding(
+                        get: { safeChannelIndex },
+                        set: { selectedChannelIndex = $0 }
+                    ),
+                    prefix: "Channel",
+                    compact: true,
+                    helpText: "Select channel to plot and compare across conditions"
+                )
+                .frame(maxWidth: 190)
+
+                DarkroomPopUp(
+                    options: metricOptions,
+                    selection: $selectedMetric,
+                    prefix: "Metric",
+                    compact: true,
+                    helpText: "Quantitative FOV metric to plot and compare"
+                )
+                .frame(maxWidth: 215)
+
+                DarkroomSegmentedSwitch(
+                    options: BatchQCStatMethod.allCases.map { (value: $0, title: $0.rawValue) },
+                    selection: $statMethod,
+                    compact: true,
+                    helpText: "Statistical test shown on significance brackets"
+                )
+                .fixedSize()
+
+                Spacer(minLength: 6)
+
+                if let res = result {
+                    let fovCountLabel = showWidenedNotice
+                        ? "\(res.records.count)/\(scopedURLs.count) FOVs (\(scannedScope.rawValue))"
+                        : "\(res.records.count) FOV\(res.records.count == 1 ? "" : "s")"
+                    HStack(spacing: 6) {
+                        Text(verbatim: "\(fovCountLabel) · \(groups.count) cond")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(showWidenedNotice ? Darkroom.amber : Darkroom.secondary)
+                            .fixedSize()
+
+                        if flaggedCount > 0 {
+                            Text(verbatim: "\(flaggedCount) QC flag\(flaggedCount == 1 ? "" : "s")")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Darkroom.amber)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                                        .fill(Darkroom.amber.opacity(0.14))
+                                )
+                                .fixedSize()
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Darkroom.sidebar.opacity(0.45))
+    }
+
+    private func exportPopoverContent(
+        result: BatchQCResult,
+        groups: [ConditionGroupSummary],
+        tests: [PairwiseConditionStatTest]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            exportPopoverRow(title: "Copy TSV (Excel / Prism / R)", symbol: "doc.on.clipboard") {
+                showExportPopover = false
+                let tsv = BatchQCEngine.formatCSV(result: result, delimiter: "\t")
+                ClipboardAndSaveHelper.copyText(
+                    tsv,
+                    status: "Copied Batch QC TSV (\(result.records.count) FOVs)",
+                    model: model
+                )
+            }
+            exportPopoverRow(title: "Export CSV…", symbol: "tablecells") {
+                showExportPopover = false
+                let csv = BatchQCEngine.formatCSV(result: result, delimiter: ",")
+                ClipboardAndSaveHelper.presentTextSavePanel(
+                    title: "Export Batch QC & Condition Statistics CSV",
+                    defaultFilename: "\(folderDisplayName)_batch_qc.csv",
+                    allowedContentTypes: [.commaSeparatedText],
+                    content: csv,
+                    directoryURL: activeFolderURL,
+                    successStatus: { url in "Exported Batch QC CSV to \(url.lastPathComponent)" },
+                    model: model
+                )
+            }
+
+            Divider().overlay(Darkroom.hairline).padding(.vertical, 2)
+
+            exportPopoverRow(title: "Export Plot PNG (Dark 2×)…", symbol: "photo") {
+                showExportPopover = false
+                exportPlotPNG(result: result, groups: groups, tests: tests, printTheme: false)
+            }
+            exportPopoverRow(title: "Export Plot PNG (White / Print 2×)…", symbol: "doc.richtext") {
+                showExportPopover = false
+                exportPlotPNG(result: result, groups: groups, tests: tests, printTheme: true)
+            }
+            exportPopoverRow(title: "Copy Plot PNG (Dark 2×)", symbol: "photo.on.rectangle") {
+                showExportPopover = false
+                copyPlotPNG(result: result, groups: groups, tests: tests, printTheme: false)
+            }
+        }
+        .padding(8)
+        .frame(width: 248)
+        .background(Darkroom.card)
+        .preferredColorScheme(.dark)
+    }
+
+    private func exportPopoverRow(title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Darkroom.secondary)
+                    .frame(width: 16)
+                Text(verbatim: title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Darkroom.text)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.04)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: Pre-Scan Empty State
+
+    private var preScanEmptyView: some View {
+        let counts = triageCounts
+        let conds = allFolderConditions
+        return VStack(spacing: 14) {
+            VStack(spacing: 10) {
+                Image(systemName: "chart.bar.xaxis")
+                    .font(.system(size: 30, weight: .light))
+                    .foregroundStyle(Darkroom.secondary)
+
+                Text(verbatim: allFolderURLs.isEmpty ? "No Folder Loaded" : "Batch QC & Condition Statistics")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+
+                if allFolderURLs.isEmpty {
+                    Text("Open a folder of microscopy images to scan per-FOV intensity, SNR, focus sharpness, saturation, and pairwise condition statistics.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                } else {
+                    Text(verbatim: "\(folderDisplayName) · \(allFolderURLs.count) FOV\(allFolderURLs.count == 1 ? "" : "s") (\(counts.picked) picked · \(counts.rejected) rejected) · \(conds.count) condition\(conds.count == 1 ? "" : "s")")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Darkroom.secondary)
+
+                    Text("Scans calibrated per-channel Mean, BG-Subtracted Mean, Median, P99, SNR, Tenengrad focus sharpness, and Saturation %, then builds live Box + Beeswarm plots with Welch's t and Mann-Whitney U tests.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 460)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            startScan()
+                        } label: {
+                            Label("Scan Folder (\(scopedURLs.count))", systemImage: "play.fill")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: false, active: true))
+                        .disabled(scopedURLs.isEmpty || isScanning)
+
+                        Button {
+                            model.openFolderLightbox()
+                        } label: {
+                            Label("Open Folder Lightbox", systemImage: "square.grid.2x2")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: false))
+                    }
+                    .padding(.top, 4)
+                }
+            }
+            .padding(24)
+            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: Scanned Results Split View (Plot + Stats Top · Sortable Table Bottom)
+
+    private func resultsSplitContent(
+        result: BatchQCResult,
+        groups: [ConditionGroupSummary],
+        tests: [PairwiseConditionStatTest]
+    ) -> some View {
+        let orderedConds = groups.map(\.condition)
+        let chIdx = safeChannelIndex
+        let chKey = activeChannelKey
+        let displayLabels = BatchQCEngine.disambiguatedDisplayLabels(for: result.records, relativeTo: result.folderURL)
+        let plotPoints: [BatchPlotFOVPoint] = result.records.compactMap { rec in
+            guard let ch = matchingChannel(in: rec, canonicalKey: chKey, fallbackIndex: chIdx) else { return nil }
+            let val = BatchQCEngine.metricValue(for: ch, metric: selectedMetric)
+            guard val.isFinite else { return nil }
+            return BatchPlotFOVPoint(
+                id: rec.uniqueKey,
+                filename: rec.filename,
+                displayName: displayLabels[rec.uniqueKey] ?? rec.filename,
+                condition: rec.condition,
+                value: val,
+                qualityFlag: rec.qualityFlag
+            )
+        }
+
+        return GeometryReader { geo in
+            let topHeight = min(max(264, geo.size.height * 0.48), max(264, geo.size.height - 200))
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    plotCard(
+                        result: result,
+                        groups: groups,
+                        tests: tests,
+                        points: plotPoints,
+                        orderedConditions: orderedConds
+                    )
+                    .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
+
+                    statsSummaryCard(
+                        result: result,
+                        groups: groups,
+                        tests: tests,
+                        orderedConditions: orderedConds
+                    )
+                    .frame(width: min(344, max(276, geo.size.width * 0.34)))
+                    .frame(maxHeight: .infinity)
+                }
+                .padding(12)
+                .frame(height: topHeight)
+
+                Divider().overlay(Darkroom.hairline)
+
+                fovTableSection(
+                    result: result,
+                    orderedConditions: orderedConds
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private func plotCard(
+        result: BatchQCResult,
+        groups: [ConditionGroupSummary],
+        tests: [PairwiseConditionStatTest],
+        points: [BatchPlotFOVPoint],
+        orderedConditions: [String]
+    ) -> some View {
+        let hoveredPoint = hoveredFOVKey.flatMap { key in
+            points.first(where: { $0.id == key })
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(verbatim: "\(activeChannelLabel) · \(selectedMetric.rawValue)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+                    .lineLimit(1)
+
+                if needsRescanForWidenedScope {
+                    Text(verbatim: "\(result.records.count)/\(scopedURLs.count) scanned · \(scannedScope.rawValue)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Darkroom.amber)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                                .fill(Darkroom.amber.opacity(0.14))
+                        )
+                        .fixedSize()
+                }
+
+                Spacer(minLength: 4)
+
+                if let hp = hoveredPoint {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(ConditionAccentPalette.color(forCondition: hp.condition, in: orderedConditions))
+                            .frame(width: 6, height: 6)
+                        Text(verbatim: "\(hp.displayName) · \(BatchPlotFormatter.metricValue(hp.value, metric: selectedMetric))")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(Darkroom.text)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                            .fill(Darkroom.well)
+                    )
+                }
+
+                Button {
+                    exportPlotPNG(result: result, groups: groups, tests: tests, printTheme: false)
+                } label: {
+                    Label("PNG…", systemImage: "photo")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                .fixedSize()
+                .help("Export Box + Beeswarm plot as 2× Retina PNG")
+            }
+
+            if !result.channelWarnings.isEmpty {
+                let summaryWarning = result.channelWarnings.count == 1
+                    ? result.channelWarnings[0]
+                    : "\(result.channelWarnings[0]) (+\(result.channelWarnings.count - 1) more)"
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Darkroom.secondary)
+                    Text(verbatim: summaryWarning)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Darkroom.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                        .fill(Darkroom.well)
+                )
+                .help(result.channelWarnings.joined(separator: "\n"))
+            }
+
+            ConditionBoxBeeswarmPlotView(
+                groups: groups,
+                tests: tests,
+                points: points,
+                orderedConditions: orderedConditions,
+                metric: selectedMetric,
+                statMethod: statMethod,
+                selectedPointID: selectedFOVKey,
+                hoveredPointID: hoveredFOVKey,
+                printTheme: false,
+                onHoverFOV: { hoveredFOVKey = $0 },
+                onSelectFOV: { selectedFOVKey = $0 },
+                onDoubleClickFOV: { key in
+                    if let rec = result.records.first(where: { $0.uniqueKey == key }) {
+                        openFOVInDarkroom(url: rec.url)
+                    }
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Darkroom.well))
+            .clipShape(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl))
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
+    }
+
+    private func statsSummaryCard(
+        result: BatchQCResult,
+        groups: [ConditionGroupSummary],
+        tests: [PairwiseConditionStatTest],
+        orderedConditions: [String]
+    ) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Condition Summary")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+
+                if groups.isEmpty {
+                    Text("No valid measurements for this channel.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Darkroom.tertiary)
+                } else {
+                    VStack(spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text("Condition")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text("N")
+                                .frame(width: 24, alignment: .trailing)
+                            Text("Mean ± SD")
+                                .frame(width: 96, alignment: .trailing)
+                            Text("Median [IQR]")
+                                .frame(width: 104, alignment: .trailing)
+                        }
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .padding(.horizontal, 6)
+
+                        ForEach(groups) { group in
+                            let accent = ConditionAccentPalette.color(forCondition: group.condition, in: orderedConditions)
+                            HStack(spacing: 6) {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(accent)
+                                        .frame(width: 6, height: 6)
+                                    Text(verbatim: group.condition)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(Darkroom.text)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                Text(verbatim: "\(group.n)")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Darkroom.secondary)
+                                    .frame(width: 24, alignment: .trailing)
+
+                                Text(verbatim: "\(BatchPlotFormatter.compact(group.mean)) ± \(BatchPlotFormatter.compact(group.sd))")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Darkroom.text)
+                                    .lineLimit(1)
+                                    .frame(width: 96, alignment: .trailing)
+
+                                Text(verbatim: "\(BatchPlotFormatter.compact(group.median)) [\(BatchPlotFormatter.compact(group.q75 - group.q25))]")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Darkroom.secondary)
+                                    .lineLimit(1)
+                                    .frame(width: 104, alignment: .trailing)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(Darkroom.well.opacity(0.65))
+                            )
+                        }
+                    }
+                }
+
+                Rectangle().fill(Darkroom.hairline).frame(height: 1)
+
+                HStack(spacing: 6) {
+                    Text("Pairwise Comparisons")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                    Spacer(minLength: 4)
+                    if !tests.isEmpty {
+                        Text("Holm-adj p")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Darkroom.secondary)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                                    .fill(Color.white.opacity(0.05))
+                            )
+                            .help("Holm-Bonferroni step-down adjusted p-values across all \(tests.count) pairwise condition comparison\(tests.count == 1 ? "" : "s")")
+                    }
+                }
+
+                if tests.isEmpty {
+                    Text("At least 2 conditions are required for pairwise Welch's t and Mann-Whitney U tests. Reassign conditions in the table below or Folder Lightbox.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(tests) { test in
+                            let activeP = (statMethod == .welch) ? test.welchPValue : test.mannWhitneyPValue
+                            let validActiveP = activeP.flatMap { $0.isFinite ? $0 : nil }
+                            let activeStars = validActiveP.map { BatchQCEngine.significanceStars(for: $0) } ?? "—"
+                            let isSig = (validActiveP ?? 1.0) < 0.05
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(verbatim: "\(test.groupA) vs \(test.groupB)")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(Darkroom.text)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer(minLength: 4)
+                                    Text(verbatim: activeStars)
+                                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(isSig ? WorkbenchPalette.emerald : Darkroom.tertiary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                                                .fill(isSig ? WorkbenchPalette.emerald.opacity(0.14) : Color.white.opacity(0.05))
+                                        )
+                                }
+
+                                HStack(spacing: 10) {
+                                    let fcText = test.foldChange.map { String(format: "%.2f×", $0) } ?? "—"
+                                    Text(verbatim: "FC \(fcText)")
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(Darkroom.secondary)
+
+                                    Text(verbatim: "Welch \(BatchPlotFormatter.pValueShort(test.welchPValue))")
+                                        .font(.system(size: 10.5, weight: statMethod == .welch ? .semibold : .regular, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(statMethod == .welch ? Darkroom.text : Darkroom.tertiary)
+                                        .help("Welch's t · Holm-adj p = \(BatchPlotFormatter.pValueShort(test.welchPValue)) (raw p = \(BatchPlotFormatter.pValueShort(test.welchRawPValue)))")
+
+                                    Text(verbatim: "MWU \(BatchPlotFormatter.pValueShort(test.mannWhitneyPValue))")
+                                        .font(.system(size: 10.5, weight: statMethod == .mannWhitney ? .semibold : .regular, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(statMethod == .mannWhitney ? Darkroom.text : Darkroom.tertiary)
+                                        .help("Mann-Whitney U · Holm-adj p = \(BatchPlotFormatter.pValueShort(test.mannWhitneyPValue)) (raw p = \(BatchPlotFormatter.pValueShort(test.mannWhitneyRawPValue)))")
+                                }
+                                .lineLimit(1)
+                            }
+                            .padding(7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(Darkroom.well.opacity(0.65))
+                            )
+                        }
+                    }
+                }
+
+                if !result.failedFiles.isEmpty {
+                    Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(verbatim: "\(result.failedFiles.count) file\(result.failedFiles.count == 1 ? "" : "s") skipped")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.amber)
+                        ForEach(Array(result.failedFiles.prefix(4).enumerated()), id: \.offset) { _, item in
+                            Text(verbatim: "\(item.filename): \(item.error)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(Darkroom.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                }
+            }
+            .padding(10)
+        }
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
+    }
+
+    // MARK: Sortable Per-FOV Table Section
+
+    private func fovTableSection(
+        result: BatchQCResult,
+        orderedConditions: [String]
+    ) -> some View {
+        let chIdx = safeChannelIndex
+        let chKey = activeChannelKey
+        let activeStd = activeDarkroomStdPath
+        let displayLabels = BatchQCEngine.disambiguatedDisplayLabels(for: result.records, relativeTo: result.folderURL)
+        let recordByKey = Dictionary(
+            result.records.map { ($0.uniqueKey, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let selectedRec = selectedFOVKey.flatMap { recordByKey[$0] }
+        let targetEditRec: BatchFOVRecord? = {
+            if let key = conditionEditKey, let r = recordByKey[key] {
+                return r
+            }
+            return selectedRec
+        }()
+
+        let columns: [ScientificTableColumn] = [
+            ScientificTableColumn(id: "fov", title: "FOV", width: .flexible(min: 148, ideal: 210), alignment: .leading),
+            ScientificTableColumn(id: "condition", title: "Condition", width: .fixed(112), alignment: .leading),
+            ScientificTableColumn(id: "mean", title: "Mean", width: .fixed(74), alignment: .trailing),
+            ScientificTableColumn(id: "bgSub", title: "BG-Sub", width: .fixed(74), alignment: .trailing),
+            ScientificTableColumn(id: "median", title: "Median", width: .fixed(74), alignment: .trailing),
+            ScientificTableColumn(id: "p99", title: "P99", width: .fixed(74), alignment: .trailing),
+            ScientificTableColumn(id: "snr", title: "SNR", width: .fixed(60), alignment: .trailing),
+            ScientificTableColumn(id: "focus", title: "Focus", width: .fixed(78), alignment: .trailing),
+            ScientificTableColumn(id: "sat", title: "Sat %", width: .fixed(62), alignment: .trailing),
+            ScientificTableColumn(id: "qc", title: "QC Status", width: .fixed(92), alignment: .center),
+        ]
+
+        let rows: [ScientificTableRow] = result.records.map { rec in
+            let ch = matchingChannel(in: rec, canonicalKey: chKey, fallbackIndex: chIdx)
+            let condColor = ConditionAccentPalette.color(forCondition: rec.condition, in: orderedConditions)
+            let isOpenNow = rec.uniqueKey == activeStd
+            let fovDisplayLabel = displayLabels[rec.uniqueKey] ?? rec.filename
+            let satVal = ch?.saturatedPercent ?? rec.maxSaturatedPercent
+            let satColor: Color? = satVal > 0.5 ? WorkbenchPalette.red : (satVal > 0.1 ? Darkroom.amber : nil)
+            let qcBadgeColor: Color = {
+                switch rec.qualityFlag {
+                case "OK": return WorkbenchPalette.emerald
+                case "Saturated": return WorkbenchPalette.red
+                default: return Darkroom.amber
+                }
+            }()
+            let qcRank: Double = {
+                switch rec.qualityFlag {
+                case "Saturated": return 3
+                case "Low Focus": return 2
+                case "Low SNR": return 1
+                default: return 0
+                }
+            }()
+
+            var cells: [String: ScientificCellContent] = [
+                "fov": ScientificCellContent(
+                    fovDisplayLabel,
+                    dotColor: isOpenNow ? WorkbenchPalette.emerald : nil,
+                    textColor: isOpenNow ? Color.white.opacity(0.98) : Darkroom.text,
+                    isBold: isOpenNow,
+                    sortText: fovDisplayLabel,
+                    help: isOpenNow ? "Currently open in Darkroom (\(fovDisplayLabel))" : "Double-click to open \(fovDisplayLabel) in Darkroom"
+                ),
+                "condition": ScientificCellContent(
+                    rec.condition,
+                    dotColor: condColor,
+                    textColor: Darkroom.text,
+                    sortText: rec.condition
+                ),
+                "qc": ScientificCellContent(
+                    "",
+                    badge: ScientificCellBadge(rec.qualityFlag, color: qcBadgeColor),
+                    sortNumber: qcRank,
+                    sortText: rec.qualityFlag
+                ),
+            ]
+
+            if let ch {
+                cells["mean"] = ScientificCellContent(BatchPlotFormatter.compact(ch.mean), isMonospaced: true, sortNumber: ch.mean)
+                cells["bgSub"] = ScientificCellContent(BatchPlotFormatter.compact(ch.correctedMean), isMonospaced: true, sortNumber: ch.correctedMean)
+                cells["median"] = ScientificCellContent(BatchPlotFormatter.compact(ch.median), isMonospaced: true, sortNumber: ch.median)
+                cells["p99"] = ScientificCellContent(BatchPlotFormatter.compact(ch.p99), isMonospaced: true, sortNumber: ch.p99)
+                cells["snr"] = ScientificCellContent(String(format: "%.1f", ch.estimatedSNR), isMonospaced: true, sortNumber: ch.estimatedSNR)
+                cells["focus"] = ScientificCellContent(BatchPlotFormatter.compact(ch.focusSharpness), isMonospaced: true, sortNumber: ch.focusSharpness)
+                cells["sat"] = ScientificCellContent(String(format: "%.2f%%", ch.saturatedPercent), textColor: satColor, isMonospaced: true, sortNumber: ch.saturatedPercent)
+            } else {
+                cells["mean"] = .dash
+                cells["bgSub"] = .dash
+                cells["median"] = .dash
+                cells["p99"] = .dash
+                cells["snr"] = .dash
+                cells["focus"] = .dash
+                cells["sat"] = ScientificCellContent(String(format: "%.2f%%", rec.maxSaturatedPercent), textColor: satColor, isMonospaced: true, sortNumber: rec.maxSaturatedPercent)
+            }
+
+            return ScientificTableRow(
+                id: rec.uniqueKey,
+                cells: cells,
+                isFlagged: rec.qualityFlag != "OK"
+            )
+        }
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                let tableCountTitle = needsRescanForWidenedScope
+                    ? "Per-FOV QC Table (\(result.records.count) of \(scopedURLs.count) — \(scannedScope.rawValue) scan)"
+                    : "Per-FOV QC Table (\(result.records.count))"
+                Text(verbatim: tableCountTitle)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+
+                Text("Double-click row to open in Darkroom")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                if let rec = selectedRec {
+                    Button {
+                        openFOVInDarkroom(url: rec.url)
+                    } label: {
+                        Label("Open FOV", systemImage: "arrow.up.forward.square")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .fixedSize()
+                }
+
+                Button {
+                    if let rec = selectedRec ?? result.records.first {
+                        selectedFOVKey = rec.uniqueKey
+                        conditionEditKey = rec.uniqueKey
+                        conditionDraft = rec.condition
+                        showConditionPopover = true
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if let rec = selectedRec {
+                            Circle()
+                                .fill(ConditionAccentPalette.color(forCondition: rec.condition, in: orderedConditions))
+                                .frame(width: 6, height: 6)
+                            Text(verbatim: "Condition: \(rec.condition)")
+                                .lineLimit(1)
+                        } else {
+                            Image(systemName: "tag")
+                                .font(.system(size: 10))
+                            Text("Set Condition…")
+                        }
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: showConditionPopover))
+                .fixedSize()
+                .disabled(result.records.isEmpty)
+                .help(selectedRec.map { "Reassign condition for \(displayLabels[$0.uniqueKey] ?? $0.filename) (saved to folder triage)" } ?? "Select a row to reassign its condition")
+                .popover(isPresented: $showConditionPopover, arrowEdge: .top) {
+                    if let editRec = targetEditRec {
+                        conditionEditPopover(
+                            record: editRec,
+                            displayName: displayLabels[editRec.uniqueKey] ?? editRec.filename,
+                            orderedConditions: orderedConditions
+                        )
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(Darkroom.sidebar.opacity(0.60))
+
+            Divider().overlay(Darkroom.hairline)
+
+            ScientificDataTable(
+                columns: columns,
+                rows: rows,
+                sortSpec: $tableSortSpec,
+                selectedRowID: selectedFOVKey,
+                onSelectRow: { row in
+                    selectedFOVKey = row.id
+                },
+                onDoubleClickRow: { row in
+                    if let rec = recordByKey[row.id] {
+                        openFOVInDarkroom(url: rec.url)
+                    }
+                },
+                emptyTitle: "No FOV measurements",
+                emptySubtitle: "Click Scan Folder above to measure every FOV in the selected scope."
+            ) { row in
+                if let rec = recordByKey[row.id] {
+                    Button("Open in Darkroom") {
+                        openFOVInDarkroom(url: rec.url)
+                    }
+                    Button("Compare 2-Up with Current") {
+                        model.openFolderTwoUpCompare(partnerURL: rec.url, lockContrast: true)
+                        model.bringMainWindowToFront()
+                    }
+                    .disabled(model.bundle == nil || rec.uniqueKey == activeStd)
+                    Divider()
+                    Button("Set Condition…") {
+                        selectedFOVKey = rec.uniqueKey
+                        conditionEditKey = rec.uniqueKey
+                        conditionDraft = rec.condition
+                        showConditionPopover = true
+                    }
+                    Menu("Assign Condition") {
+                        ForEach(orderedConditions, id: \.self) { cond in
+                            Button(cond) {
+                                reassignCondition(cond, for: rec.url)
+                            }
+                        }
+                        if !orderedConditions.isEmpty {
+                            Divider()
+                        }
+                        Button("Reset to Auto-Inferred") {
+                            reassignCondition(nil, for: rec.url)
+                        }
+                    }
+                    Divider()
+                    Button("Pick FOV") {
+                        updateBatchTriageEntry(for: rec.url) { $0.flag = .picked }
+                    }
+                    Button("Reject FOV") {
+                        updateBatchTriageEntry(for: rec.url) { $0.flag = .rejected }
+                    }
+                    Button("Unflag FOV") {
+                        updateBatchTriageEntry(for: rec.url) { $0.flag = .none }
+                    }
+                    Divider()
+                    Button("Reveal in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([rec.url])
+                    }
+                }
+            }
+        }
+    }
+
+    private func conditionEditPopover(
+        record: BatchFOVRecord,
+        displayName: String,
+        orderedConditions: [String]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(verbatim: "Condition for \(displayName)")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Darkroom.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            HStack(spacing: 6) {
+                TextField("Condition name…", text: $conditionDraft)
+                    .darkroomField(height: 26)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Darkroom.text)
+                    .focused($isConditionDraftFocused)
+                    .onSubmit {
+                        let trimmed = conditionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            reassignCondition(trimmed, for: record.url)
+                            isConditionDraftFocused = false
+                            showConditionPopover = false
+                        }
+                    }
+                    .onExitCommand {
+                        isConditionDraftFocused = false
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                        showConditionPopover = false
+                    }
+                Button("Apply") {
+                    let trimmed = conditionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        reassignCondition(trimmed, for: record.url)
+                        isConditionDraftFocused = false
+                        showConditionPopover = false
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .fixedSize()
+                .disabled(conditionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            if !orderedConditions.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Existing conditions")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Darkroom.tertiary)
+                    ForEach(orderedConditions, id: \.self) { cond in
+                        let accent = ConditionAccentPalette.color(forCondition: cond, in: orderedConditions)
+                        Button {
+                            reassignCondition(cond, for: record.url)
+                            isConditionDraftFocused = false
+                            showConditionPopover = false
+                        } label: {
+                            HStack(spacing: 7) {
+                                Circle()
+                                    .fill(accent)
+                                    .frame(width: 6.5, height: 6.5)
+                                Text(verbatim: cond)
+                                    .font(.system(size: 11.5, weight: cond == record.condition ? .semibold : .regular))
+                                    .foregroundStyle(Darkroom.text)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if cond == record.condition {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(WorkbenchPalette.emerald)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(cond == record.condition ? 0.09 : 0.04)))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Divider().overlay(Darkroom.hairline)
+
+            HStack {
+                Button("Reset to Auto") {
+                    reassignCondition(nil, for: record.url)
+                    isConditionDraftFocused = false
+                    showConditionPopover = false
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                Spacer()
+                Button("Cancel") {
+                    isConditionDraftFocused = false
+                    showConditionPopover = false
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+            }
+        }
+        .padding(12)
+        .frame(width: 268)
+        .background(Darkroom.card)
+        .preferredColorScheme(.dark)
+        .onExitCommand {
+            isConditionDraftFocused = false
+            NSApp.keyWindow?.makeFirstResponder(nil)
+            showConditionPopover = false
+        }
+    }
+
+    // MARK: Actions
+
+    private func initializeSmartScopeIfNeeded() {
+        guard !userSelectedScope else { return }
+        let counts = triageCounts
+        if counts.picked > 0 {
+            scope = .picked
+        } else if counts.rejected > 0 {
+            scope = .nonRejected
+        } else {
+            scope = .all
+        }
+    }
+
+    private func startScan() {
+        let urls = scopedURLs
+        let scanScope = scope
+        guard !urls.isEmpty, let folderURL = activeFolderURL else { return }
+
+        cancelScan()
+        let relay = scanRelay
+        relay.activeToken &+= 1
+        let myToken = relay.activeToken
+        isScanning = true
+        relay.completed = 0
+        relay.total = urls.count
+        relay.currentFilename = urls.first?.lastPathComponent ?? ""
+
+        var conditionsByPath: [String: String] = [:]
+        for url in urls {
+            let explicit = model.folderTriageManifest.entry(for: url, relativeTo: folderURL).condition?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let explicit, !explicit.isEmpty {
+                conditionsByPath[FolderTriageStore.standardizedPath(for: url)] = explicit
+            }
+        }
+        let frozenConditionsByPath = conditionsByPath
+
+        scanTask = Task {
+            let result = await BatchQCEngine.scan(
+                urls: urls,
+                folderURL: folderURL,
+                conditionsByPath: frozenConditionsByPath,
+                maxConcurrency: 4
+            ) { completed, total, filename in
+                Task { @MainActor in
+                    guard relay.activeToken == myToken else { return }
+                    relay.completed = completed
+                    relay.total = total
+                    relay.currentFilename = filename
+                }
+            }
+            guard !Task.isCancelled else { return }
+            guard relay.activeToken == myToken else { return }
+            isScanning = false
+            scanResult = result
+            scannedScope = scanScope
+            if selectedChannelIndex >= max(1, result.channelLabels.count) {
+                selectedChannelIndex = 0
+            }
+            if let first = result.records.first, selectedFOVKey == nil {
+                selectedFOVKey = first.uniqueKey
+            }
+            model.flashStatus("Batch QC scanned \(result.records.count) FOV\(result.records.count == 1 ? "" : "s")")
+        }
+    }
+
+    private func cancelScan() {
+        scanTask?.cancel()
+        scanTask = nil
+        scanRelay.activeToken &+= 1
+        isScanning = false
+    }
+
+    private func openFOVInDarkroom(url: URL) {
+        let std = url.standardizedFileURL.resolvingSymlinksInPath().path
+        if let idx = model.folderTIFFs.firstIndex(where: {
+            $0.standardizedFileURL.resolvingSymlinksInPath().path == std
+        }) {
+            model.openFolderImage(at: idx)
+            model.bringMainWindowToFront()
+        } else {
+            let appModel = model
+            model.confirmDiscardUnsavedWorkIfNeeded {
+                appModel.open(urls: [url], isFolderStep: true)
+                appModel.bringMainWindowToFront()
+            }
+        }
+    }
+
+    private func updateBatchTriageEntry(for url: URL, _ mutate: (inout FOVTriageEntry) -> Void) {
+        let rootFolder = activeFolderURL
+        let entryKey = FolderTriageStore.entryKey(for: url, relativeTo: rootFolder)
+        let isDuplicateName = duplicateFilenameSet.contains(url.lastPathComponent)
+
+        // Single-folder, non-colliding direct child: delegate to AppModel's canonical save queue.
+        if !isDuplicateName && entryKey == url.lastPathComponent {
+            model.updateTriageEntry(for: url, mutate)
+            return
+        }
+
+        // Duplicate filename or subfolder/multi-folder queue: key uniquely by standardized/relative path
+        // so triage flags and condition assignments never collide across files sharing a filename.
+        var entry = model.folderTriageManifest.entry(for: url, relativeTo: rootFolder)
+        mutate(&entry)
+        let stdPath = FolderTriageStore.standardizedPath(for: url)
+        let memKey = isDuplicateName ? stdPath : entryKey
+        let entryIsEmpty = entry.isEmpty
+
+        if entryIsEmpty {
+            model.folderTriageManifest.entries.removeValue(forKey: memKey)
+            if entryKey != memKey && entryKey != url.lastPathComponent {
+                model.folderTriageManifest.entries.removeValue(forKey: entryKey)
+            }
+            if let rootFolder,
+               FolderTriageStore.relativePath(for: url, relativeTo: rootFolder) == url.lastPathComponent {
+                model.folderTriageManifest.entries.removeValue(forKey: url.lastPathComponent)
+            }
+        } else {
+            model.folderTriageManifest.entries[memKey] = entry
+        }
+
+        let isMultiFolderQueue = (model.customBrowseURLs?.isEmpty == false)
+        let targetFolder: URL
+        let diskKey: String
+        if !isMultiFolderQueue,
+           let rootFolder,
+           let rel = FolderTriageStore.relativePath(for: url, relativeTo: rootFolder) {
+            targetFolder = rootFolder
+            diskKey = rel
+        } else {
+            targetFolder = url.deletingLastPathComponent()
+            diskKey = url.lastPathComponent
+        }
+
+        let frozenEntry = entry
+        let prevSave = batchTriageSaveTask
+        batchTriageSaveTask = Task {
+            _ = await prevSave?.value
+            let saveError: String? = await Task.detached(priority: .utility) {
+                do {
+                    var disk = FolderTriageStore.load(forFolder: targetFolder)
+                    if entryIsEmpty {
+                        disk.entries.removeValue(forKey: diskKey)
+                    } else {
+                        disk.entries[diskKey] = frozenEntry
+                    }
+                    try FolderTriageStore.save(disk.pruningEmptyEntries(), forFolder: targetFolder)
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            }.value
+            if let saveError {
+                model.flashStatus("Could not save triage metadata: \(saveError)")
+            }
+        }
+    }
+
+    private func reassignCondition(_ newCondition: String?, for url: URL) {
+        let cleaned = newCondition?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stored = (cleaned?.isEmpty == false) ? cleaned : nil
+        let label = displayLabel(for: url, in: scanResult?.records)
+        updateBatchTriageEntry(for: url) { entry in
+            entry.condition = stored
+        }
+        if let stored {
+            model.flashStatus("\(label) → “\(stored)”")
+        } else {
+            model.flashStatus("\(label) → auto-inferred condition")
+        }
+    }
+
+    private func renderPlotPNGData(
+        result: BatchQCResult,
+        groups: [ConditionGroupSummary],
+        tests: [PairwiseConditionStatTest],
+        printTheme: Bool
+    ) -> Data? {
+        let chIdx = safeChannelIndex
+        let chKey = activeChannelKey
+        let orderedConds = groups.map(\.condition)
+        let displayLabels = BatchQCEngine.disambiguatedDisplayLabels(for: result.records, relativeTo: result.folderURL)
+        let points: [BatchPlotFOVPoint] = result.records.compactMap { rec in
+            guard let ch = matchingChannel(in: rec, canonicalKey: chKey, fallbackIndex: chIdx) else { return nil }
+            let val = BatchQCEngine.metricValue(for: ch, metric: selectedMetric)
+            guard val.isFinite else { return nil }
+            return BatchPlotFOVPoint(
+                id: rec.uniqueKey,
+                filename: rec.filename,
+                displayName: displayLabels[rec.uniqueKey] ?? rec.filename,
+                condition: rec.condition,
+                value: val,
+                qualityFlag: rec.qualityFlag
+            )
+        }
+        let effectiveScopeLabel: String = needsRescanForWidenedScope
+            ? "\(scannedScope.rawValue) subset (\(points.count)/\(scopedURLs.count) in \(scope.rawValue))"
+            : scope.rawValue
+        let statSuffix = tests.isEmpty ? statMethod.rawValue : "\(statMethod.rawValue) (Holm-adj p)"
+        let exportView = BatchPlotExportCard(
+            title: "\(activeChannelLabel) — \(selectedMetric.rawValue)",
+            subtitle: "\(folderDisplayName) · \(effectiveScopeLabel) · N = \(points.count) FOV\(points.count == 1 ? "" : "s") · \(statSuffix)",
+            groups: groups,
+            tests: tests,
+            points: points,
+            orderedConditions: orderedConds,
+            metric: selectedMetric,
+            statMethod: statMethod,
+            printTheme: printTheme
+        )
+        let renderer = ImageRenderer(content: exportView)
+        renderer.scale = 2.0
+        guard let cgImage = renderer.cgImage else { return nil }
+        return HeadlessExporter.encodePNGData(cgImage, dpi: 300.0)
+    }
+
+    private func exportPlotPNG(
+        result: BatchQCResult,
+        groups: [ConditionGroupSummary],
+        tests: [PairwiseConditionStatTest],
+        printTheme: Bool
+    ) {
+        guard let pngData = renderPlotPNGData(result: result, groups: groups, tests: tests, printTheme: printTheme) else {
+            model.flashStatus("Could not render plot PNG")
+            return
+        }
+        let themeSuffix = printTheme ? "print" : "dark"
+        let metricSlug = selectedMetric.rawValue
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "_")
+            .replacingOccurrences(of: "%", with: "pct")
+        let panel = NSSavePanel()
+        panel.title = "Export Batch Condition Plot PNG"
+        panel.nameFieldStringValue = "\(folderDisplayName)_\(metricSlug)_\(themeSuffix).png"
+        panel.allowedContentTypes = [.png]
+        panel.canCreateDirectories = true
+        panel.directoryURL = activeFolderURL
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try pngData.write(to: url, options: .atomic)
+            model.flashStatus("Exported plot PNG to \(url.lastPathComponent)")
+        } catch {
+            model.flashStatus("Export failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func copyPlotPNG(
+        result: BatchQCResult,
+        groups: [ConditionGroupSummary],
+        tests: [PairwiseConditionStatTest],
+        printTheme: Bool
+    ) {
+        guard let pngData = renderPlotPNGData(result: result, groups: groups, tests: tests, printTheme: printTheme) else {
+            model.flashStatus("Could not render plot PNG")
+            return
+        }
+        ClipboardAndSaveHelper.copyData(
+            pngData,
+            type: .png,
+            status: "Copied 2× Retina Condition Plot PNG",
+            model: model
+        )
+    }
+}
+
+// MARK: - Formatting & Deterministic Beeswarm Geometry Engine
+
+private enum BatchPlotFormatter {
+    static func compact(_ v: Double) -> String {
+        guard v.isFinite else { return "—" }
+        let a = abs(v)
+        if a == 0 { return "0" }
+        if a >= 100_000 || a < 0.01 { return String(format: "%.2e", v) }
+        if a >= 1000 { return String(format: "%.0f", v) }
+        if a >= 100 { return String(format: "%.1f", v) }
+        return String(format: "%.2f", v)
+    }
+
+    static func metricValue(_ v: Double, metric: BatchQCMetricKind) -> String {
+        switch metric {
+        case .saturatedPct:
+            return String(format: "%.2f%%", v)
+        case .snr:
+            return String(format: "%.2f", v)
+        default:
+            return compact(v)
+        }
+    }
+
+    static func pValueLabel(_ p: Double?, adjusted: Bool = false) -> String {
+        let prefix = adjusted ? "p_adj" : "p"
+        guard let p, p.isFinite else { return "\(prefix) = —" }
+        if p < 0.0001 { return "\(prefix) < 0.0001" }
+        if p < 0.01 { return String(format: "%@ = %.4f", prefix, p) }
+        return String(format: "%@ = %.3f", prefix, p)
+    }
+
+    static func pValueShort(_ p: Double?) -> String {
+        guard let p, p.isFinite else { return "—" }
+        if p < 0.0001 { return "<1e-4" }
+        if p < 0.01 { return String(format: "%.4f", p) }
+        return String(format: "%.3f", p)
+    }
+
+    static func niceTicks(minVal: Double, maxVal: Double, targetCount: Int = 5) -> [Double] {
+        guard minVal.isFinite, maxVal.isFinite else { return [0, 1] }
+        let span = maxVal - minVal
+        guard span > 1e-12 else {
+            let base = minVal
+            return [base - 1, base, base + 1]
+        }
+        let rawStep = span / Double(max(2, targetCount - 1))
+        let mag = pow(10.0, floor(log10(rawStep)))
+        let norm = rawStep / mag
+        let niceNorm: Double
+        if norm <= 1.2 { niceNorm = 1.0 }
+        else if norm <= 2.2 { niceNorm = 2.0 }
+        else if norm <= 3.0 { niceNorm = 2.5 }
+        else if norm <= 6.0 { niceNorm = 5.0 }
+        else { niceNorm = 10.0 }
+        let step = niceNorm * mag
+        let start = floor(minVal / step) * step
+        var ticks: [Double] = []
+        var cur = start
+        var safety = 0
+        while cur <= maxVal + step * 0.5 && safety < 24 {
+            if cur >= minVal - step * 0.001 && cur <= maxVal + step * 0.001 {
+                ticks.append(abs(cur) < step * 1e-9 ? 0.0 : cur)
+            }
+            cur += step
+            safety += 1
+        }
+        return ticks.isEmpty ? [minVal, maxVal] : ticks
+    }
+}
+
+private struct PlacedBeeswarmDot: Identifiable {
+    let id: String
+    let point: BatchPlotFOVPoint
+    let center: CGPoint
+    let accent: Color
+}
+
+private struct PlacedSignificanceBracket {
+    let xA: CGFloat
+    let xB: CGFloat
+    let y: CGFloat
+    let stars: String
+    let pText: String
+    let isSignificant: Bool
+}
+
+private struct BatchPlotGeometry {
+    let plotRect: CGRect
+    let dataMin: Double
+    let dataMax: Double
+    let yAxisMax: Double
+    let ticks: [Double]
+    let groupCentersX: [CGFloat]
+    let boxWidth: CGFloat
+    let dots: [PlacedBeeswarmDot]
+    let brackets: [PlacedSignificanceBracket]
+
+    func yPosition(for value: Double) -> CGFloat {
+        let span = max(1e-9, yAxisMax - dataMin)
+        let frac = min(1.0, max(0.0, (value - dataMin) / span))
+        return plotRect.maxY - CGFloat(frac) * plotRect.height
+    }
+}
+
+private enum BatchBeeswarmLayout {
+    static func compute(
+        size: CGSize,
+        groups: [ConditionGroupSummary],
+        tests: [PairwiseConditionStatTest],
+        points: [BatchPlotFOVPoint],
+        orderedConditions: [String],
+        statMethod: BatchQCStatMethod
+    ) -> BatchPlotGeometry {
+        let leftPad: CGFloat = 58
+        let rightPad: CGFloat = 18
+        let topPad: CGFloat = 16
+        let bottomPad: CGFloat = 34
+        let plotW = max(40, size.width - leftPad - rightPad)
+        let plotH = max(40, size.height - topPad - bottomPad)
+        let plotRect = CGRect(x: leftPad, y: topPad, width: plotW, height: plotH)
+
+        let values = points.map(\.value).filter(\.isFinite)
+        let rawMin = values.min() ?? 0.0
+        let rawMax = values.max() ?? 1.0
+        let dataMin: Double
+        let dataMax: Double
+        if values.isEmpty || (rawMax - rawMin) <= 1e-12 {
+            if abs(rawMin) <= 1e-12 {
+                dataMin = 0.0
+                dataMax = 1.0
+            } else {
+                let pad = max(1.0, abs(rawMin) * 0.1)
+                dataMin = rawMin - pad
+                dataMax = rawMin + pad
+            }
+        } else {
+            let rawSpan = rawMax - rawMin
+            dataMin = rawMin >= 0 ? max(0.0, rawMin - rawSpan * 0.08) : (rawMin - rawSpan * 0.08)
+            dataMax = rawMax + rawSpan * 0.10
+        }
+
+        // Select cleanly stacked brackets capped to available vertical headroom (preferring significant pairs, then shortest spans first)
+        let groupIndexByName = Dictionary(
+            groups.enumerated().map { ($0.element.condition, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        struct BracketCandidate {
+            let idxA: Int
+            let idxB: Int
+            let pValue: Double
+            let stars: String
+            let span: Int
+            let isSignificant: Bool
+        }
+        let candidates: [BracketCandidate] = tests.compactMap { t in
+            guard let iA = groupIndexByName[t.groupA], let iB = groupIndexByName[t.groupB] else { return nil }
+            let p = (statMethod == .welch) ? t.welchPValue : t.mannWhitneyPValue
+            guard let p, p.isFinite else { return nil }
+            let lo = min(iA, iB), hi = max(iA, iB)
+            return BracketCandidate(
+                idxA: lo,
+                idxB: hi,
+                pValue: p,
+                stars: BatchQCEngine.significanceStars(for: p),
+                span: hi - lo,
+                isSignificant: p < 0.05
+            )
+        }
+        let prioritized = candidates.sorted { lhs, rhs in
+            if lhs.isSignificant != rhs.isSignificant { return lhs.isSignificant }
+            if lhs.span != rhs.span { return lhs.span < rhs.span }
+            return lhs.pValue < rhs.pValue
+        }
+        let bracketTierPx: CGFloat = 24
+        let maxBrackets = min(4, max(1, Int((plotH * 0.45 - 10) / bracketTierPx)))
+        let chosen = Array(prioritized.prefix(maxBrackets)).sorted { lhs, rhs in
+            if lhs.span != rhs.span { return lhs.span < rhs.span }
+            return lhs.idxA < rhs.idxA
+        }
+
+        let bracketAreaPx: CGFloat = chosen.isEmpty ? 6 : CGFloat(chosen.count) * bracketTierPx + 10
+        let dataBandRatio = max(0.45, Double(max(24, plotH - bracketAreaPx)) / Double(max(1, plotH)))
+        let yAxisMax = dataMin + (dataMax - dataMin) / dataBandRatio
+
+        let ticks = BatchPlotFormatter.niceTicks(minVal: dataMin, maxVal: dataMax, targetCount: 5)
+
+        let nGroups = max(1, groups.count)
+        let slotW = plotW / CGFloat(nGroups)
+        let boxW = min(56, max(20, slotW * 0.42))
+        let centersX: [CGFloat] = groups.indices.map { idx in
+            plotRect.minX + slotW * (CGFloat(idx) + 0.5)
+        }
+
+        func yFor(_ val: Double) -> CGFloat {
+            let span = max(1e-9, yAxisMax - dataMin)
+            let frac = min(1.0, max(0.0, (val - dataMin) / span))
+            return plotRect.maxY - CGFloat(frac) * plotRect.height
+        }
+
+        // Deterministic collision-avoiding symmetrical beeswarm placement per condition
+        var placedDots: [PlacedBeeswarmDot] = []
+        placedDots.reserveCapacity(points.count)
+        let dotSpacing: CGFloat = 8.4
+        let maxJitter = max(6, boxW * 0.46)
+
+        for (gIdx, group) in groups.enumerated() {
+            let cx = centersX[gIdx]
+            let accent = ConditionAccentPalette.color(forCondition: group.condition, in: orderedConditions)
+            let groupPts = points
+                .filter { $0.condition == group.condition }
+                .sorted { lhs, rhs in
+                    if lhs.value != rhs.value { return lhs.value < rhs.value }
+                    return lhs.id < rhs.id
+                }
+            var occupied: [CGPoint] = []
+            occupied.reserveCapacity(groupPts.count)
+
+            for pt in groupPts {
+                let py = yFor(pt.value)
+                var bestX = cx
+                var foundClear = false
+                let steps = max(1, Int(ceil(maxJitter / 3.0)))
+                for k in 0...steps {
+                    let offsets: [CGFloat] = (k == 0) ? [0] : [CGFloat(k) * 3.0, -CGFloat(k) * 3.0]
+                    for dx in offsets {
+                        if abs(dx) > maxJitter { continue }
+                        let candX = cx + dx
+                        let collides = occupied.contains { existing in
+                            hypot(existing.x - candX, existing.y - py) < dotSpacing
+                        }
+                        if !collides {
+                            bestX = candX
+                            foundClear = true
+                            break
+                        }
+                    }
+                    if foundClear { break }
+                }
+                if !foundClear {
+                    let hashSign: CGFloat = ((pt.id.hashValue & 1) == 0) ? 1.0 : -1.0
+                    let frac = CGFloat(abs(pt.id.hashValue % 100)) / 100.0
+                    bestX = cx + hashSign * frac * maxJitter
+                }
+                let center = CGPoint(x: bestX, y: py)
+                occupied.append(center)
+                placedDots.append(PlacedBeeswarmDot(id: pt.id, point: pt, center: center, accent: accent))
+            }
+        }
+
+        // Place significance brackets neatly above the highest data value
+        let topDataY = yFor(rawMax)
+        let useAdjustedLabel = tests.count > 1
+        var placedBrackets: [PlacedSignificanceBracket] = []
+        for (tier, cand) in chosen.enumerated() {
+            guard centersX.indices.contains(cand.idxA), centersX.indices.contains(cand.idxB) else { continue }
+            let y = max(plotRect.minY + 14, topDataY - 12 - CGFloat(tier) * bracketTierPx)
+            placedBrackets.append(PlacedSignificanceBracket(
+                xA: centersX[cand.idxA],
+                xB: centersX[cand.idxB],
+                y: y,
+                stars: cand.stars,
+                pText: BatchPlotFormatter.pValueLabel(cand.pValue, adjusted: useAdjustedLabel),
+                isSignificant: cand.isSignificant
+            ))
+        }
+
+        return BatchPlotGeometry(
+            plotRect: plotRect,
+            dataMin: dataMin,
+            dataMax: dataMax,
+            yAxisMax: yAxisMax,
+            ticks: ticks,
+            groupCentersX: centersX,
+            boxWidth: boxW,
+            dots: placedDots,
+            brackets: placedBrackets
+        )
+    }
+}
+
+// MARK: - Interactive Live Box + Beeswarm Canvas Plot
+
+private struct ConditionBoxBeeswarmPlotView: View {
+    let groups: [ConditionGroupSummary]
+    let tests: [PairwiseConditionStatTest]
+    let points: [BatchPlotFOVPoint]
+    let orderedConditions: [String]
+    let metric: BatchQCMetricKind
+    let statMethod: BatchQCStatMethod
+    let selectedPointID: String?
+    let hoveredPointID: String?
+    let printTheme: Bool
+    let onHoverFOV: (String?) -> Void
+    let onSelectFOV: (String) -> Void
+    let onDoubleClickFOV: (String) -> Void
+
+    private func hitTestDot(at location: CGPoint, in size: CGSize) -> PlacedBeeswarmDot? {
+        guard size.width > 40, size.height > 40, !groups.isEmpty else { return nil }
+        let geom = BatchBeeswarmLayout.compute(
+            size: size,
+            groups: groups,
+            tests: tests,
+            points: points,
+            orderedConditions: orderedConditions,
+            statMethod: statMethod
+        )
+        var best: PlacedBeeswarmDot?
+        var bestDist: CGFloat = 14.0
+        for dot in geom.dots {
+            let d = hypot(dot.center.x - location.x, dot.center.y - location.y)
+            if d < bestDist {
+                bestDist = d
+                best = dot
+            }
+        }
+        return best
+    }
+
+    var body: some View {
+        let gridColor = printTheme ? Color.black.opacity(0.08) : Color.white.opacity(0.06)
+        let axisColor = printTheme ? Color.black.opacity(0.32) : Color.white.opacity(0.20)
+        let labelPrimary = printTheme ? Color.black.opacity(0.88) : Darkroom.text
+        let labelSecondary = printTheme ? Color.black.opacity(0.60) : Darkroom.secondary
+        let labelMuted = printTheme ? Color.black.opacity(0.45) : Darkroom.tertiary
+        let medianColor = printTheme ? Color.black.opacity(0.92) : Color.white.opacity(0.95)
+        let dotHalo = printTheme ? Color.white : Darkroom.well
+
+        GeometryReader { geo in
+            let size = geo.size
+            Canvas { ctx, canvasSize in
+                guard canvasSize.width > 60, canvasSize.height > 60 else { return }
+                if groups.isEmpty {
+                    let msg = ctx.resolve(
+                        Text("No numeric data to plot")
+                            .font(.system(size: 12))
+                            .foregroundStyle(labelMuted)
+                    )
+                    ctx.draw(msg, at: CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5), anchor: .center)
+                    return
+                }
+
+                let geom = BatchBeeswarmLayout.compute(
+                    size: canvasSize,
+                    groups: groups,
+                    tests: tests,
+                    points: points,
+                    orderedConditions: orderedConditions,
+                    statMethod: statMethod
+                )
+                let rect = geom.plotRect
+
+                // Horizontal gridlines & Y ticks
+                for tick in geom.ticks {
+                    let y = geom.yPosition(for: tick)
+                    guard y >= rect.minY - 2 && y <= rect.maxY + 2 else { continue }
+                    var line = Path()
+                    line.move(to: CGPoint(x: rect.minX, y: y))
+                    line.addLine(to: CGPoint(x: rect.maxX, y: y))
+                    ctx.stroke(line, with: .color(gridColor), lineWidth: 0.75)
+
+                    let tickLabel = ctx.resolve(
+                        Text(verbatim: BatchPlotFormatter.compact(tick))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(labelMuted)
+                    )
+                    ctx.draw(tickLabel, at: CGPoint(x: rect.minX - 7, y: y), anchor: .trailing)
+                }
+
+                // L-shaped clean axes
+                var axes = Path()
+                axes.move(to: CGPoint(x: rect.minX, y: rect.minY))
+                axes.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+                axes.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+                ctx.stroke(axes, with: .color(axisColor), lineWidth: 1.0)
+
+                // Subtle Y-axis metric caption at top-left of plot axis
+                let yMetricCaption = ctx.resolve(
+                    Text(verbatim: metric.rawValue)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(labelMuted)
+                )
+                ctx.draw(yMetricCaption, at: CGPoint(x: rect.minX + 6, y: rect.minY + 2), anchor: .topLeading)
+
+                if !geom.brackets.isEmpty && tests.count > 1 {
+                    let holmCaption = ctx.resolve(
+                        Text("Holm-adj p")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(labelMuted)
+                    )
+                    ctx.draw(holmCaption, at: CGPoint(x: rect.maxX - 4, y: rect.minY + 2), anchor: .topTrailing)
+                }
+
+                // Per-condition box plots (whiskers + IQR box + bold median + X label)
+                for (idx, group) in groups.enumerated() {
+                    let cx = geom.groupCentersX[idx]
+                    let accent = ConditionAccentPalette.color(forCondition: group.condition, in: orderedConditions)
+                    let yMin = geom.yPosition(for: group.minVal)
+                    let yMax = geom.yPosition(for: group.maxVal)
+                    let yQ25 = geom.yPosition(for: group.q25)
+                    let yQ75 = geom.yPosition(for: group.q75)
+                    let yMed = geom.yPosition(for: group.median)
+
+                    // Whiskers
+                    var whisker = Path()
+                    whisker.move(to: CGPoint(x: cx, y: yMin))
+                    whisker.addLine(to: CGPoint(x: cx, y: yMax))
+                    let capHalf = geom.boxWidth * 0.24
+                    whisker.move(to: CGPoint(x: cx - capHalf, y: yMin))
+                    whisker.addLine(to: CGPoint(x: cx + capHalf, y: yMin))
+                    whisker.move(to: CGPoint(x: cx - capHalf, y: yMax))
+                    whisker.addLine(to: CGPoint(x: cx + capHalf, y: yMax))
+                    ctx.stroke(whisker, with: .color(accent.opacity(printTheme ? 0.78 : 0.65)), lineWidth: 1.2)
+
+                    // IQR box
+                    let boxTop = min(yQ25, yQ75)
+                    let boxHeight = max(2.0, abs(yQ25 - yQ75))
+                    let boxRect = CGRect(x: cx - geom.boxWidth * 0.5, y: boxTop, width: geom.boxWidth, height: boxHeight)
+                    let boxPath = Path(roundedRect: boxRect, cornerRadius: 3)
+                    ctx.fill(boxPath, with: .color(accent.opacity(printTheme ? 0.16 : 0.18)))
+                    ctx.stroke(boxPath, with: .color(accent.opacity(printTheme ? 0.88 : 0.75)), lineWidth: 1.25)
+
+                    // Bold median bar
+                    var medPath = Path()
+                    medPath.move(to: CGPoint(x: boxRect.minX + 1, y: yMed))
+                    medPath.addLine(to: CGPoint(x: boxRect.maxX - 1, y: yMed))
+                    ctx.stroke(medPath, with: .color(medianColor), lineWidth: 2.2)
+
+                    // X-axis condition label + (n)
+                    let condDisplay = group.condition.count > 16 ? String(group.condition.prefix(15)) + "…" : group.condition
+                    let xLabel = ctx.resolve(
+                        Text(verbatim: "\(condDisplay) (\(group.n))")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(labelSecondary)
+                    )
+                    ctx.draw(xLabel, at: CGPoint(x: cx, y: rect.maxY + 14), anchor: .center)
+                }
+
+                // Beeswarm dots (normal dots first, hovered/selected on top)
+                for dot in geom.dots {
+                    let isHighlighted = (dot.point.id == selectedPointID || dot.point.id == hoveredPointID)
+                    if isHighlighted { continue }
+                    let r: CGFloat = 3.5
+                    let oval = CGRect(x: dot.center.x - r, y: dot.center.y - r, width: r * 2, height: r * 2)
+                    let p = Path(ellipseIn: oval)
+                    ctx.fill(p, with: .color(dot.accent))
+                    ctx.stroke(p, with: .color(dotHalo.opacity(0.85)), lineWidth: 1.0)
+                }
+
+                for dot in geom.dots {
+                    let isSelected = (dot.point.id == selectedPointID)
+                    let isHovered = (dot.point.id == hoveredPointID)
+                    guard isSelected || isHovered else { continue }
+                    let r: CGFloat = isHovered ? 5.2 : 4.8
+                    let oval = CGRect(x: dot.center.x - r, y: dot.center.y - r, width: r * 2, height: r * 2)
+                    let p = Path(ellipseIn: oval)
+                    ctx.fill(p, with: .color(dot.accent))
+                    ctx.stroke(p, with: .color(labelPrimary), lineWidth: 1.8)
+                }
+
+                // Publication significance brackets
+                for br in geom.brackets {
+                    let strokeColor = br.isSignificant ? labelPrimary.opacity(0.82) : labelMuted.opacity(0.70)
+                    var bp = Path()
+                    bp.move(to: CGPoint(x: br.xA, y: br.y + 4.5))
+                    bp.addLine(to: CGPoint(x: br.xA, y: br.y))
+                    bp.addLine(to: CGPoint(x: br.xB, y: br.y))
+                    bp.addLine(to: CGPoint(x: br.xB, y: br.y + 4.5))
+                    ctx.stroke(bp, with: .color(strokeColor), lineWidth: br.isSignificant ? 1.15 : 0.9)
+
+                    let midX = (br.xA + br.xB) * 0.5
+                    let textStr = "\(br.stars)  \(br.pText)"
+                    let resolved = ctx.resolve(
+                        Text(verbatim: textStr)
+                            .font(.system(size: 10, weight: br.isSignificant ? .semibold : .regular, design: .monospaced))
+                            .foregroundStyle(br.isSignificant ? labelPrimary : labelMuted)
+                    )
+                    ctx.draw(resolved, at: CGPoint(x: midX, y: br.y - 3), anchor: .bottom)
+                }
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                guard !printTheme else { return }
+                switch phase {
+                case .active(let loc):
+                    let hit = hitTestDot(at: loc, in: size)
+                    if hoveredPointID != hit?.point.id {
+                        onHoverFOV(hit?.point.id)
+                    }
+                case .ended:
+                    if hoveredPointID != nil {
+                        onHoverFOV(nil)
+                    }
+                }
+            }
+            .gesture(
+                SpatialTapGesture(count: 2)
+                    .onEnded { value in
+                        guard !printTheme else { return }
+                        if let hit = hitTestDot(at: value.location, in: size) {
+                            onSelectFOV(hit.point.id)
+                            onDoubleClickFOV(hit.point.id)
+                        }
+                    }
+                    .exclusively(before:
+                        SpatialTapGesture(count: 1)
+                            .onEnded { value in
+                                guard !printTheme else { return }
+                                if let hit = hitTestDot(at: value.location, in: size) {
+                                    onSelectFOV(hit.point.id)
+                                }
+                            }
+                    )
+            )
+        }
+    }
+}
+
+// MARK: - 2× Retina Publication PNG Export View (`ImageRenderer`)
+
+private struct BatchPlotExportCard: View {
+    let title: String
+    let subtitle: String
+    let groups: [ConditionGroupSummary]
+    let tests: [PairwiseConditionStatTest]
+    let points: [BatchPlotFOVPoint]
+    let orderedConditions: [String]
+    let metric: BatchQCMetricKind
+    let statMethod: BatchQCStatMethod
+    let printTheme: Bool
+
+    var body: some View {
+        let bg = printTheme ? Color.white : Darkroom.canvas
+        let panelBg = printTheme ? Color(white: 0.97) : Darkroom.well
+        let titleColor = printTheme ? Color.black.opacity(0.92) : Darkroom.text
+        let subColor = printTheme ? Color.black.opacity(0.58) : Darkroom.secondary
+        let border = printTheme ? Color.black.opacity(0.10) : Darkroom.hairline
+
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: title)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(titleColor)
+                Text(verbatim: subtitle)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(subColor)
+            }
+
+            ConditionBoxBeeswarmPlotView(
+                groups: groups,
+                tests: tests,
+                points: points,
+                orderedConditions: orderedConditions,
+                metric: metric,
+                statMethod: statMethod,
+                selectedPointID: nil,
+                hoveredPointID: nil,
+                printTheme: printTheme,
+                onHoverFOV: { _ in },
+                onSelectFOV: { _ in },
+                onDoubleClickFOV: { _ in }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(RoundedRectangle(cornerRadius: 8).fill(panelBg))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(border, lineWidth: 1))
+
+            HStack(spacing: 14) {
+                ForEach(groups.prefix(6)) { group in
+                    let accent = ConditionAccentPalette.color(forCondition: group.condition, in: orderedConditions)
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(accent)
+                            .frame(width: 7, height: 7)
+                        Text(verbatim: "\(group.condition): \(BatchPlotFormatter.compact(group.mean)) ± \(BatchPlotFormatter.compact(group.sd)) (n=\(group.n))")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(subColor)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(22)
+        .frame(width: 880, height: 520)
+        .background(bg)
+    }
 }

@@ -282,6 +282,7 @@ struct SpatialCanvasTopRibbon: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 10, weight: .bold))
                             .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(Darkroom.text)
@@ -299,6 +300,7 @@ struct SpatialCanvasTopRibbon: View {
                         Text(verbatim: labelStr)
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(Color(red: 0.22, green: 0.86, blue: 0.98))
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("Jump to ranked Priority Acquisition ROI U(r)")
@@ -309,6 +311,7 @@ struct SpatialCanvasTopRibbon: View {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .bold))
                             .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(Darkroom.text)
@@ -327,6 +330,7 @@ struct SpatialCanvasTopRibbon: View {
                         .padding(.vertical, 3)
                         .background(Capsule().fill(Darkroom.amber.opacity(0.20)))
                         .foregroundStyle(Darkroom.amber)
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .help("Active registration offset — open Spatial Imaging to save or reset alignment")
@@ -360,6 +364,7 @@ struct SpatialCanvasTopRibbon: View {
             .padding(.vertical, 3)
             .background(Capsule().fill(active ? Color.white.opacity(0.92) : Color.white.opacity(0.08)))
             .foregroundStyle(active ? Color.black : Darkroom.text)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }
@@ -437,6 +442,7 @@ struct SpatialCellInspectorCard: View {
                         .foregroundStyle(Darkroom.secondary)
                         .frame(width: 22, height: 22)
                         .background(Circle().fill(Color.white.opacity(0.08)))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("Dismiss cell inspector (Esc)")
@@ -558,6 +564,7 @@ struct SpatialCellInspectorCard: View {
                 .padding(.vertical, 4.5)
                 .background(RoundedRectangle(cornerRadius: 5).fill(active ? WorkbenchPalette.emerald.opacity(0.24) : Color.white.opacity(0.08)))
                 .foregroundStyle(active ? WorkbenchPalette.emerald : Darkroom.text)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("Record '\(verdict.label)' to adjudications.jsonl")

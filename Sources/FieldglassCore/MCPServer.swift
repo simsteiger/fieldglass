@@ -16,7 +16,21 @@ public enum FieldglassMCPServer {
     public static let serverName = "fieldglass"
     public static let serverVersion = "1.4.0"
 
-    /// Runs the blocking newline-delimited JSON-RPC 2.0 stdio event loop (`fieldglass --mcp`).
+    private static let maxContentLengthBytes = 64_000_000
+    private static let maxHeaderBlockBytes = 65_536
+
+    private enum StdioFramingMode {
+        case newline
+        case contentLength
+    }
+
+    private enum HeaderParseResult {
+        case valid(Int)
+        case invalid(String)
+    }
+
+    /// Runs the blocking JSON-RPC 2.0 stdio event loop (`fieldglass --mcp`), supporting both
+    /// newline-delimited JSON and `Content-Length:` framed streams while matching client framing.
     public static func runStdioLoop() -> Int32 {
         let stdin = FileHandle.standardInput
         let stdout = FileHandle.standardOutput
@@ -24,27 +38,209 @@ public enum FieldglassMCPServer {
 
         while true {
             let chunk = stdin.availableData
-            if chunk.isEmpty { break }
-            buffer.append(chunk)
-            while let nlIndex = buffer.firstIndex(of: 0x0A) {
-                let lineData = Data(buffer[..<nlIndex])
-                buffer.removeSubrange(...nlIndex)
-                let trimmed = lineData.filter { $0 != 0x0D }
-                guard !trimmed.isEmpty else { continue }
-                if let response = handleRequestData(trimmed) {
-                    var out = response
-                    out.append(0x0A)
-                    stdout.write(out)
-                }
+            if chunk.isEmpty {
+                drainStdioFrames(buffer: &buffer, isEOF: true) { stdout.write($0) }
+                break
             }
+            buffer.append(chunk)
+            drainStdioFrames(buffer: &buffer, isEOF: false) { stdout.write($0) }
         }
         return 0
     }
 
+    private static func formatStdioResponse(_ response: Data, framing: StdioFramingMode) -> Data {
+        switch framing {
+        case .newline:
+            var out = response
+            out.append(0x0A)
+            return out
+        case .contentLength:
+            var out = Data("Content-Length: \(response.count)\r\n\r\n".utf8)
+            out.append(response)
+            return out
+        }
+    }
+
+    private static func trimASCIIWhitespace(_ data: Data) -> Data {
+        var start = data.startIndex
+        var end = data.endIndex
+        while start < end {
+            let b = data[start]
+            if b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A {
+                start = data.index(after: start)
+            } else {
+                break
+            }
+        }
+        while end > start {
+            let prev = data.index(before: end)
+            let b = data[prev]
+            if b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return Data(data[start..<end])
+    }
+
+    private static func looksLikeHeaderLine(_ line: Data) -> Bool {
+        guard let colonIdx = line.firstIndex(of: 0x3A) else { return false }
+        let nameSlice = line[line.startIndex..<colonIdx]
+        guard !nameSlice.isEmpty,
+              let first = nameSlice.first,
+              (first >= 0x41 && first <= 0x5A) || (first >= 0x61 && first <= 0x7A) else {
+            return false
+        }
+        for b in nameSlice {
+            let isAlpha = (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+            let isDigit = (b >= 0x30 && b <= 0x39)
+            if !isAlpha && !isDigit && b != 0x2D {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func parseContentLengthHeader(_ headerData: Data) -> HeaderParseResult {
+        guard let headerText = String(data: headerData, encoding: .utf8) else {
+            return .invalid("non-UTF-8 header block")
+        }
+        var parsedLength: Int?
+        let rawLines = headerText.split(separator: "\n", omittingEmptySubsequences: false)
+        for rawLine in rawLines {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            guard let colon = line.firstIndex(of: ":") else {
+                return .invalid("malformed header line")
+            }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if name == "content-length" {
+                guard !value.isEmpty,
+                      value.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                      let len = Int(value),
+                      len >= 0,
+                      len <= maxContentLengthBytes else {
+                    return .invalid("invalid Content-Length value")
+                }
+                if let existing = parsedLength, existing != len {
+                    return .invalid("conflicting Content-Length headers")
+                }
+                parsedLength = len
+            }
+        }
+        guard let length = parsedLength else {
+            return .invalid("missing Content-Length header")
+        }
+        return .valid(length)
+    }
+
+    internal static func drainStdioFrames(buffer: inout Data, isEOF: Bool, write: (Data) -> Void) {
+        let crlf2 = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        let lf2 = Data([0x0A, 0x0A])
+
+        while true {
+            while let first = buffer.first, first == 0x0D || first == 0x0A {
+                buffer.removeFirst()
+            }
+            guard !buffer.isEmpty else { return }
+
+            guard let firstNL = buffer.firstIndex(of: 0x0A) else {
+                if isEOF {
+                    let trimmed = trimASCIIWhitespace(buffer)
+                    buffer.removeAll(keepingCapacity: false)
+                    if !trimmed.isEmpty, let response = handleRequestData(trimmed) {
+                        write(formatStdioResponse(response, framing: .newline))
+                    }
+                }
+                return
+            }
+
+            let firstLineRaw = Data(buffer[buffer.startIndex..<firstNL])
+            let firstLine = firstLineRaw.last == 0x0D ? Data(firstLineRaw.dropLast()) : firstLineRaw
+
+            if looksLikeHeaderLine(firstLine) {
+                let rCRLF = buffer.range(of: crlf2)
+                let rLF = buffer.range(of: lf2)
+                let sepRange: Range<Data.Index>? = {
+                    switch (rCRLF, rLF) {
+                    case let (a?, b?): return a.lowerBound <= b.lowerBound ? a : b
+                    case let (a?, nil): return a
+                    case let (nil, b?): return b
+                    case (nil, nil): return nil
+                    }
+                }()
+
+                guard let sep = sepRange else {
+                    if buffer.count > maxHeaderBlockBytes || isEOF {
+                        buffer.removeAll(keepingCapacity: false)
+                        if let err = encodeJSON(errorResponse(id: NSNull(), code: -32600, message: "Invalid Request: incomplete or oversized header block")) {
+                            write(formatStdioResponse(err, framing: .contentLength))
+                        }
+                    }
+                    return
+                }
+
+                let headerData = Data(buffer[buffer.startIndex..<sep.lowerBound])
+                let bodyStart = sep.upperBound
+                switch parseContentLengthHeader(headerData) {
+                case .invalid(let reason):
+                    buffer.removeSubrange(buffer.startIndex..<bodyStart)
+                    if let err = encodeJSON(errorResponse(id: NSNull(), code: -32600, message: "Invalid Request: \(reason)")) {
+                        write(formatStdioResponse(err, framing: .contentLength))
+                    }
+                    continue
+
+                case .valid(let length):
+                    let headerAndSepCount = buffer.distance(from: buffer.startIndex, to: bodyStart)
+                    let (frameEndOffset, overflow) = headerAndSepCount.addingReportingOverflow(length)
+                    if overflow || length < 0 || length > maxContentLengthBytes {
+                        buffer.removeSubrange(buffer.startIndex..<bodyStart)
+                        if let err = encodeJSON(errorResponse(id: NSNull(), code: -32600, message: "Invalid Request: Content-Length out of range")) {
+                            write(formatStdioResponse(err, framing: .contentLength))
+                        }
+                        continue
+                    }
+                    let available = buffer.distance(from: bodyStart, to: buffer.endIndex)
+                    guard available >= length else {
+                        if isEOF {
+                            let partial = trimASCIIWhitespace(Data(buffer[bodyStart..<buffer.endIndex]))
+                            buffer.removeAll(keepingCapacity: false)
+                            if !partial.isEmpty, let response = handleRequestData(partial) {
+                                write(formatStdioResponse(response, framing: .contentLength))
+                            }
+                        }
+                        return
+                    }
+                    let bodyEnd = buffer.index(buffer.startIndex, offsetBy: frameEndOffset)
+                    let payload = Data(buffer[bodyStart..<bodyEnd])
+                    buffer.removeSubrange(buffer.startIndex..<bodyEnd)
+                    if let response = handleRequestData(payload) {
+                        write(formatStdioResponse(response, framing: .contentLength))
+                    }
+                }
+            } else {
+                buffer.removeSubrange(buffer.startIndex...firstNL)
+                let trimmed = trimASCIIWhitespace(firstLine)
+                guard !trimmed.isEmpty else { continue }
+                if let response = handleRequestData(trimmed) {
+                    write(formatStdioResponse(response, framing: .newline))
+                }
+            }
+        }
+    }
+
     /// Processes a single JSON-RPC 2.0 request frame and returns the serialized JSON response (`nil` for notifications).
     public static func handleRequestData(_ data: Data) -> Data? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        let parsedJSON: Any
+        do {
+            parsedJSON = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        } catch {
             return encodeJSON(errorResponse(id: NSNull(), code: -32700, message: "Parse error: invalid JSON"))
+        }
+        guard let obj = parsedJSON as? [String: Any] else {
+            return encodeJSON(errorResponse(id: NSNull(), code: -32600, message: "Invalid Request: expected JSON object"))
         }
         let id = obj["id"]
         guard let method = obj["method"] as? String else {
@@ -52,11 +248,10 @@ public enum FieldglassMCPServer {
         }
         let params = (obj["params"] as? [String: Any]) ?? [:]
 
-        // JSON-RPC notifications (no `id`) receive no response.
-        if id == nil || method.hasPrefix("notifications/") {
+        // JSON-RPC 2.0: ONLY messages without `id` are notifications and receive no response.
+        guard let reqID = id else {
             return nil
         }
-        let reqID = id!
 
         switch method {
         case "initialize":
@@ -181,6 +376,7 @@ public enum FieldglassMCPServer {
                         "diff_gain": ["type": "number", "description": "Residual gain multiplier (1-10, default 3.0)."],
                         "mip": ["type": "boolean", "description": "Compute Max Intensity Projection across Z."],
                         "z": ["type": "integer", "description": "Optional 0-based Z slice."],
+                        "t": ["type": "integer", "description": "Optional 0-based time frame index."],
                         "scale_bar": ["type": "boolean", "description": "Burn calibrated micrometer scale bar (default true)."],
                         "masks": ["type": "boolean", "description": "Burn segmentation masks if present."],
                         "seams": ["type": "boolean", "description": "Burn DIPS stitching seam corridors if present."],
@@ -297,7 +493,7 @@ public enum FieldglassMCPServer {
                         "bundle_path": ["type": "string", "description": "Absolute path to .fgspatial directory."],
                         "cell_id_a": ["type": "integer", "description": "32-bit cell ID in Mask A."],
                         "cell_id_b": ["type": "integer", "description": "Optional 32-bit cell ID in Mask B."],
-                        "verdict": ["type": "string", "enum": ["genuine", "overlap", "merge", "expand", "reg_err", "unresolved"]],
+                        "verdict": ["type": "string", "enum": ["genuine_coexpression", "vertical_overlap", "seg_merge", "seg_expansion", "reg_error", "unresolved", "genuine", "overlap", "merge", "expand", "reg_err"]],
                         "note": ["type": "string", "description": "Analyst or AI agent evidence note."],
                     ],
                     "required": ["bundle_path", "cell_id_a", "verdict"],
@@ -466,8 +662,24 @@ public enum FieldglassMCPServer {
         if SpatialCompanionLoader.isSpatialBundle(url) {
             return try toolInspectSpatialBundle(["bundle_path": url.path])
         }
-        let z = args["z"] as? Int
-        let t = (args["t"] as? Int) ?? 0
+        let z: Int?
+        if let rawZ = args["z"], !(rawZ is NSNull) {
+            guard let parsed = parseStrictInt(rawZ), parsed >= 0 else {
+                return errorResult("Invalid z: expected a non-negative integer.")
+            }
+            z = parsed
+        } else {
+            z = nil
+        }
+        let t: Int
+        if let rawT = args["t"], !(rawT is NSNull) {
+            guard let parsed = parseStrictInt(rawT), parsed >= 0 else {
+                return errorResult("Invalid t: expected a non-negative integer.")
+            }
+            t = parsed
+        } else {
+            t = 0
+        }
         let mip = (args["mip"] as? Bool) ?? false
         let bundle = try ChannelLoader.load(urls: [url], zIndex: z, tIndex: t, mip: mip)
         let channelsJSON: [[String: Any]] = bundle.channels.map { ch in
@@ -519,17 +731,54 @@ public enum FieldglassMCPServer {
 
     private static func toolRenderPreview(_ args: [String: Any]) throws -> [String: Any] {
         let url = try resolvePath(args)
-        let mode = (args["mode"] as? String)?.lowercased() ?? "composite"
-        let z = args["z"] as? Int
+        let mode: String
+        if let rawMode = args["mode"], !(rawMode is NSNull) {
+            guard let modeStr = rawMode as? String else {
+                return errorResult("Invalid mode: expected one of composite, grid, residual.")
+            }
+            let normalizedMode = modeStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard ["composite", "grid", "residual"].contains(normalizedMode) else {
+                return errorResult("Invalid mode '\(modeStr)': expected one of composite, grid, residual.")
+            }
+            mode = normalizedMode
+        } else {
+            mode = "composite"
+        }
+        let z: Int?
+        if let rawZ = args["z"], !(rawZ is NSNull) {
+            guard let parsed = parseStrictInt(rawZ), parsed >= 0 else {
+                return errorResult("Invalid z: expected a non-negative integer.")
+            }
+            z = parsed
+        } else {
+            z = nil
+        }
+        let t: Int
+        if let rawT = args["t"], !(rawT is NSNull) {
+            guard let parsed = parseStrictInt(rawT), parsed >= 0 else {
+                return errorResult("Invalid t: expected a non-negative integer.")
+            }
+            t = parsed
+        } else {
+            t = 0
+        }
         let mip = (args["mip"] as? Bool) ?? false
         let scaleBar = (args["scale_bar"] as? Bool) ?? true
         let masks = (args["masks"] as? Bool) ?? false
         let seams = (args["seams"] as? Bool) ?? false
         let clip = (args["clip"] as? Bool) ?? false
-        let diffGain = Float((args["diff_gain"] as? Double) ?? (args["diff_gain"] as? Int).map(Double.init) ?? 3.0)
+        let diffGain: Float
+        if let rawGain = args["diff_gain"], !(rawGain is NSNull) {
+            guard let g = parseFiniteDouble(rawGain), g > 0, Float(g).isFinite, Float(g) > 0 else {
+                return errorResult("Invalid diff_gain: expected a finite positive number.")
+            }
+            diffGain = Float(g)
+        } else {
+            diffGain = 3.0
+        }
         let returnImage = (args["return_image"] as? Bool) ?? true
 
-        var bundle = try ChannelLoader.load(urls: [url], zIndex: z, tIndex: 0, mip: mip)
+        var bundle = try ChannelLoader.load(urls: [url], zIndex: z, tIndex: t, mip: mip)
         if let recPath = args["recipe_path"] as? String, !recPath.isEmpty {
             let recipe = try DisplayRecipe.load(from: URL(fileURLWithPath: (recPath as NSString).expandingTildeInPath))
             bundle = recipe.applied(to: bundle)
@@ -564,17 +813,17 @@ public enum FieldglassMCPServer {
         }
 
         var warnings: [String] = []
-        let isCropped = cropRect.map { !$0.coversFullImage(width: bundle.width, height: bundle.height) } ?? false
 
         if mode == "residual" {
             let partnerURL = try resolvePath(args, key: "partner_path")
-            let partner = try ChannelLoader.load(urls: [partnerURL], zIndex: z, tIndex: 0, mip: mip)
+            let partner = try ChannelLoader.load(urls: [partnerURL], zIndex: z, tIndex: t, mip: mip)
             guard bundle.width == partner.width, bundle.height == partner.height else {
                 throw FieldglassError.dimensionMismatch(
                     expectedWidth: bundle.width, expectedHeight: bundle.height,
                     actualWidth: partner.width, actualHeight: partner.height, fileName: partner.title
                 )
             }
+            try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             if seams {
                 warnings.append("Stitch seam overlay is not supported in residual mode and was omitted.")
             }
@@ -605,36 +854,34 @@ public enum FieldglassMCPServer {
                     current: bundle, partner: partner, to: outURL, gain: diffGain, showScaleBar: scaleBar
                 )
             }
-        } else if let cropRect {
-            if seams && isCropped {
-                warnings.append("Stitch seam overlay is only supported on uncropped renders and was omitted.")
-            }
+        } else if mode == "grid" {
+            try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             var cfg = ExportConfiguration()
-            cfg.layout = mode == "grid" ? .splitGrid : .composite
+            cfg.layout = .splitGrid
             cfg.format = .png
             cfg.cropRect = cropRect
             cfg.showScaleBar = scaleBar
             cfg.showMasks = masks
-            cfg.showStitchSeams = seams && !isCropped
+            cfg.showStitchSeams = seams
+            cfg.showClipOverlay = clip
+            if cropRect != nil {
+                cfg.maxOutputEdge = 2048
+            }
+            try HeadlessExporter.exportConfigured(bundle: bundle, config: cfg, to: outURL)
+        } else if let cropRect {
+            try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var cfg = ExportConfiguration()
+            cfg.layout = .composite
+            cfg.format = .png
+            cfg.cropRect = cropRect
+            cfg.showScaleBar = scaleBar
+            cfg.showMasks = masks
+            cfg.showStitchSeams = seams
             cfg.showClipOverlay = clip
             cfg.maxOutputEdge = 2048
             try HeadlessExporter.exportConfigured(bundle: bundle, config: cfg, to: outURL)
-        } else if mode == "grid" {
-            if seams {
-                var cfg = ExportConfiguration()
-                cfg.layout = .splitGrid
-                cfg.format = .png
-                cfg.showScaleBar = scaleBar
-                cfg.showMasks = masks
-                cfg.showStitchSeams = true
-                cfg.showClipOverlay = clip
-                try HeadlessExporter.exportConfigured(bundle: bundle, config: cfg, to: outURL)
-            } else {
-                try HeadlessExporter.exportSplitGridPNG(
-                    bundle: bundle, to: outURL, showClipOverlay: clip, showMasks: masks, showScaleBar: scaleBar
-                )
-            }
         } else {
+            try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try HeadlessExporter.exportPNG(
                 bundle: bundle, to: outURL, showClipOverlay: clip, showMasks: masks,
                 showScaleBar: scaleBar, showStitchSeams: seams
@@ -679,25 +926,57 @@ public enum FieldglassMCPServer {
         let url = try resolvePath(args)
         let bundle = try ChannelLoader.load(urls: [url])
         let partner: ChannelBundle?
-        if let pPath = args["partner_path"] as? String, !pPath.isEmpty {
-            partner = try ChannelLoader.load(urls: [URL(fileURLWithPath: (pPath as NSString).expandingTildeInPath)])
+        if let rawPartner = args["partner_path"], !(rawPartner is NSNull) {
+            let pURL = try resolvePath(args, key: "partner_path")
+            partner = try ChannelLoader.load(urls: [pURL])
         } else {
             partner = nil
         }
 
+        let fmt: String
+        if let rawFmt = args["format"], !(rawFmt is NSNull) {
+            guard let fmtStr = rawFmt as? String else {
+                return errorResult("Invalid format: expected one of json, tsv, csv.")
+            }
+            let normalized = fmtStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard ["json", "tsv", "csv"].contains(normalized) else {
+                return errorResult("Invalid format '\(fmtStr)': expected one of json, tsv, csv.")
+            }
+            fmt = normalized
+        } else {
+            fmt = "json"
+        }
+
         var rois: [ImageJROI] = []
-        if let roiFile = args["roi_file"] as? String, !roiFile.isEmpty {
-            rois.append(contentsOf: try ImageJROICodec.load(from: URL(fileURLWithPath: (roiFile as NSString).expandingTildeInPath)))
+        let hasExplicitROIFile = args["roi_file"] != nil && !(args["roi_file"] is NSNull)
+        let hasExplicitROIs = args["rois"] != nil && !(args["rois"] is NSNull)
+
+        if hasExplicitROIFile {
+            guard let roiFile = args["roi_file"] as? String, !roiFile.isEmpty else {
+                return errorResult("Invalid roi_file: expected a non-empty file path string.")
+            }
+            let loaded = try ImageJROICodec.load(from: URL(fileURLWithPath: (roiFile as NSString).expandingTildeInPath))
+            guard !loaded.isEmpty else {
+                return errorResult("ROI file '\(roiFile)' contained no valid ROIs.")
+            }
+            rois.append(contentsOf: loaded)
         }
-        if let inline = args["rois"] as? [[String: Any]] {
-            rois.append(contentsOf: parseInlineROIs(inline))
+        if hasExplicitROIs {
+            guard let inline = args["rois"] as? [[String: Any]], !inline.isEmpty else {
+                return errorResult("Invalid rois: expected a non-empty array of ROI objects.")
+            }
+            switch parseInlineROIsStrict(inline) {
+            case .success(let parsed):
+                rois.append(contentsOf: parsed)
+            case .failure(let message):
+                return errorResult(message)
+            }
         }
-        if rois.isEmpty {
+        if !hasExplicitROIFile && !hasExplicitROIs {
             rois.append(ImageJROI.rectangle(name: "FullImage", rect: CGRect(x: 0, y: 0, width: bundle.width, height: bundle.height)))
         }
 
         let results = ROIMeasurementEngine.measure(rois: rois, in: bundle, partner: partner)
-        let fmt = (args["format"] as? String)?.lowercased() ?? "json"
         if fmt == "tsv" { return textResult(ROIMeasurementEngine.formatTable(results, delimiter: "\t")) }
         if fmt == "csv" { return textResult(ROIMeasurementEngine.formatTable(results, delimiter: ",")) }
 
@@ -719,6 +998,8 @@ public enum FieldglassMCPServer {
                         "median": c.median,
                         "min": Int(c.minValue),
                         "max": Int(c.maxValue),
+                        "minPhysical": c.minPhysical,
+                        "maxPhysical": c.maxPhysical,
                         "intDen": c.intDen,
                         "rawIntDen": c.rawIntDen,
                     ] as [String: Any]
@@ -731,47 +1012,150 @@ public enum FieldglassMCPServer {
     private static func toolThresholdAndParticles(_ args: [String: Any]) throws -> [String: Any] {
         let url = try resolvePath(args)
         let bundle = try ChannelLoader.load(urls: [url])
-        let chIdx = max(0, min(bundle.channels.count - 1, (args["channel"] as? Int) ?? 0))
+        guard !bundle.channels.isEmpty else {
+            return errorResult("Image '\(url.lastPathComponent)' has no channels.")
+        }
+
+        let chIdx: Int
+        if let rawChannel = args["channel"], !(rawChannel is NSNull) {
+            guard let parsed = parseStrictInt(rawChannel), parsed >= 0, parsed < bundle.channels.count else {
+                return errorResult("Invalid channel index '\(rawChannel)': valid range is 0..<\(bundle.channels.count).")
+            }
+            chIdx = parsed
+        } else {
+            chIdx = 0
+        }
         let ch = bundle.channels[chIdx]
-        let methodStr = ((args["method"] as? String) ?? "otsu").lowercased()
-        let minArea = max(1, (args["min_area_px"] as? Int) ?? 4)
-        let roiRect: CGRect? = (args["roi"] as? [String: Any]).flatMap(parseRectDict)
+
+        let methodStr: String
+        if let rawMethod = args["method"], !(rawMethod is NSNull) {
+            guard let s = rawMethod as? String else {
+                return errorResult("Invalid method: expected one of otsu, triangle, yen, li, moments, manual.")
+            }
+            methodStr = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else {
+            methodStr = "otsu"
+        }
+        let autoMethod: AutoThresholdMethod?
+        switch methodStr {
+        case "otsu": autoMethod = .otsu
+        case "triangle": autoMethod = .triangle
+        case "yen": autoMethod = .yen
+        case "li": autoMethod = .li
+        case "moments": autoMethod = .moments
+        case "manual": autoMethod = nil
+        default:
+            return errorResult("Invalid threshold method '\(methodStr)': expected one of otsu, triangle, yen, li, moments, manual.")
+        }
+
+        let minArea: Int
+        if let rawMinArea = args["min_area_px"], !(rawMinArea is NSNull) {
+            guard let parsed = parseStrictInt(rawMinArea), parsed >= 1 else {
+                return errorResult("Invalid min_area_px: expected an integer >= 1.")
+            }
+            minArea = parsed
+        } else {
+            minArea = 4
+        }
+
+        let roiRect: CGRect?
+        if let rawROI = args["roi"], !(rawROI is NSNull) {
+            guard let roiDict = rawROI as? [String: Any],
+                  let parsed = parseRectDict(roiDict) else {
+                return errorResult("Invalid roi: expected {x, y, width, height} with finite bounded coordinates and positive width and height.")
+            }
+            roiRect = parsed
+        } else {
+            roiRect = nil
+        }
+
+        let thresholdPixels: [UInt16]
+        if let roiRect {
+            let w = ch.plane.width
+            let h = ch.plane.height
+            let x0 = max(0, min(w, Int(floor(roiRect.minX))))
+            let y0 = max(0, min(h, Int(floor(roiRect.minY))))
+            let x1 = max(x0, min(w, Int(ceil(roiRect.maxX))))
+            let y1 = max(y0, min(h, Int(ceil(roiRect.maxY))))
+            guard x1 > x0 && y1 > y0 else {
+                return errorResult("ROI does not intersect image bounds (\(w)×\(h)).")
+            }
+            var roiPx = [UInt16]()
+            roiPx.reserveCapacity((x1 - x0) * (y1 - y0))
+            ch.plane.pixels.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                for y in y0..<y1 {
+                    let rowStart = y * w + x0
+                    roiPx.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: rowStart), count: x1 - x0))
+                }
+            }
+            thresholdPixels = roiPx
+        } else {
+            thresholdPixels = ch.plane.pixels
+        }
+
+        let upper: UInt16
+        if let rawUpper = args["upper"], !(rawUpper is NSNull) {
+            guard let parsed = parseStrictInt(rawUpper) else {
+                return errorResult("Invalid upper threshold: expected an integer.")
+            }
+            upper = UInt16(clamping: parsed)
+        } else {
+            upper = 65535
+        }
 
         let lower: UInt16
-        let upper = UInt16(clamping: (args["upper"] as? Int) ?? 65535)
-        if methodStr == "manual" {
-            lower = UInt16(clamping: (args["lower"] as? Int) ?? Int(ch.stats.median))
-        } else {
-            let m: AutoThresholdMethod = switch methodStr {
-            case "triangle": .triangle
-            case "yen": .yen
-            case "li": .li
-            case "moments": .moments
-            default: .otsu
+        if let autoMethod {
+            lower = ThresholdEngine.autoThreshold(method: autoMethod, pixels: thresholdPixels)
+        } else if let rawLower = args["lower"], !(rawLower is NSNull) {
+            guard let parsed = parseStrictInt(rawLower) else {
+                return errorResult("Invalid lower threshold: expected an integer.")
             }
-            lower = ThresholdEngine.autoThreshold(method: m, pixels: ch.plane.pixels, stats: ch.stats)
+            lower = UInt16(clamping: parsed)
+        } else {
+            lower = roiRect != nil
+                ? HistogramMath.computeStats(pixels: thresholdPixels).median
+                : ch.stats.median
         }
 
         let summary = ThresholdEngine.analyzeParticles(
-            plane: ch.plane, lower: lower, upper: upper, minAreaPx: minArea,
-            roi: roiRect, physicalSizeXUm: bundle.hasValidCalibration ? bundle.physicalSizeXUm : nil
+            plane: ch.plane,
+            lower: lower,
+            upper: upper,
+            minAreaPx: minArea,
+            roi: roiRect,
+            physicalSizeXUm: bundle.hasValidCalibration ? bundle.physicalSizeXUm : nil,
+            pixelSizeYUm: bundle.hasValidCalibration ? bundle.effectivePhysicalSizeYUm : nil
         )
 
         var exportedZip: String? = nil
-        if let zipPath = args["export_roiset_zip"] as? String, !zipPath.isEmpty, !summary.particles.isEmpty {
-            let dest = URL(fileURLWithPath: (zipPath as NSString).expandingTildeInPath)
-            let pROIs = summary.particles.prefix(1000).map { p in
-                ImageJROI.rectangle(name: String(format: "Particle-%04d", p.id), rect: p.bounds, colorARGB: 0xFF22D3EE)
+        var exportedParticleCount: Int? = nil
+        var exportTruncated: Bool? = nil
+        if let zipPath = args["export_roiset_zip"] as? String, !zipPath.isEmpty {
+            if !summary.particles.isEmpty {
+                let dest = URL(fileURLWithPath: (zipPath as NSString).expandingTildeInPath)
+                try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let pROIs = summary.particles.prefix(1000).map { p in
+                    ImageJROI.rectangle(name: String(format: "Particle-%04d", p.id), rect: p.bounds, colorARGB: 0xFF22D3EE)
+                }
+                try ImageJROICodec.save(pROIs, to: dest)
+                exportedZip = dest.path
+                exportedParticleCount = pROIs.count
+                exportTruncated = summary.particleCount > pROIs.count
+            } else {
+                exportedParticleCount = 0
+                exportTruncated = false
             }
-            try ImageJROICodec.save(pROIs, to: dest)
-            exportedZip = dest.path
         }
 
+        let cal = ch.plane.intensityCalibration
         var payload: [String: Any] = [
             "channel": ch.label,
             "method": methodStr,
             "lowerThreshold": Int(summary.lowerThreshold),
             "upperThreshold": Int(summary.upperThreshold),
+            "lowerThresholdPhysical": cal.physicalValue(forUInt16: summary.lowerThreshold),
+            "upperThresholdPhysical": cal.physicalValue(forUInt16: summary.upperThreshold),
             "foregroundPixels": summary.foregroundPixels,
             "totalPixels": summary.totalPixels,
             "areaFractionPercent": summary.areaFractionPercent,
@@ -779,45 +1163,90 @@ public enum FieldglassMCPServer {
             "meanParticleAreaPx": summary.meanParticleAreaPx,
             "meanParticleAreaUm2": summary.meanParticleAreaUm2 as Any,
             "topParticles": summary.particles.prefix(50).map { p in
-                [
+                let maxPhys = cal.physicalValue(forUInt16: p.maxIntensity)
+                return [
                     "id": p.id, "pixels": p.pixelCount, "area_um2": p.areaUm2 as Any,
                     "centroid": [p.centroid.x, p.centroid.y],
                     "bounds": [p.bounds.minX, p.bounds.minY, p.bounds.width, p.bounds.height],
-                    "mean": p.meanIntensity, "max": Int(p.maxIntensity),
+                    "mean": p.meanIntensity,
+                    "max": maxPhys,
+                    "maxIntensity": maxPhys,
+                    "maxRaw": Int(p.maxIntensity),
                 ] as [String: Any]
             },
         ]
         if let exportedZip { payload["exportedRoiSetZip"] = exportedZip }
+        if let exportedParticleCount { payload["exportedParticleCount"] = exportedParticleCount }
+        if let exportTruncated { payload["truncated"] = exportTruncated }
         return textResult(prettyJSON(payload))
     }
 
     private static func toolColocalization(_ args: [String: Any]) throws -> [String: Any] {
         let url = try resolvePath(args)
         let bundle = try ChannelLoader.load(urls: [url])
-        let chAIdx = max(0, min(bundle.channels.count - 1, (args["channel_a"] as? Int) ?? 0))
+        guard !bundle.channels.isEmpty else {
+            return errorResult("Image '\(url.lastPathComponent)' has no channels.")
+        }
+
+        let chAIdx: Int
+        if let rawA = args["channel_a"], !(rawA is NSNull) {
+            guard let parsed = parseStrictInt(rawA), parsed >= 0, parsed < bundle.channels.count else {
+                return errorResult("Invalid channel_a '\(rawA)': valid range is 0..<\(bundle.channels.count).")
+            }
+            chAIdx = parsed
+        } else {
+            chAIdx = 0
+        }
         let chA = bundle.channels[chAIdx]
 
         let planeB: TIFFPlane
         let labelB: String
-        if let pPath = args["partner_path"] as? String, !pPath.isEmpty {
-            let partner = try ChannelLoader.load(urls: [URL(fileURLWithPath: (pPath as NSString).expandingTildeInPath)])
-            let bIdx = max(0, min(partner.channels.count - 1, (args["channel_b"] as? Int) ?? 0))
+        if let rawPartner = args["partner_path"], !(rawPartner is NSNull) {
+            let pURL = try resolvePath(args, key: "partner_path")
+            let partner = try ChannelLoader.load(urls: [pURL])
+            guard !partner.channels.isEmpty else {
+                return errorResult("Partner image '\(pURL.lastPathComponent)' has no channels.")
+            }
+            let bIdx: Int
+            if let rawB = args["channel_b"], !(rawB is NSNull) {
+                guard let parsed = parseStrictInt(rawB), parsed >= 0, parsed < partner.channels.count else {
+                    return errorResult("Invalid channel_b '\(rawB)' for partner image: valid range is 0..<\(partner.channels.count).")
+                }
+                bIdx = parsed
+            } else {
+                bIdx = 0
+            }
             planeB = partner.channels[bIdx].plane
             labelB = "Partner: \(partner.channels[bIdx].label)"
         } else {
-            let defaultB = bundle.channels.count > 1 ? 1 : 0
-            let bIdx = max(0, min(bundle.channels.count - 1, (args["channel_b"] as? Int) ?? defaultB))
+            let bIdx: Int
+            if let rawB = args["channel_b"], !(rawB is NSNull) {
+                guard let parsed = parseStrictInt(rawB), parsed >= 0, parsed < bundle.channels.count else {
+                    return errorResult("Invalid channel_b '\(rawB)': valid range is 0..<\(bundle.channels.count).")
+                }
+                bIdx = parsed
+            } else {
+                bIdx = bundle.channels.count > 1 ? 1 : 0
+            }
             planeB = bundle.channels[bIdx].plane
             labelB = bundle.channels[bIdx].label
         }
 
-        let roi: ImageJROI? = (args["roi"] as? [String: Any]).flatMap(parseRectDict).map {
-            ImageJROI.rectangle(name: "ScopeROI", rect: $0)
+        let roi: ImageJROI?
+        if let rawROI = args["roi"], !(rawROI is NSNull) {
+            guard let roiDict = rawROI as? [String: Any],
+                  let parsed = parseRectDict(roiDict) else {
+                return errorResult("Invalid roi: expected {x, y, width, height} with finite bounded coordinates and positive width and height.")
+            }
+            roi = ImageJROI.rectangle(name: "ScopeROI", rect: parsed)
+        } else {
+            roi = nil
         }
+
         guard let res = ColocalizationEngine.analyze(
             planeA: chA.plane, labelA: chA.label, planeB: planeB, labelB: labelB, roi: roi
         ) else {
-            return errorResult("Colocalization failed: planes must have identical pixel dimensions.")
+            return errorResult("Colocalization failed: planes must have identical pixel dimensions and ROI must overlap >= 2 pixels.")
         }
         let interp: String = res.pearsonR >= 0.70 ? "strong_positive"
             : (res.pearsonR >= 0.35 ? "moderate_positive"
@@ -833,6 +1262,9 @@ public enum FieldglassMCPServer {
             "liICQ": res.liICQ,
             "costesThresholdA": Int(res.thresholdA),
             "costesThresholdB": Int(res.thresholdB),
+            "thresholdAPhysical": res.thresholdAPhysical,
+            "thresholdBPhysical": res.thresholdBPhysical,
+            "thresholdMethod": res.thresholdMethodUsed,
             "regressionSlope": res.regressionSlope,
             "regressionIntercept": res.regressionIntercept,
             "interpretation": interp,
@@ -864,10 +1296,8 @@ public enum FieldglassMCPServer {
         ]))
     }
 
-    private static func formatSpotiflowSummary(_ ds: SpotiflowDataset, runCount: Int, thresholdArg: Any?) -> [String: Any] {
-        let thr = (thresholdArg as? Double)
-            ?? (thresholdArg as? Int).map(Double.init)
-            ?? ds.defaultThreshold
+    private static func formatSpotiflowSummary(_ ds: SpotiflowDataset, runCount: Int, threshold: Double?) -> [String: Any] {
+        let thr = threshold ?? ds.defaultThreshold
         let passing = ds.spots.filter { $0.probability >= thr }
         var byCh: [String: Int] = [:]
         for sp in passing { byCh[sp.channelLabel, default: 0] += 1 }
@@ -875,6 +1305,7 @@ public enum FieldglassMCPServer {
             "hasSpotiflow": true,
             "modelName": ds.modelName ?? "default",
             "totalSpots": ds.spots.count,
+            "skippedRowCount": ds.skippedRowCount,
             "threshold": thr,
             "passingSpots": passing.count,
             "channels": ds.channels.map { ch -> [String: Any] in
@@ -886,6 +1317,7 @@ public enum FieldglassMCPServer {
                     "medianProbability": ch.medianProbability.isFinite ? ch.medianProbability : 0.0,
                     "spotsInCells": ch.spotsInCells,
                     "spotsOutsideCells": ch.spotsOutsideCells,
+                    "skippedRowCount": ch.skippedRowCount,
                 ]
             },
             "passingByChannel": byCh,
@@ -912,6 +1344,15 @@ public enum FieldglassMCPServer {
 
     private static func toolInspectSpotiflow(_ args: [String: Any]) throws -> [String: Any] {
         let url = try resolvePath(args)
+        let threshold: Double?
+        if let rawThr = args["threshold"], !(rawThr is NSNull) {
+            guard let parsed = parseFiniteDouble(rawThr), parsed >= 0.0, parsed <= 1.0 else {
+                return errorResult("Invalid threshold: expected a finite number in [0, 1].")
+            }
+            threshold = parsed
+        } else {
+            threshold = nil
+        }
         let unboundExtent = 1_000_000_000
 
         // Explicit spot CSV path: load directly via SpotiflowReader without invoking ChannelLoader on the CSV.
@@ -929,14 +1370,14 @@ public enum FieldglassMCPServer {
                     "message": "No valid spot detections parsed from \(url.lastPathComponent)",
                 ]))
             }
-            return formatSpotiflowSummary(ds, runCount: 1, thresholdArg: args["threshold"])
+            return formatSpotiflowSummary(ds, runCount: 1, threshold: threshold)
         }
 
         // Directory: try loading as an image/DIPS folder first; if no images or no discovered runs, inspect spot CSVs directly.
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
             if let bundle = try? ChannelLoader.load(urls: [url]), let ds = bundle.spotiflow {
-                return formatSpotiflowSummary(ds, runCount: max(1, bundle.spotiflowRuns.count), thresholdArg: args["threshold"])
+                return formatSpotiflowSummary(ds, runCount: max(1, bundle.spotiflowRuns.count), threshold: threshold)
             }
             let csvs = directSpotCSVs(in: url)
             if !csvs.isEmpty,
@@ -948,7 +1389,7 @@ public enum FieldglassMCPServer {
                    width: unboundExtent,
                    height: unboundExtent
                ) {
-                return formatSpotiflowSummary(ds, runCount: 1, thresholdArg: args["threshold"])
+                return formatSpotiflowSummary(ds, runCount: 1, threshold: threshold)
             }
             return textResult(prettyJSON([
                 "hasSpotiflow": false,
@@ -960,7 +1401,7 @@ public enum FieldglassMCPServer {
         guard let ds = bundle.spotiflow else {
             return textResult(prettyJSON(["hasSpotiflow": false, "message": "No Spotiflow _spots CSV found for \(url.lastPathComponent)"]))
         }
-        return formatSpotiflowSummary(ds, runCount: max(1, bundle.spotiflowRuns.count), thresholdArg: args["threshold"])
+        return formatSpotiflowSummary(ds, runCount: max(1, bundle.spotiflowRuns.count), threshold: threshold)
     }
 
     private static func toolInspectSpatialBundle(_ args: [String: Any]) throws -> [String: Any] {
@@ -1015,29 +1456,37 @@ public enum FieldglassMCPServer {
     private static func toolRecordAdjudication(_ args: [String: Any]) throws -> [String: Any] {
         let url = try resolvePath(args, key: "bundle_path")
         let sp = try SpatialCompanionLoader.loadBundle(at: url)
-        guard let cellA = args["cell_id_a"] as? Int,
+        guard let rawCellA = args["cell_id_a"], !(rawCellA is NSNull),
               let verdictRaw = args["verdict"] as? String else {
             return errorResult("Missing required cell_id_a or verdict")
         }
-        guard cellA >= 0, let cellAU32 = UInt32(exactly: cellA) else {
-            return errorResult("Invalid cell_id_a: must be a non-negative 32-bit integer (got \(cellA)).")
+        guard let cellA = parseStrictInt(rawCellA), cellA >= 0, let cellAU32 = UInt32(exactly: cellA) else {
+            return errorResult("Invalid cell_id_a: must be a non-negative 32-bit integer (got \(rawCellA)).")
         }
         let cellBU32: UInt32?
         if let rawCellB = args["cell_id_b"], !(rawCellB is NSNull) {
-            guard let cellBInt = rawCellB as? Int, cellBInt >= 0, let parsedB = UInt32(exactly: cellBInt) else {
+            guard let cellBInt = parseStrictInt(rawCellB), cellBInt >= 0, let parsedB = UInt32(exactly: cellBInt) else {
                 return errorResult("Invalid cell_id_b: must be a non-negative 32-bit integer (got \(rawCellB)).")
             }
             cellBU32 = parsedB
         } else {
             cellBU32 = nil
         }
-        let verdict: SpatialAdjudicationVerdict = switch verdictRaw.lowercased() {
-        case "genuine": .genuineCoexpression
-        case "overlap": .verticalOverlap
-        case "merge": .segMerge
-        case "expand": .segExpansion
-        case "reg_err": .regError
-        default: .unresolved
+        let normalizedVerdict = verdictRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let verdict: SpatialAdjudicationVerdict
+        if let canonical = SpatialAdjudicationVerdict(rawValue: normalizedVerdict) {
+            verdict = canonical
+        } else {
+            switch normalizedVerdict {
+            case "genuine": verdict = .genuineCoexpression
+            case "overlap": verdict = .verticalOverlap
+            case "merge": verdict = .segMerge
+            case "expand": verdict = .segExpansion
+            case "reg_err": verdict = .regError
+            default:
+                let allowed = (SpatialAdjudicationVerdict.allCases.map(\.rawValue) + ["genuine", "overlap", "merge", "expand", "reg_err"]).joined(separator: ", ")
+                return errorResult("Unrecognized verdict '\(verdictRaw)'. Expected one of: \(allowed).")
+            }
         }
         let note = (args["note"] as? String) ?? "Recorded via Fieldglass MCP"
         let rec = SpatialAdjudicationRecord(
@@ -1056,12 +1505,21 @@ public enum FieldglassMCPServer {
 
     private static func toolCreateImageJROIs(_ args: [String: Any]) throws -> [String: Any] {
         guard let outPath = args["output_path"] as? String, !outPath.isEmpty,
-              let rawROIs = args["rois"] as? [[String: Any]] else {
+              let rawROIs = args["rois"] as? [[String: Any]], !rawROIs.isEmpty else {
             return errorResult("Provide output_path and non-empty rois array.")
         }
-        let rois = parseInlineROIs(rawROIs)
+        let rois: [ImageJROI]
+        switch parseInlineROIsStrict(rawROIs) {
+        case .success(let parsed):
+            rois = parsed
+        case .failure(let message):
+            return errorResult(message)
+        }
         guard !rois.isEmpty else { return errorResult("No valid ROI definitions parsed.") }
         let dest = URL(fileURLWithPath: (outPath as NSString).expandingTildeInPath)
+        if dest.pathExtension.lowercased() == "roi" && rois.count > 1 {
+            return errorResult("Cannot write \(rois.count) ROIs to a single .roi file ('\(dest.lastPathComponent)'). Use a .zip archive path (e.g. RoiSet.zip) for multiple ROIs.")
+        }
         try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
         try ImageJROICodec.save(rois, to: dest)
         return textResult(prettyJSON(["saved": true, "path": dest.path, "count": rois.count]))
@@ -1131,35 +1589,156 @@ public enum FieldglassMCPServer {
         v.isFinite && abs(v) <= maxCoordinateMagnitude
     }
 
+    private static func parseFiniteDouble(_ value: Any) -> Double? {
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+            let d = num.doubleValue
+            return d.isFinite ? d : nil
+        }
+        if let d = value as? Double { return d.isFinite ? d : nil }
+        if let i = value as? Int { return Double(i) }
+        return nil
+    }
+
+    private static func parseStrictInt(_ value: Any) -> Int? {
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+            let objType = num.objCType.pointee
+            // 'f' (0x66) = Float, 'd' (0x64) = Double, 'Q' (0x51) = UInt64
+            if objType == 0x66 || objType == 0x64 {
+                return Int(exactly: num.doubleValue)
+            }
+            if objType == 0x51 {
+                return Int(exactly: num.uint64Value)
+            }
+            return Int(exactly: num.int64Value)
+        }
+        if let i = value as? Int { return i }
+        return nil
+    }
+
     private static func parseRectDict(_ d: [String: Any]) -> CGRect? {
         func num(_ k: String) -> Double? {
-            let value: Double?
-            if let v = d[k] as? Double { value = v }
-            else if let v = d[k] as? Int { value = Double(v) }
-            else { value = nil }
-            guard let v = value, isBoundedFinite(v) else { return nil }
+            guard let raw = d[k], let v = parseFiniteDouble(raw), isBoundedFinite(v) else { return nil }
             return v
         }
         guard let x = num("x"), let y = num("y"), let w = num("width"), let h = num("height"), w > 0, h > 0 else { return nil }
         return CGRect(x: x, y: y, width: w, height: h)
     }
 
+    private enum StrictROIParseOutcome {
+        case success([ImageJROI])
+        case failure(String)
+    }
+
+    private static func parsePointsStrict(_ rawValue: Any) -> [CGPoint]? {
+        guard let rawPoints = rawValue as? [Any] else { return nil }
+        var out: [CGPoint] = []
+        out.reserveCapacity(rawPoints.count)
+        for item in rawPoints {
+            guard let pair = item as? [Any], pair.count >= 2,
+                  let x = parseFiniteDouble(pair[0]),
+                  let y = parseFiniteDouble(pair[1]),
+                  isBoundedFinite(x), isBoundedFinite(y) else {
+                return nil
+            }
+            out.append(CGPoint(x: x, y: y))
+        }
+        return out
+    }
+
+    private static func parseInlineROIsStrict(_ raw: [[String: Any]]) -> StrictROIParseOutcome {
+        var out: [ImageJROI] = []
+        out.reserveCapacity(raw.count)
+        for (i, d) in raw.enumerated() {
+            let name = (d["name"] as? String) ?? String(format: "ROI-%03d", i + 1)
+            let kind: String
+            if let rawType = d["type"], !(rawType is NSNull) {
+                guard let typeStr = rawType as? String else {
+                    return .failure("Invalid ROI #\(i + 1) ('\(name)'): 'type' must be a string.")
+                }
+                kind = typeStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            } else {
+                kind = "rect"
+            }
+
+            let customColor: UInt32?
+            if let rawColor = d["color_hex"], !(rawColor is NSNull) {
+                guard let hexStr = rawColor as? String,
+                      let parsedColor = ColorHexParser.parseARGB(hexStr) else {
+                    return .failure("Invalid ROI #\(i + 1) ('\(name)'): invalid color_hex '\(rawColor)'.")
+                }
+                customColor = parsedColor
+            } else {
+                customColor = nil
+            }
+
+            func resolveRect() -> CGRect? {
+                if let rawBounds = d["bounds"], !(rawBounds is NSNull) {
+                    guard let boundsDict = rawBounds as? [String: Any] else { return nil }
+                    return parseRectDict(boundsDict)
+                }
+                return parseRectDict(d)
+            }
+
+            switch kind {
+            case "rect", "rectangle":
+                guard let r = resolveRect() else {
+                    return .failure("Invalid ROI #\(i + 1) ('\(name)'): rect requires finite bounded {x, y, width, height} with positive width and height.")
+                }
+                out.append(ImageJROI.rectangle(name: name, rect: r, colorARGB: customColor ?? 0xFF34D399))
+
+            case "oval", "ellipse":
+                guard let r = resolveRect() else {
+                    return .failure("Invalid ROI #\(i + 1) ('\(name)'): oval requires finite bounded {x, y, width, height} with positive width and height.")
+                }
+                out.append(ImageJROI.oval(name: name, rect: r, colorARGB: customColor ?? 0xFF38BDF8))
+
+            case "polygon", "poly":
+                guard let rawPts = d["points"], let pts = parsePointsStrict(rawPts), pts.count >= 3 else {
+                    return .failure("Invalid ROI #\(i + 1) ('\(name)'): polygon requires at least 3 finite bounded [x, y] points.")
+                }
+                out.append(ImageJROI.polygon(name: name, points: pts, closed: true, colorARGB: customColor ?? 0xFFF472B6))
+
+            case "line":
+                guard let rawPts = d["points"], let pts = parsePointsStrict(rawPts), pts.count >= 2 else {
+                    return .failure("Invalid ROI #\(i + 1) ('\(name)'): line requires at least 2 finite bounded [x, y] points.")
+                }
+                out.append(ImageJROI.line(name: name, start: pts[0], end: pts[1], colorARGB: customColor ?? 0xFFFACC15))
+
+            case "point", "multipoint", "points":
+                guard let rawPts = d["points"], let pts = parsePointsStrict(rawPts), !pts.isEmpty else {
+                    return .failure("Invalid ROI #\(i + 1) ('\(name)'): point ROI requires at least 1 finite bounded [x, y] point.")
+                }
+                out.append(ImageJROI.multiPoint(name: name, points: pts, colorARGB: customColor ?? 0xFFFACC15))
+
+            default:
+                return .failure("Invalid ROI #\(i + 1) ('\(name)'): unsupported ROI type '\(kind)'. Expected one of: rect, oval, polygon, line, point.")
+            }
+        }
+        return .success(out)
+    }
+
     internal static func parseInlineROIs(_ raw: [[String: Any]]) -> [ImageJROI] {
         var out: [ImageJROI] = []
         for (i, d) in raw.enumerated() {
             let name = (d["name"] as? String) ?? String(format: "ROI-%03d", i + 1)
-            let kind = ((d["type"] as? String) ?? "rect").lowercased()
+            let kind = ((d["type"] as? String) ?? "rect").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let customColor = (d["color_hex"] as? String).flatMap(ColorHexParser.parseARGB)
             let pts: [CGPoint] = ((d["points"] as? [[Any]]) ?? []).compactMap { pair in
-                guard pair.count >= 2 else { return nil }
-                let x = (pair[0] as? Double) ?? (pair[0] as? Int).map(Double.init)
-                let y = (pair[1] as? Double) ?? (pair[1] as? Int).map(Double.init)
-                guard let x, let y, isBoundedFinite(x), isBoundedFinite(y) else { return nil }
+                guard pair.count >= 2,
+                      let x = parseFiniteDouble(pair[0]),
+                      let y = parseFiniteDouble(pair[1]),
+                      isBoundedFinite(x), isBoundedFinite(y) else { return nil }
                 return CGPoint(x: x, y: y)
             }
             let rect = (d["bounds"] as? [String: Any]).flatMap(parseRectDict) ?? parseRectDict(d)
             switch kind {
-            case "oval":
+            case "rect", "rectangle":
+                if let r = rect {
+                    out.append(ImageJROI.rectangle(name: name, rect: r, colorARGB: customColor ?? 0xFF34D399))
+                }
+            case "oval", "ellipse":
                 if let r = rect {
                     out.append(ImageJROI.oval(name: name, rect: r, colorARGB: customColor ?? 0xFF38BDF8))
                 }
@@ -1176,9 +1755,7 @@ public enum FieldglassMCPServer {
                     out.append(ImageJROI.multiPoint(name: name, points: pts, colorARGB: customColor ?? 0xFFFACC15))
                 }
             default:
-                if let r = rect {
-                    out.append(ImageJROI.rectangle(name: name, rect: r, colorARGB: customColor ?? 0xFF34D399))
-                }
+                break
             }
         }
         return out

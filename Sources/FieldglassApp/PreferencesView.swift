@@ -34,7 +34,18 @@ struct PreferencesView: View {
     @ViewState private var cliInstallError: String? = nil
     @ViewState private var hotKeyPresetTitle: String = QuickViewHotKeyPreset.stored.title
     @ViewState private var activeWindowRevision = 0
+    @ViewState private var scaleBarDefault: Bool = (UserDefaults.standard.object(forKey: "FGShowScaleBar") as? Bool) ?? true
     private var suite: ManagedSuiteController { model.pythonSuite }
+
+    private var resolvedDarkroomTarget: AppModel {
+        if let candidate = AppDelegate.activeDarkroomModel, !candidate.isQuickView {
+            return candidate
+        }
+        if let candidate = AppDelegate.activeWindowModel, !candidate.isQuickView {
+            return candidate
+        }
+        return model
+    }
 
     private var activeTab: PreferencesTab {
         model.activePreferencesTab
@@ -52,7 +63,7 @@ struct PreferencesView: View {
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: DarkroomMetrics.spaceSM) {
+                VStack(alignment: .leading, spacing: 14) {
                     switch activeTab {
                     case .general:
                         generalTab
@@ -67,7 +78,8 @@ struct PreferencesView: View {
                     }
                 }
                 .padding(.horizontal, DarkroomMetrics.spaceLG)
-                .padding(.vertical, 10)
+                .padding(.top, 10)
+                .padding(.bottom, 14)
             }
 
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
@@ -76,6 +88,12 @@ struct PreferencesView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
+        .onAppear {
+            scaleBarDefault = (UserDefaults.standard.object(forKey: "FGShowScaleBar") as? Bool) ?? true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .fieldglassPreferencesDidChange).receive(on: DispatchQueue.main)) { _ in
+            scaleBarDefault = (UserDefaults.standard.object(forKey: "FGShowScaleBar") as? Bool) ?? true
+        }
         .onReceive(NotificationCenter.default.publisher(for: .fieldglassHotKeyDidChange).receive(on: DispatchQueue.main)) { _ in
             hotKeyPresetTitle = QuickViewHotKeyPreset.stored.title
         }
@@ -87,50 +105,83 @@ struct PreferencesView: View {
     // MARK: - Top Tab Strip
 
     private var tabHeader: some View {
-        HStack(spacing: 2) {
-            ForEach(PreferencesTab.allCases) { tab in
-                let selected = activeTab == tab
-                Button {
-                    model.activePreferencesTab = tab
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: tab.symbol)
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text(verbatim: tab.rawValue)
-                            .font(.system(size: 11, weight: selected ? .semibold : .medium))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .foregroundStyle(selected ? Color.white.opacity(0.96) : Darkroom.secondary)
-                    .background(
-                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl - 1)
-                            .fill(selected ? Color.white.opacity(0.15) : Color.clear)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl - 1)
-                            .strokeBorder(selected ? Color.white.opacity(0.32) : Color.clear)
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+        let tabOptions: [(value: PreferencesTab, title: String, systemImage: String?, dotColor: Color?)] =
+            PreferencesTab.allCases.map { tab in
+                (value: tab, title: tab.rawValue, systemImage: Optional(tab.symbol), dotColor: Color?.none)
             }
+        return DarkroomSegmentedSwitch(
+            richOptions: tabOptions,
+            selection: activeTab,
+            compact: false,
+            fill: true
+        ) { next in
+            model.activePreferencesTab = next
         }
-        .padding(2.5)
-        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Color.black.opacity(0.28)))
-        .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).strokeBorder(Darkroom.hairline))
         .padding(.horizontal, DarkroomMetrics.spaceLG)
         .padding(.vertical, DarkroomMetrics.spaceSM)
         .background(Darkroom.sidebar)
     }
 
     private var footerBar: some View {
-        HStack(spacing: 10) {
-            Text("Changes apply immediately.")
-                .font(.system(size: 10.5))
-                .foregroundStyle(Darkroom.tertiary)
-            Spacer()
+        let _ = activeWindowRevision
+        let activeTarget = resolvedDarkroomTarget
+        let activeError: (message: String, clear: () -> Void)? = {
+            if let err = model.errorMessage, !err.isEmpty {
+                return (err, { model.errorMessage = nil })
+            }
+            if activeTarget !== model, let err = activeTarget.errorMessage, !err.isEmpty {
+                return (err, { activeTarget.errorMessage = nil })
+            }
+            return nil
+        }()
+        let activeStatus: String? = {
+            if let st = model.statusMessage, !st.isEmpty { return st }
+            if activeTarget !== model, let st = activeTarget.statusMessage, !st.isEmpty { return st }
+            return nil
+        }()
+
+        return HStack(spacing: 10) {
+            if let activeError {
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Darkroom.clipRed)
+                    Text(verbatim: activeError.message)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Darkroom.clipRed)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(activeError.message)
+                    Button {
+                        activeError.clear()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .frame(width: 16, height: 16)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss error")
+                }
+            } else if let activeStatus {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(WorkbenchPalette.emerald)
+                        .frame(width: 6, height: 6)
+                    Text(verbatim: activeStatus)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(WorkbenchPalette.emerald)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(activeStatus)
+                }
+            } else {
+                Text("Changes apply immediately.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+            Spacer(minLength: 8)
             Button("Done") {
                 model.closeSubwindow(.preferences)
             }
@@ -154,148 +205,157 @@ struct PreferencesView: View {
             }
         }()
 
-        return VStack(alignment: .leading, spacing: DarkroomMetrics.spaceSM) {
-            settingsCard(title: "Workspace Mode", symbol: "eye") {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        Text("Default Workspace Mode")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Darkroom.text)
-                        Text("Auto uses Simple for plain images and Advanced when masks, spots, ROIs, or DIPS data exist (⌥⌘E).")
+        return VStack(alignment: .leading, spacing: 10) {
+            settingsCard {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Default Workspace Mode")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Darkroom.text)
+                            shortcutBadge("⌥⌘E")
+                        }
+                        Text("Auto uses Simple for plain images and Advanced when masks, spots, ROIs, or DIPS data exist.")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
-                    HStack(spacing: 4) {
-                        ForEach(WorkspaceModePreference.allCases) { pref in
-                            Button(pref.rawValue) {
-                                model.setWorkspaceModePreference(pref)
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: model.workspaceModePreference == pref))
-                        }
+                    DarkroomSegmentedSwitch(
+                        options: WorkspaceModePreference.allCases.map { (value: $0, title: $0.rawValue) },
+                        selection: model.workspaceModePreference,
+                        compact: true
+                    ) { pref in
+                        model.setWorkspaceModePreference(pref)
                     }
+                    .fixedSize()
                 }
             }
 
-            settingsCard(title: "Channel Cards & Playback", symbol: "rectangle.stack") {
-                HStack(spacing: 10) {
+            settingsCard(title: "Channel cards & playback") {
+                HStack(spacing: 12) {
                     HStack(spacing: 6) {
                         Text("Channel Card Density")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("⌥⌘L")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(Darkroom.tertiary)
+                        shortcutBadge("⌥⌘L")
                     }
-                    Spacer()
-                    HStack(spacing: 4) {
-                        Button("Auto (Focus)") { model.setCompactChannelCards(nil) }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: densityChoice == .auto))
-                        Button("Detailed") { model.setCompactChannelCards(false) }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: densityChoice == .detailed))
-                        Button("Compact") { model.setCompactChannelCards(true) }
-                            .buttonStyle(DarkroomButtonStyle(compact: true, active: densityChoice == .compact))
+                    Spacer(minLength: 8)
+                    DarkroomSegmentedSwitch(
+                        options: [
+                            (value: ChannelDensityChoice.auto, title: "Auto (Focus)"),
+                            (value: ChannelDensityChoice.detailed, title: "Detailed"),
+                            (value: ChannelDensityChoice.compact, title: "Compact"),
+                        ],
+                        selection: densityChoice,
+                        compact: true
+                    ) { choice in
+                        switch choice {
+                        case .auto: model.setCompactChannelCards(nil)
+                        case .detailed: model.setCompactChannelCards(false)
+                        case .compact: model.setCompactChannelCards(true)
+                        }
                     }
+                    .fixedSize()
                 }
 
-                Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                formRowDivider
 
-                HStack(spacing: 10) {
+                HStack(spacing: 12) {
                     HStack(spacing: 6) {
                         Text("Cine Playback Speed")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text(verbatim: "Z / T playback (\\)")
+                        Text("Z / T playback")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
+                        shortcutBadge("\\")
                     }
-                    Spacer()
-                    HStack(spacing: 4) {
-                        ForEach([4, 8, 15], id: \.self) { fps in
-                            Button("\(fps) fps") { model.setCineFPS(fps) }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.cineFPS == fps))
+                    Spacer(minLength: 8)
+                    HStack(spacing: 6) {
+                        DarkroomSegmentedSwitch(
+                            options: AppModel.supportedCineFPS.map { (value: $0, title: "\($0)") },
+                            selection: model.cineFPS,
+                            compact: true,
+                            helpText: "Frames per second for Z / T cine playback"
+                        ) { fps in
+                            model.setCineFPS(fps)
                         }
+                        .fixedSize()
+                        Text("fps")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .fixedSize()
                     }
                 }
             }
 
-            settingsCard(title: "Canvas Rendering & Overlays", symbol: "sparkles.rectangle.stack") {
-                Toggle(isOn: Binding(
-                    get: { model.showScaleBar },
-                    set: { model.setScaleBarDefault($0) }
-                )) {
-                    HStack(spacing: 6) {
-                        Text("Calibrated Scale Bar Default (B)")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Darkroom.text)
-                        Text("— Shown whenever µm/px calibration is present")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Darkroom.tertiary)
-                            .lineLimit(1)
-                    }
-                }
-                .toggleStyle(.checkbox)
+            settingsCard(title: "Canvas rendering & overlays") {
+                PreferenceToggleRow(
+                    title: "Calibrated Scale Bar Default",
+                    subtitle: "Shown whenever µm/px calibration is present",
+                    shortcut: "B",
+                    isOn: Binding(
+                        get: { scaleBarDefault },
+                        set: { enabled in
+                            scaleBarDefault = enabled
+                            model.setScaleBarDefault(enabled)
+                        }
+                    )
+                )
 
-                Toggle(isOn: Binding(
-                    get: { model.showPixelGrid },
-                    set: { _ in model.togglePixelGrid() }
-                )) {
-                    HStack(spacing: 6) {
-                        Text("Pixel Grid at ≥800% Zoom")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Darkroom.text)
-                        Text("— 1-px borders at high zoom (excluded from exports)")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Darkroom.tertiary)
-                            .lineLimit(1)
-                    }
-                }
-                .toggleStyle(.checkbox)
+                formRowDivider
 
-                Toggle(isOn: Binding(
-                    get: { model.peakPreservingMip },
-                    set: { _ in model.togglePeakPreservingMip() }
-                )) {
-                    HStack(spacing: 6) {
-                        Text("Peak-Preserving Max Mip")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Darkroom.text)
-                        Text("— Preserves bright puncta when zoomed out below 100%")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Darkroom.tertiary)
-                            .lineLimit(1)
-                    }
-                }
-                .toggleStyle(.checkbox)
+                PreferenceToggleRow(
+                    title: "Pixel Grid at ≥800% Zoom",
+                    subtitle: "1-px borders at high zoom (excluded from exports)",
+                    isOn: Binding(
+                        get: { model.showPixelGrid },
+                        set: { _ in model.togglePixelGrid() }
+                    )
+                )
+
+                formRowDivider
+
+                PreferenceToggleRow(
+                    title: "Peak-Preserving Max MIP",
+                    subtitle: "Preserves bright puncta when zoomed out below 100%",
+                    isOn: Binding(
+                        get: { model.peakPreservingMip },
+                        set: { _ in model.togglePeakPreservingMip() }
+                    )
+                )
             }
 
-            settingsCard(title: "Floating Utility Panels & QuickView", symbol: "pin") {
+            settingsCard(
+                title: "Floating utility panels",
+                subtitle: "Pinned panels stay above the canvas when clicking the image."
+            ) {
                 LazyVGrid(
                     columns: [
-                        GridItem(.flexible(minimum: 120), alignment: .leading),
-                        GridItem(.flexible(minimum: 120), alignment: .leading),
-                        GridItem(.flexible(minimum: 120), alignment: .leading),
-                        GridItem(.flexible(minimum: 120), alignment: .leading),
+                        GridItem(.flexible(minimum: 180), spacing: 20, alignment: .leading),
+                        GridItem(.flexible(minimum: 180), spacing: 20, alignment: .leading),
                     ],
                     alignment: .leading,
-                    spacing: 6
+                    spacing: 4
                 ) {
                     floatingToggle("ROI Manager", kind: .roiManager)
-                    floatingToggle("Masks Manager", kind: .maskManager)
+                    floatingToggle("Masks", kind: .maskManager)
                     floatingToggle("Spots", kind: .spotManager)
                     floatingToggle("Analysis Studio", kind: .analysisStudio)
-                    floatingToggle("3D Z-View", kind: .zOrtho)
+                    floatingToggle("3D Orthogonal Z-View", kind: .zOrtho)
                     floatingToggle("Export", kind: .exportStudio)
-                    floatingToggle("Spatial", kind: .spatialCompanion)
-                    floatingToggle("Pipeline Runner", kind: .runner)
+                    floatingToggle("Spatial Workbench", kind: .spatialCompanion)
+                    floatingToggle("Pipeline & AI Runner", kind: .runner)
+                    floatingToggle("Folder Lightbox", kind: .folderLightbox)
+                    floatingToggle("Stitch QC", kind: .stitchInspector)
+                    floatingToggle("Raw .ims Grid", kind: .imsTileGrid)
+                    floatingToggle("Process QC", kind: .processInspector)
+                    floatingToggle("Kymograph", kind: .kymograph)
+                    floatingToggle("Shortcuts", kind: .shortcuts)
                 }
 
                 HStack(spacing: 8) {
-                    Text("Pinned panels stay above the canvas while clicking the image.")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Darkroom.tertiary)
-                        .lineLimit(1)
                     Spacer(minLength: 6)
                     Button("Default Pins") {
                         applyFloatingDefaults(
@@ -304,7 +364,7 @@ struct PreferencesView: View {
                         )
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Pin ROI Manager, Masks Manager, Spots, and Analysis Studio by default")
+                    .help("Pin ROI Manager, Masks, Spots, and Analysis Studio by default")
 
                     Button("Unpin All") {
                         applyFloatingDefaults([], toast: "Unpinned all floating utility panels")
@@ -313,8 +373,9 @@ struct PreferencesView: View {
                     .disabled(model.floatingSubwindows.isEmpty)
                     .help("Unpin every floating utility panel")
                 }
+                .padding(.top, 2)
 
-                Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                formRowDivider
 
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 1.5) {
@@ -336,19 +397,19 @@ struct PreferencesView: View {
                     .help("Clear remembered subwindow positions and restore default frames")
                 }
 
-                Rectangle().fill(Darkroom.hairline).frame(height: 1)
+                formRowDivider
 
                 HStack(spacing: 10) {
                     HStack(spacing: 6) {
                         Text("QuickView Global Hotkey")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("— Change anytime from the menu bar icon")
+                        Text("Change anytime from the menu bar icon")
                             .font(.system(size: 10))
                             .foregroundStyle(Darkroom.tertiary)
                     }
                     Spacer()
-                    KeyBadge(label: hotKeyPresetTitle)
+                    shortcutBadge(hotKeyPresetTitle)
                 }
             }
         }
@@ -365,22 +426,24 @@ struct PreferencesView: View {
     }
 
     private func floatingToggle(_ title: String, kind: WorkbenchWindowKind) -> some View {
-        Toggle(title, isOn: Binding(
-            get: { model.isSubwindowFloating(kind) },
-            set: { _ in model.toggleSubwindowFloating(kind) }
-        ))
-        .toggleStyle(.checkbox)
-        .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(Darkroom.text)
+        DarkroomSwitchToggle(
+            title,
+            isOn: Binding(
+                get: { model.isSubwindowFloating(kind) },
+                set: { _ in model.toggleSubwindowFloating(kind) }
+            ),
+            compact: true,
+            fill: true
+        )
     }
 
     // MARK: - Tab 2: Sidebar & Auto-Save
 
     private var sidebarAndAutoSaveTab: some View {
         let _ = activeWindowRevision
-        let sidecarTarget = AppDelegate.activeWindowModel ?? model
-        return VStack(alignment: .leading, spacing: 12) {
-            settingsCard(title: "Resizable Sidebar Layout", symbol: "arrow.left.and.right") {
+        let sidecarTarget = resolvedDarkroomTarget
+        return VStack(alignment: .leading, spacing: 14) {
+            settingsCard(title: "Resizable sidebar layout") {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Sidebar Width")
@@ -392,8 +455,8 @@ struct PreferencesView: View {
                     }
                     Spacer()
                     Text(verbatim: "\(Int(model.sidebarWidth.rounded())) pt")
-                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(WorkbenchPalette.emerald)
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Darkroom.text)
                         .monospacedDigit()
                     Button("Reset Width (316 pt)") {
                         model.setSidebarWidth(316)
@@ -413,62 +476,63 @@ struct PreferencesView: View {
                 .controlSize(.small)
             }
 
-            settingsCard(title: "Default Collapsed Sidebar Modules", symbol: "rectangle.compress.vertical") {
+            settingsCard(title: "Default collapsed sidebar modules") {
                 Text("Choose which modules start collapsed in Advanced mode:")
                     .font(.system(size: 10.5))
                     .foregroundStyle(Darkroom.secondary)
 
-                VStack(alignment: .leading, spacing: 8) {
-                    sidebarModuleRow(
-                        id: "pipeline",
-                        title: "DIPS Pipeline & Stepper",
-                        detail: "IMS → Process → Denoise → Stitch → Segment → Stats rail"
-                    )
-                    sidebarModuleRow(
-                        id: "timeseries",
-                        title: "Time-Series / Bleaching",
-                        detail: "Multi-channel T-trajectory plot & photobleaching retention curves"
-                    )
-                    sidebarModuleRow(
-                        id: "spotiflow",
-                        title: "Spotiflow Spots",
-                        detail: "Per-channel spot toggles, probability sliders & Investigator launcher"
-                    )
-                    sidebarModuleRow(
-                        id: "spatial",
-                        title: "Spatial Companion",
-                        detail: "Cross-modality partner controls, transcripts & BigWarp overlay"
-                    )
-                }
+                sidebarModuleRow(
+                    id: "pipeline",
+                    title: "DIPS Pipeline & Stepper",
+                    detail: "IMS → Process → Denoise → Stitch → Segment → Stats rail"
+                )
+                formRowDivider
+                sidebarModuleRow(
+                    id: "timeseries",
+                    title: "Time-Series / Bleaching",
+                    detail: "Multi-channel T-trajectory plot & photobleaching retention curves"
+                )
+                formRowDivider
+                sidebarModuleRow(
+                    id: "spotiflow",
+                    title: "Spotiflow Spots",
+                    detail: "Per-channel spot toggles, probability sliders & Investigator launcher"
+                )
+                formRowDivider
+                sidebarModuleRow(
+                    id: "spatial",
+                    title: "Spatial Companion",
+                    detail: "Cross-modality partner controls, transcripts & BigWarp overlay"
+                )
             }
 
-            settingsCard(title: "Auto-Save ROIs & Masks Sidecar", symbol: "externaldrive.badge.checkmark") {
-                HStack(alignment: .top, spacing: 10) {
-                    Toggle(isOn: Binding(
-                        get: { model.autoSaveROIsAndMasks },
-                        set: { model.setAutoSaveROIsAndMasks($0) }
-                    )) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Auto-Save ROIs & Masks Sidecar")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(Darkroom.text)
-                            Text("Saves <stem>.fieldglass_rois.zip and unsaved *_mask.tif files beside the image and restores them when reopening that image.")
-                                .font(.system(size: 10))
-                                .foregroundStyle(Darkroom.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+            settingsCard(title: "Auto-save ROIs & masks sidecar") {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        DarkroomSwitchToggle(
+                            "Auto-Save ROIs & Masks Sidecar",
+                            isOn: Binding(
+                                get: { sidecarTarget.autoSaveROIsAndMasks },
+                                set: { sidecarTarget.setAutoSaveROIsAndMasks($0) }
+                            ),
+                            compact: true,
+                            fill: true
+                        )
+
+                        if sidecarTarget.bundle != nil {
+                            Button("Save Sidecar Now") {
+                                sidecarTarget.saveSidecarROIsAndMasksNow(silent: false)
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .fixedSize()
+                            .help("Write sidecar ROIs and mask layers beside the active image right now")
                         }
                     }
-                    .toggleStyle(.checkbox)
 
-                    Spacer(minLength: 6)
-
-                    if sidecarTarget.bundle != nil {
-                        Button("Save Sidecar Now") {
-                            sidecarTarget.saveSidecarROIsAndMasksNow(silent: false)
-                        }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Write sidecar ROIs and mask layers beside the active image right now")
-                    }
+                    Text("Saves <stem>.fieldglass_rois.zip and unsaved *_mask.tif files beside the image and restores them when reopening that image.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Darkroom.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -476,38 +540,39 @@ struct PreferencesView: View {
 
     private func sidebarModuleRow(id: String, title: String, detail: String) -> some View {
         let collapsed = model.isSidebarModuleCollapsed(id)
-        return HStack(spacing: 10) {
-            Toggle(isOn: Binding(
-                get: { collapsed },
-                set: { _ in model.toggleSidebarModule(id) }
-            )) {
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text(verbatim: title)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Darkroom.text)
-                    Text(verbatim: detail)
-                        .font(.system(size: 10))
-                        .foregroundStyle(Darkroom.tertiary)
-                }
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 8) {
+                DarkroomSwitchToggle(
+                    title,
+                    isOn: Binding(
+                        get: { collapsed },
+                        set: { _ in model.toggleSidebarModule(id) }
+                    ),
+                    compact: true,
+                    fill: true
+                )
+                statusPill(
+                    collapsed ? "Collapsed" : "Expanded",
+                    color: collapsed ? Darkroom.secondary : WorkbenchPalette.emerald
+                )
+                .fixedSize()
             }
-            .toggleStyle(.checkbox)
-            Spacer()
-            statusPill(
-                collapsed ? "Collapsed" : "Expanded",
-                color: collapsed ? Darkroom.secondary : WorkbenchPalette.emerald
-            )
+            Text(verbatim: detail)
+                .font(.system(size: 10))
+                .foregroundStyle(Darkroom.tertiary)
         }
     }
 
     // MARK: - Tab 3: Fiji & LUTs
 
     private var fijiAndLUTsTab: some View {
+        let _ = activeWindowRevision
         let fijiURL = FijiBridge.fijiURL()
         let bigWarpInstalled = FijiBigWarpLauncher.isBigWarpInstalled(in: fijiURL)
         let rsFishInstalled = FijiRSFishLauncher.isRSFishInstalled(in: fijiURL)
 
-        return VStack(alignment: .leading, spacing: 12) {
-            settingsCard(title: "Fiji / ImageJ Integration", symbol: "arrow.triangle.2.circlepath") {
+        return VStack(alignment: .leading, spacing: 14) {
+            settingsCard(title: "Fiji / ImageJ integration") {
                 HStack(spacing: 10) {
                     statusDot(ok: fijiURL != nil)
                     VStack(alignment: .leading, spacing: 2) {
@@ -528,7 +593,7 @@ struct PreferencesView: View {
                     }
                 }
 
-                Divider().overlay(Darkroom.hairline)
+                formRowDivider
 
                 HStack(spacing: 10) {
                     statusDot(ok: bigWarpInstalled)
@@ -549,7 +614,7 @@ struct PreferencesView: View {
                     )
                 }
 
-                Divider().overlay(Darkroom.hairline)
+                formRowDivider
 
                 HStack(spacing: 10) {
                     statusDot(ok: rsFishInstalled)
@@ -570,7 +635,7 @@ struct PreferencesView: View {
                     )
                 }
 
-                Divider().overlay(Darkroom.hairline)
+                formRowDivider
 
                 HStack(spacing: 10) {
                     statusDot(ok: model.fijiAutoRunInstalled)
@@ -598,7 +663,7 @@ struct PreferencesView: View {
                 }
             }
 
-            settingsCard(title: "Fiji / ImageJ Lookup Tables (.lut)", symbol: "paintpalette.fill") {
+            settingsCard(title: "Fiji / ImageJ lookup tables (.lut)") {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(verbatim: "\(model.installedFijiLUTs.count) Installed .lut Files")
@@ -658,55 +723,43 @@ struct PreferencesView: View {
 
     private var pythonAndGPUTab: some View {
         let gpuName = MTLCreateSystemDefaultDevice()?.name ?? "Apple Silicon GPU"
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 14) {
             unifiedPythonSuiteCard
 
-            settingsCard(title: "External CLI & Python Environments", symbol: "wrench.and.screwdriver") {
-                executableOverrideRow(
+            settingsCard(title: "External CLI & Python environments") {
+                ExecutableOverrideRow(
                     title: "DIPS CLI (`dips`)",
                     resolvedURL: model.runner.executable,
                     overrideValue: model.runner.executableOverride,
                     placeholder: model.runner.executable?.path ?? "/path/to/.venv/bin/dips",
-                    onChange: { model.runner.setExecutableOverride($0) },
-                    onBrowse: {
-                        if let path = browseExecutable(title: "Select dips Executable") {
-                            model.runner.setExecutableOverride(path)
-                        }
-                    }
+                    onCommit: { model.runner.setExecutableOverride($0) },
+                    onBrowse: { browseExecutable(title: "Select dips Executable") }
                 )
 
-                Divider().overlay(Darkroom.hairline)
+                formRowDivider
 
-                executableOverrideRow(
+                ExecutableOverrideRow(
                     title: "Cellpose Python (`cellpose` / `cpsam`)",
                     resolvedURL: model.runner.cellposePython,
                     overrideValue: model.runner.cellposePythonOverride,
                     placeholder: model.runner.cellposePython?.path ?? "/path/to/.venv/bin/python",
-                    onChange: { model.runner.setCellposePythonOverride($0) },
-                    onBrowse: {
-                        if let path = browseExecutable(title: "Select Python with cellpose Installed") {
-                            model.runner.setCellposePythonOverride(path)
-                        }
-                    }
+                    onCommit: { model.runner.setCellposePythonOverride($0) },
+                    onBrowse: { browseExecutable(title: "Select Python with cellpose Installed") }
                 )
 
-                Divider().overlay(Darkroom.hairline)
+                formRowDivider
 
-                executableOverrideRow(
+                ExecutableOverrideRow(
                     title: "Spotiflow Python (`spotiflow`)",
                     resolvedURL: model.runner.spotiflowPython,
                     overrideValue: model.runner.spotiflowPythonOverride,
                     placeholder: model.runner.spotiflowPython?.path ?? "/path/to/.venv/bin/python",
-                    onChange: { model.runner.setSpotiflowPythonOverride($0) },
-                    onBrowse: {
-                        if let path = browseExecutable(title: "Select Python with spotiflow Installed") {
-                            model.runner.setSpotiflowPythonOverride(path)
-                        }
-                    }
+                    onCommit: { model.runner.setSpotiflowPythonOverride($0) },
+                    onBrowse: { browseExecutable(title: "Select Python with spotiflow Installed") }
                 )
             }
 
-            settingsCard(title: "Apple Silicon Metal & PyTorch MPS", symbol: "bolt.shield") {
+            settingsCard(title: "Apple Silicon Metal & PyTorch MPS") {
                 let st = suite.status
                 let mpsAvailable = st?.mpsAvailable == true
                 let dotColor: Color = {
@@ -800,7 +853,7 @@ struct PreferencesView: View {
         let dipsValidation = ManagedPythonEnvironment.validateDipsSourcePath(suite.dipsLocalSourcePath)
         let dipsInstalled = st?.packages.first(where: { $0.spec.id == "dips" })?.isInstalled ?? false
 
-        return settingsCard(title: "Unified Python Suite (~/.fieldglass/env)", symbol: "shippingbox.fill") {
+        return settingsCard(title: "Unified Python suite (~/.fieldglass/env)") {
             HStack(spacing: 8) {
                 statusDot(ok: exists && allCore)
                 VStack(alignment: .leading, spacing: 2) {
@@ -849,12 +902,11 @@ struct PreferencesView: View {
                             .truncationMode(.tail)
                         if pkg.isEditable {
                             Text("editable (local)")
-                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(Color(red: 0.30, green: 0.79, blue: 0.94))
-                                .padding(.horizontal, 4.5)
+                                .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
                                 .background(Capsule().fill(Color(red: 0.30, green: 0.79, blue: 0.94).opacity(0.14)))
-                                .overlay(Capsule().strokeBorder(Color(red: 0.30, green: 0.79, blue: 0.94).opacity(0.32)))
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
                         }
@@ -862,18 +914,17 @@ struct PreferencesView: View {
                         if let installed = pkg.installedVersion {
                             if pkg.hasUpdate, let latest = pkg.latestVersion {
                                 Text(verbatim: "\(installed) → \(latest)")
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundStyle(Darkroom.amber)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1.5)
                                     .background(Capsule().fill(Darkroom.amber.opacity(0.16)))
-                                    .overlay(Capsule().strokeBorder(Darkroom.amber.opacity(0.35)))
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
                                     .layoutPriority(2)
                             } else {
                                 Text(verbatim: installed)
-                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .font(.system(size: 10, design: .monospaced))
                                     .foregroundStyle(WorkbenchPalette.emerald.opacity(0.95))
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
@@ -881,7 +932,7 @@ struct PreferencesView: View {
                             }
                         } else {
                             Text(verbatim: pkg.spec.required ? "missing" : "optional")
-                                .font(.system(size: 9.5, design: .monospaced))
+                                .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(Darkroom.tertiary)
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
@@ -890,13 +941,12 @@ struct PreferencesView: View {
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4.5)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.24)))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(pkg.hasUpdate ? Darkroom.amber.opacity(0.35) : Darkroom.hairline))
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Darkroom.well))
                     .help(pkg.editableSourcePath.map { "\(pkg.spec.id) — \(pkg.spec.role) (editable: \($0))" } ?? "\(pkg.spec.id) — \(pkg.spec.role)")
                 }
             }
 
-            Divider().overlay(Darkroom.hairline)
+            formRowDivider
 
             // Optional DIPS package source (GitHub URL, local repo, or wheel)
             VStack(alignment: .leading, spacing: 5) {
@@ -930,17 +980,14 @@ struct PreferencesView: View {
                         get: { suite.dipsLocalSourcePath },
                         set: { suite.setDipsLocalSourcePath($0) }
                     ))
-                    .textFieldStyle(.plain)
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Darkroom.text)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.35)))
+                    .darkroomField(height: 26)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6).strokeBorder(
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(
                             dipsValidation.isInvalid
                                 ? Darkroom.clipRed.opacity(0.75)
-                                : (dipsValidation.isValidForInstall ? WorkbenchPalette.emerald.opacity(0.6) : Darkroom.hairline)
+                                : (dipsValidation.isValidForInstall ? WorkbenchPalette.emerald.opacity(0.55) : Color.clear)
                         )
                     )
                     .disabled(suite.isRunning)
@@ -974,19 +1021,19 @@ struct PreferencesView: View {
                     EmptyView()
                 case .validGitURL:
                     Text("Valid Git/HTTPS package URL.")
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10))
                         .foregroundStyle(WorkbenchPalette.emerald)
                 case .validRepo:
                     Text("Valid local DIPS repository (editable install).")
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10))
                         .foregroundStyle(WorkbenchPalette.emerald)
                 case .validWheel:
                     Text("Valid local Python wheel (.whl).")
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10))
                         .foregroundStyle(WorkbenchPalette.emerald)
                 case .invalid(let reason):
                     Text(verbatim: reason)
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10))
                         .foregroundStyle(Darkroom.clipRed)
                 }
             }
@@ -1013,7 +1060,7 @@ struct PreferencesView: View {
                         } label: {
                             Label("Install Unified Suite", systemImage: "arrow.down.circle.fill")
                         }
-                        .buttonStyle(EmeraldPillStyle())
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: true))
                         .help("Create ~/.fieldglass/env and install PyTorch MPS, CellposeSAM, Spotiflow, and scientific I/O packages")
                     } else if updatesCount > 0 {
                         Button {
@@ -1021,7 +1068,7 @@ struct PreferencesView: View {
                         } label: {
                             Label("Update All Packages (\(updatesCount))", systemImage: "arrow.up.circle.fill")
                         }
-                        .buttonStyle(EmeraldPillStyle())
+                        .buttonStyle(DarkroomButtonStyle(compact: true, active: true))
                         .help("Upgrade all packages inside ~/.fieldglass/env to the latest PyPI releases")
                     } else {
                         Button {
@@ -1069,13 +1116,16 @@ struct PreferencesView: View {
                         Label("Use Unified Env", systemImage: "checkmark.seal")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .help("Configure Fieldglass (DIPS, Cellpose, Spotiflow) to use ~/.fieldglass/env")
+                    .disabled(!exists)
+                    .help(exists
+                          ? "Configure Fieldglass (Cellpose, Spotiflow, and DIPS if installed) to use ~/.fieldglass/env"
+                          : "Install the unified Python suite at ~/.fieldglass/env first")
 
                     Spacer(minLength: 4)
 
                     if mpsReady {
                         Text("MPS")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(WorkbenchPalette.emerald)
                     }
 
@@ -1124,7 +1174,7 @@ struct PreferencesView: View {
                                 VStack(alignment: .leading, spacing: 0) {
                                     Text(verbatim: suite.console)
                                         .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(Color(hex: 0xC8D3E0))
+                                        .foregroundStyle(Darkroom.text.opacity(0.88))
                                         .textSelection(.enabled)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                     Color.clear.frame(height: 1).id("suite-console-end")
@@ -1132,7 +1182,7 @@ struct PreferencesView: View {
                                 .padding(8)
                             }
                             .frame(height: 135)
-                            .background(RoundedRectangle(cornerRadius: 7).fill(Color(hex: 0x070A0E)))
+                            .background(RoundedRectangle(cornerRadius: 7).fill(Darkroom.well))
                             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
                             .onChange(of: suite.console.count) {
                                 proxy.scrollTo("suite-console-end", anchor: .bottom)
@@ -1173,14 +1223,21 @@ struct PreferencesView: View {
         let fm = FileManager.default
         let pyURL = ManagedPythonEnvironment.defaultPythonURL
         let dipsURL = ManagedPythonEnvironment.defaultDIPSURL
-        appModel.runner.setCellposePythonOverride(fm.isExecutableFile(atPath: pyURL.path) ? pyURL.path : "")
-        appModel.runner.setSpotiflowPythonOverride(fm.isExecutableFile(atPath: pyURL.path) ? pyURL.path : "")
-        appModel.runner.setExecutableOverride(fm.isExecutableFile(atPath: dipsURL.path) ? dipsURL.path : "")
+        let hasPython = fm.isExecutableFile(atPath: pyURL.path)
+        let hasDips = fm.isExecutableFile(atPath: dipsURL.path)
+        if hasPython {
+            appModel.runner.setCellposePythonOverride(pyURL.path)
+            appModel.runner.setSpotiflowPythonOverride(pyURL.path)
+        }
+        if hasDips {
+            appModel.runner.setExecutableOverride(dipsURL.path)
+        }
         if !silent {
-            if fm.isExecutableFile(atPath: pyURL.path) {
-                appModel.flashStatus("Using unified Python suite at ~/.fieldglass/env")
+            if hasPython {
+                let suffix = hasDips ? "" : " (kept existing dips CLI path)"
+                appModel.flashStatus("Using unified Python suite at ~/.fieldglass/env\(suffix)")
             } else {
-                appModel.flashStatus("Cleared custom overrides (install ~/.fieldglass/env to activate unified suite)")
+                appModel.flashStatus("Unified Python suite is not installed at ~/.fieldglass/env")
             }
         }
     }
@@ -1208,61 +1265,6 @@ struct PreferencesView: View {
         panel.allowsMultipleSelection = false
         panel.showsHiddenFiles = false
         return panel.runModal() == .OK ? panel.url?.path : nil
-    }
-
-    private func executableOverrideRow(
-        title: String,
-        resolvedURL: URL?,
-        overrideValue: String,
-        placeholder: String,
-        onChange: @escaping (String) -> Void,
-        onBrowse: @escaping () -> Void
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 7) {
-                statusDot(ok: resolvedURL != nil)
-                Text(verbatim: title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Darkroom.text)
-                Spacer()
-                statusPill(
-                    resolvedURL != nil ? "Detected" : "Not Found",
-                    color: resolvedURL != nil ? WorkbenchPalette.emerald : Darkroom.clipRed
-                )
-            }
-
-            HStack(spacing: 6) {
-                TextField(placeholder, text: Binding(
-                    get: { overrideValue },
-                    set: { onChange($0) }
-                ))
-                .textFieldStyle(.plain)
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(Darkroom.text)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.35)))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Darkroom.hairline))
-
-                if !overrideValue.trimmingCharacters(in: .whitespaces).isEmpty {
-                    Button("Auto") { onChange("") }
-                        .buttonStyle(DarkroomButtonStyle(compact: true))
-                        .help("Clear custom override and use automatic detection")
-                }
-
-                Button("Browse…", action: onBrowse)
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-            }
-
-            if let resolvedURL {
-                Text(verbatim: "Resolved: \(resolvedURL.path)")
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundStyle(Darkroom.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-            }
-        }
     }
 
     private func browseExecutable(title: String) -> String? {
@@ -1299,6 +1301,7 @@ struct PreferencesView: View {
     // MARK: - Tab 5: AI / MCP & CLI
 
     private var aiMCPAndCLITab: some View {
+        let _ = activeWindowRevision
         let _ = cliRefreshToken
         let cliPath: String? = [
             "/opt/homebrew/bin/fieldglass",
@@ -1306,8 +1309,8 @@ struct PreferencesView: View {
         ].first { FileManager.default.fileExists(atPath: $0) }
         let sampleJSON = FieldglassMCPServer.sampleClientConfigJSON()
 
-        return VStack(alignment: .leading, spacing: 12) {
-            settingsCard(title: "Command-Line Tool (`fieldglass`)", symbol: "apple.terminal") {
+        return VStack(alignment: .leading, spacing: 14) {
+            settingsCard(title: "Command-line tool (`fieldglass`)") {
                 HStack(spacing: 10) {
                     statusDot(ok: cliPath != nil)
                     VStack(alignment: .leading, spacing: 2) {
@@ -1341,14 +1344,14 @@ struct PreferencesView: View {
                 }
             }
 
-            settingsCard(title: "Native MCP Server (`fieldglass --mcp`)", symbol: "cpu.fill") {
+            settingsCard(title: "Native MCP server (`fieldglass --mcp`)") {
                 HStack(spacing: 8) {
                     statusDot(ok: true)
                     Text("JSON-RPC 2.0 stdio server built directly into FieldglassCore")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(Darkroom.text)
                     Spacer()
-                    statusPill("12 Tools", color: Color(red: 0.14, green: 0.90, blue: 0.96))
+                    statusPill("12 Tools", color: Color(hex: 0x56B4D3))
                 }
 
                 Text("Exposes 12 tools for image inspection, previews, ROIs, thresholding, colocalization, seams, spots, and spatial bundles over stdio.")
@@ -1362,8 +1365,7 @@ struct PreferencesView: View {
                     .textSelection(.enabled)
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.42)))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
+                    .background(RoundedRectangle(cornerRadius: 7).fill(Darkroom.well))
 
                 HStack {
                     Spacer()
@@ -1389,29 +1391,57 @@ struct PreferencesView: View {
         }
     }
 
-    // MARK: - Shared Card Chrome
+    // MARK: - Shared Form Group Chrome
+
+    private var formRowDivider: some View {
+        Rectangle()
+            .fill(Darkroom.hairline)
+            .frame(height: 1)
+    }
+
+    private func shortcutBadge(_ keys: String) -> some View {
+        Text(verbatim: keys)
+            .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .foregroundStyle(Darkroom.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                    .fill(Color.white.opacity(0.08))
+            )
+            .fixedSize()
+    }
 
     private func settingsCard<Content: View>(
-        title: String,
-        symbol: String,
+        title: String? = nil,
+        subtitle: String? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(WorkbenchPalette.emerald)
+        VStack(alignment: .leading, spacing: 6) {
+            if let title, !title.isEmpty {
                 Text(verbatim: title)
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Darkroom.text)
+                    .foregroundStyle(Darkroom.secondary)
+                    .padding(.leading, 4)
             }
-            content()
+
+            VStack(alignment: .leading, spacing: 8) {
+                if let subtitle, !subtitle.isEmpty {
+                    Text(verbatim: subtitle)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Darkroom.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                content()
+            }
+            .padding(.horizontal, DarkroomMetrics.spaceMD)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard)
+                    .fill(Darkroom.card)
+            )
         }
-        .padding(.horizontal, DarkroomMetrics.spaceMD)
-        .padding(.vertical, 9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).strokeBorder(Darkroom.hairline))
     }
 
     private func statusDot(ok: Bool) -> some View {
@@ -1422,14 +1452,201 @@ struct PreferencesView: View {
 
     private func statusPill(_ text: String, color: Color) -> some View {
         Text(verbatim: text)
-            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+            .font(.system(size: 10, weight: .semibold, design: .monospaced))
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 7)
             .padding(.vertical, 2.5)
             .foregroundStyle(color)
-            .background(Capsule().fill(color.opacity(0.15)))
-            .overlay(Capsule().strokeBorder(color.opacity(0.32)))
+            .background(Capsule().fill(color.opacity(0.14)))
+    }
+}
+
+private struct ExecutableOverrideRow: View {
+    let title: String
+    let resolvedURL: URL?
+    let overrideValue: String
+    let placeholder: String
+    let onCommit: (String) -> Void
+    let onBrowse: () -> String?
+
+    @ViewState private var draft: String
+    @FocusState private var isFocused: Bool
+
+    init(
+        title: String,
+        resolvedURL: URL?,
+        overrideValue: String,
+        placeholder: String,
+        onCommit: @escaping (String) -> Void,
+        onBrowse: @escaping () -> String?
+    ) {
+        self.title = title
+        self.resolvedURL = resolvedURL
+        self.overrideValue = overrideValue
+        self.placeholder = placeholder
+        self.onCommit = onCommit
+        self.onBrowse = onBrowse
+        self._draft = ViewState(initialValue: overrideValue)
+    }
+
+    private func commitDraftIfChanged() {
+        if draft != overrideValue {
+            onCommit(draft)
+        }
+    }
+
+    var body: some View {
+        let statusColor = resolvedURL != nil ? WorkbenchPalette.emerald : Darkroom.clipRed
+        let hasOverrideText = !draft.trimmingCharacters(in: .whitespaces).isEmpty
+            || !overrideValue.trimmingCharacters(in: .whitespaces).isEmpty
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
+                Text(verbatim: title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Darkroom.text)
+                Spacer()
+                Text(verbatim: resolvedURL != nil ? "Detected" : "Not Found")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .foregroundStyle(statusColor)
+                    .background(Capsule().fill(statusColor.opacity(0.14)))
+            }
+
+            HStack(spacing: 6) {
+                TextField(placeholder, text: $draft)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Darkroom.text)
+                    .darkroomField(height: 26)
+                    .focused($isFocused)
+                    .onSubmit {
+                        commitDraftIfChanged()
+                        isFocused = false
+                    }
+
+                if hasOverrideText {
+                    Button("Auto") {
+                        draft = ""
+                        isFocused = false
+                        onCommit("")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .help("Clear custom override and use automatic detection")
+                }
+
+                Button("Browse…") {
+                    if let path = onBrowse() {
+                        draft = path
+                        isFocused = false
+                        onCommit(path)
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+            }
+
+            if let resolvedURL {
+                Text(verbatim: "Resolved: \(resolvedURL.path)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            }
+        }
+        .onAppear {
+            if draft != overrideValue {
+                draft = overrideValue
+            }
+        }
+        .onChange(of: isFocused) { _, focused in
+            if !focused {
+                commitDraftIfChanged()
+            }
+        }
+        .onChange(of: overrideValue) { _, newValue in
+            if draft != newValue {
+                draft = newValue
+            }
+        }
+        .onDisappear {
+            commitDraftIfChanged()
+        }
+    }
+}
+
+private struct PreferenceToggleRow: View {
+    let title: String
+    let subtitle: String
+    var shortcut: String? = nil
+    @Binding var isOn: Bool
+
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        let trackFill: Color = isOn
+            ? Color(hex: 0x2FA878)
+            : Color.white.opacity(isHovered ? 0.20 : 0.14)
+
+        Button {
+            isOn.toggle()
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(verbatim: title)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        if let shortcut, !shortcut.isEmpty {
+                            Text(verbatim: shortcut)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Darkroom.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                                        .fill(Color.white.opacity(0.08))
+                                )
+                                .fixedSize()
+                        }
+                    }
+                    Text(verbatim: subtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                ZStack {
+                    Capsule()
+                        .fill(trackFill)
+                        .frame(width: 26, height: 14)
+
+                    Circle()
+                        .fill(Color.white.opacity(isOn ? 0.98 : 0.88))
+                        .frame(width: 10, height: 10)
+                        .shadow(color: .black.opacity(0.35), radius: 1, y: 0.5)
+                        .offset(x: isOn ? 6 : -6)
+                }
+                .animation(.easeOut(duration: 0.14), value: isOn)
+            }
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                    .fill(isHovered ? Color.white.opacity(0.04) : Color.clear)
+                    .padding(.horizontal, -4)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }
 

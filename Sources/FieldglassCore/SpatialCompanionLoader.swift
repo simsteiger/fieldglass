@@ -30,7 +30,7 @@ public struct SpatialPointGPU: Sendable, Equatable {
 
     public var qv: Float { Float(qv100) / 100.0 }
     public var stability: Float { Float(stability1000) / 1000.0 }
-    public var isReassigned: Bool { (flags & Self.flagReassigned) != 0 || cellA != cellB }
+    public var isReassigned: Bool { (flags & Self.flagReassigned) != 0 }
     public var overlapsNucleus: Bool { (flags & Self.flagOverlapsNucleus) != 0 }
     public var hasVerticalZConflict: Bool { (flags & Self.flagVerticalZConflict) != 0 }
     public var isInBoundaryZone: Bool { (flags & Self.flagBoundaryZone) != 0 }
@@ -596,18 +596,39 @@ public struct SpatialManualNudge: Codable, Sendable, Equatable {
         flipY = (try? c.decode(Bool.self, forKey: .flipY)) ?? false
     }
 
-    /// Computes the 3×3 inverse-nudge matrix rows (`fixed_xy -> partner_src_xy`) around image center `(W/2, H/2)`
-    /// ready for 60 fps Metal fragment shader evaluation (`dot(row0.xyz, float3(x, y, 1))`).
+    /// Computes the 3×3 inverse-nudge matrix rows (`fixed_xy -> partner_src_xy`) around pixel-center extent `(W/2, H/2)`
+    /// ready for 60 fps Metal fragment shader evaluation (`dot(row0.xyz, float3(x, y, 1))`) in pixel-center coordinates `(x + 0.5, y + 0.5)`.
     public func inverseMatrixRows(imageWidth: Double, imageHeight: Double) -> (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) {
-        if isIdentity {
+        inverseMatrixRows(
+            fixedWidth: imageWidth,
+            fixedHeight: imageHeight,
+            partnerWidth: imageWidth,
+            partnerHeight: imageHeight
+        )
+    }
+
+    /// Computes the 3×3 inverse-nudge matrix rows (`fixed_xy -> partner_src_xy`) supporting independent
+    /// fixed `(fixedWidth × fixedHeight)` and partner `(partnerWidth × partnerHeight)` dimensions.
+    /// Pivots around exact pixel-center extent `(W * 0.5, H * 0.5)` because `MetalCompositorView`,
+    /// `HeadlessExporter`, and `RegisteredPartnerSampler` evaluate in pixel-center space (`x + 0.5` in `0.5 ... W - 0.5`).
+    public func inverseMatrixRows(
+        fixedWidth: Double,
+        fixedHeight: Double,
+        partnerWidth: Double,
+        partnerHeight: Double
+    ) -> (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) {
+        let sameDims = abs(fixedWidth - partnerWidth) < 1e-6 && abs(fixedHeight - partnerHeight) < 1e-6
+        if isIdentity && sameDims {
             return (
                 SIMD4<Float>(1, 0, 0, 0),
                 SIMD4<Float>(0, 1, 0, 0),
                 SIMD4<Float>(0, 0, 1, 0)
             )
         }
-        let cx = imageWidth * 0.5
-        let cy = imageHeight * 0.5
+        let cx = fixedWidth * 0.5
+        let cy = fixedHeight * 0.5
+        let pcx = partnerWidth * 0.5
+        let pcy = partnerHeight * 0.5
         let rad = dthetaDeg * Double.pi / 180.0
         let cosT = cos(rad)
         let sinT = sin(rad)
@@ -617,11 +638,11 @@ public struct SpatialManualNudge: Codable, Sendable, Equatable {
 
         let a00 = sx * invScale * cosT
         let a01 = sx * invScale * sinT
-        let a02 = cx - a00 * (cx + dxPx) - a01 * (cy + dyPx)
+        let a02 = pcx - a00 * (cx + dxPx) - a01 * (cy + dyPx)
 
         let a10 = sy * invScale * (-sinT)
         let a11 = sy * invScale * cosT
-        let a12 = cy - a10 * (cx + dxPx) - a11 * (cy + dyPx)
+        let a12 = pcy - a10 * (cx + dxPx) - a11 * (cy + dyPx)
 
         return (
             SIMD4<Float>(Float(a00), Float(a01), Float(a02), 0),
@@ -1210,6 +1231,7 @@ public struct SpatialPriorityROI: Identifiable, Codable, Sendable, Equatable {
     public let bboxPx: [Double]
     public let bboxUm: [Double]?
     public let uScore: Double
+    public let expectedGain: Double?
     public let ambiguity: Double?
     public let reason: String
     public let status: String
@@ -1224,6 +1246,7 @@ public struct SpatialPriorityROI: Identifiable, Codable, Sendable, Equatable {
         case bboxPx = "bbox_px"
         case bboxUm = "bbox_um"
         case uScore = "u_score"
+        case expectedGain = "expected_gain"
         case expectedGainU = "expected_gain_u"
         case uncertaintyScore = "uncertainty_score"
         case ambiguity
@@ -1257,13 +1280,15 @@ public struct SpatialPriorityROI: Identifiable, Codable, Sendable, Equatable {
         cellCount: Int? = nil,
         reassignedCount: Int? = nil,
         meanErrorUm: Double? = nil,
-        zConflictCount: Int? = nil
+        zConflictCount: Int? = nil,
+        expectedGain: Double? = nil
     ) {
         self.id = id
         self.rank = rank
         self.bboxPx = bboxPx
         self.bboxUm = bboxUm
         self.uScore = uScore
+        self.expectedGain = expectedGain
         self.ambiguity = ambiguity
         self.reason = reason
         self.status = status
@@ -1281,9 +1306,12 @@ public struct SpatialPriorityROI: Identifiable, Codable, Sendable, Equatable {
             ?? 0
         bboxPx = (try? c.decode([Double].self, forKey: .bboxPx)) ?? []
         bboxUm = try? c.decode([Double].self, forKey: .bboxUm)
+        let decodedExpectedGain = try? c.decode(Double.self, forKey: .expectedGain)
+        expectedGain = decodedExpectedGain
         uScore = (try? c.decode(Double.self, forKey: .uScore))
             ?? (try? c.decode(Double.self, forKey: .expectedGainU))
             ?? (try? c.decode(Double.self, forKey: .uncertaintyScore))
+            ?? decodedExpectedGain
             ?? 0
         ambiguity = (try? c.decode(Double.self, forKey: .ambiguity))
             ?? (try? c.decode(Double.self, forKey: .ambiguityScore))
@@ -1299,10 +1327,13 @@ public struct SpatialPriorityROI: Identifiable, Codable, Sendable, Equatable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(id, forKey: .id)
         try c.encode(rank, forKey: .rank)
+        try c.encode(rank, forKey: .priorityRank)
         try c.encode(bboxPx, forKey: .bboxPx)
         try c.encodeIfPresent(bboxUm, forKey: .bboxUm)
         try c.encode(uScore, forKey: .uScore)
+        try c.encodeIfPresent(expectedGain, forKey: .expectedGain)
         try c.encodeIfPresent(ambiguity, forKey: .ambiguity)
+        try c.encodeIfPresent(ambiguity, forKey: .ambiguityScore)
         try c.encode(reason, forKey: .reason)
         try c.encode(status, forKey: .status)
         try c.encodeIfPresent(cellCount, forKey: .cellCount)
@@ -1536,10 +1567,12 @@ public enum SpatialCompanionLoader {
         let primaryURL = manifest.primaryImage.flatMap { resolveRelative($0, in: bundleURL) }
         let partnerURL = manifest.partnerImage.flatMap { resolveRelative($0, in: bundleURL) }
 
-        let regRel = manifest.registrationPath ?? "registration.json"
-        let regURL = regRel.isEmpty
-            ? bundleURL.appendingPathComponent("registration.json")
-            : (resolveRelative(regRel, in: bundleURL) ?? bundleURL.appendingPathComponent("registration.json"))
+        let regURL = try resolveContainedWritablePath(
+            manifest.registrationPath,
+            defaultRelative: "registration.json",
+            fieldName: "registration_path",
+            in: bundleURL
+        )
         let registration: SpatialRegistrationReport?
         if FileManager.default.fileExists(atPath: regURL.path),
            let regData = try? Data(contentsOf: regURL) {
@@ -1548,8 +1581,21 @@ public enum SpatialCompanionLoader {
             registration = nil
         }
 
-        let bwRel = manifest.bigwarpLandmarksPath ?? registration?.bigwarpLandmarksPath ?? "bigwarp_landmarks.csv"
-        let bwURL = resolveRelative(bwRel, in: bundleURL) ?? bundleURL.appendingPathComponent("bigwarp_landmarks.csv")
+        let rawBWPath: String? = {
+            if let m = manifest.bigwarpLandmarksPath?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
+                return m
+            }
+            if let r = registration?.bigwarpLandmarksPath?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty {
+                return r
+            }
+            return nil
+        }()
+        let bwURL = try resolveContainedWritablePath(
+            rawBWPath,
+            defaultRelative: "bigwarp_landmarks.csv",
+            fieldName: "bigwarp_landmarks_path",
+            in: bundleURL
+        )
         let bigWarpLandmarks: [BigWarpLandmark]
         if FileManager.default.fileExists(atPath: bwURL.path) {
             bigWarpLandmarks = (try? BigWarpCSV.load(from: bwURL)) ?? []
@@ -1613,8 +1659,12 @@ public enum SpatialCompanionLoader {
             rois = []
         }
 
-        let adjURL = resolveRelative(manifest.adjudicationsPath ?? "adjudications.jsonl", in: bundleURL)
-            ?? bundleURL.appendingPathComponent("adjudications.jsonl")
+        let adjURL = try resolveContainedWritablePath(
+            manifest.adjudicationsPath,
+            defaultRelative: "adjudications.jsonl",
+            fieldName: "adjudications_path",
+            in: bundleURL
+        )
         let adjudications = (try? loadAdjudications(from: adjURL)) ?? []
         let stitchURL = manifest.stitchingMetadataPath.flatMap { resolveRelative($0, in: bundleURL) }
 
@@ -1705,7 +1755,21 @@ public enum SpatialCompanionLoader {
         channels: [LoadedChannel],
         manifest: SpatialManifest?
     ) -> ChannelBundle {
-        let fallbackPx = (manifest?.pixelSizeUm ?? 0) > 0 ? manifest?.pixelSizeUm : nil
+        let baseFallbackPx = (manifest?.pixelSizeUm ?? 0) > 0 ? manifest?.pixelSizeUm : nil
+        let scaleX: Double = {
+            if let origW = loaded.originalWidth, origW > 0, loaded.width > 0 {
+                return Double(origW) / Double(loaded.width)
+            }
+            return Double(max(1, loaded.overviewDownsampleFactor))
+        }()
+        let scaleY: Double = {
+            if let origH = loaded.originalHeight, origH > 0, loaded.height > 0 {
+                return Double(origH) / Double(loaded.height)
+            }
+            return scaleX
+        }()
+        let fallbackPxX = baseFallbackPx.map { $0 * scaleX }
+        let fallbackPxY = baseFallbackPx.map { $0 * scaleY }
         return ChannelBundle(
             title: loaded.title,
             sourceDirectory: loaded.sourceDirectory,
@@ -1713,12 +1777,13 @@ public enum SpatialCompanionLoader {
             height: loaded.height,
             channels: channels,
             isStandardRGB: loaded.isStandardRGB,
-            physicalSizeXUm: loaded.physicalSizeXUm ?? fallbackPx,
-            physicalSizeYUm: loaded.physicalSizeYUm ?? fallbackPx,
+            physicalSizeXUm: loaded.physicalSizeXUm ?? fallbackPxX,
+            physicalSizeYUm: loaded.physicalSizeYUm ?? fallbackPxY,
             fileFormat: loaded.fileFormat,
             isLabelMask: loaded.isLabelMask,
             maskURL: loaded.maskURL,
             maskPlane: loaded.maskPlane,
+            maskPlane32: loaded.maskPlane32,
             maskCellCount: loaded.maskCellCount,
             stackDimensions: loaded.stackDimensions,
             sourceURLs: loaded.sourceURLs,
@@ -1728,7 +1793,10 @@ public enum SpatialCompanionLoader {
             stitchOverlay: loaded.stitchOverlay,
             cellTable: loaded.cellTable,
             spotiflow: loaded.spotiflow,
-            spotiflowRuns: loaded.spotiflowRuns
+            spotiflowRuns: loaded.spotiflowRuns,
+            overviewDownsampleFactor: loaded.overviewDownsampleFactor,
+            originalWidth: loaded.originalWidth,
+            originalHeight: loaded.originalHeight
         )
     }
 
@@ -1748,7 +1816,7 @@ public enum SpatialCompanionLoader {
                 : nil
             let chosenName = (explicitName?.isEmpty == false) ? explicitName : ((fallbackName?.isEmpty == false) ? fallbackName : nil)
             let nm: Int? = {
-                if let list = wavelengths, idx < list.count { return list[idx] }
+                if let list = wavelengths, idx < list.count, list[idx] > 0 { return list[idx] }
                 if let chosenName, let parsed = ChannelLoader.parseWavelengthNm(from: chosenName) { return parsed }
                 return ch.wavelengthNm
             }()
@@ -2073,7 +2141,71 @@ public enum SpatialCompanionLoader {
         if trimmed.hasPrefix("/") {
             return URL(fileURLWithPath: trimmed).standardizedFileURL
         }
-        return bundleURL.appendingPathComponent(trimmed).standardizedFileURL
+        let candidate = bundleURL.appendingPathComponent(trimmed).standardizedFileURL
+        let rawRoot = canonicalPathResolvingAncestors(bundleURL)
+        let bundleRootPath = rawRoot.count > 1 && rawRoot.hasSuffix("/") ? String(rawRoot.dropLast()) : rawRoot
+        let rootPrefix = bundleRootPath == "/" ? "/" : (bundleRootPath + "/")
+        let canonicalTarget = canonicalPathResolvingAncestors(candidate)
+        guard canonicalTarget == bundleRootPath || canonicalTarget.hasPrefix(rootPrefix) else {
+            return nil
+        }
+        return candidate
+    }
+
+    private static func canonicalPathResolvingAncestors(_ url: URL, maxDepth: Int = 16) -> String {
+        let fm = FileManager.default
+        var current = url.standardizedFileURL
+        var trailing: [String] = []
+        while (try? fm.attributesOfItem(atPath: current.path)) == nil {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            trailing.append(current.lastPathComponent)
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath().standardizedFileURL
+        if maxDepth > 0, let linkTarget = try? fm.destinationOfSymbolicLink(atPath: current.path) {
+            let targetURL: URL
+            if linkTarget.hasPrefix("/") {
+                targetURL = URL(fileURLWithPath: linkTarget).standardizedFileURL
+            } else {
+                targetURL = current.deletingLastPathComponent().appendingPathComponent(linkTarget).standardizedFileURL
+            }
+            resolved = URL(
+                fileURLWithPath: canonicalPathResolvingAncestors(targetURL, maxDepth: maxDepth - 1)
+            ).standardizedFileURL
+        }
+        for component in trailing.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private static func resolveContainedWritablePath(
+        _ rawPath: String?,
+        defaultRelative: String,
+        fieldName: String,
+        in bundleURL: URL
+    ) throws -> URL {
+        let rawRoot = canonicalPathResolvingAncestors(bundleURL)
+        let bundleRootPath = rawRoot.count > 1 && rawRoot.hasSuffix("/") ? String(rawRoot.dropLast()) : rawRoot
+        let rootPrefix = bundleRootPath == "/" ? "/" : (bundleRootPath + "/")
+
+        let trimmed = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effectiveRel = trimmed.isEmpty ? defaultRelative : trimmed
+        guard let resolved = resolveRelative(effectiveRel, in: bundleURL) else {
+            throw FieldglassError.fileUnreadable(
+                bundleURL,
+                "Invalid writable bundle path '\(effectiveRel)' for '\(fieldName)'."
+            )
+        }
+        let canonicalTarget = canonicalPathResolvingAncestors(resolved)
+        guard canonicalTarget.hasPrefix(rootPrefix) else {
+            throw FieldglassError.fileUnreadable(
+                bundleURL,
+                "Writable bundle path '\(effectiveRel)' for '\(fieldName)' escapes spatial bundle root."
+            )
+        }
+        return URL(fileURLWithPath: canonicalTarget).standardizedFileURL
     }
 
     private static func csvEscape(_ text: String) -> String {

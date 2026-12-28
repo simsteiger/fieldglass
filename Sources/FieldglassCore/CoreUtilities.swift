@@ -353,3 +353,189 @@ extension MaskPlane {
         )
     }
 }
+
+// MARK: - Locale-Safe Number Parsing
+
+/// Deterministic, thread-safe numeric parser accepting `.` or `,` decimal separators,
+/// optional thousands separators (`.`, `,`, ASCII space, NBSP, thin/narrow spaces),
+/// and scientific notation (`1e-4`, `1,5e-4`) while rejecting non-finite and malformed tokens.
+public enum LocaleSafeNumberParser: Sendable {
+    /// Parses floating-point numbers accepting `.` or `,` decimal separators
+    /// and optional thousands separators (`"0,40"` -> `0.4`, `"1.500,25"` -> `1500.25`, `"1,500.25"` -> `1500.25`, `"-1,5"` -> `-1.5`).
+    public static func parseDouble(_ raw: String) -> Double? {
+        parse(raw, preferThousandsForSingleThreeDigitGroup: false)
+    }
+
+    /// Parses numeric intensity/count fields where a single `.` or `,` followed by
+    /// exactly 3 digits (e.g. `"1.500"`, `"12.000"`, `"1,500"`) is a thousands separator,
+    /// while `"1500,5"` or `"0,40"` is a decimal (`1500.5`, `0.4`).
+    public static func parseDoublePreferringThousands(_ raw: String) -> Double? {
+        parse(raw, preferThousandsForSingleThreeDigitGroup: true)
+    }
+
+    private static func isASCIIDigit(_ s: UnicodeScalar) -> Bool {
+        s.value >= 0x30 && s.value <= 0x39
+    }
+
+    private static func isGroupingSpace(_ c: Character) -> Bool {
+        c == " " || c == "\u{00A0}" || c == "\u{2007}" || c == "\u{2009}" || c == "\u{202F}"
+    }
+
+    private static func isValidThousandsGroups(_ groups: [Substring]) -> Bool {
+        guard groups.count >= 2,
+              let first = groups.first,
+              (1...3).contains(first.count),
+              first.unicodeScalars.allSatisfy(isASCIIDigit),
+              first.first != "0" else {
+            return false
+        }
+        for group in groups.dropFirst() {
+            guard group.count == 3, group.unicodeScalars.allSatisfy(isASCIIDigit) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func parseIntegerPart(_ slice: Substring, allowSpaces: Bool) -> String? {
+        if slice.contains(where: isGroupingSpace) {
+            guard allowSpaces else { return nil }
+            let groups = slice.split(whereSeparator: isGroupingSpace)
+            // Reject leading/trailing/consecutive spaces by checking exact reconstructed length.
+            let spaceCount = slice.filter(isGroupingSpace).count
+            guard groups.count == spaceCount + 1, isValidThousandsGroups(groups) else {
+                return nil
+            }
+            return groups.joined()
+        }
+        guard !slice.isEmpty, slice.unicodeScalars.allSatisfy(isASCIIDigit) else { return nil }
+        return String(slice)
+    }
+
+    private static func parse(_ raw: String, preferThousandsForSingleThreeDigitGroup: Bool) -> Double? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        var signPrefix = ""
+        if let first = text.first {
+            if first == "+" {
+                text.removeFirst()
+            } else if first == "-" || first == "\u{2212}" {
+                signPrefix = "-"
+                text.removeFirst()
+            }
+        }
+        guard !text.isEmpty else { return nil }
+
+        let mantissaPart: Substring
+        let exponentPart: String?
+        if let eIdx = text.firstIndex(where: { $0 == "e" || $0 == "E" }) {
+            mantissaPart = text[..<eIdx]
+            var expSlice = text[text.index(after: eIdx)...]
+            guard !mantissaPart.isEmpty, !expSlice.isEmpty else { return nil }
+            var expSign = ""
+            if let ef = expSlice.first, ef == "+" || ef == "-" || ef == "\u{2212}" {
+                expSign = (ef == "-" || ef == "\u{2212}") ? "-" : "+"
+                expSlice = expSlice.dropFirst()
+            }
+            guard !expSlice.isEmpty, expSlice.unicodeScalars.allSatisfy(isASCIIDigit) else {
+                return nil
+            }
+            exponentPart = "e\(expSign)\(expSlice)"
+        } else {
+            mantissaPart = text[...]
+            exponentPart = nil
+        }
+
+        // Reject any unexpected characters in mantissa before separator classification.
+        var dotCount = 0
+        var commaCount = 0
+        var hasSpace = false
+        for ch in mantissaPart {
+            if ch == "." {
+                dotCount += 1
+            } else if ch == "," {
+                commaCount += 1
+            } else if isGroupingSpace(ch) {
+                hasSpace = true
+            } else if ch.unicodeScalars.count == 1, let sc = ch.unicodeScalars.first, isASCIIDigit(sc) {
+                continue
+            } else {
+                return nil
+            }
+        }
+
+        let normalizedMantissa: String
+        if dotCount == 0 && commaCount == 0 {
+            guard let intStr = parseIntegerPart(mantissaPart, allowSpaces: exponentPart == nil) else {
+                return nil
+            }
+            normalizedMantissa = intStr
+        } else if dotCount > 0 && commaCount > 0 {
+            guard !hasSpace,
+                  let lastDot = mantissaPart.lastIndex(of: "."),
+                  let lastComma = mantissaPart.lastIndex(of: ",") else {
+                return nil
+            }
+            if lastComma > lastDot {
+                guard commaCount == 1 else { return nil }
+                let intPart = mantissaPart[..<lastComma]
+                let fracPart = mantissaPart[mantissaPart.index(after: lastComma)...]
+                guard !fracPart.isEmpty, fracPart.unicodeScalars.allSatisfy(isASCIIDigit) else { return nil }
+                let groups = intPart.split(separator: ".", omittingEmptySubsequences: false)
+                guard isValidThousandsGroups(groups) else { return nil }
+                normalizedMantissa = "\(groups.joined()).\(fracPart)"
+            } else {
+                guard dotCount == 1 else { return nil }
+                let intPart = mantissaPart[..<lastDot]
+                let fracPart = mantissaPart[mantissaPart.index(after: lastDot)...]
+                guard !fracPart.isEmpty, fracPart.unicodeScalars.allSatisfy(isASCIIDigit) else { return nil }
+                let groups = intPart.split(separator: ",", omittingEmptySubsequences: false)
+                guard isValidThousandsGroups(groups) else { return nil }
+                normalizedMantissa = "\(groups.joined()).\(fracPart)"
+            }
+        } else if dotCount > 1 || commaCount > 1 {
+            guard !hasSpace, exponentPart == nil else { return nil }
+            let sep: Character = dotCount > 1 ? "." : ","
+            let groups = mantissaPart.split(separator: sep, omittingEmptySubsequences: false)
+            guard isValidThousandsGroups(groups) else { return nil }
+            normalizedMantissa = groups.joined()
+        } else {
+            let sep: Character = dotCount == 1 ? "." : ","
+            guard let sepIdx = mantissaPart.firstIndex(of: sep) else { return nil }
+            let lhs = mantissaPart[..<sepIdx]
+            let rhs = mantissaPart[mantissaPart.index(after: sepIdx)...]
+            guard !rhs.contains(where: isGroupingSpace),
+                  rhs.unicodeScalars.allSatisfy(isASCIIDigit) else {
+                return nil
+            }
+            if hasSpace {
+                guard exponentPart == nil,
+                      !rhs.isEmpty,
+                      let intStr = parseIntegerPart(lhs, allowSpaces: true) else {
+                    return nil
+                }
+                normalizedMantissa = "\(intStr).\(rhs)"
+            } else {
+                guard lhs.unicodeScalars.allSatisfy(isASCIIDigit),
+                      !(lhs.isEmpty && rhs.isEmpty) else {
+                    return nil
+                }
+                if preferThousandsForSingleThreeDigitGroup,
+                   exponentPart == nil,
+                   (1...3).contains(lhs.count),
+                   lhs.first != "0",
+                   rhs.count == 3 {
+                    normalizedMantissa = "\(lhs)\(rhs)"
+                } else {
+                    let safeLHS = lhs.isEmpty ? "0" : String(lhs)
+                    normalizedMantissa = rhs.isEmpty ? safeLHS : "\(safeLHS).\(rhs)"
+                }
+            }
+        }
+
+        let combined = "\(signPrefix)\(normalizedMantissa)\(exponentPart ?? "")"
+        guard let value = Double(combined), value.isFinite else { return nil }
+        return value
+    }
+}

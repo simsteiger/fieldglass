@@ -173,6 +173,8 @@ enum WorkbenchWindowKind: String, CaseIterable, Hashable {
     case maskManager
     case spotManager
     case analysisStudio
+    case folderLightbox
+    case kymograph
     case shortcuts
     case preferences
 
@@ -189,6 +191,8 @@ enum WorkbenchWindowKind: String, CaseIterable, Hashable {
         case .maskManager: return "Masks & Cellpose Manager"
         case .spotManager: return "Spots"
         case .analysisStudio: return "Analysis Studio — Threshold & Colocalization"
+        case .folderLightbox: return "Folder Lightbox"
+        case .kymograph: return "Line × T Kymograph"
         case .shortcuts: return "Keyboard Shortcuts & Gestures"
         case .preferences: return "Fieldglass Settings"
         }
@@ -208,6 +212,8 @@ enum WorkbenchWindowKind: String, CaseIterable, Hashable {
         case .maskManager: return "Masks"
         case .spotManager: return "Spots"
         case .analysisStudio: return "Analysis"
+        case .folderLightbox: return "Lightbox"
+        case .kymograph: return "Kymograph"
         case .shortcuts: return "Shortcuts"
         case .preferences: return "Settings"
         }
@@ -226,8 +232,10 @@ enum WorkbenchWindowKind: String, CaseIterable, Hashable {
         case .maskManager: return NSSize(width: 1020, height: 660)
         case .spotManager: return NSSize(width: 1080, height: 700)
         case .analysisStudio: return NSSize(width: 960, height: 700)
+        case .folderLightbox: return NSSize(width: 1120, height: 740)
+        case .kymograph: return NSSize(width: 960, height: 640)
         case .shortcuts: return NSSize(width: 800, height: 620)
-        case .preferences: return NSSize(width: 740, height: 600)
+        case .preferences: return NSSize(width: 740, height: 760)
         }
     }
 
@@ -244,6 +252,8 @@ enum WorkbenchWindowKind: String, CaseIterable, Hashable {
         case .maskManager: return NSSize(width: 740, height: 480)
         case .spotManager: return NSSize(width: 760, height: 500)
         case .analysisStudio: return NSSize(width: 760, height: 520)
+        case .folderLightbox: return NSSize(width: 820, height: 520)
+        case .kymograph: return NSSize(width: 720, height: 480)
         case .shortcuts: return NSSize(width: 720, height: 500)
         case .preferences: return NSSize(width: 700, height: 520)
         }
@@ -257,10 +267,24 @@ enum WorkbenchWindowKind: String, CaseIterable, Hashable {
     /// Reactive manager windows stay open and follow folder/queue stepping cleanly; one-shot dataset views close.
     var survivesFolderStep: Bool {
         switch self {
-        case .roiManager, .maskManager, .spotManager, .analysisStudio, .exportStudio, .runner, .shortcuts, .preferences:
+        case .roiManager, .maskManager, .spotManager, .analysisStudio, .exportStudio, .folderLightbox, .runner, .shortcuts, .preferences:
             return true
-        case .zOrtho, .stitchInspector, .processInspector, .imsTileGrid, .spatialCompanion:
+        case .zOrtho, .stitchInspector, .processInspector, .imsTileGrid, .spatialCompanion, .kymograph:
             return false
+        }
+    }
+}
+
+private enum WorkbenchWindowRequest: Equatable {
+    case sheet(ActiveWorkbenchSheet)
+    case folderLightbox
+    case kymograph
+
+    var windowKind: WorkbenchWindowKind {
+        switch self {
+        case .sheet(let s): return s.windowKind
+        case .folderLightbox: return .folderLightbox
+        case .kymograph: return .kymograph
         }
     }
 }
@@ -279,9 +303,9 @@ private final class WeakWindowBox {
 @MainActor
 final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
     private static let darkroomTitlebarBackground = NSColor(
-        srgbRed: 0x12 / 255.0,
-        green: 0x16 / 255.0,
-        blue: 0x1F / 255.0,
+        srgbRed: 0x17 / 255.0,
+        green: 0x17 / 255.0,
+        blue: 0x18 / 255.0,
         alpha: 1.0
     )
 
@@ -289,7 +313,7 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
     private let isSecondaryWindow: Bool
     private var windows: [WorkbenchWindowKind: NSWindow] = [:]
     private var windowKinds: [ObjectIdentifier: WorkbenchWindowKind] = [:]
-    private var activeRequests: [WorkbenchWindowKind: ActiveWorkbenchSheet] = [:]
+    private var activeRequests: [WorkbenchWindowKind: WorkbenchWindowRequest] = [:]
     private var anchorWindows: [WorkbenchWindowKind: WeakWindowBox] = [:]
     private var sessionFrames: [WorkbenchWindowKind: NSRect] = [:]
     private(set) var placementSequence: Int = 0
@@ -299,6 +323,18 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
         self.model = model
         self.isSecondaryWindow = isSecondaryWindow
         super.init()
+        bindModelHooks(model)
+    }
+
+    func bindModelHooks(_ model: AppModel) {
+        model.onOpenFolderLightbox = { [weak self, weak model] in
+            guard let self, let model else { return }
+            self.open(.folderLightbox, model: model)
+        }
+        model.onOpenKymograph = { [weak self, weak model] in
+            guard let self, let model else { return }
+            self.open(.kymograph, model: model)
+        }
     }
 
     var openKinds: Set<WorkbenchWindowKind> {
@@ -323,23 +359,110 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
         placementSequence = 0
     }
 
+    func bringToFront(_ kind: WorkbenchWindowKind) {
+        guard let win = windows[kind] else { return }
+        if win.isMiniaturized { win.deminiaturize(nil) }
+        NSApp.activate()
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    func repositionOpenWindows() {
+        clearSessionFrames()
+        var placed: [NSWindow] = []
+        for kind in WorkbenchWindowKind.allCases {
+            guard let win = windows[kind] else { continue }
+            let anchor = anchorWindows[kind]?.window ?? model?.window
+            let targetScreen = anchor?.screen ?? win.screen ?? NSScreen.main ?? NSScreen.screens.first
+            positionWindow(win, kind: kind, relativeTo: anchor, on: targetScreen)
+            if !placed.isEmpty {
+                let adjusted = WindowPlacement.cascadeAvoidingCollision(win.frame, against: placed, on: targetScreen)
+                if adjusted != win.frame {
+                    win.setFrame(adjusted, display: false)
+                }
+            }
+            ensureOnScreen(win, minSize: win.minSize, defaultSize: screenAwareSize(for: kind, within: targetScreen?.visibleFrame))
+            win.displayIfNeeded()
+            sessionFrames[kind] = win.frame
+            placed.append(win)
+        }
+    }
+
     func open(_ sheet: ActiveWorkbenchSheet, model: AppModel, anchorWindow: NSWindow? = nil) {
+        openRequest(.sheet(sheet), model: model, anchorWindow: anchorWindow)
+    }
+
+    func open(_ kind: WorkbenchWindowKind, model: AppModel, anchorWindow: NSWindow? = nil) {
+        switch kind {
+        case .folderLightbox:
+            openRequest(.folderLightbox, model: model, anchorWindow: anchorWindow)
+        case .kymograph:
+            openRequest(.kymograph, model: model, anchorWindow: anchorWindow)
+        case .runner:
+            openRequest(.sheet(.runner), model: model, anchorWindow: anchorWindow)
+        case .stitchInspector:
+            openRequest(.sheet(.stitchInspector), model: model, anchorWindow: anchorWindow)
+        case .imsTileGrid:
+            openRequest(.sheet(.imsTileGrid), model: model, anchorWindow: anchorWindow)
+        case .processInspector:
+            openRequest(.sheet(.processInspector), model: model, anchorWindow: anchorWindow)
+        case .roiManager:
+            openRequest(.sheet(.roiManager), model: model, anchorWindow: anchorWindow)
+        case .maskManager:
+            openRequest(.sheet(.maskManager), model: model, anchorWindow: anchorWindow)
+        case .spotManager:
+            openRequest(.sheet(.spotManager), model: model, anchorWindow: anchorWindow)
+        case .analysisStudio:
+            openRequest(.sheet(.analysisStudio), model: model, anchorWindow: anchorWindow)
+        case .shortcuts:
+            openRequest(.sheet(.shortcuts), model: model, anchorWindow: anchorWindow)
+        case .preferences:
+            openRequest(.sheet(.preferences), model: model, anchorWindow: anchorWindow)
+        case .zOrtho, .exportStudio, .spatialCompanion:
+            break
+        }
+    }
+
+    private func syncAuxiliaryVisibilityFlags(for kind: WorkbenchWindowKind, isOpen: Bool, model: AppModel?) {
+        switch kind {
+        case .folderLightbox:
+            if model?.showFolderLightbox != isOpen {
+                model?.showFolderLightbox = isOpen
+            }
+        case .kymograph:
+            if model?.showKymographSheet != isOpen {
+                model?.showKymographSheet = isOpen
+            }
+        default:
+            break
+        }
+    }
+
+    private func openRequest(_ request: WorkbenchWindowRequest, model: AppModel, anchorWindow: NSWindow? = nil) {
         self.model = model
-        let kind = sheet.windowKind
+        bindModelHooks(model)
+        let kind = request.windowKind
         let effectiveAnchor = anchorWindow ?? model.window
         anchorWindows[kind] = WeakWindowBox(effectiveAnchor)
 
         if let existing = windows[kind] {
             // Preserve SwiftUI hosting views for reactive windows so Export Studio settings, 3D Z-View
-            // presets, Spatial Workbench state, Spots tab/loupe state, and Preferences tabs are NEVER wiped on re-open.
-            let preserveHostingView = (kind == .exportStudio || kind == .zOrtho || kind == .spatialCompanion || kind == .preferences || kind == .analysisStudio || kind == .spotManager)
+            // presets, Spatial Workbench state, Spots tab/loupe state, Lightbox triage state, and Preferences tabs are NEVER wiped on re-open.
+            let preserveHostingView = (
+                kind == .exportStudio
+                    || kind == .zOrtho
+                    || kind == .spatialCompanion
+                    || kind == .preferences
+                    || kind == .analysisStudio
+                    || kind == .spotManager
+                    || kind == .folderLightbox
+            )
             let imsChanged = (kind == .imsTileGrid && model.imsTileGridURLs != lastIMSTileGridURLs)
-            let needsFreshContent = !preserveHostingView && (activeRequests[kind] != sheet || imsChanged)
-            activeRequests[kind] = sheet
-            existing.title = windowTitle(for: sheet, model: model)
+            let needsFreshContent = !preserveHostingView && (activeRequests[kind] != request || imsChanged)
+            activeRequests[kind] = request
+            existing.title = windowTitle(for: request, model: model)
             if needsFreshContent {
                 if kind == .imsTileGrid { lastIMSTileGridURLs = model.imsTileGridURLs }
-                existing.contentView = makeResizableHostingView(makeRootView(for: sheet, model: model))
+                existing.contentView = makeResizableHostingView(makeRootView(for: request, model: model))
             }
             if existing.isMiniaturized { existing.deminiaturize(nil) }
             ensureOnScreen(existing, minSize: existing.minSize, defaultSize: kind.defaultSize)
@@ -349,6 +472,7 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
                 existing.makeFirstResponder(nil)
             }
             model.openWorkbenchWindows.insert(kind)
+            syncAuxiliaryVisibilityFlags(for: kind, isOpen: true, model: model)
             let ownerForFloat: AppModel = (kind == .preferences || kind == .shortcuts)
                 ? (AppDelegate.activeWindowModel ?? model)
                 : model
@@ -365,7 +489,7 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = windowTitle(for: sheet, model: model)
+        win.title = windowTitle(for: request, model: model)
         win.appearance = NSAppearance(named: .darkAqua)
         win.titlebarAppearsTransparent = true
         win.titlebarSeparatorStyle = .none
@@ -381,7 +505,7 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
         win.hidesOnDeactivate = false
         win.delegate = self
         if kind == .imsTileGrid { lastIMSTileGridURLs = model.imsTileGridURLs }
-        win.contentView = makeResizableHostingView(makeRootView(for: sheet, model: model))
+        win.contentView = makeResizableHostingView(makeRootView(for: request, model: model))
 
         var restored = false
         if !isSecondaryWindow {
@@ -412,8 +536,9 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
 
         windows[kind] = win
         windowKinds[ObjectIdentifier(win)] = kind
-        activeRequests[kind] = sheet
+        activeRequests[kind] = request
         model.openWorkbenchWindows.insert(kind)
+        syncAuxiliaryVisibilityFlags(for: kind, isOpen: true, model: model)
 
         NSApp.activate()
         win.makeKeyAndOrderFront(nil)
@@ -436,6 +561,7 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
     func close(_ kind: WorkbenchWindowKind) {
         guard let win = windows[kind] else {
             model?.openWorkbenchWindows.remove(kind)
+            syncAuxiliaryVisibilityFlags(for: kind, isOpen: false, model: model)
             return
         }
         sessionFrames[kind] = win.frame
@@ -591,24 +717,41 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
         // Drop the SwiftUI hosting view immediately so cached CGImages, 3D voxels & loupes free right away.
         window.contentView = nil
         model?.openWorkbenchWindows.remove(kind)
+        syncAuxiliaryVisibilityFlags(for: kind, isOpen: false, model: model)
+        if kind == .maskManager, model?.gatedCellHighlightIDs != nil {
+            model?.setGatedCellHighlightIDs(nil)
+        }
+        if kind == .exportStudio || (kind == .folderLightbox && windows[.exportStudio] == nil) {
+            model?.showFigureComposer = false
+        }
     }
 
     // MARK: - View Factory & Smart Placement
 
-    private func windowTitle(for sheet: ActiveWorkbenchSheet, model: AppModel) -> String {
+    private func windowTitle(for request: WorkbenchWindowRequest, model: AppModel) -> String {
         let dataset = model.bundle?.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch sheet {
-        case .zOrtho(.cell(_, _, let title)):
+        switch request {
+        case .folderLightbox:
+            if let folder = model.activeFolderURL?.lastPathComponent, !folder.isEmpty {
+                return "Folder Lightbox — \(folder)"
+            }
+            return WorkbenchWindowKind.folderLightbox.title
+        case .kymograph:
+            if let dataset, !dataset.isEmpty {
+                return "Line × T Kymograph — \(dataset)"
+            }
+            return WorkbenchWindowKind.kymograph.title
+        case .sheet(.zOrtho(.cell(_, _, let title))):
             if let dataset, !dataset.isEmpty, dataset != title {
                 return "3D Orthogonal Z-View — \(title) (\(dataset))"
             }
             return "3D Orthogonal Z-View — \(title)"
-        case .zOrtho(.line):
+        case .sheet(.zOrtho(.line)):
             if let dataset, !dataset.isEmpty {
                 return "3D Oblique Line-Z Cross-Section — \(dataset)"
             }
             return "3D Oblique Line-Z Cross-Section"
-        default:
+        case .sheet(let sheet):
             let base = sheet.windowKind.title
             if sheet.windowKind.isDataBound, let dataset, !dataset.isEmpty {
                 return "\(base) — \(dataset)"
@@ -618,40 +761,45 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
     }
 
     @ViewBuilder
-    private func makeRootView(for sheet: ActiveWorkbenchSheet, model: AppModel) -> some View {
-        switch sheet {
-        case .runner:
+    private func makeRootView(for request: WorkbenchWindowRequest, model: AppModel) -> some View {
+        switch request {
+        case .folderLightbox:
+            FolderLightboxView(model: model)
+        case .kymograph:
+            KymographSheetView(model: model)
+        case .sheet(.runner):
             DIPSRunnerSheet(model: model)
-        case .stitchInspector:
+        case .sheet(.stitchInspector):
             StitchInspectorView(model: model)
-        case .imsTileGrid:
+        case .sheet(.imsTileGrid):
             IMSTileGridView(model: model, urls: model.imsTileGridURLs)
-        case .spotManager:
+        case .sheet(.spotManager):
             SpotManagerView(model: model)
-        case .processInspector:
+        case .sheet(.processInspector):
             ProcessInspectorView(model: model)
-        case .zOrtho(let req):
+        case .sheet(.zOrtho(let req)):
             ZOrthoViewerView(model: model, request: req)
-        case .exportStudio(let scope):
+        case .sheet(.exportStudio(let scope)):
             ExportStudioView(model: model, initialScope: scope, initialMode: model.pendingExportInitialMode ?? .imageFigure)
-        case .spatialCompanion:
+        case .sheet(.spatialCompanion):
             SpatialWorkbenchView(model: model)
-        case .roiManager:
+        case .sheet(.roiManager):
             ROIManagerView(model: model)
-        case .maskManager:
+        case .sheet(.maskManager):
             MaskManagerView(model: model)
-        case .analysisStudio:
+        case .sheet(.analysisStudio):
             AnalysisToolsView(model: model)
-        case .shortcuts:
+        case .sheet(.shortcuts):
             ShortcutsOverlayView(model: model)
-        case .preferences:
+        case .sheet(.preferences):
             PreferencesView(model: model)
         }
     }
 
     private func screenAwareSize(for kind: WorkbenchWindowKind, within vis: NSRect?) -> NSSize {
         guard let vis else { return kind.defaultSize }
-        let targetW = min(kind.defaultSize.width, max(kind.minSize.width, floor(vis.width * 0.52)))
+        let widthFraction: CGFloat = (kind == .folderLightbox) ? 0.72 : 0.52
+        let targetW = min(kind.defaultSize.width, max(kind.minSize.width, floor(vis.width * widthFraction)))
         let targetH = min(kind.defaultSize.height, max(kind.minSize.height, floor(vis.height * 0.80)))
         return clampedSize(NSSize(width: targetW, height: targetH), minSize: kind.minSize, within: vis)
     }

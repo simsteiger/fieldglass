@@ -226,18 +226,20 @@ struct ShortcutsOverlayView: View {
     // Accent palette matching the categorized list
     private static let navBlue = Color(red: 0.28, green: 0.68, blue: 1.0)
     private static let aiViolet = Color(red: 0.72, green: 0.54, blue: 1.0)
-    private static let exportCyan = Color(red: 0.14, green: 0.90, blue: 0.96)
+    private static let exportCyan = Color(hex: 0x56B4D3)
     private static let stackPink = Color(red: 0.98, green: 0.44, blue: 0.74)
 
     private static let allBindings: [KeyBinding] = {
         var list: [KeyBinding] = []
 
-        // Plain — Channels 1–9
+        // Plain — Channels 1–9 (and Multi-Class Cell Counter 1–8 when Cell Counter mode is active)
         for ch in 1...9 {
             list.append(KeyBinding(
                 key: "\(ch)", mod: .plain, caption: "Ch \(ch)",
-                action: "Toggle Channel \(ch)",
-                detail: "Show or hide channel \(ch)",
+                action: ch <= 8 ? "Toggle Channel \(ch) / Counter Class \(ch)" : "Toggle Channel \(ch)",
+                detail: ch <= 8
+                    ? "Show or hide channel \(ch) (switches Cell Counter class \(ch) while Cell Counter mode is active; excluded in Export Studio, Folder Lightbox, Settings, Runner & Shortcuts)"
+                    : "Show or hide channel \(ch) (excluded in Folder Lightbox, Settings, Runner & Shortcuts)",
                 category: "Channels", accent: WorkbenchPalette.emerald
             ))
             list.append(KeyBinding(
@@ -257,26 +259,27 @@ struct ShortcutsOverlayView: View {
             KeyBinding(key: "⌫", mod: .plain, caption: "Delete", action: "Delete / Clear / Hide / Undo Vertex", detail: "Undo vertex while drawing; Delete ROI, Clear Crop/Ruler, or Hide Mask Cell (⌘Z to undo)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("Canvas / ROI / Masks")),
             KeyBinding(key: "Tab", mod: .plain, caption: "Clean", action: "Clean View", detail: "Hide or show surrounding darkroom panels", category: "Navigation", accent: navBlue, scope: .canvas),
             KeyBinding(key: "W", mod: .plain, caption: "Wipe", action: "Wipe", detail: "Interactive curtain compare between stages or partner", category: "Compare", accent: exportCyan, scope: .global),
-            KeyBinding(key: "R", mod: .plain, caption: "Ruler", action: "Ruler & Line Profile", detail: "Measure calibrated distance & intensity strip (disabled in Export, Settings, Runner & Shortcuts)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("Canvas & Utility Tools")),
+            KeyBinding(key: "R", mod: .plain, caption: "Ruler", action: "Ruler & Line Profile", detail: "Measure calibrated distance & intensity strip (disabled in Export Studio, Folder Lightbox, Settings, Runner & Shortcuts)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("Canvas & Utility Tools")),
             KeyBinding(key: "T", mod: .plain, caption: "To ROI", action: "Promote to ROI", detail: "Add active crop box or ruler to ROI Manager", category: "ROIs & Masks", accent: Darkroom.amber, scope: .global),
+            KeyBinding(key: "U", mod: .plain, caption: "Unflag", action: "Unflag FOV (Folder Lightbox)", detail: "Clear Pick / Reject flag on selected FOVs in Folder Lightbox", category: "Folder Lightbox", accent: navBlue, scope: .windowSpecific("Folder Lightbox")),
             KeyBinding(key: "I", mod: .plain, caption: "Info", action: "Image Info", detail: "Inspect file path, calibration & metadata", category: "Navigation", accent: navBlue, scope: .global),
             KeyBinding(key: "O", mod: .plain, caption: "Spots", action: "Toggle Spots", detail: "Show or hide detected spot markers", category: "Spots & AI", accent: aiViolet, scope: .global),
-            KeyBinding(key: "P", mod: .plain, caption: "MIP", action: "Toggle Z-Projection", detail: "Switch Max (MIP), Mean, Sum, StdDev or Depth", category: "Hyperstack", accent: stackPink, scope: .global),
+            KeyBinding(key: "P", mod: .plain, caption: "MIP", action: "Toggle Z-Projection", detail: "Switch Max (MIP), Mean, Sum, StdDev or Depth (marks Pick in Folder Lightbox)", category: "Hyperstack", accent: stackPink, scope: .global),
             KeyBinding(key: "[", mod: .plain, caption: "Prev Z", action: "Previous Z Slice", detail: "Step backward in Z on Canvas or 3D Z-Ortho (auto-exits projection)", category: "Hyperstack", accent: stackPink, scope: .global),
             KeyBinding(key: "]", mod: .plain, caption: "Next Z", action: "Next Z Slice", detail: "Step forward in Z on Canvas or 3D Z-Ortho (auto-exits projection)", category: "Hyperstack", accent: stackPink, scope: .global),
-            KeyBinding(key: "\\", mod: .plain, caption: "Cine", action: "Play / Pause Cine", detail: "Loop Z slices or time frames at 4 / 8 / 15 fps", category: "Hyperstack", accent: stackPink, scope: .global),
+            KeyBinding(key: "\\", mod: .plain, caption: "Cine", action: "Play / Pause Cine", detail: "Loop Z slices or time frames at 1 / 2 / 4 / 8 / 15 / 24 / 30 fps", category: "Hyperstack", accent: stackPink, scope: .global),
             KeyBinding(key: "A", mod: .plain, caption: "Auto", action: "Auto 1–99%", detail: "Percentile contrast stretch across channels", category: "Channels", accent: WorkbenchPalette.emerald, scope: .global),
             KeyBinding(key: "S", mod: .plain, caption: "Seams", action: "Stitching Seams", detail: "Overlay tile overlap corridors & confidence", category: "Spots & AI", accent: aiViolet, scope: .global),
-            KeyBinding(key: "D", mod: .plain, caption: "Residual", action: "Residual Difference (Compare)", detail: "Signed difference view against partner or stage", category: "Compare", accent: exportCyan, scope: .global),
+            KeyBinding(key: "D", mod: .plain, caption: "Resid", action: "Residual Difference (Compare)", detail: "Signed difference view against partner or stage", category: "Compare", accent: exportCyan, scope: .global),
             KeyBinding(key: "F", mod: .plain, caption: "LUT", action: "Cycle LUT", detail: "Tint, Gray, Fire, Viridis, Cyan Hot, Inverted", category: "Channels", accent: WorkbenchPalette.emerald, scope: .global),
             KeyBinding(key: "G", mod: .plain, caption: "Grid", action: "Split Grid", detail: "Synchronized multi-channel grid view", category: "Navigation", accent: navBlue, scope: .global),
             KeyBinding(key: "L", mod: .plain, caption: "Log γ", action: "Log γ 0.45", detail: "Toggle display gamma between 0.45 and 1.00", category: "Channels", accent: WorkbenchPalette.emerald, scope: .global),
-            KeyBinding(key: "X", mod: .plain, caption: "Crop", action: "Crop Box", detail: "Draw region for 3D Z-View, Export, or Fiji (disabled in Export, Settings, Runner & Shortcuts)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("Canvas & Utility Tools")),
-            KeyBinding(key: "C", mod: .plain, caption: "Clip", action: "Clip Overlay", detail: "Highlight saturated pixels at 65,535", category: "Channels", accent: WorkbenchPalette.emerald, scope: .global),
+            KeyBinding(key: "X", mod: .plain, caption: "Crop", action: "Crop Box", detail: "Draw region for 3D Z-View, Export, or Fiji (disabled in Export Studio, Folder Lightbox, Settings, Runner & Shortcuts)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("Canvas & Utility Tools")),
+            KeyBinding(key: "C", mod: .plain, caption: "Clip", action: "Clip Overlay", detail: "Highlight saturated pixels at 65,535 (opens 2-Up Compare in Folder Lightbox)", category: "Channels", accent: WorkbenchPalette.emerald, scope: .global),
             KeyBinding(key: "B", mod: .plain, caption: "Scale", action: "Scale Bar", detail: "Toggle calibrated µm scale bar overlay", category: "Navigation", accent: navBlue, scope: .global),
             KeyBinding(key: "M", mod: .plain, caption: "Masks", action: "Toggle Masks", detail: "Show or hide segmentation mask outlines", category: "ROIs & Masks", accent: Darkroom.amber, scope: .global),
-            KeyBinding(key: "↩", mod: .plain, caption: "Commit", action: "Commit Draw / Zoom to Selection", detail: "Commit Polygon/Points while drawing, or zoom to selected ROI, Cell, or Spot", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("Canvas / ROI / Masks / Spots")),
-            KeyBinding(key: "Space", mod: .plain, caption: "Blink", action: "Blink Raw / Stage / Partner (or Pan)", detail: "Tap to blink primary vs reference; hold in a Draw tool to pan canvas", category: "Navigation", accent: navBlue, scope: .global),
+            KeyBinding(key: "↩", mod: .plain, caption: "Commit", action: "Commit Draw / Zoom to Selection", detail: "Commit Polygon/Points, zoom to ROI/Cell/Spot, open in Darkroom (Lightbox), or promote QuickView", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("Canvas / Lightbox / ROI / Masks / Spots")),
+            KeyBinding(key: "Space", mod: .plain, caption: "Blink", action: "Blink Raw / Stage / Partner (or Pan / Close QuickView)", detail: "Tap to blink primary vs reference (closes QuickView when no blink target); hold in a Draw tool to pan canvas", category: "Navigation", accent: navBlue, scope: .global),
             KeyBinding(key: "←", mod: .plain, caption: "Prev", action: "Prev Image / Nudge ROI / Step Spot / Cell", detail: "Browse folder or nudge ROI 1 px (Canvas), step spots/clusters (Spots), or step cells (3D Z-Ortho)", category: "Navigation", accent: navBlue, scope: .windowSpecific("Canvas / Spots / 3D Z")),
             KeyBinding(key: "→", mod: .plain, caption: "Next", action: "Next Image / Nudge ROI / Step Spot / Cell", detail: "Browse folder or nudge ROI 1 px (Canvas), step spots/clusters (Spots), or step cells (3D Z-Ortho)", category: "Navigation", accent: navBlue, scope: .windowSpecific("Canvas / Spots / 3D Z")),
             KeyBinding(key: "↑", mod: .plain, caption: "Row ↑", action: "Previous Row / Nudge ROI Up (1 px)", detail: "Step rows in ROI, Masks & Spots tables, or nudge selected ROI 1 px up on Canvas", category: "Navigation", accent: navBlue, scope: .windowSpecific("Canvas / Tables")),
@@ -288,92 +291,97 @@ struct ShortcutsOverlayView: View {
             KeyBinding(key: "1", mod: .cmd, caption: "1:1", action: "Actual Size 1:1", detail: "Map 1 image pixel to 1 device pixel", category: "Navigation", accent: navBlue, scope: .global),
             KeyBinding(key: "-", mod: .cmd, caption: "Zoom −", action: "Zoom Out", detail: "Step down microscopy zoom ladder", category: "Navigation", accent: navBlue, scope: .global),
             KeyBinding(key: "=", mod: .cmd, caption: "Zoom +", action: "Zoom In", detail: "Step up microscopy zoom ladder", category: "Navigation", accent: navBlue, scope: .global),
-            KeyBinding(key: "⌫", mod: .cmd, caption: "Rm Layer", action: "Remove Active Spot Layer", detail: "Remove the active spot layer in Spots (undoable with ⌘Z)", category: "Spots & AI", accent: aiViolet, scope: .windowSpecific("Spots")),
+            KeyBinding(key: "⌫", mod: .cmd, caption: "Rm Lyr", action: "Remove Active Spot / Mask Layer", detail: "Remove active spot layer in Spots › Layers & Table or active mask layer in Masks Manager (undoable with ⌘Z)", category: "Spots & AI", accent: aiViolet, scope: .windowSpecific("Spots / Masks")),
             KeyBinding(key: "W", mod: .cmd, caption: "Close", action: "Close Window", detail: "Close active window and release image memory", category: "Navigation", accent: navBlue, scope: .global),
-            KeyBinding(key: "E", mod: .cmd, caption: "Export…", action: "Export…", detail: "Figures, crops, 16-bit TIFF & measurement tables", category: "Export", accent: exportCyan, scope: .global),
+            KeyBinding(key: "[", mod: .cmd, caption: "2-Up ←", action: "Previous 2-Up Partner FOV", detail: "Step right pane backward through folder during 2-Up Compare", category: "Compare", accent: exportCyan, scope: .global),
+            KeyBinding(key: "]", mod: .cmd, caption: "2-Up →", action: "Next 2-Up Partner FOV", detail: "Step right pane forward through folder during 2-Up Compare", category: "Compare", accent: exportCyan, scope: .global),
+            KeyBinding(key: "E", mod: .cmd, caption: "Export", action: "Export…", detail: "Figures, crops, 16-bit TIFF & measurement tables", category: "Export", accent: exportCyan, scope: .global),
             KeyBinding(key: "O", mod: .cmd, caption: "Open…", action: "Open…", detail: "Open microscopy images, stacks, or folders", category: "Navigation", accent: navBlue, scope: .global),
             KeyBinding(key: "S", mod: .cmd, caption: "Save…", action: "Save Image / Dataset…", detail: "ImageJ TIFF, .fgproject, or split channels", category: "Export", accent: exportCyan, scope: .global),
-            KeyBinding(key: "A", mod: .cmd, caption: "Sel ROIs", action: "Select All Visible ROIs", detail: "Select all visible ROIs on Canvas or in ROI Manager", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("Canvas / ROI Manager")),
-            KeyBinding(key: "D", mod: .cmd, caption: "Dup ROI", action: "Duplicate Selected ROI(s)", detail: "Duplicate selected ROI(s) on Canvas or in ROI Manager", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("Canvas / ROI Manager")),
-            KeyBinding(key: "F", mod: .cmd, caption: "Search", action: "Focus Search / Filter", detail: "Focus the search/filter field in ROI, Masks, Spots, Spatial, or Shortcuts", category: "Navigation", accent: navBlue, scope: .windowSpecific("ROI / Masks / Spots / Spatial / Shortcuts")),
-            KeyBinding(key: "K", mod: .cmd, caption: "Lock B/W", action: "Lock Contrast across FOVs", detail: "Carry display recipe to newly opened files", category: "Channels", accent: WorkbenchPalette.emerald, scope: .global),
-            KeyBinding(key: "L", mod: .cmd, caption: "Siblings", action: "Load Sibling Channels", detail: "Stack matching-shape wavelength files together", category: "Navigation", accent: navBlue, scope: .global),
-            KeyBinding(key: "Z", mod: .cmd, caption: "Undo", action: "Undo", detail: "Undo / Redo ROIs, masks, spots, alignment & display adjustments (50 steps, works in all windows)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .global),
-            KeyBinding(key: "N", mod: .cmd, caption: "New Win", action: "New Window", detail: "Open another window for side-by-side viewing", category: "Navigation", accent: navBlue, scope: .global),
-            KeyBinding(key: ",", mod: .cmd, caption: "Settings", action: "Settings…", detail: "Open Fieldglass preferences & GPU environment", category: "Navigation", accent: navBlue, scope: .global),
-            KeyBinding(key: ".", mod: .cmd, caption: "Stop", action: "Stop Running Job", detail: "Stop the running task inside DIPS Pipeline Runner", category: "Spots & AI", accent: aiViolet, scope: .windowSpecific("Pipeline Runner")),
+            KeyBinding(key: "A", mod: .cmd, caption: "SelAll", action: "Select All Visible ROIs", detail: "Select all visible ROIs on Canvas or in ROI Manager", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("Canvas / ROI Manager")),
+            KeyBinding(key: "D", mod: .cmd, caption: "DupROI", action: "Duplicate Selected ROI(s)", detail: "Duplicate selected ROI(s) on Canvas or in ROI Manager", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("Canvas / ROI Manager")),
+            KeyBinding(key: "F", mod: .cmd, caption: "Search", action: "Focus Search / Filter", detail: "Focus the search/filter field in Sidebar, Lightbox, ROI, Masks, Spots, Spatial, or Shortcuts", category: "Navigation", accent: navBlue, scope: .windowSpecific("Sidebar / Lightbox / ROI / Masks / Spots / Spatial / Shortcuts")),
+            KeyBinding(key: "K", mod: .cmd, caption: "LockBW", action: "Lock Contrast across FOVs", detail: "Carry display recipe to newly opened files", category: "Channels", accent: WorkbenchPalette.emerald, scope: .global),
+            KeyBinding(key: "L", mod: .cmd, caption: "Sibl.", action: "Load Sibling Channels", detail: "Stack matching-shape wavelength files together", category: "Navigation", accent: navBlue, scope: .global),
+            KeyBinding(key: "Z", mod: .cmd, caption: "Undo", action: "Undo", detail: "Revert the last ROI, mask, spot, alignment, or display edit (50-step history across windows)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .global),
+            KeyBinding(key: "N", mod: .cmd, caption: "NewWin", action: "New Window", detail: "Open another window for side-by-side viewing", category: "Navigation", accent: navBlue, scope: .global),
+            KeyBinding(key: ",", mod: .cmd, caption: "Prefs", action: "Settings…", detail: "Open Fieldglass preferences & GPU environment", category: "Navigation", accent: navBlue, scope: .global),
+            KeyBinding(key: ".", mod: .cmd, caption: "Stop", action: "Stop Job / Close Idle Runner", detail: "Stop the running task inside DIPS Pipeline Runner, or close Runner when idle", category: "Spots & AI", accent: aiViolet, scope: .windowSpecific("Pipeline Runner")),
             KeyBinding(key: "/", mod: .cmd, caption: "Keys", action: "Keyboard Shortcuts", detail: "Open interactive Keyboard Map & Shortcuts", category: "Navigation", accent: navBlue, scope: .global),
             KeyBinding(key: "↩", mod: .cmd, caption: "Run", action: "Run Pipeline Job", detail: "Start active task inside the Pipeline Runner", category: "Spots & AI", accent: aiViolet, scope: .windowSpecific("Pipeline Runner")),
         ])
 
         // ⌥ (Option modifier)
         list.append(contentsOf: [
-            KeyBinding(key: "←", mod: .opt, caption: "Prev/Nud", action: "Prev Image / Nudge ROI Left (1 px)", detail: "Open previous sibling image in folder, or nudge selected ROI 1 px left in ROI Manager", category: "Navigation", accent: navBlue, scope: .global),
-            KeyBinding(key: "→", mod: .opt, caption: "Next/Nud", action: "Next Image / Nudge ROI Right (1 px)", detail: "Open next sibling image in folder, or nudge selected ROI 1 px right in ROI Manager", category: "Navigation", accent: navBlue, scope: .global),
-            KeyBinding(key: "↑", mod: .opt, caption: "Nudge ↑", action: "Nudge Selected ROI Up (1 px)", detail: "Move selected ROI 1 px up while ROI Manager has focus", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("ROI Manager")),
-            KeyBinding(key: "↓", mod: .opt, caption: "Nudge ↓", action: "Nudge Selected ROI Down (1 px)", detail: "Move selected ROI 1 px down while ROI Manager has focus", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("ROI Manager")),
+            KeyBinding(key: "←", mod: .opt, caption: "←/Nud", action: "Prev Image / Nudge ROI Left (1 px)", detail: "Open previous sibling image in folder (excl. Folder Lightbox, Settings, Runner & Shortcuts), or nudge ROI 1 px left in ROI Manager", category: "Navigation", accent: navBlue, scope: .global),
+            KeyBinding(key: "→", mod: .opt, caption: "→/Nud", action: "Next Image / Nudge ROI Right (1 px)", detail: "Open next sibling image in folder (excl. Folder Lightbox, Settings, Runner & Shortcuts), or nudge ROI 1 px right in ROI Manager", category: "Navigation", accent: navBlue, scope: .global),
+            KeyBinding(key: "↑", mod: .opt, caption: "Nud ↑", action: "Nudge Selected ROI Up (1 px)", detail: "Move selected ROI 1 px up while ROI Manager has focus", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("ROI Manager")),
+            KeyBinding(key: "↓", mod: .opt, caption: "Nud ↓", action: "Nudge Selected ROI Down (1 px)", detail: "Move selected ROI 1 px down while ROI Manager has focus", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("ROI Manager")),
         ])
 
         // ⇧ (Shift)
         list.append(contentsOf: [
             KeyBinding(key: "A", mod: .shift, caption: "Smart", action: "Smart Brightness", detail: "Background-suppressed fluorescence contrast stretch", category: "Channels", accent: WorkbenchPalette.emerald, scope: .global),
             KeyBinding(key: "F", mod: .shift, caption: "Full", action: "Full Range", detail: "Stretch display across full data min–max range", category: "Channels", accent: WorkbenchPalette.emerald, scope: .global),
+            KeyBinding(key: "G", mod: .shift, caption: "Sheet", action: "Folder Lightbox", detail: "Open folder contact sheet & FOV triage grid", category: "Navigation", accent: navBlue, scope: .global),
             KeyBinding(key: "[", mod: .shift, caption: "Prev T", action: "Previous Time Frame ({)", detail: "Step backward by one time frame", category: "Hyperstack", accent: stackPink, scope: .global),
             KeyBinding(key: "]", mod: .shift, caption: "Next T", action: "Next Time Frame (})", detail: "Step forward by one time frame", category: "Hyperstack", accent: stackPink, scope: .global),
             KeyBinding(key: "/", mod: .shift, caption: "?", action: "Keyboard Shortcuts (?)", detail: "Show keyboard overlay & shortcuts reference", category: "Navigation", accent: navBlue, scope: .global),
-            KeyBinding(key: "←", mod: .shift, caption: "Nudge 10", action: "Nudge Selected ROI Left (10 px)", detail: "Move selected ROI 10 px left on Main Canvas (use ⌥⇧← in ROI Manager)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .canvas),
-            KeyBinding(key: "→", mod: .shift, caption: "Nudge 10", action: "Nudge Selected ROI Right (10 px)", detail: "Move selected ROI 10 px right on Main Canvas (use ⌥⇧→ in ROI Manager)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .canvas),
-            KeyBinding(key: "↑", mod: .shift, caption: "Nudge 10", action: "Nudge Selected ROI Up (10 px)", detail: "Move selected ROI 10 px up on Main Canvas (use ⌥⇧↑ in ROI Manager)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .canvas),
-            KeyBinding(key: "↓", mod: .shift, caption: "Nudge 10", action: "Nudge Selected ROI Down (10 px)", detail: "Move selected ROI 10 px down on Main Canvas (use ⌥⇧↓ in ROI Manager)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .canvas),
+            KeyBinding(key: "←", mod: .shift, caption: "Nud10", action: "Nudge Selected ROI Left (10 px)", detail: "Move selected ROI 10 px left on Main Canvas (use ⌥⇧← in ROI Manager)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .canvas),
+            KeyBinding(key: "→", mod: .shift, caption: "Nud10", action: "Nudge Selected ROI Right (10 px)", detail: "Move selected ROI 10 px right on Main Canvas (use ⌥⇧→ in ROI Manager)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .canvas),
+            KeyBinding(key: "↑", mod: .shift, caption: "Nud10", action: "Nudge Selected ROI Up (10 px)", detail: "Move selected ROI 10 px up on Main Canvas (use ⌥⇧↑ in ROI Manager)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .canvas),
+            KeyBinding(key: "↓", mod: .shift, caption: "Nud10", action: "Nudge Selected ROI Down (10 px)", detail: "Move selected ROI 10 px down on Main Canvas (use ⌥⇧↓ in ROI Manager)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .canvas),
         ])
 
         // ⌥⇧ (Option-Shift)
         list.append(contentsOf: [
-            KeyBinding(key: "←", mod: .optShift, caption: "Nudge 10", action: "Nudge Selected ROI Left (10 px)", detail: "Move selected ROI 10 px left while ROI Manager has focus", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("ROI Manager")),
-            KeyBinding(key: "→", mod: .optShift, caption: "Nudge 10", action: "Nudge Selected ROI Right (10 px)", detail: "Move selected ROI 10 px right while ROI Manager has focus", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("ROI Manager")),
-            KeyBinding(key: "↑", mod: .optShift, caption: "Nudge 10", action: "Nudge Selected ROI Up (10 px)", detail: "Move selected ROI 10 px up while ROI Manager has focus", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("ROI Manager")),
-            KeyBinding(key: "↓", mod: .optShift, caption: "Nudge 10", action: "Nudge Selected ROI Down (10 px)", detail: "Move selected ROI 10 px down while ROI Manager has focus", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("ROI Manager")),
+            KeyBinding(key: "←", mod: .optShift, caption: "Nud10", action: "Nudge Selected ROI Left (10 px)", detail: "Move selected ROI 10 px left while ROI Manager has focus", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("ROI Manager")),
+            KeyBinding(key: "→", mod: .optShift, caption: "Nud10", action: "Nudge Selected ROI Right (10 px)", detail: "Move selected ROI 10 px right while ROI Manager has focus", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("ROI Manager")),
+            KeyBinding(key: "↑", mod: .optShift, caption: "Nud10", action: "Nudge Selected ROI Up (10 px)", detail: "Move selected ROI 10 px up while ROI Manager has focus", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("ROI Manager")),
+            KeyBinding(key: "↓", mod: .optShift, caption: "Nud10", action: "Nudge Selected ROI Down (10 px)", detail: "Move selected ROI 10 px down while ROI Manager has focus", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("ROI Manager")),
         ])
 
         // ⇧⌘ (Shift-Command)
         list.append(contentsOf: [
-            KeyBinding(key: "E", mod: .shiftCmd, caption: "Quick PNG", action: "Quick Export PNG", detail: "1-step composite or split-grid PNG save", category: "Export", accent: exportCyan, scope: .global),
+            KeyBinding(key: "P", mod: .shiftCmd, caption: "Cmds", action: "Command Palette", detail: "Fuzzy search actions, windows, files, channels & ROIs", category: "Navigation", accent: navBlue, scope: .global),
+            KeyBinding(key: "E", mod: .shiftCmd, caption: "Qk PNG", action: "Quick Export PNG", detail: "1-step composite or split-grid PNG save", category: "Export", accent: exportCyan, scope: .global),
             KeyBinding(key: "R", mod: .shiftCmd, caption: "ROIs", action: "ROI Manager", detail: "Multi-channel ROI measurements & RoiSet.zip", category: "ROIs & Masks", accent: Darkroom.amber, scope: .global),
-            KeyBinding(key: "T", mod: .shiftCmd, caption: "Analysis", action: "Analysis Studio", detail: "Live threshold, particles & 2D colocalization", category: "ROIs & Masks", accent: Darkroom.amber, scope: .global),
-            KeyBinding(key: "Y", mod: .shiftCmd, caption: "Sync Win", action: "Sync Windows", detail: "Lock pan, zoom & Z slice across open windows", category: "Navigation", accent: navBlue, scope: .global),
+            KeyBinding(key: "T", mod: .shiftCmd, caption: "Studio", action: "Analysis Studio", detail: "Live threshold, particles & 2D colocalization", category: "ROIs & Masks", accent: Darkroom.amber, scope: .global),
+            KeyBinding(key: "Y", mod: .shiftCmd, caption: "Sync", action: "Sync Windows", detail: "Lock pan, zoom & Z slice across open windows", category: "Navigation", accent: navBlue, scope: .global),
             KeyBinding(key: "O", mod: .shiftCmd, caption: "Spots", action: "Spots & RS-FISH", detail: "Layers, table, DoG + RS, Fiji RS-FISH & CSV export", category: "Spots & AI", accent: aiViolet, scope: .global),
-            KeyBinding(key: "S", mod: .shiftCmd, caption: "Save Rec", action: "Save Display Recipe", detail: "Save .fieldglass.json display preset", category: "Channels", accent: WorkbenchPalette.emerald, scope: .global),
-            KeyBinding(key: "D", mod: .shiftCmd, caption: "Pipeline", action: "Pipeline Runner", detail: "Process, denoise, stitch, segment & spots", category: "Spots & AI", accent: aiViolet, scope: .global),
+            KeyBinding(key: "S", mod: .shiftCmd, caption: "Sv Rec", action: "Save Display Recipe", detail: "Save .fieldglass.json display preset", category: "Channels", accent: WorkbenchPalette.emerald, scope: .global),
+            KeyBinding(key: "D", mod: .shiftCmd, caption: "Runner", action: "Pipeline Runner", detail: "Process, denoise, stitch, segment & spots", category: "Spots & AI", accent: aiViolet, scope: .global),
             KeyBinding(key: "F", mod: .shiftCmd, caption: "Fiji", action: "Open Stack + ROIs in Fiji", detail: "Single-instance Fiji handoff with live watch", category: "Export", accent: exportCyan, scope: .global),
-            KeyBinding(key: "Z", mod: .shiftCmd, caption: "Redo", action: "Redo", detail: "Undo / Redo ROIs, masks, spots, alignment & display adjustments (50 steps, works in all windows)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .global),
-            KeyBinding(key: "C", mod: .shiftCmd, caption: "Copy PNG", action: "Copy Composite / Z-Ortho / Export PNG", detail: "Copy rendered Composite PNG, 3D Z-Ortho PNG, or Export preview to clipboard", category: "Export", accent: exportCyan, scope: .global),
-            KeyBinding(key: "B", mod: .shiftCmd, caption: "Spatial", action: "Open Spatial Bundle", detail: "Load .fgspatial transcript & mask bundle", category: "Export", accent: exportCyan, scope: .global),
-            KeyBinding(key: "M", mod: .shiftCmd, caption: "Masks Mgr", action: "Masks Manager", detail: "Multi-layer segmentation masks & object stats", category: "ROIs & Masks", accent: Darkroom.amber, scope: .global),
-            KeyBinding(key: "N", mod: .shiftCmd, caption: "Region Win", action: "Open Region in New Window", detail: "Open active ROI, crop, or cell in its own window", category: "Navigation", accent: navBlue, scope: .global),
+            KeyBinding(key: "Z", mod: .shiftCmd, caption: "Redo", action: "Redo", detail: "Reapply the last undone ROI, mask, spot, alignment, or display edit", category: "ROIs & Masks", accent: Darkroom.amber, scope: .global),
+            KeyBinding(key: "C", mod: .shiftCmd, caption: "Copy", action: "Copy Composite / Z-Ortho / Export PNG or TSV", detail: "Copy rendered Composite PNG, 3D Z-Ortho PNG, Export preview PNG, or checked TSV in Export Studio › Data & Stats", category: "Export", accent: exportCyan, scope: .global),
+            KeyBinding(key: "B", mod: .shiftCmd, caption: "Spat.", action: "Open Spatial Bundle", detail: "Load .fgspatial transcript & mask bundle", category: "Export", accent: exportCyan, scope: .global),
+            KeyBinding(key: "M", mod: .shiftCmd, caption: "Masks", action: "Masks Manager", detail: "Multi-layer segmentation masks & object stats", category: "ROIs & Masks", accent: Darkroom.amber, scope: .global),
+            KeyBinding(key: "N", mod: .shiftCmd, caption: "SubWin", action: "Open Region in New Window", detail: "Open active ROI or crop box in its own darkroom window", category: "Navigation", accent: navBlue, scope: .global),
         ])
 
         // ⌥⌘ (Option-Command)
         list.append(contentsOf: [
             KeyBinding(key: "E", mod: .optCmd, caption: "Mode", action: "Simple / Advanced Mode", detail: "Switch between focused Simple and full workbench", category: "Navigation", accent: navBlue),
-            KeyBinding(key: "R", mod: .optCmd, caption: "Apply Rec", action: "Apply Display Recipe", detail: "Load saved .fieldglass.json display settings", category: "Channels", accent: WorkbenchPalette.emerald),
-            KeyBinding(key: "I", mod: .optCmd, caption: "IMS Grid", action: "Raw .ims Tile Grid", detail: "Inspect pre-stitch Imaris mosaic tiles", category: "Spots & AI", accent: aiViolet),
-            KeyBinding(key: "O", mod: .optCmd, caption: "PSF & Ov", action: "Spot PSF & Overlap", detail: "8× PSF loupe, FWHM spot size & cross-channel overlap", category: "Spots & AI", accent: aiViolet),
-            KeyBinding(key: "P", mod: .optCmd, caption: "Proc QC", action: "Process QC", detail: "Flat-field & chromatic aberration audit", category: "Spots & AI", accent: aiViolet),
-            KeyBinding(key: "S", mod: .optCmd, caption: "Stitch QC", action: "Stitch QC", detail: "Pre-stitch overlap & graph alignment inspector", category: "Spots & AI", accent: aiViolet),
-            KeyBinding(key: "L", mod: .optCmd, caption: "Compact", action: "Compact / Detailed Channels", detail: "Cycle Auto Focus, Compact, and Detailed sidebar cards", category: "Navigation", accent: navBlue),
-            KeyBinding(key: "K", mod: .optCmd, caption: "Compartm.", action: "Spatial Compartments", detail: "Multi-layer mask/spot compartment breakdown & summary tables", category: "ROIs & Masks", accent: Darkroom.amber),
-            KeyBinding(key: "Z", mod: .optCmd, caption: "3D Z", action: "3D Orthogonal Z-View", detail: "Pixel-aligned XY / XZ / YZ & Line-Z views", category: "Spots & AI", accent: aiViolet),
-            KeyBinding(key: "X", mod: .optCmd, caption: "Spatial", action: "Spatial Imaging", detail: "Transcripts, BigWarp landmarks & dual masks", category: "Export", accent: exportCyan),
-            KeyBinding(key: "C", mod: .optCmd, caption: "Cellpose", action: "Cellpose / CellposeSAM", detail: "Segment full image, active ROI, or batch ROIs", category: "Spots & AI", accent: aiViolet),
-            KeyBinding(key: "M", mod: .optCmd, caption: "Measure", action: "Measure ROIs", detail: "Compute multi-channel ROI measurements", category: "ROIs & Masks", accent: Darkroom.amber),
+            KeyBinding(key: "R", mod: .optCmd, caption: "Ap Rec", action: "Apply Display Recipe", detail: "Load saved .fieldglass.json display settings", category: "Channels", accent: WorkbenchPalette.emerald),
+            KeyBinding(key: "I", mod: .optCmd, caption: "Tiles", action: "Raw .ims Tile Grid", detail: "Inspect pre-stitch Imaris mosaic tiles", category: "Spots & AI", accent: aiViolet),
+            KeyBinding(key: "O", mod: .optCmd, caption: "PSF", action: "Spot PSF & Overlap", detail: "8× PSF loupe, FWHM spot size & cross-channel overlap", category: "Spots & AI", accent: aiViolet),
+            KeyBinding(key: "P", mod: .optCmd, caption: "ProcQC", action: "Process QC", detail: "Flat-field & chromatic aberration audit", category: "Spots & AI", accent: aiViolet),
+            KeyBinding(key: "S", mod: .optCmd, caption: "StitQC", action: "Stitch QC", detail: "Pre-stitch overlap & graph alignment inspector", category: "Spots & AI", accent: aiViolet),
+            KeyBinding(key: "L", mod: .optCmd, caption: "Cards", action: "Compact / Detailed Channels", detail: "Cycle Auto Focus, Compact, and Detailed sidebar cards", category: "Navigation", accent: navBlue),
+            KeyBinding(key: "K", mod: .optCmd, caption: "Comp.", action: "Spatial Compartments", detail: "Multi-layer mask/spot compartment breakdown & summary tables", category: "ROIs & Masks", accent: Darkroom.amber),
+            KeyBinding(key: "K", mod: .shiftCmd, caption: "Scale", action: "Set Scale / Calibration", detail: "Override XY µm/px & Z-step or calibrate from Ruler", category: "ROIs & Masks", accent: Darkroom.amber),
+            KeyBinding(key: "Z", mod: .optCmd, caption: "3D Z", action: "3D Orthogonal Z-View", detail: "Pixel-aligned XY / XZ / YZ & Line-Z views", category: "Hyperstack", accent: stackPink),
+            KeyBinding(key: "X", mod: .optCmd, caption: "Spat.", action: "Spatial Imaging", detail: "Transcripts, BigWarp landmarks & dual masks", category: "Export", accent: exportCyan),
+            KeyBinding(key: "C", mod: .optCmd, caption: "Cpose", action: "Cellpose / CellposeSAM", detail: "Segment full image, active ROI, or batch ROIs", category: "Spots & AI", accent: aiViolet),
+            KeyBinding(key: "M", mod: .optCmd, caption: "Meas.", action: "Measure ROIs", detail: "Compute multi-channel ROI measurements", category: "ROIs & Masks", accent: Darkroom.amber),
         ])
 
         // ⌃⌘ (Control-Command)
         list.append(contentsOf: [
-            KeyBinding(key: "D", mod: .ctrlCmd, caption: "Compare", action: "Compare with… (Partner Image)", detail: "Load a second modality or stage for side-by-side QC", category: "Compare", accent: exportCyan, scope: .global),
-            KeyBinding(key: "O", mod: .ctrlCmd, caption: "Open Proj", action: "Open Project…", detail: "Restore .fgproject workspace, ROIs & masks", category: "Export", accent: exportCyan),
-            KeyBinding(key: "S", mod: .ctrlCmd, caption: "Save Proj", action: "Save Project…", detail: "Save .fgproject workspace, ROIs & masks", category: "Export", accent: exportCyan),
-            KeyBinding(key: "F", mod: .ctrlCmd, caption: "Full Scr", action: "Toggle Full Screen", detail: "Enter or exit macOS full-screen view", category: "Navigation", accent: navBlue),
+            KeyBinding(key: "D", mod: .ctrlCmd, caption: "Cmp…", action: "Compare with… (Partner Image)", detail: "Load a second modality or stage for side-by-side QC", category: "Compare", accent: exportCyan, scope: .global),
+            KeyBinding(key: "O", mod: .ctrlCmd, caption: "OpPrj", action: "Open Project…", detail: "Restore .fgproject workspace, ROIs & masks", category: "Export", accent: exportCyan),
+            KeyBinding(key: "S", mod: .ctrlCmd, caption: "SvPrj", action: "Save Project…", detail: "Save .fgproject workspace, ROIs & masks", category: "Export", accent: exportCyan),
+            KeyBinding(key: "F", mod: .ctrlCmd, caption: "FullSc", action: "Toggle Full Screen", detail: "Enter or exit macOS full-screen view", category: "Navigation", accent: navBlue),
         ])
 
         return list
@@ -463,14 +471,16 @@ struct ShortcutsOverlayView: View {
             accent: navBlue,
             isGestureCategory: false,
             items: [
+                ShortcutItem(["⇧⌘P"], "Command Palette", detail: "Fuzzy search actions, windows, files, channels & ROIs"),
+                ShortcutItem(["⇧G"], "Folder Lightbox / Contact Sheet", detail: "Browse, rate, flag & 2-Up compare folder FOVs"),
                 ShortcutItem(["0"], "Fit to Window", detail: "Reset zoom & center"),
                 ShortcutItem(["⌘1"], "Actual Size 1:1", detail: "1 image pixel per device pixel"),
                 ShortcutItem(["=", "-", "⌘=", "⌘-"], "Zoom In / Out", detail: "Microscopy zoom ladder (+ also zooms in)"),
-                ShortcutItem(["Space"], "Blink Raw / Stage / Partner", detail: "Tap to blink reference; hold in Draw tool to pan canvas", scope: .global),
+                ShortcutItem(["Space"], "Blink Raw / Stage / Partner", detail: "Tap to blink reference (closes QuickView when no blink target); hold in Draw tool to pan canvas", scope: .global),
                 ShortcutItem(["Tab"], "Clean View", detail: "Hide / show darkroom panels", scope: .canvas),
                 ShortcutItem(["⌥⌘E"], "Simple / Advanced Mode", detail: "Switch minimalist Simple vs full workbench"),
-                ShortcutItem(["⌥←", "⌥→"], "Previous / Next Image in Folder", detail: "Browse sibling files (plain ← / → also works on Main Canvas)"),
-                ShortcutItem(["⌘F"], "Focus Search / Filter", detail: "Jump to search in ROI, Masks, Spots, Spatial, or Shortcuts", scope: .windowSpecific("ROI / Masks / Spots / Spatial / Shortcuts")),
+                ShortcutItem(["⌥←", "⌥→"], "Previous / Next Image in Folder", detail: "Browse sibling files in darkrooms & floating tools (plain ← / → also works on Main Canvas & QuickView; excl. Folder Lightbox)"),
+                ShortcutItem(["⌘F"], "Focus Search / Filter", detail: "Jump to search in Sidebar, Lightbox, ROI, Masks, Spots, Spatial, or Shortcuts", scope: .windowSpecific("Sidebar / Lightbox / ROI / Masks / Spots / Spatial / Shortcuts")),
                 ShortcutItem(["↑", "↓"], "Navigate Table / List Rows", detail: "Step rows in ROI, Masks, and Spots tables", scope: .windowSpecific("ROI / Masks / Spots")),
                 ShortcutItem(["G"], "Split Grid", detail: "Multi-channel synchronized grid"),
                 ShortcutItem(["B"], "Scale Bar", detail: "Calibrated µm overlay"),
@@ -479,7 +489,7 @@ struct ShortcutsOverlayView: View {
                 ShortcutItem(["⌘O"], "Open…", detail: "Open microscopy images, stacks, or folders"),
                 ShortcutItem(["⌘L"], "Load Sibling Channels", detail: "Stack same-shape wavelength files"),
                 ShortcutItem(["⌘N"], "New Window", detail: "Side-by-side comparison"),
-                ShortcutItem(["⇧⌘N"], "Open Region in New Window", detail: "Inspect active ROI, crop, or cell independently"),
+                ShortcutItem(["⇧⌘N"], "Open Region in New Window", detail: "Inspect active ROI or crop box in an independent window"),
                 ShortcutItem(["⇧⌘Y"], "Sync Windows", detail: "Lock pan, zoom & Z across windows"),
                 ShortcutItem(["⌘W"], "Close Window", detail: "Close active window and release image memory"),
                 ShortcutItem(["⌃⌘F"], "Toggle Full Screen", detail: "Enter or exit macOS full-screen view"),
@@ -513,9 +523,10 @@ struct ShortcutsOverlayView: View {
             accent: Darkroom.amber,
             isGestureCategory: false,
             items: [
-                ShortcutItem(["X"], "Crop Box", detail: "Quick ROI for 3D Z-View, Export & Fiji (disabled in Export, Settings, Runner & Shortcuts)", scope: .windowSpecific("Canvas & Utility Tools")),
-                ShortcutItem(["R"], "Ruler & 1D/2D Profile", detail: "Distance & live intensity strip (disabled in Export, Settings, Runner & Shortcuts)", scope: .windowSpecific("Canvas & Utility Tools")),
+                ShortcutItem(["X"], "Crop Box", detail: "Quick ROI for 3D Z-View, Export & Fiji (disabled in Export Studio, Folder Lightbox, Settings, Runner & Shortcuts)", scope: .windowSpecific("Canvas & Utility Tools")),
+                ShortcutItem(["R"], "Ruler & 1D/2D Profile", detail: "Distance & live intensity strip (disabled in Export Studio, Folder Lightbox, Settings, Runner & Shortcuts)", scope: .windowSpecific("Canvas & Utility Tools")),
                 ShortcutItem(["T"], "Promote to ROI", detail: "Add active crop or ruler to ROI Manager"),
+                ShortcutItem(["1–8"], "Switch Cell Counter Class", detail: "Active while Multi-Class Cell Counter mode is on (click canvas to count, ⌫ undoes; disabled in Export Studio, Folder Lightbox, Settings, Runner & Shortcuts)", scope: .windowSpecific("Canvas & Utility Tools")),
                 ShortcutItem(["⇧⌘R"], "ROI Manager", detail: "Multi-channel measure & RoiSet.zip"),
                 ShortcutItem(["⌘A"], "Select All Visible ROIs", detail: "Select every visible ROI on Canvas or ROI Manager", scope: .windowSpecific("Canvas / ROI Manager")),
                 ShortcutItem(["⌘D"], "Duplicate Selected ROI(s)", detail: "Clone active ROI selection on Canvas or ROI Manager", scope: .windowSpecific("Canvas / ROI Manager")),
@@ -524,8 +535,9 @@ struct ShortcutsOverlayView: View {
                 ShortcutItem(["⇧⌘O"], "Spots & RS-FISH", detail: "Layers, table, DoG + RS, Fiji RS-FISH & CSV export"),
                 ShortcutItem(["⇧⌘T"], "Analysis Studio", detail: "Live threshold, particles & colocalization"),
                 ShortcutItem(["⌥⌘K"], "Spatial Compartments", detail: "Multi-layer mask/spot compartment breakdown & summary tables"),
+                ShortcutItem(["⇧⌘K"], "Set Scale / Calibration", detail: "Override XY µm/px & Z-step or calibrate from Ruler"),
                 ShortcutItem(["M"], "Toggle Masks", detail: "Show / hide segmentation outlines"),
-                ShortcutItem(["↑↓←→", "⇧Arrows"], "Nudge Selected ROI (1 / 10 px)", detail: "Precision placement on Main Canvas", scope: .canvas),
+                ShortcutItem(["↑↓←→", "⇧Arrows"], "Nudge Selected ROI (1 / 10 px)", detail: "Nudge placement on Main Canvas", scope: .canvas),
                 ShortcutItem(["⌥Arrows", "⌥⇧Arrows"], "Nudge Selected ROI (ROI Manager)", detail: "Move selected ROI 1 / 10 px while ROI Manager is active", scope: .windowSpecific("ROI Manager")),
                 ShortcutItem(["↩"], "Commit Draw / Zoom to Selection", detail: "Finish Polygon/Points ROI or zoom to selected ROI, Cell, or Spot", scope: .windowSpecific("Canvas / ROI / Masks / Spots")),
                 ShortcutItem(["⌫"], "Delete / Clear / Hide / Undo Vertex", detail: "Undo draw vertex, delete ROI, clear crop/ruler, or hide mask cell (⌘Z to undo)", scope: .windowSpecific("Canvas / ROI / Masks")),
@@ -543,17 +555,15 @@ struct ShortcutsOverlayView: View {
                 ShortcutItem(["⌥⌘C"], "Cellpose / CellposeSAM", detail: "Full image, active ROI or batch ROIs"),
                 ShortcutItem(["⇧⌘D"], "Pipeline Runner", detail: "Process, denoise, stitch, segment & stats"),
                 ShortcutItem(["⌘↩"], "Run Pipeline Job", detail: "Start active task inside Pipeline Runner", scope: .windowSpecific("Pipeline Runner")),
-                ShortcutItem(["⌘."], "Stop Running Job", detail: "Stop the running task inside DIPS Pipeline Runner", scope: .windowSpecific("Pipeline Runner")),
+                ShortcutItem(["⌘."], "Stop Job / Close Idle Runner", detail: "Stop the active task in Pipeline Runner, or close Runner when idle", scope: .windowSpecific("Pipeline Runner")),
                 ShortcutItem(["O"], "Toggle Spots", detail: "Show / hide detected spot overlay", scope: .global),
                 ShortcutItem(["←", "→", "↑", "↓"], "Step Visible Spots / Clusters", detail: "Step filtered spots or overlap clusters in Spots / PSF Inspector", scope: .windowSpecific("Spots")),
-                ShortcutItem(["⌘⌫"], "Remove Active Spot Layer", detail: "Remove active spot layer in Spots (⌘Z to undo)", scope: .windowSpecific("Spots")),
+                ShortcutItem(["⌘⌫"], "Remove Active Spot / Mask Layer", detail: "Remove active spot layer in Spots › Layers & Table or active mask layer in Masks Manager (⌘Z to undo)", scope: .windowSpecific("Spots / Masks")),
                 ShortcutItem(["⌥⌘O"], "Spot PSF & Overlap", detail: "8× PSF loupe, FWHM spot size & cross-channel overlap"),
                 ShortcutItem(["S"], "Stitching Seams", detail: "Confidence & residual overlay"),
                 ShortcutItem(["⌥⌘I"], "Raw .ims Tile Grid", detail: "Inspect pre-stitch Imaris mosaic tiles"),
                 ShortcutItem(["⌥⌘S"], "Stitch QC", detail: "Pre-stitch overlap & graph inspector"),
                 ShortcutItem(["⌥⌘P"], "Process QC", detail: "Flat-field & chromatic aberration audit"),
-                ShortcutItem(["⌥⌘Z"], "3D Orthogonal Z-View", detail: "Pixel-aligned XY / XZ / YZ & Line-Z"),
-                ShortcutItem(["←", "→"], "Step Cells in 3D Z-Ortho", detail: "Step previous / next segmented cell in 3D Orthogonal Z-View", scope: .windowSpecific("3D Z-View")),
             ]
         ),
         ShortcutCategory(
@@ -567,8 +577,9 @@ struct ShortcutsOverlayView: View {
                 ShortcutItem(["⌘S"], "Save Image / Dataset…", detail: "ImageJ TIFF, .fgproject, or split channels"),
                 ShortcutItem(["⌘E"], "Export…", detail: "Figures, crops, 16-bit TIFF & measurements"),
                 ShortcutItem(["⇧⌘E"], "Quick Export PNG", detail: "1-step composite / split-grid save"),
-                ShortcutItem(["⇧⌘C"], "Copy Composite / Z-Ortho / Export PNG", detail: "Copy composite, 3D Z-Ortho, or Export preview PNG"),
+                ShortcutItem(["⇧⌘C"], "Copy Composite / Z-Ortho / Export PNG or TSV", detail: "Copy composite PNG, 3D Z-Ortho PNG, Export preview PNG, or checked TSV in Export Studio › Data & Stats"),
                 ShortcutItem(["⌃⌘D"], "Compare with…", detail: "Load partner modality or pipeline stage"),
+                ShortcutItem(["⌘[", "⌘]"], "Prev / Next 2-Up Partner FOV", detail: "Cycle right pane through folder in Synced 2-Up Compare"),
                 ShortcutItem(["W"], "Wipe", detail: "Interactive curtain compare"),
                 ShortcutItem(["D"], "Residual Difference", detail: "Signed difference map"),
                 ShortcutItem(["⌃⌘S"], "Save Project…", detail: "Save .fgproject workspace with ROIs & masks"),
@@ -587,7 +598,27 @@ struct ShortcutsOverlayView: View {
                 ShortcutItem(["[", "]"], "Prev / Next Z Slice", detail: "Step Z slices on Canvas or 3D Z-Ortho (auto-exits projection)"),
                 ShortcutItem(["{", "}"], "Prev / Next T", detail: "Step time frames"),
                 ShortcutItem(["P"], "Toggle Z-Projection", detail: "Max (MIP), Mean, Sum, StdDev, Depth"),
-                ShortcutItem(["\\"], "Play / Pause Cine", detail: "Loop Z or T at 4 / 8 / 15 fps"),
+                ShortcutItem(["\\"], "Play / Pause Cine", detail: "Loop Z or T at 1 / 2 / 4 / 8 / 15 / 24 / 30 fps"),
+                ShortcutItem(["⌥⌘Z"], "3D Orthogonal Z-View", detail: "Pixel-aligned XY / XZ / YZ & Line-Z"),
+                ShortcutItem(["←", "→"], "Step Cells in 3D Z-Ortho", detail: "Step previous / next segmented cell in 3D Orthogonal Z-View", scope: .windowSpecific("3D Z-View")),
+            ]
+        ),
+        ShortcutCategory(
+            id: "folder_lightbox",
+            title: "Folder Lightbox",
+            symbol: "square.grid.2x2",
+            accent: navBlue,
+            isGestureCategory: false,
+            items: [
+                ShortcutItem(["P"], "Pick", detail: "Mark selected FOV(s) as Picked", scope: .windowSpecific("Folder Lightbox")),
+                ShortcutItem(["X"], "Reject", detail: "Mark selected FOV(s) as Rejected", scope: .windowSpecific("Folder Lightbox")),
+                ShortcutItem(["U"], "Unflag", detail: "Clear Pick / Reject flag on selected FOV(s)", scope: .windowSpecific("Folder Lightbox")),
+                ShortcutItem(["0–5"], "Star Rating", detail: "Set 0–5 star rating on selected FOV(s)", scope: .windowSpecific("Folder Lightbox")),
+                ShortcutItem(["C"], "2-Up Compare", detail: "Open selected FOV(s) in synced 2-Up Compare", scope: .windowSpecific("Folder Lightbox")),
+                ShortcutItem(["⌘A"], "Select All", detail: "Select all visible filtered FOV tiles", scope: .windowSpecific("Folder Lightbox")),
+                ShortcutItem(["⌘F"], "Filter Filenames", detail: "Focus filename filter search field", scope: .windowSpecific("Folder Lightbox")),
+                ShortcutItem(["↩"], "Open in Darkroom", detail: "Open selected FOV(s) in main darkroom window", scope: .windowSpecific("Folder Lightbox")),
+                ShortcutItem(["↑↓←→", "⇧Arrows"], "Grid Navigation", detail: "Move tile selection or extend range in contact sheet", scope: .windowSpecific("Folder Lightbox")),
             ]
         ),
         ShortcutCategory(
@@ -600,7 +631,7 @@ struct ShortcutsOverlayView: View {
                 ShortcutItem(["Drag"], "Drag to pan", detail: "Smooth 120 Hz Metal viewport panning", scope: .canvas),
                 ShortcutItem(["⌥-Drag", "Space-Drag"], "Pan inside any draw tool", detail: "Works in Ruler, Crop Box & ROI tools", scope: .canvas),
                 ShortcutItem(["Scroll", "Pinch"], "Zoom at cursor", detail: "Anchors exact image pixel under pointer", scope: .canvas),
-                ShortcutItem(["2× Click"], "Double-click canvas to Fit", detail: "Instant fit-to-window reset", scope: .canvas),
+                ShortcutItem(["2× Click"], "Double-click canvas to Fit", detail: "Fit to window", scope: .canvas),
                 ShortcutItem(["2× Click ROI"], "Double-click ROI to Zoom", detail: "Centers & frames selected ROI", scope: .canvas),
                 ShortcutItem(["Drag ROI"], "Drag ROI interior to move", detail: "Updates multi-channel stats on release", scope: .canvas),
                 ShortcutItem(["Drag Handle", "⇧"], "Drag ROI corners/edges to resize", detail: "Hold ⇧ for 1:1 square / circle", scope: .canvas),
@@ -716,60 +747,69 @@ struct ShortcutsOverlayView: View {
     // MARK: - Header Bar
 
     private func headerBar(totalMatches: Int) -> some View {
-        HStack(spacing: 10) {
+        let subtitleText = trimmedSearch.isEmpty
+            ? "\(scopedBindings.count) bindings · click key or hold ⌘ ⌥ ⇧ ⌃"
+            : "\(viewMode == .keyboardMap ? matchingBindings.count : totalMatches) matching shortcut\((viewMode == .keyboardMap ? matchingBindings.count : totalMatches) == 1 ? "" : "s")"
+
+        return HStack(spacing: 8) {
             Image(systemName: "keyboard")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(WorkbenchPalette.emerald)
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Keyboard Shortcuts")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(Darkroom.text)
-                    .lineLimit(1)
-                Text(verbatim: trimmedSearch.isEmpty
-                     ? "\(scopedBindings.count) bindings · click key or hold ⌘ ⌥ ⇧ ⌃"
-                     : "\(viewMode == .keyboardMap ? matchingBindings.count : totalMatches) matching shortcut\((viewMode == .keyboardMap ? matchingBindings.count : totalMatches) == 1 ? "" : "s")")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(Darkroom.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .frame(minWidth: 0, alignment: .leading)
-            .layoutPriority(1)
-
-            Spacer(minLength: 6)
-
-            // Mode Switcher: Keyboard Map | All Shortcuts
-            HStack(spacing: 3) {
-                ForEach(ShortcutsViewMode.allCases) { mode in
-                    Button {
-                        viewMode = mode
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: mode == .keyboardMap ? "keyboard" : "list.bullet")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text(verbatim: mode.rawValue)
-                                .font(.system(size: 11, weight: .semibold))
-                        }
+            ViewThatFits(in: .horizontal) {
+                // Full header (>= ~740 px)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Keyboard Shortcuts")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(Darkroom.text)
+                            .lineLimit(1)
+                            .fixedSize()
+                        Text(verbatim: subtitleText)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: viewMode == mode))
-                    .fixedSize()
+                    .frame(minWidth: 0, alignment: .leading)
+
+                    Spacer(minLength: 6)
+
+                    modeSwitcher(compact: false)
+                }
+
+                // Compact header (< 740 px): shorter title & compact Map/List tabs so search field stays comfortable
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Shortcuts")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Darkroom.text)
+                            .lineLimit(1)
+                            .fixedSize()
+                        Text(verbatim: "\(scopedBindings.count) bindings")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .lineLimit(1)
+                    }
+                    .frame(minWidth: 0, alignment: .leading)
+                    .help(subtitleText)
+
+                    Spacer(minLength: 4)
+
+                    modeSwitcher(compact: true)
                 }
             }
-            .fixedSize()
-            .padding(2.5)
-            .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.32)))
-            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 10.5))
                     .foregroundStyle(Darkroom.tertiary)
-                TextField("Filter keys or actions…", text: $searchQuery)
+                TextField("Filter keys…", text: $searchQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
                     .foregroundStyle(Darkroom.text)
-                    .frame(minWidth: 96, maxWidth: 152)
+                    .frame(minWidth: 84, maxWidth: 136)
                     .focused($isShortcutSearchFocused)
                     .onSubmit {
                         isShortcutSearchFocused = false
@@ -793,16 +833,39 @@ struct ShortcutsOverlayView: View {
                     .help("Clear search")
                 }
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.38)))
-            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
+            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Darkroom.well))
+            .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(Darkroom.hairline, lineWidth: 0.5))
 
             WorkbenchWindowTrailingControls(model: model, kind: .shortcuts, showPin: true, onClose: nil)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .background(Darkroom.sidebar)
+    }
+
+    private func modeSwitcher(compact: Bool) -> some View {
+        HStack(spacing: 3) {
+            ForEach(ShortcutsViewMode.allCases) { mode in
+                Button {
+                    viewMode = mode
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: mode == .keyboardMap ? "keyboard" : "list.bullet")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(verbatim: compact ? (mode == .keyboardMap ? "Map" : "List") : mode.rawValue)
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: viewMode == mode))
+                .fixedSize()
+                .help(mode.rawValue)
+            }
+        }
+        .fixedSize()
+        .padding(2.5)
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Darkroom.well))
     }
 
     // MARK: - Window Scope Filter Bar (Shared across Keyboard Map & All Shortcuts)
@@ -843,30 +906,29 @@ struct ShortcutsOverlayView: View {
         switch scopeFilter {
         case .all:
             return viewMode == .keyboardMap
-                ? "Darkrooms & floating tools (plain keys suppressed in Settings, Runner, Shortcuts & text fields)"
-                : "\(totalListMatches) shortcuts & gestures · plain keys suppressed in Settings, Runner, Shortcuts & text fields"
+                ? "Darkroom & tool windows (plain keys paused in modals & text fields)"
+                : "\(totalListMatches) shortcuts · plain keys paused in modals & text fields"
         case .allWindows:
-            return "Main darkroom, secondary windows & floating tools (excl. Settings, Runner & Shortcuts)"
+            return "Darkrooms, QuickView & floating tools (excl. Folder Lightbox, Settings, Runner & Shortcuts)"
         case .canvasOnly:
             return "Main & secondary darkroom canvases only"
         case .windowTools:
-            return "Canvas, ROI Manager, Masks, Spots, 3D Z-View, Spatial, or Pipeline Runner"
+            return "Canvas, Folder Lightbox, ROI Manager, Masks, Spots, 3D Z-View, Spatial, or Pipeline Runner"
         }
     }
 
     private func scopeBadge(_ scope: ShortcutScope, compact: Bool = false) -> some View {
         HStack(spacing: 3.5) {
             Image(systemName: scope.symbol)
-                .font(.system(size: compact ? 8.5 : 9, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
             Text(verbatim: scope.label)
-                .font(.system(size: compact ? 9 : 9.5, weight: .semibold, design: .monospaced))
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .lineLimit(1)
         }
         .foregroundStyle(scope.badgeColor)
         .padding(.horizontal, compact ? 5.5 : 7)
         .padding(.vertical, compact ? 1.5 : 2.5)
         .background(Capsule().fill(scope.badgeColor.opacity(0.13)))
-        .overlay(Capsule().strokeBorder(scope.badgeColor.opacity(0.26), lineWidth: 0.6))
         .fixedSize()
     }
 
@@ -922,7 +984,7 @@ struct ShortcutsOverlayView: View {
                     }
                 }
 
-                // Sleek Darkroom Mac Keyboard Chassis (5 neat rows)
+                // Darkroom Mac Keyboard Chassis (5 neat rows)
                 VStack(spacing: 6) {
                     ForEach(Self.keyboardRows) { row in
                         keyboardRowView(row, activeModifier: active, searchNeedle: needle)
@@ -930,18 +992,12 @@ struct ShortcutsOverlayView: View {
                 }
                 .padding(11)
                 .background(
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color(hex: 0x151A25), Color(hex: 0x10141D)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
+                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard)
+                        .fill(Darkroom.well)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard)
+                        .strokeBorder(Darkroom.hairline, lineWidth: 0.5)
                 )
 
                 // Search match ribbon (when filtering in Keyboard Map mode)
@@ -1001,39 +1057,40 @@ struct ShortcutsOverlayView: View {
             return nil
         }()
 
-        let accentColor: Color = {
-            if activeMatchesSearch { return WorkbenchPalette.emerald }
-            if otherMatchesSearch { return Darkroom.amber }
-            if let activeBinding { return activeBinding.accent }
-            return Darkroom.tertiary
+        let highlightAccent: Color? = {
+            if activeMatchesSearch { return activeBinding?.accent ?? WorkbenchPalette.emerald }
+            if otherMatchesSearch { return firstSearchMatch?.accent ?? Darkroom.amber }
+            if isSelected { return activeBinding?.accent ?? WorkbenchPalette.emerald }
+            return nil
         }()
 
         let fillColor: Color = {
-            if isSelected {
-                return WorkbenchPalette.emerald.opacity(0.18)
-            }
-            if activeMatchesSearch {
-                return WorkbenchPalette.emerald.opacity(0.15)
-            }
-            if otherMatchesSearch {
-                return Darkroom.amber.opacity(0.14)
+            if let accent = highlightAccent {
+                return accent.opacity(isSelected ? 0.18 : (activeMatchesSearch ? 0.15 : 0.13))
             }
             if isHovered {
-                return Color.white.opacity(activeBinding != nil ? 0.13 : 0.06)
+                return Color.white.opacity(activeBinding != nil ? 0.12 : 0.06)
             }
             if activeBinding != nil {
-                return Color.white.opacity(0.08)
+                return Color.white.opacity(0.07)
             }
             return Color.white.opacity(0.03)
         }()
 
         let borderColor: Color = {
-            if isSelected { return WorkbenchPalette.emerald.opacity(0.95) }
-            if activeMatchesSearch { return WorkbenchPalette.emerald.opacity(0.85) }
-            if otherMatchesSearch { return Darkroom.amber.opacity(0.80) }
-            if isHovered { return Color.white.opacity(0.35) }
-            if activeBinding != nil { return accentColor.opacity(0.45) }
+            if let accent = highlightAccent {
+                return accent.opacity(isSelected ? 0.92 : (activeMatchesSearch ? 0.85 : 0.78))
+            }
+            if isHovered { return Color.white.opacity(activeBinding != nil ? 0.30 : 0.22) }
+            if activeBinding != nil { return Color.white.opacity(0.14) }
             return Color.white.opacity(0.07)
+        }()
+
+        let captionColor: Color = {
+            if let accent = highlightAccent {
+                return isSelected ? accent : accent.opacity(0.95)
+            }
+            return isHovered ? Darkroom.text : Darkroom.secondary
         }()
 
         return Button {
@@ -1052,27 +1109,26 @@ struct ShortcutsOverlayView: View {
 
                     if let caption = displayCaption {
                         Text(verbatim: caption)
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(isSelected ? Darkroom.text : accentColor.opacity(0.95))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(captionColor)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.76)
+                            .minimumScaleFactor(0.85)
                             .padding(.horizontal, 2)
                     } else {
                         Text(verbatim: " ")
-                            .font(.system(size: 9.5))
+                            .font(.system(size: 10))
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 2)
                 .background(
-                    RoundedRectangle(cornerRadius: 7)
+                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
                         .fill(fillColor)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7)
-                        .strokeBorder(borderColor, lineWidth: isSelected ? 1.5 : 0.9)
+                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                        .strokeBorder(borderColor, lineWidth: isSelected ? 1.25 : 0.6)
                 )
-                .shadow(color: .black.opacity(activeBinding != nil ? 0.35 : 0.12), radius: 1.5, y: 1)
 
                 // Quiet dot showing this key has bindings on other modifier layers
                 if hasOtherCombos && !otherMatchesSearch {
@@ -1133,8 +1189,7 @@ struct ShortcutsOverlayView: View {
                                 }
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
-                                .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.07)))
-                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Darkroom.hairline))
+                                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge).fill(Color.white.opacity(0.07)))
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -1149,8 +1204,7 @@ struct ShortcutsOverlayView: View {
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 7)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private func keyInspectorCard(for keyID: String, activeModifier: ModifierLayer, searchNeedle: String) -> some View {
@@ -1165,12 +1219,12 @@ struct ShortcutsOverlayView: View {
                     .padding(.vertical, 3.5)
                     .frame(minWidth: 30)
                     .background(
-                        RoundedRectangle(cornerRadius: 6)
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
                             .fill(WorkbenchPalette.emerald.opacity(0.18))
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(WorkbenchPalette.emerald.opacity(0.65), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                            .strokeBorder(WorkbenchPalette.emerald.opacity(0.55), lineWidth: 0.75)
                     )
 
                 VStack(alignment: .leading, spacing: 1) {
@@ -1245,21 +1299,24 @@ struct ShortcutsOverlayView: View {
                             .padding(.horizontal, 9)
                             .padding(.vertical, 6)
                             .background(
-                                RoundedRectangle(cornerRadius: 7)
+                                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
                                     .fill(
                                         isActiveLayer
                                             ? WorkbenchPalette.emerald.opacity(0.11)
-                                            : (isSearchHit ? Darkroom.amber.opacity(0.10) : Color.white.opacity(0.025))
+                                            : (isSearchHit ? Darkroom.amber.opacity(0.10) : Color.white.opacity(0.03))
                                     )
                             )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .strokeBorder(
-                                        isActiveLayer
-                                            ? WorkbenchPalette.emerald.opacity(0.45)
-                                            : (isSearchHit ? Darkroom.amber.opacity(0.45) : Darkroom.hairline)
-                                    )
-                            )
+                            .overlay {
+                                if isActiveLayer || isSearchHit {
+                                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                                        .strokeBorder(
+                                            isActiveLayer
+                                                ? WorkbenchPalette.emerald.opacity(0.45)
+                                                : Darkroom.amber.opacity(0.45),
+                                            lineWidth: 0.75
+                                        )
+                                }
+                            }
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -1269,8 +1326,7 @@ struct ShortcutsOverlayView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     // MARK: - All Shortcuts Categorized List Mode
@@ -1375,8 +1431,7 @@ struct ShortcutsOverlayView: View {
         }
         .padding(11)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Darkroom.hairline))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private func gesturesCard(_ category: ShortcutCategory) -> some View {
@@ -1425,8 +1480,7 @@ struct ShortcutsOverlayView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Darkroom.card))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(category.accent.opacity(0.24)))
+        .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
     private func keyGroup(_ keys: [String]) -> some View {
@@ -1457,19 +1511,12 @@ struct KeyBadge: View {
             .padding(.vertical, 2.5)
             .frame(minWidth: 22)
             .background(
-                RoundedRectangle(cornerRadius: 5)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.13), Color.white.opacity(0.06)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                    .fill(Color.white.opacity(0.09))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 5)
-                    .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.85)
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
             )
-            .shadow(color: .black.opacity(0.45), radius: 1, y: 1)
     }
 }

@@ -39,10 +39,18 @@ public struct SpotPSFFit: Sendable, Equatable {
 
     /// Physical calibration in µm/px (nil when uncalibrated).
     public let physicalSizeXUm: Double?
+    public let physicalSizeYUm: Double?
+    public var effectivePhysicalSizeYUm: Double? { physicalSizeYUm ?? physicalSizeXUm }
     public var fwhmXNm: Double? { physicalSizeXUm.map { fwhmXPx * $0 * 1000.0 } }
-    public var fwhmYNm: Double? { physicalSizeXUm.map { fwhmYPx * $0 * 1000.0 } }
-    public var fwhmXYNm: Double? { physicalSizeXUm.map { fwhmXYPx * $0 * 1000.0 } }
-    public var sigmaXYNm: Double? { physicalSizeXUm.map { sigmaXYPx * $0 * 1000.0 } }
+    public var fwhmYNm: Double? { effectivePhysicalSizeYUm.map { fwhmYPx * $0 * 1000.0 } }
+    public var fwhmXYNm: Double? {
+        guard let sx = physicalSizeXUm, let sy = effectivePhysicalSizeYUm else { return nil }
+        return fwhmXYPx * sqrt(sx * sy) * 1000.0
+    }
+    public var sigmaXYNm: Double? {
+        guard let sx = physicalSizeXUm, let sy = effectivePhysicalSizeYUm else { return nil }
+        return sigmaXYPx * sqrt(sx * sy) * 1000.0
+    }
 
     /// Major/minor aspect ratio (>= 1.0; ~1.0 for circular diffraction-limited PSF).
     public let ellipticity: Double
@@ -78,6 +86,82 @@ public struct SpotPSFFit: Sendable, Equatable {
     public var isReliable: Bool {
         rSquared >= 0.55 && sigmaXYPx.isFinite && sigmaXYPx >= 0.35 && sigmaXYPx <= Double(halfRadiusPx) * 1.15 && amplitude > 0
     }
+
+    public init(
+        spotID: Int,
+        layerID: String?,
+        channelLabel: String,
+        wavelengthNm: Int?,
+        halfRadiusPx: Int,
+        centerX: Double,
+        centerY: Double,
+        sigmaMajorPx: Double,
+        sigmaMinorPx: Double,
+        thetaRad: Double,
+        sigmaXPx: Double,
+        sigmaYPx: Double,
+        sigmaXYPx: Double,
+        fwhmXPx: Double,
+        fwhmYPx: Double,
+        fwhmXYPx: Double,
+        fwhmMajorPx: Double,
+        fwhmMinorPx: Double,
+        physicalSizeXUm: Double?,
+        physicalSizeYUm: Double? = nil,
+        ellipticity: Double,
+        amplitude: Double,
+        background: Double,
+        backgroundNoise: Double,
+        snr: Double,
+        rSquared: Double,
+        integratedFlux: Double,
+        profileOffsetsPx: [Double],
+        xProfileRaw: [Double],
+        yProfileRaw: [Double],
+        curveOffsetsPx: [Double],
+        xProfileFit: [Double],
+        yProfileFit: [Double],
+        radialOffsetsPx: [Double],
+        radialRaw: [Double],
+        radialFit: [Double]
+    ) {
+        self.spotID = spotID
+        self.layerID = layerID
+        self.channelLabel = channelLabel
+        self.wavelengthNm = wavelengthNm
+        self.halfRadiusPx = halfRadiusPx
+        self.centerX = centerX
+        self.centerY = centerY
+        self.sigmaMajorPx = sigmaMajorPx
+        self.sigmaMinorPx = sigmaMinorPx
+        self.thetaRad = thetaRad
+        self.sigmaXPx = sigmaXPx
+        self.sigmaYPx = sigmaYPx
+        self.sigmaXYPx = sigmaXYPx
+        self.fwhmXPx = fwhmXPx
+        self.fwhmYPx = fwhmYPx
+        self.fwhmXYPx = fwhmXYPx
+        self.fwhmMajorPx = fwhmMajorPx
+        self.fwhmMinorPx = fwhmMinorPx
+        self.physicalSizeXUm = physicalSizeXUm
+        self.physicalSizeYUm = physicalSizeYUm
+        self.ellipticity = ellipticity
+        self.amplitude = amplitude
+        self.background = background
+        self.backgroundNoise = backgroundNoise
+        self.snr = snr
+        self.rSquared = rSquared
+        self.integratedFlux = integratedFlux
+        self.profileOffsetsPx = profileOffsetsPx
+        self.xProfileRaw = xProfileRaw
+        self.yProfileRaw = yProfileRaw
+        self.curveOffsetsPx = curveOffsetsPx
+        self.xProfileFit = xProfileFit
+        self.yProfileFit = yProfileFit
+        self.radialOffsetsPx = radialOffsetsPx
+        self.radialRaw = radialRaw
+        self.radialFit = radialFit
+    }
 }
 
 /// Population PSF / spot-size summary for a single fluorescence channel in the active scope.
@@ -97,10 +181,17 @@ public struct SpotPSFChannelSummary: Identifiable, Sendable, Equatable {
     public let medianRSquared: Double
     public let medianSNR: Double
     public let physicalSizeXUm: Double?
+    public let physicalSizeYUm: Double?
 
-    public var medianFWHMNm: Double? { physicalSizeXUm.map { medianFWHMPx * $0 * 1000.0 } }
-    public var iqrLowFWHMNm: Double? { physicalSizeXUm.map { iqrLowFWHMPx * $0 * 1000.0 } }
-    public var iqrHighFWHMNm: Double? { physicalSizeXUm.map { iqrHighFWHMPx * $0 * 1000.0 } }
+    public var effectivePhysicalSizeYUm: Double? { physicalSizeYUm ?? physicalSizeXUm }
+    private var effectiveGeoPxUm: Double? {
+        guard let sx = physicalSizeXUm, let sy = effectivePhysicalSizeYUm else { return nil }
+        return sqrt(sx * sy)
+    }
+
+    public var medianFWHMNm: Double? { effectiveGeoPxUm.map { medianFWHMPx * $0 * 1000.0 } }
+    public var iqrLowFWHMNm: Double? { effectiveGeoPxUm.map { iqrLowFWHMPx * $0 * 1000.0 } }
+    public var iqrHighFWHMNm: Double? { effectiveGeoPxUm.map { iqrHighFWHMPx * $0 * 1000.0 } }
 
     /// Individual reliable FWHM values (px) for distribution histograms and TSV/CSV export.
     public let fwhmValuesPx: [Double]
@@ -109,11 +200,52 @@ public struct SpotPSFChannelSummary: Identifiable, Sendable, Equatable {
     public let patchSize: Int
     /// Gaussian fit to the high-SNR ensemble average PSF patch itself (when available).
     public let ensemblePatchFit: SpotPSFFit?
+
+    public init(
+        channelLabel: String,
+        wavelengthNm: Int?,
+        attemptedCount: Int,
+        fittedCount: Int,
+        reliableCount: Int,
+        medianFWHMPx: Double,
+        iqrLowFWHMPx: Double,
+        iqrHighFWHMPx: Double,
+        medianSigmaPx: Double,
+        medianEllipticity: Double,
+        medianRSquared: Double,
+        medianSNR: Double,
+        physicalSizeXUm: Double?,
+        physicalSizeYUm: Double? = nil,
+        fwhmValuesPx: [Double],
+        meanPatch: [Float],
+        patchSize: Int,
+        ensemblePatchFit: SpotPSFFit?
+    ) {
+        self.channelLabel = channelLabel
+        self.wavelengthNm = wavelengthNm
+        self.attemptedCount = attemptedCount
+        self.fittedCount = fittedCount
+        self.reliableCount = reliableCount
+        self.medianFWHMPx = medianFWHMPx
+        self.iqrLowFWHMPx = iqrLowFWHMPx
+        self.iqrHighFWHMPx = iqrHighFWHMPx
+        self.medianSigmaPx = medianSigmaPx
+        self.medianEllipticity = medianEllipticity
+        self.medianRSquared = medianRSquared
+        self.medianSNR = medianSNR
+        self.physicalSizeXUm = physicalSizeXUm
+        self.physicalSizeYUm = physicalSizeYUm
+        self.fwhmValuesPx = fwhmValuesPx
+        self.meanPatch = meanPatch
+        self.patchSize = patchSize
+        self.ensemblePatchFit = ensemblePatchFit
+    }
 }
 
 /// Complete multi-channel PSF & spot-size ensemble analysis for the active investigation scope.
 public struct SpotPSFEnsembleSummary: Sendable, Equatable {
     public let physicalSizeXUm: Double?
+    public let physicalSizeYUm: Double?
     public let channels: [SpotPSFChannelSummary]
     public let totalFitted: Int
     public let totalReliable: Int
@@ -127,9 +259,47 @@ public struct SpotPSFEnsembleSummary: Sendable, Equatable {
     public let perChannelHistograms: [String: [Int]]
     public let elapsedMs: Double
 
-    public var overallMedianFWHMNm: Double? { physicalSizeXUm.map { overallMedianFWHMPx * $0 * 1000.0 } }
-    public var overallIQRLowFWHMNm: Double? { physicalSizeXUm.map { overallIQRLowFWHMPx * $0 * 1000.0 } }
-    public var overallIQRHighFWHMNm: Double? { physicalSizeXUm.map { overallIQRHighFWHMPx * $0 * 1000.0 } }
+    public var effectivePhysicalSizeYUm: Double? { physicalSizeYUm ?? physicalSizeXUm }
+    private var effectiveGeoPxUm: Double? {
+        guard let sx = physicalSizeXUm, let sy = effectivePhysicalSizeYUm else { return nil }
+        return sqrt(sx * sy)
+    }
+
+    public var overallMedianFWHMNm: Double? { effectiveGeoPxUm.map { overallMedianFWHMPx * $0 * 1000.0 } }
+    public var overallIQRLowFWHMNm: Double? { effectiveGeoPxUm.map { overallIQRLowFWHMPx * $0 * 1000.0 } }
+    public var overallIQRHighFWHMNm: Double? { effectiveGeoPxUm.map { overallIQRHighFWHMPx * $0 * 1000.0 } }
+
+    public init(
+        physicalSizeXUm: Double?,
+        physicalSizeYUm: Double? = nil,
+        channels: [SpotPSFChannelSummary],
+        totalFitted: Int,
+        totalReliable: Int,
+        overallMedianFWHMPx: Double,
+        overallIQRLowFWHMPx: Double,
+        overallIQRHighFWHMPx: Double,
+        histMinPx: Double,
+        histMaxPx: Double,
+        histBins: Int,
+        overallHistogram: [Int],
+        perChannelHistograms: [String: [Int]],
+        elapsedMs: Double
+    ) {
+        self.physicalSizeXUm = physicalSizeXUm
+        self.physicalSizeYUm = physicalSizeYUm
+        self.channels = channels
+        self.totalFitted = totalFitted
+        self.totalReliable = totalReliable
+        self.overallMedianFWHMPx = overallMedianFWHMPx
+        self.overallIQRLowFWHMPx = overallIQRLowFWHMPx
+        self.overallIQRHighFWHMPx = overallIQRHighFWHMPx
+        self.histMinPx = histMinPx
+        self.histMaxPx = histMaxPx
+        self.histBins = histBins
+        self.overallHistogram = overallHistogram
+        self.perChannelHistograms = perChannelHistograms
+        self.elapsedMs = elapsedMs
+    }
 }
 
 public enum SpotPSFAnalyzer {
@@ -145,6 +315,7 @@ public enum SpotPSFAnalyzer {
         in channels: [LoadedChannel],
         spot: SpotiflowSpot,
         physicalSizeXUm: Double? = nil,
+        physicalSizeYUm: Double? = nil,
         halfRadiusPx: Int = 7,
         layerID: String? = nil
     ) -> SpotPSFFit? {
@@ -153,6 +324,26 @@ public enum SpotPSFAnalyzer {
             plane: ch.plane,
             spot: spot,
             physicalSizeXUm: physicalSizeXUm,
+            physicalSizeYUm: physicalSizeYUm,
+            halfRadiusPx: halfRadiusPx,
+            layerID: layerID
+        )
+    }
+
+    /// Forwarding overload accepting `pixelSizeYUm` explicitly alongside `physicalSizeXUm`.
+    public static func fitSpot(
+        in channels: [LoadedChannel],
+        spot: SpotiflowSpot,
+        physicalSizeXUm: Double? = nil,
+        pixelSizeYUm: Double?,
+        halfRadiusPx: Int = 7,
+        layerID: String? = nil
+    ) -> SpotPSFFit? {
+        fitSpot(
+            in: channels,
+            spot: spot,
+            physicalSizeXUm: physicalSizeXUm,
+            physicalSizeYUm: pixelSizeYUm,
             halfRadiusPx: halfRadiusPx,
             layerID: layerID
         )
@@ -164,6 +355,7 @@ public enum SpotPSFAnalyzer {
         plane: TIFFPlane,
         spot: SpotiflowSpot,
         physicalSizeXUm: Double? = nil,
+        physicalSizeYUm: Double? = nil,
         halfRadiusPx: Int = 7,
         layerID: String? = nil
     ) -> SpotPSFFit? {
@@ -175,6 +367,26 @@ public enum SpotPSFAnalyzer {
             seedX: spot.xPx,
             seedY: spot.yPx,
             physicalSizeXUm: physicalSizeXUm,
+            physicalSizeYUm: physicalSizeYUm,
+            halfRadiusPx: halfRadiusPx,
+            layerID: layerID
+        )
+    }
+
+    /// Forwarding overload accepting `pixelSizeYUm` explicitly alongside `physicalSizeXUm`.
+    public static func fitSpot(
+        plane: TIFFPlane,
+        spot: SpotiflowSpot,
+        physicalSizeXUm: Double? = nil,
+        pixelSizeYUm: Double?,
+        halfRadiusPx: Int = 7,
+        layerID: String? = nil
+    ) -> SpotPSFFit? {
+        fitSpot(
+            plane: plane,
+            spot: spot,
+            physicalSizeXUm: physicalSizeXUm,
+            physicalSizeYUm: pixelSizeYUm,
             halfRadiusPx: halfRadiusPx,
             layerID: layerID
         )
@@ -189,6 +401,7 @@ public enum SpotPSFAnalyzer {
         seedX: Double,
         seedY: Double,
         physicalSizeXUm: Double? = nil,
+        physicalSizeYUm: Double? = nil,
         halfRadiusPx: Int = 7,
         layerID: String? = nil
     ) -> SpotPSFFit? {
@@ -208,6 +421,8 @@ public enum SpotPSFAnalyzer {
         ringValues.reserveCapacity(side * 4)
 
         let px = plane.pixels
+        let cal = plane.intensityCalibration
+        let noiseFloor = max(abs(cal.scale), 1e-6)
         let innerRing = Double(r) - 1.35
         for dy in -r...r {
             let py = max(0, min(h - 1, iy0 + dy))
@@ -215,7 +430,7 @@ public enum SpotPSFAnalyzer {
             let pRow = (dy + r) * side
             for dx in -r...r {
                 let pxCoord = max(0, min(w - 1, ix0 + dx))
-                let v = Double(px[rowOff + pxCoord])
+                let v = calibratedSignal(px[rowOff + pxCoord], calibration: cal)
                 patch[pRow + (dx + r)] = v
                 let dist = hypot(Double(dx), Double(dy))
                 if dist >= innerRing {
@@ -224,10 +439,10 @@ public enum SpotPSFAnalyzer {
             }
         }
 
-        // Robust local background + noise from outer annulus
+        // Robust local background + noise from outer annulus (floored relative to physical intensity quantum)
         let bgInit = medianOf(ringValues)
         let ringAbsDev = ringValues.map { abs($0 - bgInit) }
-        let bgNoise = max(1.0, medianOf(ringAbsDev) * 1.4826)
+        let bgNoise = max(noiseFloor, medianOf(ringAbsDev) * 1.4826)
 
         // Find local intensity-weighted center and second moments within inner core (rCore = min(r-1, 4))
         let rCore = min(r - 1, 4)
@@ -252,9 +467,10 @@ public enum SpotPSFAnalyzer {
             }
         }
 
-        let ampInit = max(1.0, peakVal - bgInit)
-        var cx = sumW > 1e-6 ? max(-2.5, min(2.5, sumX / sumW)) : Double(peakDx)
-        var cy = sumW > 1e-6 ? max(-2.5, min(2.5, sumY / sumW)) : Double(peakDy)
+        let ampInit = max(noiseFloor, peakVal - bgInit)
+        let weightEps = min(1e-6, noiseFloor * 1e-3)
+        var cx = sumW > weightEps ? max(-2.5, min(2.5, sumX / sumW)) : Double(peakDx)
+        var cy = sumW > weightEps ? max(-2.5, min(2.5, sumY / sumW)) : Double(peakDy)
 
         // Initial second-moment covariance estimate around (cx, cy)
         var mxx = 0.0
@@ -275,9 +491,9 @@ public enum SpotPSFAnalyzer {
             }
         }
 
-        let varX = mw > 1e-6 ? max(0.35, min(Double(r * r) * 0.5, mxx / mw)) : 1.5
-        let varY = mw > 1e-6 ? max(0.35, min(Double(r * r) * 0.5, myy / mw)) : 1.5
-        var covXY = mw > 1e-6 ? mxy / mw : 0.0
+        let varX = mw > weightEps ? max(0.35, min(Double(r * r) * 0.5, mxx / mw)) : 1.5
+        let varY = mw > weightEps ? max(0.35, min(Double(r * r) * 0.5, myy / mw)) : 1.5
+        var covXY = mw > weightEps ? mxy / mw : 0.0
         let maxCov = 0.85 * sqrt(varX * varY)
         covXY = max(-maxCov, min(maxCov, covXY))
 
@@ -331,10 +547,11 @@ public enum SpotPSFAnalyzer {
                     }
                 }
             }
+            let diagFloor = min(1e-6, max(1e-18, ampInit * ampInit * 1e-10))
             for i in 0..<7 {
                 for j in 0..<i { jtj[i * 7 + j] = jtj[j * 7 + i] }
                 let diag = jtj[i * 7 + i]
-                jtj[i * 7 + i] = diag + lambda * max(diag, 1e-6)
+                jtj[i * 7 + i] = diag + lambda * max(diag, diagFloor)
             }
 
             guard let delta = solveLinearSystem7(jtj, jtr) else {
@@ -342,8 +559,9 @@ public enum SpotPSFAnalyzer {
                 continue
             }
 
+            let ampFloor = min(1e-3, noiseFloor * 0.1)
             let candB = pB + delta[0]
-            let candA = max(1e-3, pA + delta[1])
+            let candA = max(ampFloor, pA + delta[1])
             let candCx = max(-3.0, min(3.0, cx + delta[2]))
             let candCy = max(-3.0, min(3.0, cy + delta[3]))
             let candAInv = max(0.008, min(6.25, pa + delta[4])) // sigma in [0.4, 11.2] px
@@ -353,7 +571,7 @@ public enum SpotPSFAnalyzer {
 
             let candLoss = evaluateLoss(patch: patch, side: side, r: r, pB: candB, pA: candA, cx: candCx, cy: candCy, pa: candAInv, pb: candBInv, pc: candCInv)
             if candLoss < currentLoss {
-                let relImprove = (currentLoss - candLoss) / max(currentLoss, 1e-9)
+                let relImprove = (currentLoss - candLoss) / max(currentLoss, 1e-18)
                 pB = candB
                 pA = candA
                 cx = candCx
@@ -401,7 +619,8 @@ public enum SpotPSFAnalyzer {
             let d = v - meanPatch
             ssTot += d * d
         }
-        let rSquared = ssTot > 1e-9 ? max(0.0, min(1.0, 1.0 - currentLoss / ssTot)) : 0.0
+        let ssTotFloor = min(1e-9, max(1e-18, noiseFloor * noiseFloor * 1e-6))
+        let rSquared = ssTot > ssTotFloor ? max(0.0, min(1.0, 1.0 - currentLoss / ssTot)) : 0.0
 
         let refinedX = Double(ix0) + cx
         let refinedY = Double(iy0) + cy
@@ -460,7 +679,14 @@ public enum SpotPSFAnalyzer {
             radialFit.append(pB + pA * exp(-0.5 * (radPx * radPx) / max(1e-6, sigmaXY * sigmaXY)))
         }
 
-        let calUm = (physicalSizeXUm ?? 0) > 0 ? physicalSizeXUm : nil
+        let calXUm: Double? = {
+            guard let x = physicalSizeXUm, x.isFinite, x > 0 else { return nil }
+            return x
+        }()
+        let calYUm: Double? = {
+            if let y = physicalSizeYUm, y.isFinite, y > 0 { return y }
+            return calXUm
+        }()
         return SpotPSFFit(
             spotID: spotID,
             layerID: layerID,
@@ -480,7 +706,8 @@ public enum SpotPSFAnalyzer {
             fwhmXYPx: fwhmXY,
             fwhmMajorPx: fwhmMajor,
             fwhmMinorPx: fwhmMinor,
-            physicalSizeXUm: calUm,
+            physicalSizeXUm: calXUm,
+            physicalSizeYUm: calYUm,
             ellipticity: sigmaMajor / max(1e-6, sigmaMinor),
             amplitude: pA,
             background: pB,
@@ -500,17 +727,52 @@ public enum SpotPSFAnalyzer {
         )
     }
 
+    /// Forwarding overload of `fitPatch` accepting `pixelSizeYUm` explicitly alongside `physicalSizeXUm`.
+    public static func fitPatch(
+        plane: TIFFPlane,
+        spotID: Int,
+        channelLabel: String,
+        wavelengthNm: Int?,
+        seedX: Double,
+        seedY: Double,
+        physicalSizeXUm: Double? = nil,
+        pixelSizeYUm: Double?,
+        halfRadiusPx: Int = 7,
+        layerID: String? = nil
+    ) -> SpotPSFFit? {
+        fitPatch(
+            plane: plane,
+            spotID: spotID,
+            channelLabel: channelLabel,
+            wavelengthNm: wavelengthNm,
+            seedX: seedX,
+            seedY: seedY,
+            physicalSizeXUm: physicalSizeXUm,
+            physicalSizeYUm: pixelSizeYUm,
+            halfRadiusPx: halfRadiusPx,
+            layerID: layerID
+        )
+    }
+
     /// Computes a population PSF & spot-size distribution across up to `maxSpotsPerChannel`
     /// highest-probability spots per channel, plus subpixel-aligned ensemble average PSFs.
     public static func analyzeEnsemble(
         spots: [SpotiflowSpot],
         channels: [LoadedChannel],
         physicalSizeXUm: Double? = nil,
+        physicalSizeYUm: Double? = nil,
         maxSpotsPerChannel: Int = 200,
         halfRadiusPx: Int = 7
     ) -> SpotPSFEnsembleSummary {
         let t0 = CFAbsoluteTimeGetCurrent()
-        let calUm = (physicalSizeXUm ?? 0) > 0 ? physicalSizeXUm : nil
+        let calXUm: Double? = {
+            guard let x = physicalSizeXUm, x.isFinite, x > 0 else { return nil }
+            return x
+        }()
+        let calYUm: Double? = {
+            if let y = physicalSizeYUm, y.isFinite, y > 0 { return y }
+            return calXUm
+        }()
         let r = max(4, min(10, halfRadiusPx))
         let patchSide = 2 * r + 1
 
@@ -555,9 +817,10 @@ public enum SpotPSFAnalyzer {
 
             var meanAccum = [Double](repeating: 0, count: patchSide * patchSide)
             var meanCount = 0
+            let minEnsembleAmp = max(abs(ch.plane.intensityCalibration.scale), 1e-6)
 
             for sp in sample {
-                guard let fit = fitSpot(plane: ch.plane, spot: sp, physicalSizeXUm: calUm, halfRadiusPx: r) else { continue }
+                guard let fit = fitSpot(plane: ch.plane, spot: sp, physicalSizeXUm: calXUm, physicalSizeYUm: calYUm, halfRadiusPx: r) else { continue }
                 fittedCount += 1
                 guard fit.isReliable else { continue }
                 fwhms.append(fit.fwhmXYPx)
@@ -567,7 +830,7 @@ public enum SpotPSFAnalyzer {
                 snrs.append(fit.snr)
 
                 // Accumulate subpixel-centered, background-subtracted, peak-normalized patch for high-R^2 spots
-                if fit.rSquared >= 0.72 && fit.amplitude > 1.0 {
+                if fit.rSquared >= 0.72 && fit.amplitude > minEnsembleAmp {
                     accumulateSubpixelPatch(
                         plane: ch.plane,
                         centerX: fit.centerX,
@@ -584,8 +847,8 @@ public enum SpotPSFAnalyzer {
             // If no spot cleared 0.72 R^2, fall back to all reliable spots for the mean patch
             if meanCount == 0 && !fwhms.isEmpty {
                 for sp in sample.prefix(60) {
-                    guard let fit = fitSpot(plane: ch.plane, spot: sp, physicalSizeXUm: calUm, halfRadiusPx: r),
-                          fit.isReliable, fit.amplitude > 1.0 else { continue }
+                    guard let fit = fitSpot(plane: ch.plane, spot: sp, physicalSizeXUm: calXUm, physicalSizeYUm: calYUm, halfRadiusPx: r),
+                          fit.isReliable, fit.amplitude > minEnsembleAmp else { continue }
                     accumulateSubpixelPatch(
                         plane: ch.plane,
                         centerX: fit.centerX,
@@ -637,7 +900,8 @@ public enum SpotPSFAnalyzer {
                     wavelengthNm: firstSpot.wavelengthNm,
                     seedX: Double(r),
                     seedY: Double(r),
-                    physicalSizeXUm: calUm,
+                    physicalSizeXUm: calXUm,
+                    physicalSizeYUm: calYUm,
                     halfRadiusPx: r - 1
                 )
             }
@@ -660,7 +924,8 @@ public enum SpotPSFAnalyzer {
                 medianEllipticity: medianOf(ellips),
                 medianRSquared: medianOf(r2s),
                 medianSNR: medianOf(snrs),
-                physicalSizeXUm: calUm,
+                physicalSizeXUm: calXUm,
+                physicalSizeYUm: calYUm,
                 fwhmValuesPx: fwhms,
                 meanPatch: meanPatch,
                 patchSize: patchSide,
@@ -690,7 +955,8 @@ public enum SpotPSFAnalyzer {
         }
 
         return SpotPSFEnsembleSummary(
-            physicalSizeXUm: calUm,
+            physicalSizeXUm: calXUm,
+            physicalSizeYUm: calYUm,
             channels: summaries,
             totalFitted: totalFitted,
             totalReliable: totalReliable,
@@ -703,6 +969,25 @@ public enum SpotPSFAnalyzer {
             overallHistogram: overallHist,
             perChannelHistograms: perChannelHist,
             elapsedMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        )
+    }
+
+    /// Forwarding overload of `analyzeEnsemble` accepting `pixelSizeYUm` explicitly alongside `physicalSizeXUm`.
+    public static func analyzeEnsemble(
+        spots: [SpotiflowSpot],
+        channels: [LoadedChannel],
+        physicalSizeXUm: Double? = nil,
+        pixelSizeYUm: Double?,
+        maxSpotsPerChannel: Int = 200,
+        halfRadiusPx: Int = 7
+    ) -> SpotPSFEnsembleSummary {
+        analyzeEnsemble(
+            spots: spots,
+            channels: channels,
+            physicalSizeXUm: physicalSizeXUm,
+            physicalSizeYUm: pixelSizeYUm,
+            maxSpotsPerChannel: maxSpotsPerChannel,
+            halfRadiusPx: halfRadiusPx
         )
     }
 
@@ -761,6 +1046,17 @@ public enum SpotPSFAnalyzer {
 
     // MARK: - Math Internals
 
+    /// Maps stored 16-bit texture counts into exact calibrated physical intensity units in
+    /// signal-ascending orientation (flipping `WhiteIsZero` planes around `physicalValue(0)` so bright
+    /// spots remain positive peaks with exact physical amplitude, flux, and SNR).
+    @inline(__always)
+    private static func calibratedSignal(_ raw: UInt16, calibration cal: IntensityCalibration) -> Double {
+        if cal.isInverted {
+            return cal.physicalValue(forUInt16: 0) - cal.physicalValue(forUInt16: raw)
+        }
+        return cal.physicalValue(forUInt16: raw)
+    }
+
     private static func evaluateLoss(
         patch: [Double], side: Int, r: Int,
         pB: Double, pA: Double, cx: Double, cy: Double,
@@ -809,8 +1105,9 @@ public enum SpotPSFAnalyzer {
         let w = plane.width
         let h = plane.height
         let px = plane.pixels
+        let cal = plane.intensityCalibration
         let side = 2 * r + 1
-        let invA = 1.0 / max(1e-6, amplitude)
+        let invA = 1.0 / max(1e-12, amplitude)
 
         for dy in -r...r {
             let fy = max(0.0, min(Double(h - 1), centerY + Double(dy)))
@@ -826,10 +1123,10 @@ public enum SpotPSFAnalyzer {
                 let x0 = Int(floor(fx))
                 let x1 = min(w - 1, x0 + 1)
                 let tx = fx - Double(x0)
-                let v00 = Double(px[row0 + x0])
-                let v10 = Double(px[row0 + x1])
-                let v01 = Double(px[row1 + x0])
-                let v11 = Double(px[row1 + x1])
+                let v00 = calibratedSignal(px[row0 + x0], calibration: cal)
+                let v10 = calibratedSignal(px[row0 + x1], calibration: cal)
+                let v01 = calibratedSignal(px[row1 + x0], calibration: cal)
+                let v11 = calibratedSignal(px[row1 + x1], calibration: cal)
                 let val = (1 - ty) * ((1 - tx) * v00 + tx * v10) + ty * ((1 - tx) * v01 + tx * v11)
                 accum[dstRow + (dx + r)] += max(0.0, (val - background) * invA)
             }
@@ -851,7 +1148,7 @@ public enum SpotPSFAnalyzer {
                     pivotRow = row
                 }
             }
-            if pivotAbs < 1e-12 || !pivotAbs.isFinite { return nil }
+            if pivotAbs < 1e-24 || !pivotAbs.isFinite { return nil }
             if pivotRow != col {
                 for k in col..<n {
                     a.swapAt(col * n + k, pivotRow * n + k)

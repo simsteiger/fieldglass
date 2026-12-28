@@ -105,6 +105,8 @@ public struct DataExportLineProfile: Sendable, Equatable {
     public let pointsY: [Int]
     /// Width-averaged raw uint16 values: `values[channel][pointIndex]`.
     public let values: [[UInt16]]
+    /// Optional width-averaged physical intensity values: `physicalValues[channel][pointIndex]`.
+    public let physicalValues: [[Double]]?
     public let physicalSizeXUm: Double?
     public let physicalSizeYUm: Double?
 
@@ -114,6 +116,7 @@ public struct DataExportLineProfile: Sendable, Equatable {
         pointsX: [Int],
         pointsY: [Int],
         values: [[UInt16]],
+        physicalValues: [[Double]]? = nil,
         physicalSizeXUm: Double? = nil,
         physicalSizeYUm: Double? = nil
     ) {
@@ -122,6 +125,7 @@ public struct DataExportLineProfile: Sendable, Equatable {
         self.pointsX = pointsX
         self.pointsY = pointsY
         self.values = values
+        self.physicalValues = physicalValues
         self.physicalSizeXUm = physicalSizeXUm
         self.physicalSizeYUm = physicalSizeYUm
     }
@@ -159,6 +163,18 @@ public struct DataExportInput: Sendable {
     public var spotCompartmentByKey: [String: String]
     public var spotOverlapByKey: [String: String]
     public var exportProvenanceNote: String?
+    /// Explicit CSR spatial domain area (in px²) for multi-color spot overlap enrichment (overrides fallback heuristics).
+    public var csrDomainAreaPx: Double?
+    /// When `true`, spots in `DataExportInput` were filtered strictly to inside-cell detections (domain area = active mask cell pixels, never full unmasked image).
+    public var inCellsOnly: Bool
+    /// Monotonic spot curation version counter (included in ROI & mask fingerprints for cache invalidation).
+    public var spotCurationVersion: Int
+    /// Active per-channel spot probability thresholds (included in ROI & mask fingerprints).
+    public var spotChannelThresholds: [String: Double]
+    /// Active partner sampling transform applied during ROI measurement & provenance reporting.
+    public var partnerTransform: PartnerSamplingTransform
+    /// Optional explicit human-readable summary of the active partner registration transform.
+    public var partnerTransformSummary: String?
 
     public init(
         bundle: ChannelBundle,
@@ -189,7 +205,13 @@ public struct DataExportInput: Sendable {
         spotCompartmentByKey: [String: String] = [:],
         spotOverlapByKey: [String: String] = [:],
         exportProvenanceNote: String? = nil,
-        colocalizations: [ColocalizationResult] = []
+        colocalizations: [ColocalizationResult] = [],
+        csrDomainAreaPx: Double? = nil,
+        inCellsOnly: Bool = false,
+        spotCurationVersion: Int = 0,
+        spotChannelThresholds: [String: Double] = [:],
+        partnerTransform: PartnerSamplingTransform = .identity,
+        partnerTransformSummary: String? = nil
     ) {
         self.bundle = bundle
         self.partner = partner
@@ -220,6 +242,12 @@ public struct DataExportInput: Sendable {
         self.spotCompartmentByKey = spotCompartmentByKey
         self.spotOverlapByKey = spotOverlapByKey
         self.exportProvenanceNote = exportProvenanceNote
+        self.csrDomainAreaPx = csrDomainAreaPx
+        self.inCellsOnly = inCellsOnly
+        self.spotCurationVersion = spotCurationVersion
+        self.spotChannelThresholds = spotChannelThresholds
+        self.partnerTransform = partnerTransform
+        self.partnerTransformSummary = partnerTransformSummary
     }
 }
 
@@ -302,6 +330,11 @@ public struct DataExportManifest: Codable, Sendable, Equatable {
     public let files: [DataExportManifestFileEntry]
     public let provenanceNote: String?
     public let activeSettings: DataExportManifestSettings?
+    public let overviewDownsampleFactor: Int?
+    public let originalWidthPx: Int?
+    public let originalHeightPx: Int?
+    public let intensityCalibrationNotes: [String]?
+    public let partnerTransformSummary: String?
 
     public init(
         schemaVersion: Int = 1,
@@ -315,7 +348,12 @@ public struct DataExportManifest: Codable, Sendable, Equatable {
         channels: [String],
         files: [DataExportManifestFileEntry],
         provenanceNote: String? = nil,
-        activeSettings: DataExportManifestSettings? = nil
+        activeSettings: DataExportManifestSettings? = nil,
+        overviewDownsampleFactor: Int? = nil,
+        originalWidthPx: Int? = nil,
+        originalHeightPx: Int? = nil,
+        intensityCalibrationNotes: [String]? = nil,
+        partnerTransformSummary: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.createdAt = createdAt
@@ -329,6 +367,11 @@ public struct DataExportManifest: Codable, Sendable, Equatable {
         self.files = files
         self.provenanceNote = provenanceNote
         self.activeSettings = activeSettings
+        self.overviewDownsampleFactor = overviewDownsampleFactor
+        self.originalWidthPx = originalWidthPx
+        self.originalHeightPx = originalHeightPx
+        self.intensityCalibrationNotes = intensityCalibrationNotes
+        self.partnerTransformSummary = partnerTransformSummary
     }
 }
 
@@ -460,10 +503,13 @@ public enum DataStatsExporter {
             ),
             DataDatasetAvailability(
                 kind: .spotOverlapClusters,
-                isAvailable: overlapResult != nil,
+                isAvailable: !(overlapResult?.clusters.isEmpty ?? true),
                 itemCount: overlapResult?.clusters.count ?? 0,
                 detail: overlapResult.map { res in
-                    "\(res.clusters.count) cluster\(res.clusters.count == 1 ? "" : "s") across \(res.channelLabels.count) ch (r=\(String(format: "%.1f", res.radiusPx)) px)"
+                    if res.clusters.isEmpty {
+                        return "0 clusters within \(String(format: "%.1f", res.radiusPx)) px across \(res.channelLabels.count) ch"
+                    }
+                    return "\(res.clusters.count) cluster\(res.clusters.count == 1 ? "" : "s") across \(res.channelLabels.count) ch (r=\(String(format: "%.1f", res.radiusPx)) px)"
                 } ?? "Need spots in ≥2 fluorescence channels"
             ),
             DataDatasetAvailability(
@@ -570,35 +616,162 @@ public enum DataStatsExporter {
             let y = Int((b.minY * 100.0).rounded())
             let w = Int((b.width * 100.0).rounded())
             let h = Int((b.height * 100.0).rounded())
-            return "\(r.id.uuidString):\(r.name):\(r.type.rawValue):\(r.isVisible ? 1 : 0):\(r.isFlagged ? 1 : 0):\(x),\(y),\(w),\(h):\(r.points.count)"
+            return "\(r.id.uuidString):\(r.name):\(r.type.rawValue):\(r.isVisible ? 1 : 0):\(r.isFlagged ? 1 : 0):\(r.isBackground ? 1 : 0):\(x),\(y),\(w),\(h):\(r.points.count)"
         }.joined(separator: ";")
     }
 
+    private static func buildBackgroundROISignature(_ rois: [ImageJROI]) -> String {
+        let activeBG = rois.filter { $0.isBackground && $0.isVisible }
+        guard !activeBG.isEmpty else { return "none" }
+        return activeBG.map { r in
+            let b = r.bounds
+            let x = Int((b.minX * 100.0).rounded())
+            let y = Int((b.minY * 100.0).rounded())
+            let w = Int((b.width * 100.0).rounded())
+            let h = Int((b.height * 100.0).rounded())
+            let ptsSig = r.points.map {
+                "\(Int(($0.x * 100.0).rounded())),\(Int(($0.y * 100.0).rounded()))"
+            }.joined(separator: ".")
+            return "\(r.id.uuidString):\(r.type.rawValue):\(x),\(y),\(w),\(h):\(r.points.count):\(ptsSig)"
+        }.joined(separator: ";")
+    }
+
+    private static func formatFingerprintCal(_ value: Double?) -> String {
+        guard let v = value, v.isFinite, v > 0 else { return "none" }
+        return String(format: "%.6f", v)
+    }
+
+    private static func formatFingerprintChannelThresholds(_ thresholds: [String: Double]) -> String {
+        guard !thresholds.isEmpty else { return "none" }
+        return thresholds.keys.sorted().map { key in
+            let safeKey = key
+                .replacingOccurrences(of: "|", with: "%7C")
+                .replacingOccurrences(of: "=", with: "%3D")
+                .replacingOccurrences(of: ",", with: "%2C")
+            let val = thresholds[key] ?? 0
+            let valStr = val.isFinite ? String(format: "%.4f", val) : "nan"
+            return "\(safeKey):\(valStr)"
+        }.joined(separator: ",")
+    }
+
+    private static func formatFingerprintPartnerTransform(_ summary: String?) -> String {
+        guard let trimmed = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return "identity"
+        }
+        return trimmed
+            .replacingOccurrences(of: "|", with: "%7C")
+            .replacingOccurrences(of: "=", with: "%3D")
+    }
+
+    private static func resolvedPartnerTransformSummary(for input: DataExportInput) -> String? {
+        if let explicit = input.partnerTransformSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        guard !input.partnerTransform.isIdentity else { return nil }
+        return input.partnerTransform.summaryDescription
+    }
+
+    private static func resolvedIntensityCalibrationNotes(
+        for input: DataExportInput,
+        customNames: [Int: String]
+    ) -> [String]? {
+        var notes: [String] = []
+        for (offset, ch) in input.bundle.channels.enumerated() {
+            let plane = input.showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
+            let cal = plane.intensityCalibration
+            if !cal.isIdentity {
+                let name = resolvedCustomChannelName(channelIndex: ch.index, offset: offset, fallback: ch.label, customNames: customNames)
+                notes.append("\(name): \(cal.summaryDescription)")
+            }
+        }
+        if let partner = input.partner {
+            for ch in partner.channels {
+                let plane = input.showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
+                let cal = plane.intensityCalibration
+                if !cal.isIdentity {
+                    notes.append("Partner \(ch.label): \(cal.summaryDescription)")
+                }
+            }
+        }
+        return notes.isEmpty ? nil : notes
+    }
+
+    private static func buildManifest(
+        for input: DataExportInput,
+        selection: DataExportSelection,
+        files: [DataExportManifestFileEntry]
+    ) -> DataExportManifest {
+        let customNames = selection.customChannelNames
+        let channelNames = input.bundle.channels.enumerated().map { offset, ch in
+            resolvedCustomChannelName(channelIndex: ch.index, offset: offset, fallback: ch.label, customNames: customNames)
+        }
+        let dsFactor: Int? = input.bundle.overviewDownsampleFactor > 1 ? input.bundle.overviewDownsampleFactor : nil
+        let origW: Int? = input.bundle.originalWidth ?? dsFactor.map { input.bundle.width * $0 }
+        let origH: Int? = input.bundle.originalHeight ?? dsFactor.map { input.bundle.height * $0 }
+        let calNotes = resolvedIntensityCalibrationNotes(for: input, customNames: customNames)
+        let partnerSummary = resolvedPartnerTransformSummary(for: input)
+
+        return DataExportManifest(
+            imageTitle: input.bundle.title,
+            widthPx: input.bundle.width,
+            heightPx: input.bundle.height,
+            physicalSizeXUm: input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil,
+            physicalSizeYUm: input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil,
+            channels: channelNames,
+            files: files,
+            provenanceNote: input.exportProvenanceNote,
+            activeSettings: buildManifestSettings(for: input, selection: selection),
+            overviewDownsampleFactor: dsFactor,
+            originalWidthPx: origW,
+            originalHeightPx: origH,
+            intensityCalibrationNotes: calNotes,
+            partnerTransformSummary: partnerSummary
+        )
+    }
+
     /// Deterministic freshness fingerprint for cached ROI measurements covering ROI geometry/names/flags,
-    /// image pixel generation (Z/T/projection), raw-vs-corrected mode, active mask state, and spot threshold/count.
+    /// image pixel generation (Z/T/projection), raw-vs-corrected mode, active mask state, calibration,
+    /// spot curation/thresholds, and partner transform summary.
     public static func roiMeasurementsFingerprint(
         rois: [ImageJROI],
         imagePixelGeneration: Int,
         showRaw: Bool,
         maskFingerprint: String?,
         spotCount: Int,
-        spotThreshold: Double
+        spotThreshold: Double,
+        physicalSizeXUm: Double? = nil,
+        physicalSizeYUm: Double? = nil,
+        spotCurationVersion: Int = 0,
+        spotChannelThresholds: [String: Double] = [:],
+        partnerTransformSummary: String? = nil
     ) -> String {
         let roiSig = buildROISignature(rois)
         let rawMask = (maskFingerprint?.isEmpty == false ? maskFingerprint! : "none")
         let escapedMask = rawMask.replacingOccurrences(of: "|", with: "%7C")
         let thrSig = spotThreshold.isFinite ? String(format: "%.4f", spotThreshold) : "nan"
-        return "rois=\(roiSig)|gen=\(imagePixelGeneration)|raw=\(showRaw ? 1 : 0)|spots=\(spotCount)|thr=\(thrSig)|mask=\(escapedMask)"
+        let pxXSig = formatFingerprintCal(physicalSizeXUm)
+        let pxYSig = formatFingerprintCal(physicalSizeYUm ?? physicalSizeXUm)
+        let chThrSig = formatFingerprintChannelThresholds(spotChannelThresholds)
+        let ptSig = formatFingerprintPartnerTransform(partnerTransformSummary)
+        return "rois=\(roiSig)|gen=\(imagePixelGeneration)|raw=\(showRaw ? 1 : 0)|spots=\(spotCount)|thr=\(thrSig)|pxX=\(pxXSig)|pxY=\(pxYSig)|cur=\(spotCurationVersion)|chThr=\(chThrSig)|pt=\(ptSig)|mask=\(escapedMask)"
     }
 
     /// Deterministic freshness fingerprint for cached mask object stats covering layer identity,
-    /// exclusions, flags, raw-vs-corrected mode, Z/T/projection generation, channel labels, and active spot list.
+    /// exclusions, flags, raw-vs-corrected mode, Z/T/projection generation, channel labels,
+    /// physical calibration, spot curation/thresholds, partner transform, active visible background ROIs,
+    /// and active spot list.
     public static func maskStatsFingerprint(
         for layer: SegmentationMaskLayer,
         bundle: ChannelBundle,
         showRaw: Bool,
         spots: [SpotiflowSpot],
-        imagePixelGeneration: Int = 0
+        imagePixelGeneration: Int = 0,
+        physicalSizeXUm: Double? = nil,
+        physicalSizeYUm: Double? = nil,
+        spotCurationVersion: Int = 0,
+        spotChannelThresholds: [String: Double] = [:],
+        partnerTransformSummary: String? = nil,
+        managedROIs: [ImageJROI] = []
     ) -> String {
         let excludedSig = layer.excludedCellIDs.sorted().map(String.init).joined(separator: ",")
         let flaggedSig = layer.flaggedCellIDs.sorted().map(String.init).joined(separator: ",")
@@ -613,7 +786,14 @@ public enum DataStatsExporter {
             let lastID = spots.last?.id ?? 0
             return "\(spots.count):\(firstID):\(lastID)"
         }()
-        return "\(layer.id.uuidString)|\(layer.name)|\(layer.objectCount)|ex=\(excludedSig)|fl=\(flaggedSig)|raw=\(showRaw ? 1 : 0)|gen=\(imagePixelGeneration)|st=\(stackSig)|ch=\(chLabels)|sp=\(spotSig)"
+        let effPxX = physicalSizeXUm ?? (bundle.hasValidCalibration ? bundle.physicalSizeXUm : nil)
+        let effPxY = physicalSizeYUm ?? (bundle.hasValidCalibration ? bundle.effectivePhysicalSizeYUm : effPxX)
+        let pxXSig = formatFingerprintCal(effPxX)
+        let pxYSig = formatFingerprintCal(effPxY)
+        let chThrSig = formatFingerprintChannelThresholds(spotChannelThresholds)
+        let ptSig = formatFingerprintPartnerTransform(partnerTransformSummary)
+        let bgSig = buildBackgroundROISignature(managedROIs)
+        return "\(layer.id.uuidString)|\(layer.name)|\(layer.objectCount)|ex=\(excludedSig)|fl=\(flaggedSig)|raw=\(showRaw ? 1 : 0)|gen=\(imagePixelGeneration)|st=\(stackSig)|pxX=\(pxXSig)|pxY=\(pxYSig)|cur=\(spotCurationVersion)|chThr=\(chThrSig)|pt=\(ptSig)|bg=\(bgSig)|ch=\(chLabels)|sp=\(spotSig)"
     }
 
     private static func isROIMeasurementsCacheFresh(
@@ -629,6 +809,7 @@ public enum DataStatsExporter {
                 guard let m = cachedByID[roi.id],
                       m.roiName == roi.name,
                       m.isFlagged == roi.isFlagged,
+                      m.isBackground == roi.isBackground,
                       m.roiType == roi.type else {
                     return false
                 }
@@ -661,6 +842,17 @@ public enum DataStatsExporter {
             guard fpSpots == input.spots.count || fpSpots == allSpots.count else {
                 return false
             }
+            let expectedPxX = formatFingerprintCal(input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil)
+            let expectedPxY = formatFingerprintCal(input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil)
+            if let fpPxX = fields["pxX"], fpPxX != expectedPxX { return false }
+            if let fpPxY = fields["pxY"], fpPxY != expectedPxY { return false }
+            if let fpCurStr = fields["cur"], Int(fpCurStr) != input.spotCurationVersion { return false }
+            let expectedChThr = formatFingerprintChannelThresholds(input.spotChannelThresholds)
+            if let fpChThr = fields["chThr"], fpChThr != expectedChThr { return false }
+            let partnerSummary = resolvedPartnerTransformSummary(for: input)
+            let expectedPT = formatFingerprintPartnerTransform(partnerSummary)
+            if let fpPT = fields["pt"], fpPT != expectedPT { return false }
+
             let layers = effectiveMaskLayers(for: input, selection: nil)
             if !layers.isEmpty && fpMask == "none" { return false }
             if layers.isEmpty && fpMask != "none" { return false }
@@ -671,23 +863,56 @@ public enum DataStatsExporter {
                     bundle: input.bundle,
                     showRaw: input.showRaw,
                     spots: input.spots,
-                    imagePixelGeneration: input.imagePixelGeneration
+                    imagePixelGeneration: input.imagePixelGeneration,
+                    spotCurationVersion: input.spotCurationVersion,
+                    spotChannelThresholds: input.spotChannelThresholds,
+                    partnerTransformSummary: partnerSummary,
+                    managedROIs: input.managedROIs
                 )
                 let expectedB = maskStatsFingerprint(
                     for: matchingLayer,
                     bundle: input.bundle,
                     showRaw: input.showRaw,
                     spots: allSpots,
-                    imagePixelGeneration: input.imagePixelGeneration
+                    imagePixelGeneration: input.imagePixelGeneration,
+                    spotCurationVersion: input.spotCurationVersion,
+                    spotChannelThresholds: input.spotChannelThresholds,
+                    partnerTransformSummary: partnerSummary,
+                    managedROIs: input.managedROIs
                 )
-                if unescapedMask != expectedA && unescapedMask != expectedB {
+                let expectedANoBG = maskStatsFingerprint(
+                    for: matchingLayer,
+                    bundle: input.bundle,
+                    showRaw: input.showRaw,
+                    spots: input.spots,
+                    imagePixelGeneration: input.imagePixelGeneration,
+                    spotCurationVersion: input.spotCurationVersion,
+                    spotChannelThresholds: input.spotChannelThresholds,
+                    partnerTransformSummary: partnerSummary
+                )
+                let expectedBNoBG = maskStatsFingerprint(
+                    for: matchingLayer,
+                    bundle: input.bundle,
+                    showRaw: input.showRaw,
+                    spots: allSpots,
+                    imagePixelGeneration: input.imagePixelGeneration,
+                    spotCurationVersion: input.spotCurationVersion,
+                    spotChannelThresholds: input.spotChannelThresholds,
+                    partnerTransformSummary: partnerSummary
+                )
+                if unescapedMask != expectedA && unescapedMask != expectedB
+                    && unescapedMask != expectedANoBG && unescapedMask != expectedBNoBG {
                     return false
                 }
             }
             return true
         }
-        // Without an explicit fingerprint, never serve cached measurements if showRaw is active and raw planes exist.
+        // Without an explicit fingerprint, never serve cached measurements if showRaw is active and raw planes exist,
+        // or if a non-identity partner transform is active.
         if input.showRaw && input.bundle.channels.contains(where: { $0.rawPlane != nil }) {
+            return false
+        }
+        if resolvedPartnerTransformSummary(for: input) != nil {
             return false
         }
         return true
@@ -724,7 +949,8 @@ public enum DataStatsExporter {
                 showRaw: input.showRaw,
                 maskPlane: maskPlane,
                 mask32: mask32,
-                spots: spotsOpt
+                spots: spotsOpt,
+                partnerTransform: input.partnerTransform
             )
         }
         if !input.roiMeasurements.isEmpty {
@@ -743,6 +969,12 @@ public enum DataStatsExporter {
     ) -> MaskStatsSummary {
         let spots = effectiveSpots(for: input, selection: selection)
         let usingFilteredSpots = selection?.selectedSpotLayerIDs != nil
+        let bgMeans = ROIMeasurementEngine.computeBackgroundMeans(
+            rois: input.managedROIs,
+            bundle: input.bundle,
+            useRaw: input.showRaw
+        )
+        let bgMeansOpt: [Int: Double]? = bgMeans.isEmpty ? nil : bgMeans
         if !usingFilteredSpots,
            let cached = input.cachedMaskStats,
            cached.layerName == layer.name,
@@ -763,12 +995,33 @@ public enum DataStatsExporter {
                         bundle: input.bundle,
                         showRaw: input.showRaw,
                         spots: spots,
-                        imagePixelGeneration: input.imagePixelGeneration
+                        imagePixelGeneration: input.imagePixelGeneration,
+                        spotCurationVersion: input.spotCurationVersion,
+                        spotChannelThresholds: input.spotChannelThresholds,
+                        partnerTransformSummary: resolvedPartnerTransformSummary(for: input),
+                        managedROIs: input.managedROIs
                     )
                     return providedFP == expectedFP
                 }
                 // Without an explicit fingerprint, never serve cached stats if showRaw is enabled and raw planes exist.
                 if input.showRaw && input.bundle.channels.contains(where: { $0.rawPlane != nil }) {
+                    return false
+                }
+                if !bgMeans.isEmpty {
+                    guard let firstObj = cached.objects.first,
+                          firstObj.channels.allSatisfy({ ch in
+                              let bundleChIdx = ch.channelIndex < input.bundle.channels.count
+                                  ? input.bundle.channels[ch.channelIndex].index
+                                  : ch.channelIndex
+                              guard let expectedBG = bgMeans[bundleChIdx] ?? bgMeans[ch.channelIndex] else {
+                                  return ch.backgroundMean == nil
+                              }
+                              guard let cachedBG = ch.backgroundMean else { return false }
+                              return abs(cachedBG - expectedBG) <= 1e-6
+                          }) else {
+                        return false
+                    }
+                } else if cached.objects.contains(where: { $0.channels.contains(where: { $0.backgroundMean != nil }) }) {
                     return false
                 }
                 if spots.isEmpty {
@@ -787,8 +1040,11 @@ public enum DataStatsExporter {
                     mask32.labels.withUnsafeBufferPointer { buf in
                         guard let ptr = buf.baseAddress else { return }
                         for sp in spots {
-                            let sx = Int(sp.xPx.rounded(.down))
-                            let sy = Int(sp.yPx.rounded(.down))
+                            guard sp.xPx.isFinite, sp.yPx.isFinite,
+                                  sp.xPx >= -0.5, sp.yPx >= -0.5,
+                                  sp.xPx < Double(w), sp.yPx < Double(h) else { continue }
+                            let sx = Int(sp.xPx.rounded())
+                            let sy = Int(sp.yPx.rounded())
                             guard sx >= 0 && sx < w && sy >= 0 && sy < h else { continue }
                             let lbl = ptr[sy * w + sx]
                             if lbl > 0 && !excluded.contains(lbl) {
@@ -802,8 +1058,11 @@ public enum DataStatsExporter {
                     layer.plane.pixels.withUnsafeBufferPointer { buf in
                         guard let ptr = buf.baseAddress else { return }
                         for sp in spots {
-                            let sx = Int(sp.xPx.rounded(.down))
-                            let sy = Int(sp.yPx.rounded(.down))
+                            guard sp.xPx.isFinite, sp.yPx.isFinite,
+                                  sp.xPx >= -0.5, sp.yPx >= -0.5,
+                                  sp.xPx < Double(w), sp.yPx < Double(h) else { continue }
+                            let sx = Int(sp.xPx.rounded())
+                            let sy = Int(sp.yPx.rounded())
                             guard sx >= 0 && sx < w && sy >= 0 && sy < h else { continue }
                             let lbl = UInt32(ptr[sy * w + sx])
                             if lbl > 0 && !excluded.contains(lbl) {
@@ -831,7 +1090,8 @@ public enum DataStatsExporter {
                 scopeLabel: layer.roiScopeLabel ?? "Full Image",
                 spots: spotsOpt,
                 excludedIDs: layer.excludedCellIDs,
-                flaggedIDs: layer.flaggedCellIDs
+                flaggedIDs: layer.flaggedCellIDs,
+                backgroundMeanByChannel: bgMeansOpt
             )
         }
         return MaskStatsEngine.extract(
@@ -843,7 +1103,8 @@ public enum DataStatsExporter {
             scopeLabel: layer.roiScopeLabel ?? "Full Image",
             spots: spotsOpt,
             excludedIDs: layer.excludedCellIDs,
-            flaggedIDs: layer.flaggedCellIDs
+            flaggedIDs: layer.flaggedCellIDs,
+            backgroundMeanByChannel: bgMeansOpt
         )
     }
 
@@ -876,22 +1137,14 @@ public enum DataStatsExporter {
             return allLayers
         }()
 
-        let primaryLayer: SegmentationMaskLayer? = {
-            if let pid = cfg.primaryMaskLayerID {
-                return eligibleMasks.first(where: { $0.id == pid }) ?? allLayers.first(where: { $0.id == pid })
-            }
-            return eligibleMasks.first
-        }()
-        let secondaryLayer: SegmentationMaskLayer? = {
-            if let sid = cfg.secondaryMaskLayerID {
-                guard sid != primaryLayer?.id else { return nil }
-                return eligibleMasks.first(where: { $0.id == sid }) ?? allLayers.first(where: { $0.id == sid })
-            }
-            if cfg.primaryMaskLayerID == nil, eligibleMasks.count >= 2 {
-                return eligibleMasks[1]
-            }
-            return nil
-        }()
+        let resolvedPair = CompartmentAnalysisEngine.resolvePrimaryAndSecondaryLayers(
+            eligibleMasks: eligibleMasks,
+            allMasks: allLayers,
+            config: cfg,
+            maskPlanes32ByID: input.maskPlanes32ByID
+        )
+        let primaryLayer = resolvedPair.primary
+        let secondaryLayer = resolvedPair.secondary
 
         guard primaryLayer != nil else { return nil }
 
@@ -926,6 +1179,257 @@ public enum DataStatsExporter {
         )
     }
 
+    /// Computes the true spatial CSR domain area (in px²) matching the active filter scope.
+    /// - Honors explicit `input.csrDomainAreaPx` when supplied.
+    /// - When ROI-scoped, uses exact union ROI pixel area (intersected with active mask cells if `inCellsOnly`).
+    /// - When `inCellsOnly` (or compartment-filtered), sums active non-excluded mask pixels; returns `nil` if unknown
+    ///   (NEVER silently divides in-cell spots by the full unmasked image area).
+    private static func resolvedCSRDomainAreaPx(
+        for input: DataExportInput,
+        selection: DataExportSelection?
+    ) -> Double? {
+        if let explicit = input.csrDomainAreaPx {
+            return (explicit.isFinite && explicit > 0) ? explicit : nil
+        }
+
+        let w = input.bundle.width
+        let h = input.bundle.height
+        let fullPixels = w * h
+        guard w > 0, h > 0, fullPixels > 0 else { return nil }
+
+        let compCfg = selection?.compartmentConfig
+        let isROIScoped = (selection?.selectedROIIDs != nil) || (compCfg?.restrictToROIs == true)
+
+        func resolvedMaskPlanes() -> (
+            primary: (layer: SegmentationMaskLayer, labelAt: (Int) -> UInt32, mask32: MaskPlane?, plane16: TIFFPlane?)?,
+            secondary: (layer: SegmentationMaskLayer, labelAt: (Int) -> UInt32, mask32: MaskPlane?, plane16: TIFFPlane?)?
+        ) {
+            let allLayers = effectiveMaskLayers(for: input, selection: nil)
+            guard !allLayers.isEmpty else { return (nil, nil) }
+            var cfg = compCfg ?? CompartmentSelectionConfig()
+            if cfg.selectedMaskLayerIDs == nil, let maskSel = selection?.selectedMaskLayerIDs {
+                cfg.selectedMaskLayerIDs = maskSel
+            }
+            let eligibleMasks: [SegmentationMaskLayer] = {
+                if let maskSel = cfg.selectedMaskLayerIDs {
+                    return allLayers.filter { maskSel.contains($0.id) }
+                }
+                return allLayers
+            }()
+            let pair = CompartmentAnalysisEngine.resolvePrimaryAndSecondaryLayers(
+                eligibleMasks: eligibleMasks,
+                allMasks: allLayers,
+                config: cfg,
+                maskPlanes32ByID: input.maskPlanes32ByID
+            )
+
+            func bind(_ layer: SegmentationMaskLayer?) -> (layer: SegmentationMaskLayer, labelAt: (Int) -> UInt32, mask32: MaskPlane?, plane16: TIFFPlane?)? {
+                guard let layer else { return nil }
+                let excluded = layer.excludedCellIDs
+                if let mask32 = input.maskPlanes32ByID[layer.id],
+                   mask32.width == w, mask32.height == h, mask32.labels.count == fullPixels {
+                    let eff = mask32.applyingExclusions(excluded)
+                    return (layer, { idx in idx >= 0 && idx < eff.labels.count ? eff.labels[idx] : 0 }, eff, nil)
+                }
+                let eff16 = layer.effectivePlane()
+                guard eff16.width == w, eff16.height == h, eff16.pixels.count == fullPixels else { return nil }
+                return (layer, { idx in idx >= 0 && idx < eff16.pixels.count ? UInt32(eff16.pixels[idx]) : 0 }, nil, eff16)
+            }
+
+            return (bind(pair.primary), bind(pair.secondary))
+        }
+
+        func computeParentPrimaryOfSecondary(
+            primaryLabelAt: (Int) -> UInt32,
+            secondaryLabelAt: (Int) -> UInt32
+        ) -> [UInt32: UInt32] {
+            var pairOverlaps: [UInt64: Int] = [:]
+            for idx in 0..<fullPixels {
+                let pLbl = primaryLabelAt(idx)
+                guard pLbl > 0 else { continue }
+                let sLbl = secondaryLabelAt(idx)
+                if sLbl > 0 {
+                    let key = (UInt64(sLbl) << 32) | UInt64(pLbl)
+                    pairOverlaps[key, default: 0] += 1
+                }
+            }
+            var bestCountBySec: [UInt32: (parent: UInt32, count: Int)] = [:]
+            bestCountBySec.reserveCapacity(pairOverlaps.count)
+            for (key, cnt) in pairOverlaps {
+                let sLbl = UInt32(key >> 32)
+                let pLbl = UInt32(key & 0xFFFF_FFFF)
+                if let cur = bestCountBySec[sLbl] {
+                    if cnt > cur.count || (cnt == cur.count && pLbl < cur.parent) {
+                        bestCountBySec[sLbl] = (pLbl, cnt)
+                    }
+                } else {
+                    bestCountBySec[sLbl] = (pLbl, cnt)
+                }
+            }
+            var parentMap: [UInt32: UInt32] = [:]
+            parentMap.reserveCapacity(bestCountBySec.count)
+            for (sLbl, win) in bestCountBySec {
+                parentMap[sLbl] = win.parent
+            }
+            return parentMap
+        }
+
+        func primaryDistanceMap(
+            mask32: MaskPlane?,
+            plane16: TIFFPlane?
+        ) -> [Float] {
+            if let m32 = mask32 {
+                return CompartmentAnalysisEngine.computeExactEuclideanDistanceMap(maskPlane32: m32)
+            }
+            if let p16 = plane16 {
+                return CompartmentAnalysisEngine.computeExactEuclideanDistanceMap(maskPlane: p16)
+            }
+            return []
+        }
+
+        if isROIScoped {
+            let rois: [ImageJROI] = {
+                if let sel = compCfg?.selectedROIIDs {
+                    return input.managedROIs.filter { sel.contains($0.id) }
+                }
+                return effectiveROIs(for: input, selection: selection)
+            }()
+            guard !rois.isEmpty else { return nil }
+            var roiPixels = Set<Int>()
+            for roi in rois {
+                for idx in ROIMeasurementEngine.samplePixelIndices(for: roi, width: w, height: h) {
+                    roiPixels.insert(idx)
+                }
+            }
+            guard !roiPixels.isEmpty else { return nil }
+
+            let activeRule = compCfg?.rule ?? .all
+            if activeRule == .all && !input.inCellsOnly {
+                return Double(roiPixels.count)
+            }
+            let (primary, secondary) = resolvedMaskPlanes()
+
+            switch activeRule {
+            case .all:
+                guard let primary else { return nil }
+                var cnt = 0
+                for idx in roiPixels where primary.labelAt(idx) > 0 { cnt += 1 }
+                return cnt > 0 ? Double(cnt) : nil
+
+            case .insidePrimary:
+                guard let primary else { return nil }
+                var cnt = 0
+                for idx in roiPixels where primary.labelAt(idx) > 0 { cnt += 1 }
+                return cnt > 0 ? Double(cnt) : nil
+
+            case .outsidePrimary:
+                if input.inCellsOnly { return nil }
+                guard let primary else { return Double(roiPixels.count) }
+                var cnt = 0
+                for idx in roiPixels where primary.labelAt(idx) == 0 { cnt += 1 }
+                return cnt > 0 ? Double(cnt) : nil
+
+            case .both:
+                guard let primary, let secondary else { return nil }
+                let parentMap = computeParentPrimaryOfSecondary(
+                    primaryLabelAt: primary.labelAt,
+                    secondaryLabelAt: secondary.labelAt
+                )
+                var cnt = 0
+                for idx in roiPixels {
+                    let pLbl = primary.labelAt(idx)
+                    guard pLbl > 0 else { continue }
+                    let sLbl = secondary.labelAt(idx)
+                    if sLbl > 0 && parentMap[sLbl] == pLbl {
+                        cnt += 1
+                    }
+                }
+                return cnt > 0 ? Double(cnt) : nil
+
+            case .cytoplasm:
+                guard let primary, let secondary else { return nil }
+                let parentMap = computeParentPrimaryOfSecondary(
+                    primaryLabelAt: primary.labelAt,
+                    secondaryLabelAt: secondary.labelAt
+                )
+                var cnt = 0
+                for idx in roiPixels {
+                    let pLbl = primary.labelAt(idx)
+                    guard pLbl > 0 else { continue }
+                    let sLbl = secondary.labelAt(idx)
+                    if !(sLbl > 0 && parentMap[sLbl] == pLbl) {
+                        cnt += 1
+                    }
+                }
+                return cnt > 0 ? Double(cnt) : nil
+
+            case .primaryRim, .primaryInterior:
+                guard let primary, let compCfg else { return nil }
+                let dist = primaryDistanceMap(mask32: primary.mask32, plane16: primary.plane16)
+                guard dist.count == fullPixels else { return nil }
+                let rimThr = Float(compCfg.clampedRimWidthPx) + 1e-5
+                var cnt = 0
+                for idx in roiPixels {
+                    let d = dist[idx]
+                    guard d > 0 else { continue }
+                    if activeRule == .primaryRim ? (d <= rimThr) : (d > rimThr) {
+                        cnt += 1
+                    }
+                }
+                return cnt > 0 ? Double(cnt) : nil
+            }
+        }
+
+        if let compCfg, compCfg.rule != .all {
+            if input.inCellsOnly && compCfg.rule == .outsidePrimary {
+                return nil
+            }
+            if let comp = resolvedCompartmentAnalysis(for: input, selection: selection) {
+                switch compCfg.rule {
+                case .all:
+                    return Double(fullPixels)
+                case .insidePrimary:
+                    let area = comp.cells.reduce(0) { $0 + $1.areaPx }
+                    return area > 0 ? Double(area) : nil
+                case .outsidePrimary:
+                    let inside = comp.cells.reduce(0) { $0 + $1.areaPx }
+                    let outside = max(0, fullPixels - inside)
+                    return outside > 0 ? Double(outside) : nil
+                case .both:
+                    let area = comp.cells.reduce(0) { $0 + $1.secondaryOverlapAreaPx }
+                    return area > 0 ? Double(area) : nil
+                case .cytoplasm:
+                    let area = comp.cells.reduce(0) { $0 + max(0, $1.areaPx - $1.secondaryOverlapAreaPx) }
+                    return area > 0 ? Double(area) : nil
+                case .primaryRim, .primaryInterior:
+                    let (primary, _) = resolvedMaskPlanes()
+                    guard let primary else { return nil }
+                    let dist = primaryDistanceMap(mask32: primary.mask32, plane16: primary.plane16)
+                    let rimThr = Float(compCfg.clampedRimWidthPx) + 1e-5
+                    var cnt = 0
+                    for d in dist where d > 0 {
+                        if compCfg.rule == .primaryRim ? (d <= rimThr) : (d > rimThr) { cnt += 1 }
+                    }
+                    return cnt > 0 ? Double(cnt) : nil
+                }
+            }
+            return nil
+        }
+
+        if input.inCellsOnly {
+            let (primary, _) = resolvedMaskPlanes()
+            guard let primary else {
+                // Unknown active mask area for in-cell spots: return nil rather than falsely dividing by full slide area.
+                return nil
+            }
+            var pos = 0
+            for idx in 0..<fullPixels where primary.labelAt(idx) > 0 { pos += 1 }
+            return pos > 0 ? Double(pos) : nil
+        }
+
+        return Double(fullPixels)
+    }
+
     public static func resolvedSpotOverlapAnalysis(
         for input: DataExportInput,
         selection: DataExportSelection? = nil
@@ -942,11 +1446,13 @@ public enum DataStatsExporter {
             if distinctChannels.count >= 2 { break }
         }
         guard distinctChannels.count >= 2 else { return nil }
+        let domainAreaPx = resolvedCSRDomainAreaPx(for: input, selection: selection)
         return SpotOverlapClusterEngine.analyze(
             spots: spots,
             maxDistancePx: input.spotOverlapRadiusPx,
             physicalSizeXUm: input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil,
-            scopeAreaPx2: Double(max(1, input.bundle.width * input.bundle.height)),
+            physicalSizeYUm: input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil,
+            scopeAreaPx2: domainAreaPx,
             channelOrder: input.bundle.channels.map(\.label)
         )
     }
@@ -1017,7 +1523,13 @@ public enum DataStatsExporter {
                     maxValue: ch.maxValue,
                     intDen: ch.intDen,
                     rawIntDen: ch.rawIntDen,
-                    spotCount: ch.spotCount
+                    spotCount: ch.spotCount,
+                    minPhysical: ch.minPhysical,
+                    maxPhysical: ch.maxPhysical,
+                    partnerTransformSummary: ch.partnerTransformSummary,
+                    backgroundMean: ch.backgroundMean,
+                    correctedMean: ch.correctedMean,
+                    ctcf: ch.ctcf
                 )
             }
             return ROIMeasurementResult(
@@ -1034,7 +1546,9 @@ public enum DataStatsExporter {
                 cellCount: r.cellCount,
                 spotCount: r.spotCount,
                 channels: mapped,
-                isFlagged: r.isFlagged
+                isFlagged: r.isFlagged,
+                partnerTransformSummary: r.partnerTransformSummary,
+                isBackground: r.isBackground
             )
         }
     }
@@ -1063,7 +1577,13 @@ public enum DataStatsExporter {
                     minValue: c.minValue,
                     maxValue: c.maxValue,
                     intDen: c.intDen,
-                    spotCount: c.spotCount
+                    rawIntDen: c.rawIntDen,
+                    spotCount: c.spotCount,
+                    minPhysical: c.minPhysical,
+                    maxPhysical: c.maxPhysical,
+                    backgroundMean: c.backgroundMean,
+                    correctedMean: c.correctedMean,
+                    ctcf: c.ctcf
                 )
             }
             return MaskObjectStat(
@@ -1079,7 +1599,8 @@ public enum DataStatsExporter {
                 circularity: obj.circularity,
                 spotCount: obj.spotCount,
                 channels: newChs,
-                isFlagged: obj.isFlagged
+                isFlagged: obj.isFlagged,
+                perimeterUm: obj.perimeterUm
             )
         }
         return MaskStatsSummary(
@@ -1126,7 +1647,14 @@ public enum DataStatsExporter {
             doublePositivePixels: coloc.doublePositivePixels,
             aOnlyPixels: coloc.aOnlyPixels,
             bOnlyPixels: coloc.bOnlyPixels,
-            doubleNegativePixels: coloc.doubleNegativePixels
+            doubleNegativePixels: coloc.doubleNegativePixels,
+            thresholdMethodUsed: coloc.thresholdMethodUsed,
+            thresholdAPhysical: coloc.thresholdAPhysical,
+            thresholdBPhysical: coloc.thresholdBPhysical,
+            axisAPhysicalMin: coloc.axisAPhysicalMin,
+            axisAPhysicalMax: coloc.axisAPhysicalMax,
+            axisBPhysicalMin: coloc.axisBPhysicalMin,
+            axisBPhysicalMax: coloc.axisBPhysicalMax
         )
     }
 
@@ -1148,6 +1676,41 @@ public enum DataStatsExporter {
             }
             return resolvedCustomChannelName(channelIndex: idx, offset: idx, fallback: lbl, customNames: customNames)
         }
+        let resolvedPhysicalValues: [[Double]]? = {
+            if let existing = lp.physicalValues, existing.count == lp.values.count {
+                return existing
+            }
+            let channels = input.bundle.channels
+            var matchedCals: [IntensityCalibration] = []
+            matchedCals.reserveCapacity(lp.values.count)
+            var hasNonIdentity = false
+            for idx in 0..<lp.values.count {
+                let lbl = idx < lp.channelLabels.count ? lp.channelLabels[idx] : ""
+                let trimmedLower = lbl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let ch: LoadedChannel? = {
+                    if idx < channels.count && channels[idx].label == lbl {
+                        return channels[idx]
+                    }
+                    if !trimmedLower.isEmpty,
+                       let byLabel = channels.first(where: { $0.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == trimmedLower }) {
+                        return byLabel
+                    }
+                    if idx < channels.count {
+                        return channels[idx]
+                    }
+                    return nil
+                }()
+                let cal = ch?.plane.intensityCalibration ?? .identity
+                if !cal.isIdentity { hasNonIdentity = true }
+                matchedCals.append(cal)
+            }
+            guard hasNonIdentity else { return nil }
+            return lp.values.enumerated().map { idx, row in
+                let cal = matchedCals[idx]
+                if cal.isIdentity { return row.map(Double.init) }
+                return row.map { cal.physicalValue(forUInt16: $0) }
+            }
+        }()
         let effY = lp.physicalSizeYUm ?? (input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil)
         return DataExportLineProfile(
             widthPx: lp.widthPx,
@@ -1155,6 +1718,7 @@ public enum DataStatsExporter {
             pointsX: lp.pointsX,
             pointsY: lp.pointsY,
             values: lp.values,
+            physicalValues: resolvedPhysicalValues,
             physicalSizeXUm: lp.physicalSizeXUm ?? (input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil),
             physicalSizeYUm: effY
         )
@@ -1517,6 +2081,29 @@ public enum DataStatsExporter {
         v.isFinite ? String(format: spec, v) : ""
     }
 
+    @inline(__always)
+    private static func fmtPhysical(_ phys: Double, raw: UInt16) -> String {
+        guard phys.isFinite else { return String(raw) }
+        if abs(phys - Double(raw)) <= 1e-6 {
+            return String(raw)
+        }
+        let a = abs(phys)
+        if a > 0 && (a < 1e-2 || a >= 1e7) {
+            return fmt(phys, "%.6g")
+        }
+        return fmt(phys, "%.3f")
+    }
+
+    @inline(__always)
+    private static func fmtPhysicalScalar(_ phys: Double) -> String {
+        guard phys.isFinite else { return "" }
+        let a = abs(phys)
+        if a > 0 && (a < 1e-2 || a >= 1e7) {
+            return fmt(phys, "%.6g")
+        }
+        return fmt(phys, "%.3f")
+    }
+
     private static func escapeCell(_ value: String, delimiter: String) -> String {
         if delimiter == "," {
             if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
@@ -1543,11 +2130,17 @@ public enum DataStatsExporter {
                     ("Mean", fmt(ch.mean, "%.3f")),
                     ("StdDev", fmt(ch.stdDev, "%.3f")),
                     ("Median", fmt(ch.median, "%.1f")),
-                    ("Min", String(ch.minValue)),
-                    ("Max", String(ch.maxValue)),
+                    ("Min", fmtPhysical(ch.minPhysical, raw: ch.minValue)),
+                    ("Max", fmtPhysical(ch.maxPhysical, raw: ch.maxValue)),
                     ("IntDen", fmt(ch.intDen, "%.2f")),
                     ("RawIntDen", fmt(ch.rawIntDen, "%.0f")),
                 ]
+                if let corrMean = ch.correctedMean {
+                    metrics.append(("CorrMean", fmt(corrMean, "%.3f")))
+                }
+                if let ctcf = ch.ctcf {
+                    metrics.append(("CTCF", fmt(ctcf, "%.2f")))
+                }
                 if let chSpots = ch.spotCount {
                     metrics.append(("Channel_Spots", String(chSpots)))
                 }
@@ -1739,8 +2332,8 @@ public enum DataStatsExporter {
                 fmt(c.mandersM1, "%.5f"),
                 fmt(c.mandersM2, "%.5f"),
                 fmt(c.liICQ, "%.5f"),
-                String(c.thresholdA),
-                String(c.thresholdB),
+                fmtPhysical(c.thresholdAPhysical, raw: c.thresholdA),
+                fmtPhysical(c.thresholdBPhysical, raw: c.thresholdB),
                 fmt(c.regressionSlope, "%.5f"),
                 fmt(c.regressionIntercept, "%.3f"),
                 fmt(c.doublePositivePercent, "%.3f"),
@@ -1793,8 +2386,20 @@ public enum DataStatsExporter {
                 String(py),
             ]
             for c in 0..<profile.channelLabels.count {
-                let v = (c < profile.values.count && i < profile.values[c].count) ? profile.values[c][i] : 0
-                cols.append(String(v))
+                if let physMatrix = profile.physicalValues,
+                   c < physMatrix.count,
+                   i < physMatrix[c].count {
+                    let pv = physMatrix[c][i]
+                    if c < profile.values.count && i < profile.values[c].count {
+                        cols.append(fmtPhysical(pv, raw: profile.values[c][i]))
+                    } else {
+                        cols.append(fmtPhysicalScalar(pv))
+                    }
+                } else if c < profile.values.count && i < profile.values[c].count {
+                    cols.append(String(profile.values[c][i]))
+                } else {
+                    cols.append("")
+                }
             }
             lines.append(cols.joined(separator: delimiter))
         }
@@ -1813,10 +2418,16 @@ public enum DataStatsExporter {
         for t in 0..<profile.frameCount {
             var cols = ["\(t + 1)"]
             for c in profile.curves {
-                let m = t < c.meanByT.count ? c.meanByT[t] : 0
-                let n = t < c.normalizedByT.count ? c.normalizedByT[t] : 0
-                cols.append(fmt(m, "%.2f"))
-                cols.append(fmt(n, "%.4f"))
+                if t < c.meanByT.count {
+                    cols.append(fmt(c.meanByT[t], "%.2f"))
+                } else {
+                    cols.append("")
+                }
+                if t < c.normalizedByT.count {
+                    cols.append(fmt(c.normalizedByT[t], "%.4f"))
+                } else {
+                    cols.append("")
+                }
             }
             lines.append(cols.joined(separator: delimiter))
         }
@@ -1838,11 +2449,7 @@ public enum DataStatsExporter {
         var lines = [header.joined(separator: delimiter)]
         lines.reserveCapacity(summary.particles.count + 1)
         for p in summary.particles {
-            let bw = max(1.0, Double(p.bounds.width))
-            let bh = max(1.0, Double(p.bounds.height))
-            // Crofton-adjusted bounding perimeter (`pi/4 * 2*(w+h)` equals exact `pi*d` for circles -> circularity 1.0)
-            let equivPerim = max(1.0, 2.0 * (bw + bh) * (Double.pi / 4.0))
-            let circ = min(1.0, max(0.0, (4.0 * Double.pi * Double(p.pixelCount)) / (equivPerim * equivPerim)))
+            let circ = p.circularity
             let rawCols: [String] = [
                 String(p.id),
                 chName,
@@ -1858,7 +2465,7 @@ public enum DataStatsExporter {
                 fmt(Double(p.bounds.width), "%.1f"),
                 fmt(Double(p.bounds.height), "%.1f"),
                 fmt(p.meanIntensity, "%.2f"),
-                String(p.maxIntensity),
+                fmtPhysical(p.maxPhysical, raw: p.maxIntensity),
                 fmt(p.integratedDensity, "%.2f"),
             ]
             let row = rawCols.map { escapeCell($0, delimiter: delimiter) }
@@ -2023,20 +2630,7 @@ public enum DataStatsExporter {
             return String(data: data, encoding: .utf8)
 
         case .manifest:
-            let channelNames = input.bundle.channels.enumerated().map { offset, ch in
-                resolvedCustomChannelName(channelIndex: ch.index, offset: offset, fallback: ch.label, customNames: customNames)
-            }
-            let manifest = DataExportManifest(
-                imageTitle: input.bundle.title,
-                widthPx: input.bundle.width,
-                heightPx: input.bundle.height,
-                physicalSizeXUm: input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil,
-                physicalSizeYUm: input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil,
-                channels: channelNames,
-                files: [],
-                provenanceNote: input.exportProvenanceNote,
-                activeSettings: buildManifestSettings(for: input, selection: selection)
-            )
+            let manifest = buildManifest(for: input, selection: selection, files: [])
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             guard let data = try? enc.encode(manifest) else { return nil }
@@ -2103,7 +2697,8 @@ public enum DataStatsExporter {
         }
 
         if selection.includedKinds.contains(.spotOverlapClusters),
-           resolvedSpotOverlapAnalysis(for: input, selection: selection) != nil {
+           let overlap = resolvedSpotOverlapAnalysis(for: input, selection: selection),
+           !overlap.clusters.isEmpty {
             files.append("spot_overlap_clusters.csv")
         }
 
@@ -2326,20 +2921,7 @@ public enum DataStatsExporter {
 
         case .manifest:
             let effSelection = selection ?? DataExportSelection()
-            let channelNames = input.bundle.channels.enumerated().map { offset, ch in
-                resolvedCustomChannelName(channelIndex: ch.index, offset: offset, fallback: ch.label, customNames: customNames)
-            }
-            let manifest = DataExportManifest(
-                imageTitle: input.bundle.title,
-                widthPx: input.bundle.width,
-                heightPx: input.bundle.height,
-                physicalSizeXUm: input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil,
-                physicalSizeYUm: input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil,
-                channels: channelNames,
-                files: [],
-                provenanceNote: input.exportProvenanceNote,
-                activeSettings: buildManifestSettings(for: input, selection: effSelection)
-            )
+            let manifest = buildManifest(for: input, selection: effSelection, files: [])
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             if let data = try? enc.encode(manifest), let text = String(data: data, encoding: .utf8) {
@@ -2354,8 +2936,29 @@ public enum DataStatsExporter {
         var sections: [String] = []
         let b = input.bundle
         let customNames = selection.customChannelNames
-        let calStr = b.hasValidCalibration ? String(format: "%.4f µm/px", b.physicalSizeXUm ?? 0) : "uncalibrated"
-        sections.append("# Fieldglass Quantitative Summary · \(b.title) · \(b.width)x\(b.height) px · \(calStr)")
+        let calStr: String = {
+            guard b.hasValidCalibration, let pxX = b.physicalSizeXUm else { return "uncalibrated" }
+            if let pxY = b.effectivePhysicalSizeYUm, abs(pxY - pxX) > 1e-6 {
+                return String(format: "%.4f × %.4f µm/px", pxX, pxY)
+            }
+            return String(format: "%.4f µm/px", pxX)
+        }()
+        var provenanceLines = ["# Fieldglass Quantitative Summary · \(b.title) · \(b.width)x\(b.height) px · \(calStr)"]
+        if b.overviewDownsampleFactor > 1 {
+            let origW = b.originalWidth ?? (b.width * b.overviewDownsampleFactor)
+            let origH = b.originalHeight ?? (b.height * b.overviewDownsampleFactor)
+            provenanceLines.append("# Overview Downsample: \(b.overviewDownsampleFactor)x (native \(origW)x\(origH) px)")
+        }
+        if let calNotes = resolvedIntensityCalibrationNotes(for: input, customNames: customNames), !calNotes.isEmpty {
+            provenanceLines.append("# Intensity Calibration: \(calNotes.joined(separator: "; "))")
+        }
+        if let ptSummary = resolvedPartnerTransformSummary(for: input) {
+            provenanceLines.append("# Partner Transform: \(ptSummary)")
+        }
+        if let note = input.exportProvenanceNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            provenanceLines.append("# Provenance Note: \(note)")
+        }
+        sections.append(provenanceLines.joined(separator: "\n"))
 
         if selection.includedKinds.contains(.customSummary) {
             let summaryTable = buildCustomSummaryResult(for: input, selection: selection)
@@ -2418,7 +3021,8 @@ public enum DataStatsExporter {
         }
 
         if selection.includedKinds.contains(.spotOverlapClusters),
-           let overlap = resolvedSpotOverlapAnalysis(for: input, selection: selection) {
+           let overlap = resolvedSpotOverlapAnalysis(for: input, selection: selection),
+           !overlap.clusters.isEmpty {
             sections.append("# SECTION: Multi-Color Spot Overlaps\n" + overlap.formatTable(delimiter: "\t").trimmingCharacters(in: .newlines))
         }
 
@@ -2442,6 +3046,19 @@ public enum DataStatsExporter {
             let map = channelLabelMap(for: b, customNames: customNames)
             let lbl = input.thresholdChannelLabel.map { map[$0] ?? map[$0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] ?? $0 }
             sections.append("# SECTION: Threshold Particles\n" + formatThresholdParticlesTable(tp, channelLabel: lbl, delimiter: "\t").trimmingCharacters(in: .newlines))
+        }
+
+        if selection.includedKinds.contains(.roiCoordinates) {
+            let rois = effectiveROIs(for: input, selection: selection)
+            if !rois.isEmpty {
+                let coords = ROICoordinateExporter.formatTable(
+                    rois: rois,
+                    physicalSizeXUm: b.hasValidCalibration ? b.physicalSizeXUm : nil,
+                    physicalSizeYUm: b.hasValidCalibration ? b.effectivePhysicalSizeYUm : nil,
+                    delimiter: "\t"
+                )
+                sections.append("# SECTION: ROI Coordinates\n" + coords.trimmingCharacters(in: .newlines))
+            }
         }
 
         return sections.joined(separator: "\n\n") + "\n"
@@ -2571,7 +3188,8 @@ public enum DataStatsExporter {
 
         // 3c. Multi-Color Spot Overlap Clusters (`spot_overlap_clusters.csv`)
         if selection.includedKinds.contains(.spotOverlapClusters),
-           let overlap = resolvedSpotOverlapAnalysis(for: input, selection: selection) {
+           let overlap = resolvedSpotOverlapAnalysis(for: input, selection: selection),
+           !overlap.clusters.isEmpty {
             let csv = overlap.formatTable(delimiter: ",")
             let url = directoryURL.appendingPathComponent("spot_overlap_clusters.csv")
             try csv.write(to: url, atomically: true, encoding: .utf8)
@@ -2730,20 +3348,7 @@ public enum DataStatsExporter {
 
         // 11. Analysis Provenance Manifest JSON (always written whenever selection.includeManifest == true!)
         if selection.includeManifest {
-            let channelNames = input.bundle.channels.enumerated().map { offset, ch -> String in
-                resolvedCustomChannelName(channelIndex: ch.index, offset: offset, fallback: ch.label, customNames: customNames)
-            }
-            let manifest = DataExportManifest(
-                imageTitle: input.bundle.title,
-                widthPx: input.bundle.width,
-                heightPx: input.bundle.height,
-                physicalSizeXUm: input.bundle.hasValidCalibration ? input.bundle.physicalSizeXUm : nil,
-                physicalSizeYUm: input.bundle.hasValidCalibration ? input.bundle.effectivePhysicalSizeYUm : nil,
-                channels: channelNames,
-                files: manifestFiles,
-                provenanceNote: input.exportProvenanceNote,
-                activeSettings: buildManifestSettings(for: input, selection: selection)
-            )
+            let manifest = buildManifest(for: input, selection: selection, files: manifestFiles)
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try enc.encode(manifest)

@@ -9,6 +9,7 @@ enum FijiRoundTripAction {
     case wipe
     case residual
     case reload
+    case loadBUnwarpJ
     case dismiss
 }
 
@@ -21,6 +22,7 @@ extension AppModel {
         installedFijiLUTs = FijiLUTLibrary.reloadInstalledLUTs()
         bumpDisplayRevision()
         requestRedraw()
+        NotificationCenter.default.post(name: .fieldglassPreferencesDidChange, object: self)
     }
 
     func setCustomLUT(_ channelIndex: Int, lut: FijiLUT?) {
@@ -58,6 +60,7 @@ extension AppModel {
             setPartnerCustomLUT(channelIndex, lut: installed)
             bumpDisplayRevision()
             requestRedraw()
+            NotificationCenter.default.post(name: .fieldglassPreferencesDidChange, object: self)
             flashStatus("Partner Ch \(channelIndex + 1) LUT: \(installed.name) (Fiji .lut)")
         } catch {
             errorMessage = error.localizedDescription
@@ -69,6 +72,7 @@ extension AppModel {
             let installed = try FijiLUTLibrary.installUserLUT(from: url)
             LUTGradientCache.invalidate()
             installedFijiLUTs = FijiLUTLibrary.installedLUTs()
+            NotificationCenter.default.post(name: .fieldglassPreferencesDidChange, object: self)
             if bundle != nil {
                 setCustomLUT(channelIndex, lut: installed)
             } else {
@@ -104,19 +108,49 @@ extension AppModel {
         }
     }
 
+    func importGeoJSONROIs(from url: URL) {
+        do {
+            let imported = try ROICoordinateExporter.importGeoJSON(from: url)
+            guard !imported.isEmpty else {
+                flashStatus("No GeoJSON ROIs found in \(url.lastPathComponent)")
+                return
+            }
+            recordUndo("Import GeoJSON ROIs")
+            spotROIRect = nil
+            managedROIs.append(contentsOf: imported)
+            selectedROIID = imported.first?.id
+            selectedROIIDs = imported.first.map { [$0.id] } ?? []
+            showManagedROIs = true
+            bumpROIGeometryRevision()
+            measureManagedROIs()
+            scheduleAutoSaveSidecarIfEnabled()
+            flashStatus("Imported \(imported.count) GeoJSON ROI\(imported.count == 1 ? "" : "s") from \(url.lastPathComponent)")
+            requestRedraw()
+        } catch {
+            errorMessage = "GeoJSON ROI import failed: \(error.localizedDescription)"
+        }
+    }
+
     func presentImportROIPanel() {
         let panel = NSOpenPanel()
-        panel.title = "Import ImageJ / Fiji ROIs (.roi or RoiSet.zip)"
+        panel.title = "Import ROIs (.roi, RoiSet.zip, or .geojson)"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [
             UTType(filenameExtension: "roi") ?? .data,
             .zip,
+            UTType(filenameExtension: "geojson") ?? .json,
+            .json,
         ]
         guard panel.runModal() == .OK else { return }
         for url in panel.urls {
-            importImageJROIs(from: url)
+            let ext = url.pathExtension.lowercased()
+            if ext == "geojson" || ext == "json" {
+                importGeoJSONROIs(from: url)
+            } else {
+                importImageJROIs(from: url)
+            }
         }
     }
 
@@ -184,19 +218,31 @@ extension AppModel {
             flashStatus("Nothing loaded to send to Fiji")
             return
         }
-        // Formats Fiji cannot open natively (.npy, .nrrd, .heic, .heif, .webp, .zarr) are staged as lossless 16-bit ImageJ TIFFs!
+        // Formats Fiji cannot open natively (.npy, .nrrd, .heic, .heif, .webp, .zarr), directory sources,
+        // or paths missing on disk (e.g. unsaved in-memory crops) are staged as lossless 16-bit ImageJ TIFFs!
         var wasStagedToSingleTIFF = false
         let fijiIncompatibleExts: Set<String> = ["npy", "nrrd", "heic", "heif", "webp", "zarr"]
-        if urls.contains(where: { fijiIncompatibleExts.contains($0.pathExtension.lowercased()) || OMEZarrReader.isOMEZarrDirectory($0) }) {
-            let handoffDir = FileManager.default.homeDirectoryForCurrentUser
+        let fm = FileManager.default
+        let needsStaging = urls.contains { url in
+            if fijiIncompatibleExts.contains(url.pathExtension.lowercased()) || OMEZarrReader.isOMEZarrDirectory(url) {
+                return true
+            }
+            var isDir: ObjCBool = false
+            let exists = fm.fileExists(atPath: url.path, isDirectory: &isDir)
+            return !exists || isDir.boolValue
+        }
+        if needsStaging {
+            let handoffDir = fm.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Caches/Fieldglass/FijiHandoff", isDirectory: true)
-            try? FileManager.default.createDirectory(at: handoffDir, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: handoffDir, withIntermediateDirectories: true)
             let base = (b.title as NSString).deletingPathExtension
             let clean = (base.isEmpty ? b.title : base)
                 .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
             let staged = handoffDir.appendingPathComponent("\(clean)_16bit.tif")
             var cfg = ExportConfiguration()
             cfg.format = .rawTIFF16
+            cfg.raw16PreserveAllChannels = true
+            cfg.showRaw = showRaw
             if (try? HeadlessExporter.exportConfigured(bundle: b, config: cfg, to: staged)) != nil {
                 urls = [staged]
                 wasStagedToSingleTIFF = true
@@ -259,30 +305,113 @@ extension AppModel {
         sendActiveRegionToFiji()
     }
 
+    /// Stages non-TIFF, directory, missing-on-disk, or multi-file per-channel bundles as a single lossless
+    /// 16-bit TIFF in `~/Library/Caches/Fieldglass/FijiHandoff/` so Fiji BigWarp and bUnwarpJ always receive
+    /// a clean single-file TIFF stack without Bio-Formats dialogs or missing channels.
+    private func stageForFijiRegistrationIfNeeded(
+        candidateURL: URL?,
+        bundle targetBundle: ChannelBundle?,
+        role: String,
+        useShowRaw: Bool
+    ) -> URL? {
+        let fm = FileManager.default
+        let distinctBundleURLs = Set((targetBundle?.channels ?? []).map { $0.plane.url.standardizedFileURL })
+        let isMultiFileBundle = distinctBundleURLs.count > 1
+
+        if let url = candidateURL {
+            var isDir: ObjCBool = false
+            let exists = fm.fileExists(atPath: url.path, isDirectory: &isDir)
+            let ext = url.pathExtension.lowercased()
+            let isNativeSingleTIFF = exists && !isDir.boolValue && (ext == "tif" || ext == "tiff")
+            if isNativeSingleTIFF && !isMultiFileBundle {
+                return url
+            }
+        }
+
+        let stagingBundle: ChannelBundle? = {
+            if let url = candidateURL, fm.fileExists(atPath: url.path) {
+                let matchesLoaded = targetBundle.map { b in
+                    distinctBundleURLs.count == 1 && distinctBundleURLs.first == url.standardizedFileURL
+                } ?? false
+                if !matchesLoaded, let loadedFromDisk = try? ChannelLoader.load(urls: [url]) {
+                    return loadedFromDisk
+                }
+            }
+            return targetBundle
+        }()
+        guard let stagingBundle else { return nil }
+
+        let handoffDir = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/Fieldglass/FijiHandoff", isDirectory: true)
+        try? fm.createDirectory(at: handoffDir, withIntermediateDirectories: true)
+
+        let rawBase = (candidateURL?.deletingPathExtension().lastPathComponent)
+            .flatMap { $0.isEmpty ? nil : $0 }
+            ?? (stagingBundle.title as NSString).deletingPathExtension
+        let stem = rawBase.isEmpty ? stagingBundle.title : rawBase
+        let clean = stem
+            .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "_", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "._- "))
+        let keyStr = "\(candidateURL?.standardizedFileURL.path ?? stagingBundle.title)|\(role)|\(stagingBundle.channels.count)"
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in keyStr.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        let slug = clean.isEmpty ? role : String(clean.prefix(32))
+        let stagedURL = handoffDir.appendingPathComponent("\(slug)_\(role)_\(String(format: "%08llx", hash & 0xFFFF_FFFF))_16bit.tif")
+        do {
+            try HeadlessExporter.writeRaw16BitTIFF(
+                bundle: stagingBundle,
+                to: stagedURL,
+                showRaw: useShowRaw,
+                preserveAllChannels: true
+            )
+            return stagedURL
+        } catch {
+            errorMessage = "Could not stage \(role) image as 16-bit TIFF for Fiji: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
     /// Launches Fiji BigWarp with Primary (fixed) + Partner (moving) + `bigwarp_landmarks.csv`
     /// and automatically reloads landmarks whenever BigWarp saves the CSV.
     func launchFijiBigWarp() {
         let fm = FileManager.default
-        let fixedURL: URL? = {
+        let rawFixedCandidate: URL? = {
             if let primary = spatialBundle?.primaryImageURL, fm.fileExists(atPath: primary.path) {
                 return primary
             }
-            return activeFileURLs.first { url in
-                var isDir: ObjCBool = false
-                fm.fileExists(atPath: url.path, isDirectory: &isDir)
-                return !isDir.boolValue
-            }
+            return activeFileURLs.first
         }()
-        let movingURL: URL? = {
+        let rawMovingCandidate: URL? = {
             if let partner = spatialBundle?.partnerImageURL {
                 let raw = partner.deletingLastPathComponent().appendingPathComponent("partner_raw.tif")
                 if fm.fileExists(atPath: raw.path) { return raw }
                 if fm.fileExists(atPath: partner.path) { return partner }
             }
+            if let raw = rawPartnerSourceURL, fm.fileExists(atPath: raw.path) { return raw }
             return arbitraryPartnerURL ?? compareBundle?.sourceURLs.first
         }()
-        guard let fixedURL, let movingURL else {
-            flashStatus("Load a registered Partner image (⌘D) or .fgspatial bundle first to launch Fiji BigWarp")
+        let hasPartnerContext = (rawMovingCandidate != nil || compareBundle != nil)
+        guard bundle != nil, hasPartnerContext else {
+            flashStatus("Load a registered Partner image (⌃⌘D) or .fgspatial bundle first to launch Fiji BigWarp")
+            return
+        }
+        guard let fixedURL = stageForFijiRegistrationIfNeeded(
+            candidateURL: rawFixedCandidate,
+            bundle: bundle,
+            role: "fixed",
+            useShowRaw: showRaw
+        ), let movingURL = stageForFijiRegistrationIfNeeded(
+            candidateURL: rawMovingCandidate,
+            bundle: compareBundle,
+            role: "moving",
+            useShowRaw: false
+        ) else {
+            if errorMessage == nil {
+                flashStatus("Load a registered Partner image (⌃⌘D) or .fgspatial bundle first to launch Fiji BigWarp")
+            }
             return
         }
         let csvURL: URL = {
@@ -320,12 +449,84 @@ extension AppModel {
         }
     }
 
+    /// Launches Fiji's `bUnwarpJ` plugin with Primary (fixed) + Partner (moving) images and watches the output
+    /// folder so saving any `*_direct_transf.txt` file triggers a live "Load bUnwarpJ Transform" banner.
+    func launchFijiBUnwarpJ() {
+        let fm = FileManager.default
+        let rawFixedCandidate: URL? = {
+            if let primary = spatialBundle?.primaryImageURL, fm.fileExists(atPath: primary.path) {
+                return primary
+            }
+            return activeFileURLs.first
+        }()
+        let rawMovingCandidate: URL? = {
+            if let partner = spatialBundle?.partnerImageURL {
+                let raw = partner.deletingLastPathComponent().appendingPathComponent("partner_raw.tif")
+                if fm.fileExists(atPath: raw.path) { return raw }
+                if fm.fileExists(atPath: partner.path) { return partner }
+            }
+            if let raw = rawPartnerSourceURL, fm.fileExists(atPath: raw.path) { return raw }
+            return arbitraryPartnerURL ?? compareBundle?.sourceURLs.first
+        }()
+        let hasPartnerContext = (rawMovingCandidate != nil || compareBundle != nil)
+        guard bundle != nil, hasPartnerContext else {
+            flashStatus("Load a Partner image (⌃⌘D) or .fgspatial bundle first to launch Fiji bUnwarpJ")
+            return
+        }
+        guard let fixedURL = stageForFijiRegistrationIfNeeded(
+            candidateURL: rawFixedCandidate,
+            bundle: bundle,
+            role: "fixed",
+            useShowRaw: showRaw
+        ), let movingURL = stageForFijiRegistrationIfNeeded(
+            candidateURL: rawMovingCandidate,
+            bundle: compareBundle,
+            role: "moving",
+            useShowRaw: false
+        ) else {
+            if errorMessage == nil {
+                flashStatus("Load a Partner image (⌃⌘D) or .fgspatial bundle first to launch Fiji bUnwarpJ")
+            }
+            return
+        }
+        let outDir: URL = {
+            if let existing = spatialBundle?.bundleURL { return existing }
+            let baseDir = fm.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Caches/Fieldglass/bUnwarpJ", isDirectory: true)
+            let pairKey = "\(fixedURL.standardizedFileURL.path)|\(movingURL.standardizedFileURL.path)"
+            var hash: UInt64 = 0xcbf29ce484222325
+            for byte in pairKey.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 0x100000001b3
+            }
+            let slug = movingURL.deletingPathExtension().lastPathComponent
+                .replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "_", options: .regularExpression)
+                .prefix(28)
+            return baseDir.appendingPathComponent("\(slug)_\(String(format: "%08llx", hash & 0xFFFF_FFFF))", isDirectory: true)
+        }()
+        if fijiWatcher == nil {
+            fijiWatcher = FijiRoundTripWatcher { [weak self] notice in
+                self?.handleFijiRoundTripNotice(notice)
+            }
+        }
+        fijiWatcher?.watchDirectory(
+            outDir,
+            matchingSuffixes: ["_direct_transf.txt", "_inverse_transf.txt", "_transf.txt"],
+            kind: .bUnwarpJTransformUpdated,
+            label: outDir.lastPathComponent
+        )
+        FijiBUnwarpJLauncher.launch(fixedURL: fixedURL, movingURL: movingURL, outputDir: outDir) { [weak self] msg, isErr in
+            if isErr { self?.errorMessage = msg } else { self?.flashStatus(msg) }
+        }
+    }
+
     // MARK: Fiji AutoRun Bridge Plugin Management (Opt-In)
 
     func installFijiBridgePlugin() {
         do {
             let msg = try FijiAutoRunInstaller.install()
             fijiAutoRunInstalled = FijiAutoRunInstaller.isInstalled()
+            NotificationCenter.default.post(name: .fieldglassPreferencesDidChange, object: self)
             flashStatus(msg)
         } catch {
             errorMessage = error.localizedDescription
@@ -336,6 +537,7 @@ extension AppModel {
         do {
             let msg = try FijiAutoRunInstaller.uninstall()
             fijiAutoRunInstalled = FijiAutoRunInstaller.isInstalled()
+            NotificationCenter.default.post(name: .fieldglassPreferencesDidChange, object: self)
             flashStatus(msg)
         } catch {
             errorMessage = error.localizedDescription
@@ -389,6 +591,9 @@ extension AppModel {
         case .residual:
             fijiRoundTripNotice = nil
             loadExternalPartnerImage(url: notice.fileURL, label: "Fiji: \(notice.label)", defaultMode: .difference)
+        case .loadBUnwarpJ:
+            fijiRoundTripNotice = nil
+            importBUnwarpJTransform(from: notice.fileURL)
         }
     }
 }

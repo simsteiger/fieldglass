@@ -31,11 +31,7 @@ final class QuickViewController: NSObject, NSWindowDelegate {
     func show(urls: [URL]) {
         let panel = ensurePanel()
         model.hint = nil
-        if urls.contains(where: { ["fgproject", "roi", "lut"].contains($0.pathExtension.lowercased()) }) {
-            model.handleDroppedURLs(urls)
-        } else {
-            model.reload(urls: urls)
-        }
+        model.handleDroppedURLs(urls)
         present(panel)
     }
 
@@ -121,7 +117,7 @@ final class QuickViewController: NSObject, NSWindowDelegate {
         p.becomesKeyOnlyIfNeeded = false
         p.isReleasedWhenClosed = false
         p.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
-        p.backgroundColor = NSColor(srgbRed: 0x0B / 255, green: 0x0E / 255, blue: 0x13 / 255, alpha: 1)
+        p.backgroundColor = NSColor(srgbRed: 0x0D / 255.0, green: 0x0D / 255.0, blue: 0x0E / 255.0, alpha: 1)
         p.minSize = NSSize(width: 620, height: 440)
         p.delegate = self
         p.contentView = makeResizableHostingView(QuickViewHUD(model: model, controller: self))
@@ -159,9 +155,11 @@ final class QuickViewController: NSObject, NSWindowDelegate {
             preDepthColorDisplay: model.preDepthColorDisplay,
             ruler: model.ruler,
             rulerLineWidthPx: model.rulerLineWidthPx,
-            rulerProfileMode: model.rulerProfileMode
+            rulerProfileMode: model.rulerProfileMode,
+            compareMode: model.compareMode,
+            wipePosition: model.wipePosition,
+            maskRenderStyle: model.maskRenderStyle
         )
-        close() // hide the HUD and free its textures first, so nothing is held twice
         onPromote?(state)
     }
 
@@ -217,6 +215,13 @@ final class QuickViewController: NSObject, NSWindowDelegate {
             case "+", "=": model.zoomStep(in: true); return true
             case "-", "_": model.zoomStep(in: false); return true
             default: return false
+            }
+        }
+        if !mods.contains(.command) && !mods.contains(.control) {
+            switch event.characters ?? "" {
+            case "[": model.stepZ(-1); return true
+            case "]": model.stepZ(1); return true
+            default: break
             }
         }
         if mods == [.option] {
@@ -306,13 +311,18 @@ struct QuickViewHUD: View {
             QuickTopBar(model: model)
             ZStack(alignment: .top) {
                 Darkroom.canvas
-                if model.bundle != nil {
-                    MetalCompositorView(model: model)
-                        .overlay { CanvasOverlays(model: model, showWorkbench: false) }
-                    if let stage = model.stageHUD {
-                        StageHUDPill(text: stage).padding(.top, 40)
+                MetalCompositorView(model: model)
+                    .overlay {
+                        if model.bundle != nil {
+                            CanvasOverlays(model: model, showWorkbench: false)
+                        }
                     }
-                } else if !model.isLoading {
+                    .opacity(model.bundle != nil ? 1 : 0)
+                    .allowsHitTesting(model.bundle != nil)
+                if model.bundle != nil, let stage = model.stageHUD {
+                    StageHUDPill(text: stage).padding(.top, 40)
+                }
+                if model.bundle == nil && !model.isLoading {
                     VStack(spacing: 10) {
                         Image(systemName: "viewfinder.circle")
                             .font(.system(size: 30, weight: .light))
@@ -410,7 +420,7 @@ private struct QuickTopBar: View {
                     Button { model.loadSiblingStack() } label: {
                         Label("Stack all \(model.siblingChannelURLs.count) ch  ⌘L", systemImage: "square.stack.3d.up.fill")
                     }
-                    .buttonStyle(EmeraldPillStyle())
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: true))
                     .help("Load every same-shape wavelength sibling in this folder")
                 }
             }
@@ -521,7 +531,7 @@ private struct QuickBottomBar: View {
             if model.bundle?.isLabelMask != true,
                model.bundle?.channels.count == 1,
                let ch = model.bundle?.channels.first {
-                Text(verbatim: "p01–p99 \(Fmt.grouped(ch.stats.p01))–\(Fmt.grouped(ch.stats.p99)) · med \(Fmt.grouped(ch.stats.median)) · max \(Fmt.grouped(ch.stats.maxValue))")
+                Text(verbatim: "1–99% \(Fmt.grouped(ch.stats.p01))–\(Fmt.grouped(ch.stats.p99)) · med \(Fmt.grouped(ch.stats.median)) · max \(Fmt.grouped(ch.stats.maxValue))")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Darkroom.tertiary)
                     .lineLimit(1)
@@ -559,22 +569,6 @@ private struct PillGroup<Content: View>: View {
     var body: some View {
         HStack(spacing: 2) { content }
             .padding(2)
-            .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.03)))
-            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Darkroom.hairline))
-    }
-}
-
-struct EmeraldPillStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        let emerald = Color(red: 0.20, green: 0.86, blue: 0.56)
-        return configuration.label
-            .font(.system(size: 11, weight: .semibold))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 3)
-            .foregroundStyle(emerald)
-            .background(Capsule().fill(emerald.opacity(configuration.isPressed ? 0.28 : 0.16)))
-            .overlay(Capsule().strokeBorder(emerald.opacity(0.55)))
-            .contentShape(Rectangle())
-            .shadow(color: emerald.opacity(0.45), radius: 6)
+            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl + 1).fill(Darkroom.well))
     }
 }

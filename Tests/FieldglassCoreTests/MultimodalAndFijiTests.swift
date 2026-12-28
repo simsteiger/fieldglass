@@ -249,7 +249,7 @@ struct MultimodalFijiAndUniversalFormatsTests {
 
         // 2. NRRD .nrrd raw calibrated volume
         let nrrdURL = dir.appendingPathComponent("vol.nrrd")
-        let nrrdHdr = "NRRD0004\ntype: uint16\ndimension: 3\nsizes: 16 12 2\nspacings: 0.325 0.325 1.0\nendian: little\nencoding: raw\n\n"
+        let nrrdHdr = "NRRD0004\ntype: uint16\ndimension: 3\nsizes: 16 12 2\nspacings: 0.325 0.325 1.0\nspace units: \"um\" \"um\" \"um\"\nendian: little\nencoding: raw\n\n"
         var nrrdData = Data(nrrdHdr.utf8)
         for p in 0..<2 {
             for i in 0..<(16 * 12) {
@@ -920,10 +920,12 @@ struct MultimodalFijiAndUniversalFormatsTests {
         #expect(full.objects.map(\.id) == [1, 2, 3])
         #expect(full.objects.map(\.areaPx) == [100, 80, 64])
         #expect(abs(full.objects[0].channels[0].mean - 1000.0) < 1e-6)
-        #expect(abs(full.objects[0].channels[0].intDen - 100_000.0) < 1e-6)
+        #expect(abs(full.objects[0].channels[0].rawIntDen - 100_000.0) < 1e-6)
+        #expect(abs(full.objects[0].channels[0].intDen - 25_000.0) < 1e-6)
         #expect(abs(full.objects[0].channels[1].mean - 2000.0) < 1e-6)
         #expect(abs(full.objects[1].channels[0].mean - 3000.0) < 1e-6)
-        #expect(abs(full.objects[1].channels[1].intDen - 400_000.0) < 1e-6)
+        #expect(abs(full.objects[1].channels[1].rawIntDen - 400_000.0) < 1e-6)
+        #expect(abs(full.objects[1].channels[1].intDen - 100_000.0) < 1e-6)
         #expect(abs(full.objects[2].channels[1].mean - 9000.0) < 1e-6)
         #expect(abs((full.objects[0].areaUm2 ?? 0) - 25.0) < 1e-6)
 

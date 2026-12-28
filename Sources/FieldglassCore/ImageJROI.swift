@@ -64,6 +64,17 @@ public struct ImageJROI: Identifiable, Sendable, Equatable, Codable {
     public var isVisible: Bool
     /// Non-destructive QC flag (highlighted in ROI Manager & included in exports when any ROI is flagged).
     public var isFlagged: Bool
+    /// Marks this ROI as a background region for automatic CTCF (`RawIntDen - Area × BG_Mean`)
+    /// and background-subtracted intensity across ROIs and segmentation masks.
+    public var isBackground: Bool = false
+    /// 1-based Multi-Class Cell Counter class index (`1...8`) when used as a marker cloud; `nil` for regular ROIs.
+    public var counterClass: Int? = nil
+    /// Optional custom label for a Multi-Class Cell Counter class (e.g. `"Positive"`, `"Negative"`, `"Mitotic"`, `"Apoptotic"`).
+    public var counterClassName: String? = nil
+
+    public var isCellCounter: Bool {
+        counterClass != nil
+    }
 
     public init(
         id: UUID = UUID(),
@@ -79,7 +90,10 @@ public struct ImageJROI: Identifiable, Sendable, Equatable, Codable {
         zPosition: Int = 0,
         tPosition: Int = 0,
         isVisible: Bool = true,
-        isFlagged: Bool = false
+        isFlagged: Bool = false,
+        isBackground: Bool = false,
+        counterClass: Int? = nil,
+        counterClassName: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -95,6 +109,9 @@ public struct ImageJROI: Identifiable, Sendable, Equatable, Codable {
         self.tPosition = tPosition
         self.isVisible = isVisible
         self.isFlagged = isFlagged
+        self.isBackground = isBackground
+        self.counterClass = counterClass
+        self.counterClassName = counterClassName
     }
 
     public init(from decoder: Decoder) throws {
@@ -113,6 +130,9 @@ public struct ImageJROI: Identifiable, Sendable, Equatable, Codable {
         tPosition = try c.decodeIfPresent(Int.self, forKey: .tPosition) ?? 0
         isVisible = try c.decodeIfPresent(Bool.self, forKey: .isVisible) ?? true
         isFlagged = try c.decodeIfPresent(Bool.self, forKey: .isFlagged) ?? false
+        isBackground = try c.decodeIfPresent(Bool.self, forKey: .isBackground) ?? false
+        counterClass = try c.decodeIfPresent(Int.self, forKey: .counterClass)
+        counterClassName = try c.decodeIfPresent(String.self, forKey: .counterClassName)
     }
 
     public static func rectangle(name: String, rect: CGRect, colorARGB: UInt32 = 0xFF34D399) -> ImageJROI {
@@ -144,16 +164,128 @@ public struct ImageJROI: Identifiable, Sendable, Equatable, Codable {
         return ImageJROI(name: name, type: .point, bounds: bbox, points: points, strokeColorARGB: colorARGB)
     }
 
+    public static func cellCounter(
+        classIndex: Int,
+        name: String? = nil,
+        points: [CGPoint] = [],
+        colorARGB: UInt32? = nil
+    ) -> ImageJROI {
+        let clampedClass = max(1, min(8, classIndex))
+        let trimmedCustom = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let customLabel: String? = (trimmedCustom?.isEmpty == false) ? trimmedCustom : nil
+        let resolvedName = customLabel ?? CellCounterClassSummary.defaultClassName(forClass: clampedClass)
+        let resolvedColor = colorARGB ?? CellCounterClassSummary.defaultColorARGB(forClass: clampedClass)
+        return ImageJROI(
+            name: resolvedName,
+            type: .point,
+            bounds: Self.boundingBox(of: points),
+            points: points,
+            strokeColorARGB: resolvedColor,
+            counterClass: clampedClass,
+            counterClassName: customLabel
+        )
+    }
+
+    /// Aggregates all Multi-Class Cell Counter ROIs (`counterClass != nil`) into sorted per-class counts and fractions.
+    public static func summarizeCellCounter(rois: [ImageJROI]) -> [CellCounterClassSummary] {
+        struct ClassBucket {
+            var count: Int = 0
+            var roiCount: Int = 0
+            var explicitName: String? = nil
+            var uniformROIName: String? = nil
+            var roiNamesMatch: Bool = true
+            var colorARGB: UInt32 = 0
+        }
+
+        var buckets: [Int: ClassBucket] = [:]
+        for roi in rois {
+            guard let cls = roi.counterClass else { continue }
+            var bucket = buckets[cls] ?? ClassBucket()
+            let contribution: Int
+            switch roi.type {
+            case .point:
+                contribution = roi.points.count
+            case .noRoi:
+                contribution = 0
+            default:
+                contribution = 1
+            }
+            bucket.count += contribution
+            bucket.roiCount += 1
+
+            if bucket.explicitName == nil,
+               let custom = roi.counterClassName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !custom.isEmpty {
+                bucket.explicitName = custom
+            }
+            let trimmedROIName = roi.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if bucket.roiCount == 1 {
+                bucket.uniformROIName = trimmedROIName.isEmpty ? nil : trimmedROIName
+            } else if bucket.uniformROIName != trimmedROIName {
+                bucket.roiNamesMatch = false
+            }
+            if bucket.colorARGB == 0 && roi.strokeColorARGB != 0 {
+                bucket.colorARGB = roi.strokeColorARGB
+            }
+            buckets[cls] = bucket
+        }
+
+        let sortedClasses = buckets.keys.sorted()
+        let totalCount = buckets.values.reduce(0) { $0 + $1.count }
+
+        return sortedClasses.map { cls in
+            let bucket = buckets[cls]!
+            let resolvedName: String
+            if let explicit = bucket.explicitName {
+                resolvedName = explicit
+            } else if bucket.roiNamesMatch, let uniform = bucket.uniformROIName {
+                resolvedName = uniform
+            } else {
+                resolvedName = CellCounterClassSummary.defaultClassName(forClass: cls)
+            }
+            let resolvedColor = bucket.colorARGB != 0
+                ? bucket.colorARGB
+                : CellCounterClassSummary.defaultColorARGB(forClass: cls)
+            let fraction = totalCount > 0 ? Double(bucket.count) / Double(totalCount) : 0.0
+            return CellCounterClassSummary(
+                classIndex: cls,
+                name: resolvedName,
+                colorARGB: resolvedColor,
+                count: bucket.count,
+                fractionOfTotal: fraction
+            )
+        }
+    }
+
+    /// Formats Multi-Class Cell Counter summaries as tidy TSV (default) or CSV (pass `delimiter: ","`).
+    public static func formatCellCounterTSV(rois: [ImageJROI], delimiter: String = "\t") -> String {
+        let summaries = summarizeCellCounter(rois: rois)
+        return CellCounterClassSummary.formatTable(summaries, delimiter: delimiter)
+    }
+
+    /// Formats Multi-Class Cell Counter summaries as tidy CSV.
+    public static func formatCellCounterCSV(rois: [ImageJROI]) -> String {
+        formatCellCounterTSV(rois: rois, delimiter: ",")
+    }
+
     public static func boundingBox(of pts: [CGPoint]) -> CGRect {
-        guard let first = pts.first else { return .zero }
+        let finite = pts.filter { $0.x.isFinite && $0.y.isFinite }
+        guard let first = finite.first else { return .zero }
         var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
-        for p in pts.dropFirst() {
+        for p in finite.dropFirst() {
             if p.x < minX { minX = p.x }
             if p.x > maxX { maxX = p.x }
             if p.y < minY { minY = p.y }
             if p.y > maxY { maxY = p.y }
         }
-        return CGRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
+        let spanX = maxX - minX
+        let spanY = maxY - minY
+        return CGRect(
+            x: minX,
+            y: minY,
+            width: spanX.isFinite ? max(1, spanX) : 1,
+            height: spanY.isFinite ? max(1, spanY) : 1
+        )
     }
 
     public var centroid: CGPoint {
@@ -166,6 +298,99 @@ public struct ImageJROI: Identifiable, Sendable, Equatable, Codable {
             return CGPoint(x: sx / Double(points.count), y: sy / Double(points.count))
         }
         return CGPoint(x: bounds.midX, y: bounds.midY)
+    }
+}
+
+// MARK: - Multi-Class Cell Counter Summary
+
+public struct CellCounterClassSummary: Identifiable, Equatable, Sendable {
+    public var id: Int { classIndex }
+    public let classIndex: Int
+    public let name: String
+    public let colorARGB: UInt32
+    public let count: Int
+    public let fractionOfTotal: Double
+
+    public var percentOfTotal: Double {
+        fractionOfTotal * 100.0
+    }
+
+    public init(
+        classIndex: Int,
+        name: String,
+        colorARGB: UInt32,
+        count: Int,
+        fractionOfTotal: Double
+    ) {
+        self.classIndex = classIndex
+        self.name = name
+        self.colorARGB = colorARGB
+        self.count = count
+        self.fractionOfTotal = fractionOfTotal
+    }
+
+    /// High-contrast 8-class palette (1-based classes `1...8`) for Multi-Class Cell Counter overlays.
+    public static let defaultPaletteARGB: [UInt32] = [
+        0xFF34D399, // Class 1: Emerald
+        0xFFF472B6, // Class 2: Rose Pink
+        0xFF38BDF8, // Class 3: Sky Cyan
+        0xFFFACC15, // Class 4: Gold
+        0xFFFB923C, // Class 5: Amber Orange
+        0xFFA78BFA, // Class 6: Violet
+        0xFF4ADE80, // Class 7: Lime
+        0xFFF87171, // Class 8: Coral Red
+    ]
+
+    public static func defaultColorARGB(forClass classIndex: Int) -> UInt32 {
+        let zeroBased = ((classIndex - 1) % defaultPaletteARGB.count + defaultPaletteARGB.count) % defaultPaletteARGB.count
+        return defaultPaletteARGB[zeroBased]
+    }
+
+    public static func defaultClassName(forClass classIndex: Int) -> String {
+        "Class \(classIndex)"
+    }
+
+    public static func summarize(rois: [ImageJROI]) -> [CellCounterClassSummary] {
+        ImageJROI.summarizeCellCounter(rois: rois)
+    }
+
+    public static func formatTable(_ summaries: [CellCounterClassSummary], delimiter: String = "\t") -> String {
+        func escape(_ value: String) -> String {
+            if delimiter == "," {
+                if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
+                    return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
+                }
+                return value
+            }
+            return value
+                .replacingOccurrences(of: delimiter, with: " ")
+                .replacingOccurrences(of: "\t", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+        }
+
+        let header = ["Class", "Name", "Count", "Fraction", "Percent"]
+        var lines: [String] = [header.map(escape).joined(separator: delimiter)]
+        lines.reserveCapacity(summaries.count + 1)
+        for item in summaries {
+            let cols = [
+                String(item.classIndex),
+                escape(item.name),
+                String(item.count),
+                item.fractionOfTotal.isFinite ? String(format: "%.4f", item.fractionOfTotal) : "",
+                item.percentOfTotal.isFinite ? String(format: "%.2f", item.percentOfTotal) : "",
+            ]
+            lines.append(cols.joined(separator: delimiter))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    public static func formatTSV(rois: [ImageJROI], delimiter: String = "\t") -> String {
+        ImageJROI.formatCellCounterTSV(rois: rois, delimiter: delimiter)
+    }
+
+    public static func formatCSV(rois: [ImageJROI]) -> String {
+        ImageJROI.formatCellCounterCSV(rois: rois)
     }
 }
 
@@ -298,14 +523,62 @@ public enum ImageJROICodec {
 
     // MARK: Encode Single .roi
 
+    private static func safeInt(_ value: Double, fallback: Int = 0) -> Int {
+        guard value.isFinite else { return fallback }
+        let clamped = min(max(value, Double(Int32.min)), Double(Int32.max))
+        return Int(clamped)
+    }
+
+    private static func safeFloat(_ value: Double, fallback: Float = 0) -> Float {
+        guard value.isFinite else { return fallback }
+        let clamped = min(max(value, -Double(Float.greatestFiniteMagnitude)), Double(Float.greatestFiniteMagnitude))
+        return Float(clamped)
+    }
+
     public static func encodeROI(_ roi: ImageJROI) -> Data {
-        let bbox = roi.points.isEmpty ? roi.bounds.standardized : ImageJROI.boundingBox(of: roi.points)
-        let left = Int16(clamping: Int(floor(bbox.minX)))
-        let top = Int16(clamping: Int(floor(bbox.minY)))
-        let right = Int16(clamping: Int(ceil(bbox.maxX)))
-        let bottom = Int16(clamping: Int(ceil(bbox.maxY)))
-        let usePoints = (roi.type != .rect && roi.type != .oval && roi.type != .line && !roi.points.isEmpty)
-        let nCoords = usePoints ? min(roi.points.count, 65535) : 0
+        @inline(__always)
+        func isFinitePoint(_ p: CGPoint) -> Bool {
+            p.x.isFinite && p.y.isFinite
+        }
+
+        var finitePoints = roi.points.filter(isFinitePoint)
+        if roi.type == .point && finitePoints.isEmpty {
+            let c = roi.centroid
+            if isFinitePoint(c) {
+                finitePoints = [c]
+            }
+        }
+
+        let bboxMinX: Double
+        let bboxMinY: Double
+        let bboxMaxX: Double
+        let bboxMaxY: Double
+        if !finitePoints.isEmpty {
+            let bbox = ImageJROI.boundingBox(of: finitePoints)
+            bboxMinX = Double(bbox.minX)
+            bboxMinY = Double(bbox.minY)
+            bboxMaxX = Double(bbox.maxX)
+            bboxMaxY = Double(bbox.maxY)
+        } else {
+            let rawRect = roi.bounds.isNull || roi.bounds.isInfinite ? .zero : roi.bounds.standardized
+            let x0 = Double(rawRect.origin.x)
+            let y0 = Double(rawRect.origin.y)
+            let w = Double(rawRect.size.width)
+            let h = Double(rawRect.size.height)
+            bboxMinX = x0.isFinite ? x0 : 0.0
+            bboxMinY = y0.isFinite ? y0 : 0.0
+            let rawMaxX = (x0.isFinite && w.isFinite) ? (x0 + max(0.0, w)) : bboxMinX
+            let rawMaxY = (y0.isFinite && h.isFinite) ? (y0 + max(0.0, h)) : bboxMinY
+            bboxMaxX = rawMaxX.isFinite ? rawMaxX : bboxMinX
+            bboxMaxY = rawMaxY.isFinite ? rawMaxY : bboxMinY
+        }
+
+        let left = Int16(clamping: safeInt(floor(bboxMinX)))
+        let top = Int16(clamping: safeInt(floor(bboxMinY)))
+        let right = Int16(clamping: safeInt(ceil(bboxMaxX)))
+        let bottom = Int16(clamping: safeInt(ceil(bboxMaxY)))
+        let usePoints = (roi.type != .rect && roi.type != .oval && roi.type != .line && !finitePoints.isEmpty)
+        let nCoords = usePoints ? min(finitePoints.count, 65535) : 0
         let subpixel = true
 
         let coordsBytes = nCoords * 4 + (subpixel ? nCoords * 8 : 0)
@@ -339,15 +612,20 @@ public enum ImageJROICodec {
         putU16(16, UInt16(nCoords))
 
         if roi.type == .line {
-            let s = roi.lineStart ?? roi.points.first ?? CGPoint(x: bbox.minX, y: bbox.minY)
-            let e = roi.lineEnd ?? roi.points.last ?? CGPoint(x: bbox.maxX, y: bbox.maxY)
-            putF32(18, Float(s.x)); putF32(22, Float(s.y))
-            putF32(26, Float(e.x)); putF32(30, Float(e.y))
+            let s = roi.lineStart.flatMap { isFinitePoint($0) ? $0 : nil }
+                ?? finitePoints.first
+                ?? CGPoint(x: bboxMinX, y: bboxMinY)
+            let e = roi.lineEnd.flatMap { isFinitePoint($0) ? $0 : nil }
+                ?? finitePoints.last
+                ?? CGPoint(x: bboxMaxX, y: bboxMaxY)
+            putF32(18, safeFloat(Double(s.x))); putF32(22, safeFloat(Double(s.y)))
+            putF32(26, safeFloat(Double(e.x))); putF32(30, safeFloat(Double(e.y)))
         } else if roi.type == .rect || roi.type == .oval {
-            putF32(18, Float(bbox.minX)); putF32(22, Float(bbox.minY))
-            putF32(26, Float(bbox.width)); putF32(30, Float(bbox.height))
+            putF32(18, safeFloat(bboxMinX)); putF32(22, safeFloat(bboxMinY))
+            putF32(26, safeFloat(max(0.0, bboxMaxX - bboxMinX))); putF32(30, safeFloat(max(0.0, bboxMaxY - bboxMinY)))
         }
-        putU16(34, UInt16(clamping: Int(roi.strokeWidth.rounded())))
+        let safeStroke = roi.strokeWidth.isFinite ? max(0.0, roi.strokeWidth) : 0.0
+        putU16(34, UInt16(clamping: safeInt(safeStroke.rounded())))
         putU32(40, roi.strokeColorARGB)
         putU16(50, optSubPixel)
         putU32(60, UInt32(hdr2Offset))
@@ -357,18 +635,18 @@ public enum ImageJROICodec {
             let base = headerSize
             let subOff = base + nCoords * 4
             for i in 0..<nCoords {
-                let pt = roi.points[i]
-                putI16(base + i * 2, Int16(clamping: Int(pt.x.rounded()) - Int(left)))
-                putI16(base + nCoords * 2 + i * 2, Int16(clamping: Int(pt.y.rounded()) - Int(top)))
-                putF32(subOff + i * 4, Float(pt.x))
-                putF32(subOff + nCoords * 4 + i * 4, Float(pt.y))
+                let pt = finitePoints[i]
+                putI16(base + i * 2, Int16(clamping: safeInt(Double(pt.x).rounded()) - Int(left)))
+                putI16(base + nCoords * 2 + i * 2, Int16(clamping: safeInt(Double(pt.y).rounded()) - Int(top)))
+                putF32(subOff + i * 4, safeFloat(Double(pt.x)))
+                putF32(subOff + nCoords * 4 + i * 4, safeFloat(Double(pt.y)))
             }
         }
 
         // Header 2 (64 bytes)
-        putU32(hdr2Offset + 4, UInt32(max(0, roi.cPosition)))
-        putU32(hdr2Offset + 8, UInt32(max(0, roi.zPosition)))
-        putU32(hdr2Offset + 12, UInt32(max(0, roi.tPosition)))
+        putU32(hdr2Offset + 4, UInt32(clamping: max(0, roi.cPosition)))
+        putU32(hdr2Offset + 8, UInt32(clamping: max(0, roi.zPosition)))
+        putU32(hdr2Offset + 12, UInt32(clamping: max(0, roi.tPosition)))
         if !nameUTF16.isEmpty {
             putU32(hdr2Offset + 16, UInt32(nameOffset))
             putU32(hdr2Offset + 20, UInt32(nameUTF16.count))
@@ -410,7 +688,7 @@ public enum ImageJROICodec {
             try encodeROI(first).write(to: url, options: .atomic)
             return
         }
-        let zipData = encodeROIZip(rois)
+        let zipData = try encodeROIZip(rois)
         try zipData.write(to: url, options: .atomic)
     }
 
@@ -440,10 +718,14 @@ public enum ImageJROICodec {
             }
         }
         guard eocd >= 0 else { throw ImageJROIError.zipError("Missing ZIP End-of-Central-Directory signature") }
+        let maxSingleEntryBytes = 64 * 1024 * 1024
+        let maxTotalDecodedBytes = 256 * 1024 * 1024
+        var totalDecodedBytes = 0
+
         let entryCount = Int(le16(eocd + 10))
         var cdOff = Int(le32(eocd + 16))
         var out: [ImageJROI] = []
-        out.reserveCapacity(entryCount)
+        out.reserveCapacity(min(entryCount, 4096))
 
         for _ in 0..<entryCount {
             guard cdOff + 46 <= n, le32(cdOff) == 0x02014B50 else { break }
@@ -460,26 +742,47 @@ public enum ImageJROICodec {
 
             guard entryName.lowercased().hasSuffix(".roi"),
                   !entryName.hasPrefix("__MACOSX/"),
-                  localOff + 30 <= n,
+                  localOff >= 0,
+                  localOff <= n - 30,
                   le32(localOff) == 0x04034B50 else { continue }
 
             let lNameLen = Int(le16(localOff + 26))
             let lExtraLen = Int(le16(localOff + 28))
             let payloadStart = localOff + 30 + lNameLen + lExtraLen
+            guard payloadStart <= n, compSize >= 0, compSize <= n - payloadStart else { continue }
             let payloadEnd = payloadStart + compSize
-            guard payloadEnd <= n else { continue }
 
             let rawEntry: Data
             if method == 0 {
+                guard compSize <= maxSingleEntryBytes else {
+                    throw ImageJROIError.zipError("ROI ZIP entry '\(entryName)' exceeds 64 MB maximum uncompressed size.")
+                }
+                guard totalDecodedBytes <= maxTotalDecodedBytes - compSize else {
+                    throw ImageJROIError.zipError("ROI ZIP archive exceeds 256 MB maximum cumulative uncompressed size.")
+                }
+                totalDecodedBytes += compSize
                 rawEntry = Data(bytes[payloadStart..<payloadEnd])
             } else if method == 8 {
+                guard uncompSize >= 0, uncompSize <= maxSingleEntryBytes else {
+                    throw ImageJROIError.zipError("ROI ZIP entry '\(entryName)' declares uncompressed size exceeding 64 MB limit.")
+                }
                 let dstCap = max(uncompSize, 64)
+                guard dstCap <= maxSingleEntryBytes else {
+                    throw ImageJROIError.zipError("ROI ZIP entry '\(entryName)' exceeds 64 MB maximum uncompressed size.")
+                }
+                guard totalDecodedBytes <= maxTotalDecodedBytes - dstCap else {
+                    throw ImageJROIError.zipError("ROI ZIP archive exceeds 256 MB maximum cumulative uncompressed size.")
+                }
                 var dst = [UInt8](repeating: 0, count: dstCap)
                 let decodedCount = bytes[payloadStart..<payloadEnd].withUnsafeBytes { srcRaw -> Int in
                     guard let sPtr = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
                     return compression_decode_buffer(&dst, dstCap, sPtr, compSize, nil, COMPRESSION_ZLIB)
                 }
                 guard decodedCount > 0 else { continue }
+                guard decodedCount <= maxSingleEntryBytes, totalDecodedBytes <= maxTotalDecodedBytes - decodedCount else {
+                    throw ImageJROIError.zipError("ROI ZIP archive exceeds 256 MB maximum cumulative uncompressed size.")
+                }
+                totalDecodedBytes += decodedCount
                 rawEntry = Data(dst.prefix(decodedCount))
             } else {
                 continue
@@ -493,7 +796,10 @@ public enum ImageJROICodec {
     }
 
     /// Encodes a standard Fiji-compatible `RoiSet.zip` archive (uncompressed STORE entries with valid CRC-32).
-    public static func encodeROIZip(_ rois: [ImageJROI]) -> Data {
+    public static func encodeROIZip(_ rois: [ImageJROI]) throws -> Data {
+        guard rois.count <= Int(UInt16.max) else {
+            throw ImageJROIError.zipError("RoiSet.zip supports at most \(UInt16.max) ROIs (got \(rois.count)).")
+        }
         var archive = Data()
         var centralDir = Data()
         var usedNames = Set<String>()
@@ -519,6 +825,15 @@ public enum ImageJROICodec {
 
             let payload = encodeROI(roi)
             let nameBytes = Array(entryName.utf8)
+            guard nameBytes.count <= Int(UInt16.max) else {
+                throw ImageJROIError.zipError("ROI entry name exceeds ZIP \(UInt16.max)-byte limit (\(nameBytes.count) bytes).")
+            }
+            guard payload.count <= Int(UInt32.max) else {
+                throw ImageJROIError.zipError("Encoded ROI payload exceeds ZIP32 4 GB entry limit.")
+            }
+            guard archive.count <= Int(UInt32.max) else {
+                throw ImageJROIError.zipError("RoiSet.zip archive exceeds ZIP32 4 GB offset limit.")
+            }
             let crc = crc32(payload)
             let localOffset = UInt32(archive.count)
 
@@ -554,6 +869,9 @@ public enum ImageJROICodec {
             centralDir.append(contentsOf: nameBytes)
         }
 
+        guard archive.count <= Int(UInt32.max), centralDir.count <= Int(UInt32.max) else {
+            throw ImageJROIError.zipError("RoiSet.zip central directory exceeds ZIP32 4 GB limit.")
+        }
         let cdOffset = UInt32(archive.count)
         let cdSize = UInt32(centralDir.count)
         archive.append(centralDir)

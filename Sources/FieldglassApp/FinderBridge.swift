@@ -273,27 +273,120 @@ enum FijiBridge {
         return stagedList
     }
 
+    /// Escapes a string for ImageJ double-quoted macro literals (including `\r` and `\n` to prevent macro injection).
+    static func escapeMacroString(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+    }
+
+    /// Strips line breaks from text placed inside single-line `//` macro comments.
+    static func sanitizeMacroComment(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+    }
+
+    struct BracketSafePathResult: Sendable {
+        let url: URL
+        let warning: String?
+    }
+
+    /// ImageJ's `[...]` macro option parser terminates at the first literal `]` character (backslash escaping
+    /// does not work). When a path passed inside `[...]` contains `]`, stages a clean temporary symlink
+    /// without `]` (preferring a parent-directory symlink when the filename itself is clean so output files
+    /// and multi-file formats resolve directly in the real folder).
+    static func stageBracketSafeURL(_ url: URL, mustExist: Bool = true) -> BracketSafePathResult {
+        let std = url.standardizedFileURL
+        guard std.path.contains("]") else {
+            return BracketSafePathResult(url: std, warning: nil)
+        }
+        let fm = FileManager.default
+        let linksRoot = fm.temporaryDirectory.appendingPathComponent("FieldglassFijiLinks", isDirectory: true)
+        do {
+            try fm.createDirectory(at: linksRoot, withIntermediateDirectories: true)
+            pruneOldBracketSymlinks(in: linksRoot, olderThanSeconds: 24 * 3600)
+            let tag = UUID().uuidString.prefix(8)
+            let fileName = std.lastPathComponent
+            if !fileName.contains("]") {
+                let parentDir = std.deletingLastPathComponent()
+                let dirLink = linksRoot.appendingPathComponent("dir_\(tag)", isDirectory: false)
+                try fm.createSymbolicLink(at: dirLink, withDestinationURL: parentDir)
+                let mapped = dirLink.appendingPathComponent(fileName)
+                if !mapped.path.contains("]") {
+                    return BracketSafePathResult(url: mapped, warning: nil)
+                }
+            }
+            if !mustExist && !fm.fileExists(atPath: std.path) {
+                return BracketSafePathResult(
+                    url: std,
+                    warning: "Filename “\(fileName)” contains ']', which ImageJ bracket parameters cannot parse safely. Rename without ']'."
+                )
+            }
+            let ext = std.pathExtension
+            let rawStem = ext.isEmpty ? fileName : String(fileName.dropLast(ext.count + 1))
+            let cleanStem = rawStem
+                .replacingOccurrences(of: "]", with: "_")
+                .replacingOccurrences(of: "[", with: "_")
+            let cleanName = ext.isEmpty ? cleanStem : "\(cleanStem).\(ext)"
+            let fileDir = linksRoot.appendingPathComponent("file_\(tag)", isDirectory: true)
+            try fm.createDirectory(at: fileDir, withIntermediateDirectories: true)
+            let fileLink = fileDir.appendingPathComponent(cleanName.isEmpty ? "file" : cleanName)
+            try fm.createSymbolicLink(at: fileLink, withDestinationURL: std)
+            if !fileLink.path.contains("]") {
+                return BracketSafePathResult(url: fileLink, warning: nil)
+            }
+            return BracketSafePathResult(
+                url: std,
+                warning: "Could not stage a ']-free' temporary path for \(fileName); Fiji may fail to parse the bracket parameter."
+            )
+        } catch {
+            return BracketSafePathResult(
+                url: std,
+                warning: "Could not stage temporary symlink for path containing ']' (\(std.lastPathComponent)): \(error.localizedDescription)"
+            )
+        }
+    }
+
+    private static func pruneOldBracketSymlinks(in root: URL, olderThanSeconds maxAge: TimeInterval) {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        for entry in entries {
+            let vals = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+            let stamp = vals?.contentModificationDate ?? vals?.creationDate ?? .distantPast
+            if stamp < cutoff {
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
+
     /// Generates an ImageJ macro that opens TIFFs, OME-TIFFs, BigTIFFs, multi-file stacks, or Imaris `.ims`
     /// cleanly (using Bio-Formats windowless `series_1` for `.ims`/proprietary/BigTIFF) and restores Fieldglass B/W + LUTs + ROIs.
     static func buildMacro(for request: FijiOpenRequest, fijiAppURL: URL? = nil) -> String {
         func esc(_ path: String) -> String {
-            path.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
+            escapeMacroString(path)
         }
-        func escBF(_ path: String) -> String {
-            path.replacingOccurrences(of: "]", with: "\\]")
+        func bracketPath(_ url: URL) -> String {
+            let safe = stageBracketSafeURL(url, mustExist: true).url
+            return esc(safe.path).replacingOccurrences(of: "]", with: "\\]")
         }
         func needsBioFormats(_ url: URL) -> Bool {
             bioFormatsExtensions.contains(url.pathExtension.lowercased())
         }
 
         var lines: [String] = []
-        lines.append("// Auto-generated by Fieldglass for \(request.title)")
+        lines.append("// Auto-generated by Fieldglass for \(sanitizeMacroComment(request.title))")
 
         if request.urls.count == 1 {
             let url = request.urls[0]
             if needsBioFormats(url) {
-                lines.append("run(\"Bio-Formats Importer\", \"open=[\(escBF(url.path))] color_mode=Composite rois_import=[ROI manager] view=Hyperstack stack_order=XYCZT series_1\");")
+                lines.append("run(\"Bio-Formats Importer\", \"open=[\(bracketPath(url))] color_mode=Composite rois_import=[ROI manager] view=Hyperstack stack_order=XYCZT series_1\");")
             } else {
                 lines.append("open(\"\(esc(url.path))\");")
             }
@@ -306,7 +399,7 @@ enum FijiBridge {
             let fallbackSlots = [3, 2, 6, 5, 1, 7, 4]
             for (idx, url) in request.urls.enumerated() {
                 if needsBioFormats(url) {
-                    lines.append("run(\"Bio-Formats Importer\", \"open=[\(escBF(url.path))] color_mode=Grayscale view=Hyperstack stack_order=XYCZT series_1\");")
+                    lines.append("run(\"Bio-Formats Importer\", \"open=[\(bracketPath(url))] color_mode=Grayscale view=Hyperstack stack_order=XYCZT series_1\");")
                 } else {
                     lines.append("open(\"\(esc(url.path))\");")
                 }
@@ -335,7 +428,7 @@ enum FijiBridge {
         } else {
             for url in request.urls {
                 if needsBioFormats(url) {
-                    lines.append("run(\"Bio-Formats Importer\", \"open=[\(escBF(url.path))] color_mode=Composite rois_import=[ROI manager] view=Hyperstack stack_order=XYCZT series_1\");")
+                    lines.append("run(\"Bio-Formats Importer\", \"open=[\(bracketPath(url))] color_mode=Composite rois_import=[ROI manager] view=Hyperstack stack_order=XYCZT series_1\");")
                 } else {
                     lines.append("open(\"\(esc(url.path))\");")
                 }
@@ -481,9 +574,7 @@ enum FijiBridge {
 
     private static func appendROISetup(_ lines: inout [String], roiSetURL: URL?) {
         guard let roiURL = roiSetURL else { return }
-        let escaped = roiURL.path
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
+        let escaped = escapeMacroString(roiURL.path)
         lines.append("roiManager(\"Reset\");")
         lines.append("roiManager(\"Open\", \"\(escaped)\");")
         lines.append("roiManager(\"Show All with labels\");")
@@ -510,6 +601,20 @@ enum FijiBridge {
     }
 
     private static var lastColdLaunchAt: Date?
+
+    static func recordColdLaunch() {
+        lastColdLaunchAt = Date()
+    }
+
+    static func isWithinColdStartGrace(for existingFiji: NSRunningApplication?) -> Bool {
+        if let coldAt = lastColdLaunchAt, Date().timeIntervalSince(coldAt) < 7.0 {
+            return true
+        }
+        if let launchDate = existingFiji?.launchDate, Date().timeIntervalSince(launchDate) < 10.0 {
+            return true
+        }
+        return false
+    }
 
     /// Deletes stale `ImageJ-<user>*.stub` files left behind by previously quit/crashed Fiji processes.
     /// Critical because ImageJ2's `SingleInstance.sendArguments()` skips `startServer()` if a stale stub exists on disk!
@@ -593,33 +698,54 @@ enum FijiBridge {
         }
 
         let existingFiji = runningFijiApp()
+
+        // Fiji is already running! Check for its live RMI stub first.
+        if let existingFiji, let liveStub = findLiveSingleInstanceStub(for: existingFiji, port: 7) {
+            spawnFijiMacro(app: app, request: request, existingFiji: existingFiji, liveStub: liveStub, report: report)
+            return
+        }
+
+        // Check cold-start grace BEFORE treating `existingFiji == nil` as a fresh cold launch so rapid
+        // double-clicks during Fiji's initial JVM boot (before NSRunningApplication registers) never
+        // purge stubs or spawn a duplicate Fiji process (matches FijiLiveBridge.swift).
+        if isWithinColdStartGrace(for: existingFiji) {
+            report("Waiting for Fiji startup to complete…", false)
+            Task { @MainActor in
+                for _ in 0..<30 {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    let running = runningFijiApp()
+                    if running == nil {
+                        if isWithinColdStartGrace(for: nil) {
+                            continue
+                        }
+                        purgeStaleSingleInstanceStubs(port: 7)
+                        lastColdLaunchAt = Date()
+                        spawnFijiMacro(app: app, request: request, existingFiji: nil, liveStub: nil, report: report)
+                        return
+                    }
+                    if let stub = findLiveSingleInstanceStub(for: running, port: 7) {
+                        spawnFijiMacro(app: app, request: request, existingFiji: running, liveStub: stub, report: report)
+                        return
+                    }
+                }
+                if let running = runningFijiApp() {
+                    openViaWorkspaceSingleInstance(app: app, existingFiji: running, request: request, report: report)
+                } else if !isWithinColdStartGrace(for: nil) {
+                    purgeStaleSingleInstanceStubs(port: 7)
+                    lastColdLaunchAt = Date()
+                    spawnFijiMacro(app: app, request: request, existingFiji: nil, liveStub: nil, report: report)
+                } else {
+                    openViaWorkspaceSingleInstance(app: app, existingFiji: nil, request: request, report: report)
+                }
+            }
+            return
+        }
+
         if existingFiji == nil {
             // Clean up any leftover read-only stale stub before cold-starting Fiji so SingleInstance.startServer() succeeds!
             purgeStaleSingleInstanceStubs(port: 7)
             lastColdLaunchAt = Date()
             spawnFijiMacro(app: app, request: request, existingFiji: nil, liveStub: nil, report: report)
-            return
-        }
-
-        // Fiji is already running! Check for its live RMI stub.
-        if let liveStub = findLiveSingleInstanceStub(for: existingFiji, port: 7) {
-            spawnFijiMacro(app: app, request: request, existingFiji: existingFiji, liveStub: liveStub, report: report)
-            return
-        }
-
-        // If we JUST cold-launched Fiji moments ago, wait briefly for its JVM to publish the SingleInstance stub!
-        if let coldAt = lastColdLaunchAt, Date().timeIntervalSince(coldAt) < 7.0 {
-            report("Waiting for Fiji startup to complete…", false)
-            Task { @MainActor in
-                for _ in 0..<24 {
-                    try? await Task.sleep(for: .milliseconds(250))
-                    if let fiji = runningFijiApp(), let stub = findLiveSingleInstanceStub(for: fiji, port: 7) {
-                        spawnFijiMacro(app: app, request: request, existingFiji: fiji, liveStub: stub, report: report)
-                        return
-                    }
-                }
-                openViaWorkspaceSingleInstance(app: app, existingFiji: runningFijiApp(), request: request, report: report)
-            }
             return
         }
 
@@ -638,7 +764,31 @@ enum FijiBridge {
             openViaWorkspaceSingleInstance(app: app, existingFiji: existingFiji, request: request, report: report)
             return
         }
-        let macroText = buildMacro(for: request, fijiAppURL: app)
+        var stagedURLs: [URL] = []
+        var bracketWarnings: [String] = []
+        for url in request.urls {
+            if bioFormatsExtensions.contains(url.pathExtension.lowercased()), url.path.contains("]") {
+                let staged = stageBracketSafeURL(url, mustExist: true)
+                stagedURLs.append(staged.url)
+                if let w = staged.warning { bracketWarnings.append(w) }
+            } else {
+                stagedURLs.append(url)
+            }
+        }
+        if let firstWarning = bracketWarnings.first {
+            report(firstWarning, true)
+            return
+        }
+        let effectiveRequest = FijiOpenRequest(
+            urls: stagedURLs,
+            title: request.title,
+            channels: request.channels,
+            physicalSizeXUm: request.physicalSizeXUm,
+            currentZOneBased: request.currentZOneBased,
+            isLabelMask: request.isLabelMask,
+            roiSetURL: request.roiSetURL
+        )
+        let macroText = buildMacro(for: effectiveRequest, fijiAppURL: app)
         let macroURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("fieldglass-fiji-\(UUID().uuidString.prefix(8)).ijm")
         do {

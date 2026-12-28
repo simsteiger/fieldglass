@@ -42,6 +42,34 @@ public struct RadialSymmetryParams: Sendable, Equatable, Codable {
     }
 }
 
+/// Detailed detection result from `RadialSymmetrySpotCaller.detectWithMetadata(...)`
+/// surfacing per-channel cap truncation telemetry so callers and UI know immediately when detections were capped.
+public struct RadialSymmetryDetectionResult: Sendable, Equatable {
+    public let dataset: SpotiflowDataset
+    /// `true` when at least one channel exceeded `maxSpotsPerChannelLimit` and lower-DoG candidates were discarded.
+    public let isTruncated: Bool
+    /// Active per-channel detection cap applied during this run (`params.maxSpots`, default `50_000`).
+    public let maxSpotsPerChannelLimit: Int
+    /// Pre-truncation candidate counts keyed by channel label for every channel that hit `maxSpotsPerChannelLimit`.
+    public let truncatedChannels: [String: Int]
+    /// Total number of detected candidates discarded across all channels due to `maxSpotsPerChannelLimit`.
+    public let discardedSpotCount: Int
+
+    public init(
+        dataset: SpotiflowDataset,
+        isTruncated: Bool = false,
+        maxSpotsPerChannelLimit: Int = 50_000,
+        truncatedChannels: [String: Int] = [:],
+        discardedSpotCount: Int = 0
+    ) {
+        self.dataset = dataset
+        self.isTruncated = isTruncated
+        self.maxSpotsPerChannelLimit = maxSpotsPerChannelLimit
+        self.truncatedChannels = truncatedChannels
+        self.discardedSpotCount = discardedSpotCount
+    }
+}
+
 /// Pure Swift 6 (`Sendable`, zero external dependencies) 2D Difference-of-Gaussians (DoG) +
 /// Radial Symmetry Subpixel Spot Caller running directly on loaded `TIFFPlane` buffers,
 /// with exact Rect, Oval, and Polygon `[ROIScopeGeometry]` scoping and RS-FISH CSV round-tripping.
@@ -56,8 +84,31 @@ public enum RadialSymmetrySpotCaller {
         params: RadialSymmetryParams = .init(),
         showRaw: Bool = false,
         rois: [ROIScopeGeometry] = [],
-        maskPlane: TIFFPlane? = nil
+        maskPlane: TIFFPlane? = nil,
+        maskPlane32: MaskPlane? = nil
     ) -> SpotiflowDataset {
+        detectWithMetadata(
+            bundle: bundle,
+            channelIndices: channelIndices,
+            params: params,
+            showRaw: showRaw,
+            rois: rois,
+            maskPlane: maskPlane,
+            maskPlane32: maskPlane32
+        ).dataset
+    }
+
+    /// Detects diffraction-limited fluorescence spots across `channelIndices` of `bundle` and returns
+    /// both the `SpotiflowDataset` and truncation telemetry (`isTruncated`, `maxSpotsPerChannelLimit`).
+    public static func detectWithMetadata(
+        bundle: ChannelBundle,
+        channelIndices: [Int],
+        params: RadialSymmetryParams = .init(),
+        showRaw: Bool = false,
+        rois: [ROIScopeGeometry] = [],
+        maskPlane: TIFFPlane? = nil,
+        maskPlane32: MaskPlane? = nil
+    ) -> RadialSymmetryDetectionResult {
         let width = bundle.width
         let height = bundle.height
 
@@ -77,12 +128,16 @@ public enum RadialSymmetrySpotCaller {
         let modelTag = String(format: "RS-FISH (DoG+RS σ=%.1f)", sigma1)
 
         guard width > 0, height > 0, !validIndices.isEmpty else {
-            return SpotiflowDataset(
-                sourceDirectory: bundle.sourceDirectory,
-                channels: [],
-                spots: [],
-                defaultThreshold: 0.5,
-                modelName: modelTag
+            return RadialSymmetryDetectionResult(
+                dataset: SpotiflowDataset(
+                    sourceDirectory: bundle.sourceDirectory,
+                    channels: [],
+                    spots: [],
+                    defaultThreshold: 0.5,
+                    modelName: modelTag
+                ),
+                isTruncated: false,
+                maxSpotsPerChannelLimit: maxPerChannel
             )
         }
 
@@ -136,12 +191,16 @@ public enum RadialSymmetrySpotCaller {
                 }
             }
             guard uMaxX > uMinX, uMaxY > uMinY else {
-                return SpotiflowDataset(
-                    sourceDirectory: bundle.sourceDirectory,
-                    channels: [],
-                    spots: [],
-                    defaultThreshold: 0.5,
-                    modelName: modelTag
+                return RadialSymmetryDetectionResult(
+                    dataset: SpotiflowDataset(
+                        sourceDirectory: bundle.sourceDirectory,
+                        channels: [],
+                        spots: [],
+                        defaultThreshold: 0.5,
+                        modelName: modelTag
+                    ),
+                    isTruncated: false,
+                    maxSpotsPerChannelLimit: maxPerChannel
                 )
             }
             let pad = max(maxKernelRadius, zeroPadRadius, ringRadius) + max(minDist, supportR) + 2
@@ -170,22 +229,35 @@ public enum RadialSymmetrySpotCaller {
                 }
             }
             guard activeCount > 0 else {
-                return SpotiflowDataset(
-                    sourceDirectory: bundle.sourceDirectory,
-                    channels: [],
-                    spots: [],
-                    defaultThreshold: 0.5,
-                    modelName: modelTag
+                return RadialSymmetryDetectionResult(
+                    dataset: SpotiflowDataset(
+                        sourceDirectory: bundle.sourceDirectory,
+                        channels: [],
+                        spots: [],
+                        defaultThreshold: 0.5,
+                        modelName: modelTag
+                    ),
+                    isTruncated: false,
+                    maxSpotsPerChannelLimit: maxPerChannel
                 )
             }
             activeMask = mask
         }
 
-        let effectiveMask: TIFFPlane? = {
+        let effectiveMask32: MaskPlane? = {
+            if let m32 = maskPlane32, m32.width == width, m32.height == height { return m32 }
+            if maskPlane == nil, let bm32 = bundle.maskPlane32, bm32.width == width, bm32.height == height {
+                return bm32
+            }
+            return nil
+        }()
+        let effectiveMask16: TIFFPlane? = {
+            guard effectiveMask32 == nil else { return nil }
             let candidate = maskPlane ?? bundle.maskPlane
             if let m = candidate, m.width == width, m.height == height { return m }
             return nil
         }()
+        let hasEffectiveMask = (effectiveMask32 != nil || effectiveMask16 != nil)
 
         let zCoordinate: Double? = {
             guard let dims = bundle.stackDimensions, dims.hasZ, !dims.isMIP else { return nil }
@@ -202,6 +274,9 @@ public enum RadialSymmetrySpotCaller {
         var allSpots: [SpotiflowSpot] = []
         var summaries: [SpotiflowChannelSummary] = []
         var nextID = 1
+        var isTruncated = false
+        var truncatedChannels: [String: Int] = [:]
+        var discardedSpotCount = 0
 
         for chIdx in validIndices {
             let ch = bundle.channels[chIdx]
@@ -510,6 +585,10 @@ public enum RadialSymmetrySpotCaller {
             }
 
             if candidates.count > maxPerChannel {
+                let rawCount = candidates.count
+                isTruncated = true
+                truncatedChannels[ch.label] = rawCount
+                discardedSpotCount += (rawCount - maxPerChannel)
                 candidates.sort { $0.dog > $1.dog }
                 candidates.removeSubrange(maxPerChannel..<candidates.count)
             }
@@ -527,8 +606,15 @@ public enum RadialSymmetrySpotCaller {
 
                 let ix = min(max(Int(cand.x.rounded()), 0), width - 1)
                 let iy = min(max(Int(cand.y.rounded()), 0), height - 1)
-                let rawCell = effectiveMask?.sample(x: ix, y: iy)
-                let cellID: UInt16? = (rawCell ?? 0) > 0 ? rawCell : nil
+                let rawCell: UInt32
+                if let m32 = effectiveMask32 {
+                    rawCell = m32.maskLabel32(atX: ix, y: iy)
+                } else if let m16 = effectiveMask16 {
+                    rawCell = m16.maskLabel32(atX: ix, y: iy)
+                } else {
+                    rawCell = 0
+                }
+                let cellID: UInt32? = rawCell > 0 ? rawCell : nil
                 let peak = sampleLocalPeak(plane: plane, cx: ix, cy: iy)
 
                 allSpots.append(SpotiflowSpot(
@@ -546,7 +632,7 @@ public enum RadialSymmetrySpotCaller {
                 chProbs.append(prob)
                 if cellID != nil {
                     inCells += 1
-                } else if effectiveMask != nil {
+                } else if hasEffectiveMask {
                     outCells += 1
                 }
             }
@@ -569,8 +655,8 @@ public enum RadialSymmetrySpotCaller {
         }
 
         // Per-cell counts + dense 64×64 cluster finder (matches SpotiflowReader conventions).
-        var perCell: [UInt16: [Int: Int]] = [:]
-        var totalPerCell: [UInt16: Int] = [:]
+        var perCell: [UInt32: [Int: Int]] = [:]
+        var totalPerCell: [UInt32: Int] = [:]
         let binSize = 64.0
         var bins: [Int64: (count: Int, sumX: Double, sumY: Double)] = [:]
 
@@ -598,7 +684,10 @@ public enum RadialSymmetrySpotCaller {
             )
         }
 
-        return SpotiflowDataset(
+        let finalModelTag = isTruncated
+            ? String(format: "RS-FISH (DoG+RS σ=%.1f, capped at %d/ch)", sigma1, maxPerChannel)
+            : modelTag
+        let dataset = SpotiflowDataset(
             sourceDirectory: bundle.sourceDirectory,
             channels: summaries.sorted { ($0.wavelengthNm ?? 9999) < ($1.wavelengthNm ?? 9999) },
             spots: allSpots,
@@ -606,7 +695,14 @@ public enum RadialSymmetrySpotCaller {
             spotsPerCell: perCell,
             totalSpotsPerCell: totalPerCell,
             denseCluster: denseCluster,
-            modelName: modelTag
+            modelName: finalModelTag
+        )
+        return RadialSymmetryDetectionResult(
+            dataset: dataset,
+            isTruncated: isTruncated,
+            maxSpotsPerChannelLimit: maxPerChannel,
+            truncatedChannels: truncatedChannels,
+            discardedSpotCount: discardedSpotCount
         )
     }
 
@@ -617,7 +713,9 @@ public enum RadialSymmetrySpotCaller {
     public static func formatRSFishCSV(
         spots: [SpotiflowSpot],
         zIndex: Int = 0,
-        channelIndexByLabel: [String: Int] = [:]
+        channelIndexByLabel: [String: Int] = [:],
+        overviewScaleX: Double = 1.0,
+        overviewScaleY: Double = 1.0
     ) -> String {
         var fallbackMap: [String: Int] = [:]
         var nextChannel = 1
@@ -641,6 +739,8 @@ public enum RadialSymmetrySpotCaller {
         lines.append("x,y,z,t,c,intensity")
 
         let defaultZ = Double(zIndex)
+        let sx = (overviewScaleX.isFinite && overviewScaleX > 0) ? overviewScaleX : 1.0
+        let sy = (overviewScaleY.isFinite && overviewScaleY > 0) ? overviewScaleY : 1.0
         for s in spots {
             let c: Int
             if let mapped = channelIndexByLabel[s.channelLabel], mapped > 0 {
@@ -651,7 +751,9 @@ public enum RadialSymmetrySpotCaller {
             }
             let z = s.zPx ?? defaultZ
             let intensity = s.peakIntensity.map(Double.init) ?? s.probability
-            lines.append(String(format: "%.4f,%.4f,%.4f,1,%d,%.4f", s.xPx, s.yPx, z, c, intensity))
+            let xOut = sx == 1.0 ? s.xPx : ((s.xPx + 0.5) * sx - 0.5)
+            let yOut = sy == 1.0 ? s.yPx : ((s.yPx + 0.5) * sy - 0.5)
+            lines.append(String(format: "%.4f,%.4f,%.4f,1,%d,%.4f", xOut, yOut, z, c, intensity))
         }
         return lines.joined(separator: "\n") + "\n"
     }
@@ -662,9 +764,17 @@ public enum RadialSymmetrySpotCaller {
         spots: [SpotiflowSpot],
         to url: URL,
         zIndex: Int = 0,
-        channelIndexByLabel: [String: Int] = [:]
+        channelIndexByLabel: [String: Int] = [:],
+        overviewScaleX: Double = 1.0,
+        overviewScaleY: Double = 1.0
     ) throws {
-        let csv = formatRSFishCSV(spots: spots, zIndex: zIndex, channelIndexByLabel: channelIndexByLabel)
+        let csv = formatRSFishCSV(
+            spots: spots,
+            zIndex: zIndex,
+            channelIndexByLabel: channelIndexByLabel,
+            overviewScaleX: overviewScaleX,
+            overviewScaleY: overviewScaleY
+        )
         let parentDir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
         try csv.write(to: url, atomically: true, encoding: .utf8)
@@ -1058,5 +1168,129 @@ public enum RadialSymmetrySpotCaller {
             }
         }
         return best
+    }
+}
+
+// MARK: - Subpixel 3×3 Quadratic Peak Refiner (Manual Spot Snapping)
+
+/// Result of finding the brightest local pixel around a seed point and fitting a 3×3
+/// quadratic (parabolic) subpixel peak along X and Y.
+public struct RefinedPeakResult: Sendable, Equatable {
+    public let x: Double
+    public let y: Double
+    public let peakX: Int
+    public let peakY: Int
+    public let peakIntensity: UInt16
+
+    public init(x: Double, y: Double, peakX: Int, peakY: Int, peakIntensity: UInt16) {
+        self.x = x
+        self.y = y
+        self.peakX = peakX
+        self.peakY = peakY
+        self.peakIntensity = peakIntensity
+    }
+}
+
+public enum SubpixelPeakRefiner: Sendable {
+    /// Searches `±searchRadiusPx` around `(nearX, nearY)` in `plane` for the brightest local pixel,
+    /// then applies 3×3 1D parabolic (quadratic) subpixel refinement `(dx, dy) ∈ [-0.5, 0.5]`.
+    public static func refinePeak(
+        in plane: TIFFPlane,
+        nearX: Double,
+        nearY: Double,
+        searchRadiusPx: Int = 4
+    ) -> RefinedPeakResult? {
+        refinePeak(
+            pixels: plane.pixels,
+            width: plane.width,
+            height: plane.height,
+            nearX: nearX,
+            nearY: nearY,
+            searchRadiusPx: searchRadiusPx
+        )
+    }
+
+    /// Pure pixel-buffer overload for fast local peak search + 3×3 parabolic subpixel refinement.
+    public static func refinePeak(
+        pixels: [UInt16],
+        width: Int,
+        height: Int,
+        nearX: Double,
+        nearY: Double,
+        searchRadiusPx: Int = 4
+    ) -> RefinedPeakResult? {
+        guard width > 0, height > 0, pixels.count >= width * height,
+              nearX.isFinite, nearY.isFinite else {
+            return nil
+        }
+
+        let r = max(0, searchRadiusPx)
+        let cx = min(max(Int(nearX.rounded()), 0), width - 1)
+        let cy = min(max(Int(nearY.rounded()), 0), height - 1)
+        let x0 = max(0, cx - r)
+        let x1 = min(width - 1, cx + r)
+        let y0 = max(0, cy - r)
+        let y1 = min(height - 1, cy + r)
+
+        var bestX = cx
+        var bestY = cy
+        var bestVal = pixels[cy * width + cx]
+        var bestDist2 = (Double(cx) - nearX) * (Double(cx) - nearX) + (Double(cy) - nearY) * (Double(cy) - nearY)
+
+        for y in y0...y1 {
+            let rowOff = y * width
+            let dy = Double(y) - nearY
+            for x in x0...x1 {
+                let v = pixels[rowOff + x]
+                if v > bestVal {
+                    bestVal = v
+                    bestX = x
+                    bestY = y
+                    let dx = Double(x) - nearX
+                    bestDist2 = dx * dx + dy * dy
+                } else if v == bestVal {
+                    let dx = Double(x) - nearX
+                    let d2 = dx * dx + dy * dy
+                    if d2 < bestDist2 {
+                        bestX = x
+                        bestY = y
+                        bestDist2 = d2
+                    }
+                }
+            }
+        }
+
+        let cVal = Double(bestVal)
+        let dx: Double = {
+            guard bestX > 0 && bestX < width - 1 else { return 0.0 }
+            let left = Double(pixels[bestY * width + (bestX - 1)])
+            let right = Double(pixels[bestY * width + (bestX + 1)])
+            let denom = left - 2.0 * cVal + right
+            guard denom < -1e-9 else { return 0.0 }
+            let raw = 0.5 * (left - right) / denom
+            guard raw.isFinite else { return 0.0 }
+            return min(max(raw, -0.5), 0.5)
+        }()
+
+        let dy: Double = {
+            guard bestY > 0 && bestY < height - 1 else { return 0.0 }
+            let top = Double(pixels[(bestY - 1) * width + bestX])
+            let bottom = Double(pixels[(bestY + 1) * width + bestX])
+            let denom = top - 2.0 * cVal + bottom
+            guard denom < -1e-9 else { return 0.0 }
+            let raw = 0.5 * (top - bottom) / denom
+            guard raw.isFinite else { return 0.0 }
+            return min(max(raw, -0.5), 0.5)
+        }()
+
+        let refinedX = min(max(Double(bestX) + dx, 0.0), Double(width - 1))
+        let refinedY = min(max(Double(bestY) + dy, 0.0), Double(height - 1))
+        return RefinedPeakResult(
+            x: refinedX,
+            y: refinedY,
+            peakX: bestX,
+            peakY: bestY,
+            peakIntensity: bestVal
+        )
     }
 }

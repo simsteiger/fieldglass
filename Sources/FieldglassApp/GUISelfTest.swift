@@ -1846,6 +1846,59 @@ enum GUISelfTest {
             )
 
             // ------------------------------------------------------------------
+            // TEST 33: Large (> 4 MP) GPU Texture Upload & Purge/Re-Upload Non-Black Parity
+            // ------------------------------------------------------------------
+            do {
+                let bigW = 2048, bigH = 2048
+                let bigURL = outDir.appendingPathComponent("t33_4mp_async_upload_probe.tif")
+                var bigPx = [UInt16](repeating: 300, count: bigW * bigH)
+                for y in 624..<1424 {
+                    let row = y * bigW
+                    for x in 624..<1424 {
+                        bigPx[row + x] = 28_000
+                    }
+                }
+                try writeSyntheticGrayscale16TIFF(width: bigW, height: bigH, pixels: bigPx, to: bigURL)
+                defer { try? fm.removeItem(at: bigURL) }
+
+                delegate.model.reload(urls: [bigURL])
+                let loaded4MP = await waitUntil(timeoutSec: 12.0) {
+                    !delegate.model.isLoading
+                        && delegate.model.bundle?.width == bigW
+                        && delegate.model.bundle?.height == bigH
+                }
+                await pump(160)
+                delegate.model.canvas?.reportViewportNow()
+                let img1 = delegate.model.canvas?.snapshotOffscreenMetalCGImage()
+                let sig1 = img1.map(pixelSignature)
+                try check(
+                    "T33-large-4mp-gpu-upload-nonblack",
+                    loaded4MP
+                        && (bigW * bigH) > 4_000_000
+                        && delegate.model.errorMessage == nil
+                        && delegate.model.canvas?.hasLiveTextures == true
+                        && (sig1?.nonBackground ?? 0) > 5_000,
+                    "loaded=\(loaded4MP), px=\(bigW * bigH), lit=\(sig1?.nonBackground ?? 0), err=\(delegate.model.errorMessage ?? "nil")"
+                )
+
+                // Purge GPU textures and force a clean re-upload on the > 4 MP bundle — must never stick black
+                delegate.model.canvas?.purgeGPUBuffers()
+                let purgedCleanly = delegate.model.canvas?.hasLiveTextures != true
+                delegate.model.canvas?.needsDisplay = true
+                await pump(80)
+                let img2 = delegate.model.canvas?.snapshotOffscreenMetalCGImage()
+                let sig2 = img2.map(pixelSignature)
+                try check(
+                    "T33-large-4mp-purge-reupload-nonblack",
+                    purgedCleanly
+                        && delegate.model.canvas?.hasLiveTextures == true
+                        && (sig2?.nonBackground ?? 0) > 5_000
+                        && sig2?.hash == sig1?.hash,
+                    "purged=\(purgedCleanly), live=\(delegate.model.canvas?.hasLiveTextures == true), lit=\(sig2?.nonBackground ?? 0)"
+                )
+            }
+
+            // ------------------------------------------------------------------
             // DOCS SCREENSHOT CAPTURE SUITE (100% synthetic; runs when --screenshot-dir is provided)
             // ------------------------------------------------------------------
             if let screenshotDir {
@@ -1943,7 +1996,7 @@ enum GUISelfTest {
             ctx.draw(metalImg, in: dst)
 
             // 3. Render SwiftUI CanvasOverlays (scale bar, ruler, line profile, split-grid labels) transparently above Metal.
-            let overlayHost = NSHostingView(rootView: CanvasOverlays(model: model).preferredColorScheme(.dark))
+            let overlayHost = NSHostingView(rootView: CanvasOverlays(model: model).preferredColorScheme(.dark).tint(.white))
             overlayHost.frame = CGRect(origin: .zero, size: canvas.bounds.size)
             overlayHost.wantsLayer = true
             overlayHost.layer?.backgroundColor = NSColor.clear.cgColor
@@ -2071,14 +2124,19 @@ enum GUISelfTest {
         let cellStepX = width / gridN
         let cellStepY = height / gridN
         var nextID: UInt32 = 70_001
+        // Match mask_diff_summary.json exactly: 14 split cells (incl. #70001 for T14 forensics),
+        // 6 merged cells (3 pairs), and 44 1:1 cells (64 total in Mask A, 75 total in Mask B).
         for gy in 0..<gridN {
             for gx in 0..<gridN {
+                let cellIdx = gy * gridN + gx
                 let cx = gx * cellStepX + cellStepX / 2
                 let cy = gy * cellStepY + cellStepY / 2
                 let r = min(cellStepX, cellStepY) / 3
                 let cid = nextID
                 nextID += 1
-                let splitRight = (gx + gy) % 3 == 0
+                let isSplit = cellIdx < 14
+                let isMerged = cellIdx >= 14 && cellIdx < 20
+                let mergedTargetB: UInt32 = isMerged ? (70_001 + UInt32(14 + ((cellIdx - 14) / 2) * 2)) : cid
                 for dy in -r...r {
                     for dx in -r...r {
                         let d2 = dx * dx + dy * dy
@@ -2088,7 +2146,13 @@ enum GUISelfTest {
                             let val = UInt16(clamping: 12_000 + (r * r - d2) * 80)
                             imgA[py * width + px] = val
                             maskA[py * width + px] = cid
-                            maskB[py * width + px] = (splitRight && dx > 2) ? (cid + 10_000) : cid
+                            if isSplit {
+                                maskB[py * width + px] = (dx > 2) ? (cid + 10_000) : cid
+                            } else if isMerged {
+                                maskB[py * width + px] = mergedTargetB
+                            } else {
+                                maskB[py * width + px] = cid
+                            }
                         }
                         let sx = px + 3, sy = py - 2
                         if sx >= 0, sx < width, sy >= 0, sy < height {
@@ -2226,7 +2290,7 @@ enum GUISelfTest {
           "registration_path": "registration.json",
           "masks": [
             {"id": "vendor", "label": "Vendor Zarr", "tool": "xoa", "path": "masks/seg_vendor.u32bin", "format": "u32bin", "width": \(width), "height": \(height), "cell_count": 64},
-            {"id": "confocal", "label": "Confocal Cellpose", "tool": "cellpose", "path": "masks/seg_confocal.u32bin", "format": "u32bin", "width": \(width), "height": \(height), "cell_count": 85}
+            {"id": "confocal", "label": "Confocal Cellpose", "tool": "cellpose", "path": "masks/seg_confocal.u32bin", "format": "u32bin", "width": \(width), "height": \(height), "cell_count": 75}
           ],
           "default_mask_a": "vendor",
           "default_mask_b": "confocal",
