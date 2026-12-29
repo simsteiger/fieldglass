@@ -15,8 +15,8 @@ Chrome is strictly achromatic neutral optical graphite â€” zero blue/navy tint â
 | `Darkroom.canvas` | `#0D0D0E` | Image viewport backdrop and table canvas |
 | `Darkroom.well` | `#101011` | Recessed segmented tracks, grouped toolbar clusters, text inputs, plots, consoles |
 | `Darkroom.sidebar` | `#171718` | Inspector rail, header bars, footer bars, window chrome |
-| `Darkroom.card` | `#1E1E20` | Borderless elevated section panels and focused channel cards |
-| `Darkroom.raised` | `#2C2C2F` | Popovers and elevated interactive chrome |
+| `Darkroom.card` | `#1E1E20` | Borderless elevated section panels, popovers, and focused channel cards |
+| `Darkroom.raised` | `#2C2C2F` | Elevated interactive chrome and hover/control fills |
 | `Darkroom.hairline` | `white @ 7%` | Structural 1 pt dividers and whisper-quiet edge definition |
 | `Darkroom.hairlineStrong` | `white @ 12%` | Elevated rim separation for floating shells and focused panels |
 | `Darkroom.text` | `white @ 92%` | Primary labels, active headings, numeric readouts |

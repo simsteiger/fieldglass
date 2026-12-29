@@ -24,15 +24,40 @@ struct CanvasOverlays: View {
             let bottomLegendHeight: CGFloat = bothBottomLegends ? 76 : (hasBottomLegend ? 40 : 0)
             let hasBottomCounterHUD = showWorkbench && model.isCellCounterMode
             let hasBottomRegionBar = hasBottomCounterHUD || (showWorkbench && !model.spotROIMode && model.roiDrawTool == .none && model.activeRegionContext != nil)
+            let partnerLegendWide = model.activeCompare == .partnerOverlay
             let ribbonCrowdsCorners = hasBottomRegionBar && canvasW < 1040
             let safeCornerBottomPad: CGFloat = (ribbonCrowdsCorners ? 58 : 0) + bottomLegendHeight + 12
+            let scaleBarLiftedForLegend = hasBottomLegend && (canvasW < 860 || partnerLegendWide)
             let scaleBarBottomPad: CGFloat = ribbonCrowdsCorners
                 ? safeCornerBottomPad
-                : ((canvasW < 860 && hasBottomLegend) ? safeCornerBottomPad : 14)
+                : (scaleBarLiftedForLegend ? safeCornerBottomPad : 14)
             let hasActiveScaleBar = model.showScaleBar && model.canShowScaleBar
             let pmBottom: CGFloat = max(hasActiveScaleBar ? (scaleBarBottomPad + 42) : 12, safeCornerBottomPad)
-            let topBasePad: CGFloat = model.activeCompare == .wipe ? 74 : (model.gridLayout != nil ? 44 : 36)
-            let cellTopPad: CGFloat = topBasePad + 44
+            let hasModalDrawBar = showWorkbench && (model.isPlacingLandmark || model.spotROIMode || model.roiDrawTool != .none)
+            let activeTopRibbonCount: Int = {
+                guard showWorkbench else { return 0 }
+                if hasModalDrawBar {
+                    var n = 0
+                    if model.isPlacingLandmark { n += 1 }
+                    if model.roiDrawTool != .none && !model.isCellCounterMode { n += 1 }
+                    if model.spotROIMode { n += 1 }
+                    return n
+                }
+                var n = 0
+                if model.isUnsavedCropWorkspace && model.bundle != nil { n += 1 }
+                if model.spatialBundle != nil || (model.compareSource == .externalPartner && model.compareBundle != nil) { n += 1 }
+                if model.showRegistrationErrorHeatmap && model.spatialBundle?.errorMap != nil { n += 1 }
+                if model.showStitchSeams && model.bundle?.stitchOverlay != nil { n += 1 }
+                if model.showSpotiflowOverlay && model.effectiveSpotiflow != nil { n += 1 }
+                if model.gatedCellHighlightIDs != nil { n += 1 }
+                if !model.spotCompartmentHighlightIDs.isEmpty { n += 1 }
+                if model.thresholdEnabled && !model.isDepthColorProjectionActive, let b = model.bundle, !b.isLabelMask { n += 1 }
+                return n
+            }()
+            let topBasePad: CGFloat = model.activeCompare == .wipe ? 74 : (model.gridLayout != nil ? 58 : 36)
+            let activeTopRibbonsPad: CGFloat = CGFloat(activeTopRibbonCount) * 44
+            let cellTopPad: CGFloat = topBasePad + max(CGFloat(44), activeTopRibbonsPad)
+            let cellBottomDockedTopPad: CGFloat = topBasePad + activeTopRibbonsPad
 
             ZStack(alignment: .topLeading) {
                 if model.gridLayout != nil {
@@ -98,22 +123,28 @@ struct CanvasOverlays: View {
                 if showWorkbench, !hasManagedROIRibbon, let forensics = model.selectedSpatialCellForensics, model.spatialBundle != nil {
                     let dockTopRight = showLineProfile && canvasH < 720
                     let alignment: Alignment = dockCellTop ? (dockTopRight ? .topTrailing : .topLeading) : .bottomLeading
-                    let maxCardH = max(160, canvasH - (dockCellTop ? (cellTopPad + safeCornerBottomPad + 16) : (topBasePad + safeCornerBottomPad + 16)))
-                    ScrollView {
-                        SpatialCellInspectorCard(model: model, forensics: forensics)
+                    let topPad: CGFloat = dockCellTop ? cellTopPad : cellBottomDockedTopPad
+                    let maxCardH = max(CGFloat(160), canvasH - topPad - safeCornerBottomPad - 12)
+                    let card = SpatialCellInspectorCard(model: model, forensics: forensics)
+                    ViewThatFits(in: .vertical) {
+                        card
+                        ScrollView {
+                            card
+                        }
+                        .scrollIndicators(.never)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(maxHeight: maxCardH)
                     }
-                    .scrollIndicators(.never)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(maxHeight: maxCardH, alignment: .top)
-                    .padding(.top, dockCellTop ? cellTopPad : 12)
+                    .padding(.top, topPad)
                     .padding(.horizontal, 12)
                     .padding(.bottom, safeCornerBottomPad)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
                 } else if showWorkbench, !hasManagedROIRibbon, let id32 = model.selectedCellID32 ?? model.selectedCellID.map(UInt32.init), let b = model.bundle {
                     let dockTopRight = showLineProfile && canvasH < 720
                     let alignment: Alignment = dockCellTop ? (dockTopRight ? .topTrailing : .topLeading) : .bottomLeading
+                    let topPad: CGFloat = dockCellTop ? cellTopPad : cellBottomDockedTopPad
                     CellInspectorCard(model: model, bundle: b, id32: id32)
-                        .padding(.top, dockCellTop ? cellTopPad : 12)
+                        .padding(.top, topPad)
                         .padding(.horizontal, 12)
                         .padding(.bottom, safeCornerBottomPad)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
@@ -124,7 +155,7 @@ struct CanvasOverlays: View {
                 if model.showScaleBar, let b = model.bundle, b.hasValidCalibration {
                     let bottomRibbonWidth: CGFloat = hasBottomRegionBar
                         ? min(maxRibbonW, 760)
-                        : (hasBottomLegend ? min(maxRibbonW, 480) : 0)
+                        : (partnerLegendWide ? maxRibbonW : (hasBottomLegend ? min(maxRibbonW, 660) : 0))
                     let bottomRibbonHeight: CGFloat = (hasBottomRegionBar ? 58 : 0) + bottomLegendHeight
                     ScaleBarOverlay(
                         model: model,
@@ -171,7 +202,6 @@ struct CanvasOverlays: View {
                     }
 
                     if showWorkbench {
-                        let hasModalDrawBar = model.isPlacingLandmark || model.spotROIMode || model.roiDrawTool != .none
                         if !hasModalDrawBar, model.isUnsavedCropWorkspace, let b = model.bundle {
                             let cropTag: String? = {
                                 let parts = b.title.components(separatedBy: " · ")
@@ -202,7 +232,7 @@ struct CanvasOverlays: View {
                                 } label: {
                                     Image(systemName: isCropPinned ? "pin.fill" : "pin")
                                         .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(isCropPinned ? WorkbenchPalette.emerald : Darkroom.secondary)
+                                        .foregroundStyle(isCropPinned ? Darkroom.text : Darkroom.secondary)
                                 }
                                 .buttonStyle(DarkroomButtonStyle(compact: true, active: isCropPinned, ghost: !isCropPinned))
                                 .fixedSize()
@@ -234,12 +264,21 @@ struct CanvasOverlays: View {
                         }
                         if !hasModalDrawBar, let highlightedCells = model.gatedCellHighlightIDs {
                             let hlSource = model.cellHighlightSource ?? .gate("Gated")
-                            let hlAccent: Color = (hlSource == .flagged) ? Darkroom.amber : WorkbenchPalette.emerald
+                            let (hlAccent, hlTitle): (Color, String) = {
+                                switch hlSource {
+                                case .flagged:
+                                    return (Darkroom.amber, hlSource.badgeTitle(count: highlightedCells.count))
+                                case .gate, .profile:
+                                    return (WorkbenchPalette.emerald, hlSource.badgeTitle(count: highlightedCells.count))
+                                case .compare:
+                                    return (Darkroom.amber, hlSource.badgeTitle(count: highlightedCells.count))
+                                }
+                            }()
                             HStack(spacing: 7) {
                                 Circle()
                                     .fill(hlAccent)
                                     .frame(width: 7, height: 7)
-                                Text(verbatim: hlSource.badgeTitle(count: highlightedCells.count))
+                                Text(verbatim: hlTitle)
                                     .font(.system(size: 11, weight: .semibold))
                                     .monospacedDigit()
                                     .foregroundStyle(Darkroom.text)
@@ -429,7 +468,7 @@ struct CanvasOverlays: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "crop")
                                     .foregroundStyle(WorkbenchPalette.emerald)
-                                Text("Drag a Crop / Region box on image (Export · 3D Z · Fiji · Analysis · Save as ROI) · Esc cancels")
+                                Text("Drag a Crop / Region box on image (Export · 3D Z · Fiji · Analysis · Add ROI) · Esc cancels")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(Darkroom.text)
                                     .lineLimit(1)
@@ -717,11 +756,11 @@ struct CanvasROIActionRibbon: View {
 
             if !region.isManagedROI {
                 Button { model.addCurrentSelectionToROIManager() } label: {
-                    Label(compact ? "Keep (T)" : "Save as ROI (T)", systemImage: "plus")
+                    Label(compact ? "Add ROI" : "Add ROI (T)", systemImage: "plus")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
                 .fixedSize()
-                .help("Promote Crop Box into a persistent Managed ROI (T)")
+                .help("Add Crop Box to the ROI Manager (T)")
             }
 
             if isClosedArea {
@@ -1601,7 +1640,6 @@ private struct SplitGridTileHeaderPill: View {
             }
         }
         .padding(.horizontal, 7).padding(.vertical, 3)
-        .frame(maxWidth: max(76, maxPillWidth), alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color(hex: 0x1A1A1C).opacity(showActions ? 0.93 : 0.80))
@@ -1612,6 +1650,7 @@ private struct SplitGridTileHeaderPill: View {
         )
         .fixedSize(horizontal: false, vertical: true)
         .onHover { isHeaderHovered = $0 }
+        .frame(maxWidth: max(CGFloat(76), maxPillWidth), alignment: .leading)
     }
 }
 
@@ -2584,6 +2623,12 @@ struct OverlayToggleButtons: View {
     }
 
     var body: some View {
+        let barWidthPt = model.viewportPixelSize.width / max(model.backingScale, CGFloat(0.5))
+        let showCoreLabels = allowWorkbenchTools && !collapseManagersToPopover && barWidthPt >= CGFloat(960)
+        let gridActive = model.splitGrid
+        let rulerActive = model.rulerMode || model.ruler != nil
+        let cropActive = model.spotROIMode || model.spotROIRect != nil
+
         HStack(spacing: 6) {
             DarkroomControlCluster {
                 Button {
@@ -2599,24 +2644,39 @@ struct OverlayToggleButtons: View {
                 .disabled(model.bundle == nil)
                 .help(model.canShowScaleBar ? "Calibrated scale bar (B)" : "No pixel size in metadata — click to Set Scale…")
                 Button { model.toggleSplitGrid() } label: {
-                    Image(systemName: "square.grid.2x2")
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.grid.2x2")
+                        if showCoreLabels {
+                            Text("Grid").font(.system(size: 10.5, weight: gridActive ? .semibold : .medium))
+                        }
+                    }
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.splitGrid, ghost: !model.splitGrid))
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: gridActive, ghost: !gridActive))
                 .disabled(!model.canSplitGrid)
                 .help("Split channel grid: every channel + composite, synchronized (G)")
                 Button { model.toggleRulerMode() } label: {
-                    Image(systemName: "ruler")
+                    HStack(spacing: 4) {
+                        Image(systemName: "ruler")
+                        if showCoreLabels {
+                            Text("Ruler").font(.system(size: 10.5, weight: rulerActive ? .semibold : .medium))
+                        }
+                    }
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.rulerMode || model.ruler != nil, ghost: !(model.rulerMode || model.ruler != nil)))
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: rulerActive, ghost: !rulerActive))
                 .disabled(model.bundle == nil || model.splitGrid)
                 .help("Ruler & 1D/2D line profile: drag or click 2 points · click again or Esc to clear (R)")
             }
             if allowWorkbenchTools {
                 DarkroomControlCluster {
                     Button { model.toggleSpotROIMode(autoOpenInvestigator: false) } label: {
-                        Image(systemName: "crop")
+                        HStack(spacing: 4) {
+                            Image(systemName: "crop")
+                            if showCoreLabels {
+                                Text("Crop").font(.system(size: 10.5, weight: cropActive ? .semibold : .medium))
+                            }
+                        }
                     }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: model.spotROIMode || model.spotROIRect != nil, ghost: !(model.spotROIMode || model.spotROIRect != nil)))
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: cropActive, ghost: !cropActive))
                     .disabled(model.bundle == nil)
                     .help("Crop / ROI box (X)")
 
@@ -2627,7 +2687,7 @@ struct OverlayToggleButtons: View {
                             HStack(spacing: 3) {
                                 Image(systemName: "square.stack.3d.up")
                                 if !compactToolsLabel {
-                                    Text("Tools")
+                                    Text("Analyze")
                                 }
                                 if totalManagerItems > 0 {
                                     Text(verbatim: "\(totalManagerItems)")
@@ -3268,7 +3328,7 @@ private struct CellCounterCanvasHUD: View {
         let activeCount = byClass[model.activeCounterClass]?.count ?? 0
         let isMaskTarget = (model.cellCounterTarget == .masks)
         let canUndo = isMaskTarget
-            ? (total > 0 || !model.cellCounterMaskHistory.isEmpty)
+            ? model.canUndoCellCounterMaskAction
             : (activeCount > 0)
         let totalLabel = isMaskTarget ? "Σ \(total)/\(activeMaskTotal)" : "Σ \(total)"
 
@@ -3517,8 +3577,12 @@ struct PixelMatrixCanvasHighlight: View {
     var body: some View {
         let s = max(model.backingScale, 0.5)
         let tiles = model.renderTiles
-        let showingPartner = !isPinned && model.hoveredCursorIsPartner && model.compareBundle != nil && model.hoveredPartnerImagePoint != nil
-        let showingRawWipe = !isPinned && model.hoveredCursorIsPartner && model.compareSource == .rawSibling
+        let showingPartner: Bool = isPinned
+            ? (model.pinnedPixelMatrixIsPartner && model.compareBundle != nil)
+            : (model.hoveredCursorIsPartner && model.compareBundle != nil && model.hoveredPartnerImagePoint != nil)
+        let showingRawWipe: Bool = isPinned
+            ? (model.pinnedPixelMatrixIsRawWipe && !showingPartner)
+            : (model.hoveredCursorIsPartner && model.compareBundle == nil && model.compareSource == .rawSibling)
         let partnerIs1To1: Bool = {
             guard let b = model.bundle, let pb = model.compareBundle else { return false }
             if model.compareSource == .stage {
@@ -3531,6 +3595,15 @@ struct PixelMatrixCanvasHighlight: View {
         }()
         let gpuCompare = model.gpuCompareCode
         let wipeXPt = CGFloat(((model.wipePosition * Double(model.viewportPixelSize.width)).rounded(.down) + 0.5) / s)
+        let canvasCenter: CGPoint = {
+            if isPinned && showingPartner && model.compareSource == .externalPartner {
+                return model.partnerMovingToCanvasPoint(
+                    movingX: Double(centerCoord.x) + 0.5,
+                    movingY: Double(centerCoord.y) + 0.5
+                )
+            }
+            return CGPoint(x: CGFloat(centerCoord.x) + 0.5, y: CGFloat(centerCoord.y) + 0.5)
+        }()
         Canvas { ctx, _ in
             if !showingPartner && gpuCompare == 5 { return }
             let pxScale = CGFloat(model.scale / s)
@@ -3564,20 +3637,20 @@ struct PixelMatrixCanvasHighlight: View {
                 }
                 let ox = (tile.rect.minX + origin.x) / s
                 let oy = (tile.rect.minY + origin.y) / s
+                let cx = ox + canvasCenter.x * pxScale
+                let cy = oy + canvasCenter.y * pxScale
                 let boxRect = CGRect(
-                    x: ox + CGFloat(centerCoord.x - 4) * pxScale,
-                    y: oy + CGFloat(centerCoord.y - 4) * pxScale,
+                    x: cx - 4.5 * pxScale,
+                    y: cy - 4.5 * pxScale,
                     width: 9 * pxScale,
                     height: 9 * pxScale
                 )
                 let centerRect = CGRect(
-                    x: ox + CGFloat(centerCoord.x) * pxScale,
-                    y: oy + CGFloat(centerCoord.y) * pxScale,
+                    x: cx - 0.5 * pxScale,
+                    y: cy - 0.5 * pxScale,
                     width: max(4, pxScale),
                     height: max(4, pxScale)
                 )
-                let cx = ox + (CGFloat(centerCoord.x) + 0.5) * pxScale
-                let cy = oy + (CGFloat(centerCoord.y) + 0.5) * pxScale
                 ctx.drawLayer { layerCtx in
                     layerCtx.clip(to: Path(clipRect))
                     if showingPartner && !partnerIs1To1 {
@@ -3642,29 +3715,16 @@ struct PixelMatrixInspectorCard: View {
 
     var body: some View {
         let isPinned = model.pinnedPixelMatrixCoord != nil
-        let showingPartner = !isPinned && model.hoveredCursorIsPartner && model.compareBundle != nil && model.hoveredPartnerImagePoint != nil
-        let showingRawWipe = !isPinned && model.hoveredCursorIsPartner && model.compareSource == .rawSibling
+        let showingPartner: Bool = isPinned
+            ? (model.pinnedPixelMatrixIsPartner && model.compareBundle != nil)
+            : (model.hoveredCursorIsPartner && model.compareBundle != nil && model.hoveredPartnerImagePoint != nil)
+        let showingRawWipe: Bool = isPinned
+            ? (model.pinnedPixelMatrixIsRawWipe && !showingPartner)
+            : (model.hoveredCursorIsPartner && model.compareBundle == nil && model.compareSource == .rawSibling)
         let channels = showingPartner ? (model.compareBundle?.channels ?? []) : (model.bundle?.channels ?? [])
         let safeIdx = channels.indices.contains(channelIndex) ? channelIndex : 0
         let ch = channels.indices.contains(safeIdx) ? channels[safeIdx] : nil
-        let mat: (center: PixelCoord, rows: [[UInt16?]])? = {
-            if showingRawWipe,
-               let b = model.bundle,
-               b.channels.indices.contains(safeIdx),
-               let c = model.cursor {
-                let plane = b.channels[safeIdx].rawPlane ?? b.channels[safeIdx].plane
-                var rows: [[UInt16?]] = []
-                for dy in -4...4 {
-                    var row: [UInt16?] = []
-                    for dx in -4...4 {
-                        row.append(plane.sample(x: c.x + dx, y: c.y + dy))
-                    }
-                    rows.append(row)
-                }
-                return (c, rows)
-            }
-            return model.pixelMatrixAroundCursor(channelIndex: safeIdx, radius: 4)
-        }()
+        let mat = model.pixelMatrixAroundCursor(channelIndex: safeIdx, radius: 4)
         let sourceBadge: String? = {
             if showingPartner { return model.spatialBundle != nil ? "Confocal" : "Partner" }
             if showingRawWipe { return "Raw" }
@@ -3719,9 +3779,13 @@ struct PixelMatrixInspectorCard: View {
                 }
                 Button { model.togglePinPixelMatrix() } label: {
                     Image(systemName: isPinned ? "pin.fill" : "pin")
-                        .font(.system(size: 10))
-                        .foregroundStyle(isPinned ? Darkroom.amber : Darkroom.secondary)
+                        .font(.system(size: 10, weight: isPinned ? .semibold : .regular))
+                        .foregroundStyle(isPinned ? Darkroom.text : Darkroom.secondary)
                         .frame(width: 22, height: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                                .fill(isPinned ? Color.white.opacity(0.16) : Color.clear)
+                        )
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -3788,10 +3852,16 @@ struct PixelMatrixInspectorCard: View {
                                     .background(cellBG)
                                     .contentShape(Rectangle())
                                     .onTapGesture {
-                                        if !showingPartner, let c = mat?.center, let b = model.bundle {
-                                            let nx = min(max(0, c.x + (rx - 4)), b.width - 1)
-                                            let ny = min(max(0, c.y + (ry - 4)), b.height - 1)
-                                            model.pinnedPixelMatrixCoord = PixelCoord(x: nx, y: ny)
+                                        if let c = mat?.center {
+                                            if showingPartner, let pb = model.compareBundle {
+                                                let nx = min(max(0, c.x + (rx - 4)), pb.width - 1)
+                                                let ny = min(max(0, c.y + (ry - 4)), pb.height - 1)
+                                                model.pinPixelMatrix(at: PixelCoord(x: nx, y: ny), isPartner: true, isRawWipe: false)
+                                            } else if let b = model.bundle {
+                                                let nx = min(max(0, c.x + (rx - 4)), b.width - 1)
+                                                let ny = min(max(0, c.y + (ry - 4)), b.height - 1)
+                                                model.pinPixelMatrix(at: PixelCoord(x: nx, y: ny), isPartner: false, isRawWipe: showingRawWipe)
+                                            }
                                         }
                                     }
                             }

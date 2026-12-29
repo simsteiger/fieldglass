@@ -191,7 +191,7 @@ struct SpatialWorkbenchView: View {
                     .truncationMode(.middle)
                 if let sb = model.spatialBundle {
                     let pts = sb.points?.pointCount ?? sb.manifest.pointCount
-                    Text(verbatim: "\(sb.manifest.widthPx)×\(sb.manifest.heightPx) px · \(String(format: "%.4f", sb.manifest.pixelSizeUm)) µm/px · \(Fmt.grouped(pts)) tx · \(sb.maskDescriptors.count) masks")
+                    Text(verbatim: "\(sb.manifest.widthPx)×\(sb.manifest.heightPx) px · \(String(format: "%.4f", sb.manifest.pixelSizeUm)) µm/px · \(Fmt.grouped(pts)) transcripts · \(sb.maskDescriptors.count) masks")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(Darkroom.secondary)
                         .lineLimit(1)
@@ -350,7 +350,7 @@ struct SpatialWorkbenchView: View {
                     }
                 }
 
-                // Live 60 fps GPU Warp & Alignment panel
+                // Live alignment panel
                 if model.compareSource == .externalPartner {
                     liveGPUWarpCard
                 }
@@ -379,28 +379,7 @@ struct SpatialWorkbenchView: View {
                             .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isPlacingLandmark))
                             .disabled(model.bundle == nil)
 
-                            if model.hasExternalPartnerChannels {
-                                Button {
-                                    model.activateSideBySideCompare()
-                                } label: {
-                                    Label("Side-by-Side", systemImage: "rectangle.split.2x1")
-                                }
-                                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isSideBySideCompareActive))
-                                .help("Pair Fixed (left) and Moving (right) landmarks cleanly side-by-side")
-                            }
-
-                            Spacer(minLength: 4)
-
-                            Button {
-                                model.runAutoRegisterPartnerWithDIPSSpatial(backend: model.registrationBackend.rawValue)
-                            } label: {
-                                Label(
-                                    model.isRefittingRegistration ? "Registering…" : "Apply via dips-spatial",
-                                    systemImage: "viewfinder"
-                                )
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .disabled(model.isRefittingRegistration || !model.hasExternalPartnerChannels)
+                            Spacer(minLength: 0)
                         }
 
                         HStack(spacing: 6) {
@@ -483,7 +462,7 @@ struct SpatialWorkbenchView: View {
                     }
 
                     if model.bigWarpLandmarks.isEmpty {
-                        Text("No BigWarp landmarks loaded. Click “Place Landmark” (great in Side-by-Side or Anaglyph mode) to pair nuclei interactively, import a Fiji BigWarp CSV, or run Auto-Register above.")
+                        Text("No BigWarp landmarks loaded. Click “Place Landmark” (great in Side-by-Side or Anaglyph mode) to pair nuclei interactively, import a Fiji BigWarp CSV, or click “Run registration…” above.")
                             .font(.system(size: 11))
                             .foregroundStyle(Darkroom.tertiary)
                     } else {
@@ -2201,17 +2180,17 @@ struct SpatialWorkbenchView: View {
                     Button {
                         model.presentComparePartnerPanel()
                     } label: {
-                        Label("Load Partner (⌃⌘D)", systemImage: "doc.badge.plus")
+                        Label("Load Partner", systemImage: "doc.badge.plus")
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, prominent: !hasPartner))
                     .disabled(model.bundle == nil)
-                    .help("Load any TIFF, OME-TIFF, or Imaris .ims partner image (any dimensions supported)")
+                    .help("Load any TIFF, OME-TIFF, or Imaris .ims partner image (any dimensions supported) (⌃⌘D)")
 
                     Button {
                         model.runAutoRegisterPartnerWithDIPSSpatial(backend: model.registrationBackend.rawValue)
                     } label: {
                         Label(
-                            model.isRefittingRegistration ? "Registering…" : "Auto-Register (dips-spatial)",
+                            model.isRefittingRegistration ? "Registering…" : "Run registration…",
                             systemImage: "dot.scope"
                         )
                     }
@@ -2386,8 +2365,9 @@ struct SpatialWorkbenchView: View {
                         .foregroundStyle(Darkroom.secondary)
                     Slider(value: Binding(
                         get: { Double(model.diffGain) },
-                        set: { model.setDiffGain(Float($0)) }
-                    ), in: 1...10, step: 1)
+                        set: { model.setDiffGain(Float($0.rounded())) }
+                    ), in: 1...10)
+                    .controlSize(.small)
                     .frame(width: 140)
                     Text(verbatim: "\(Int(model.diffGain))×")
                         .font(Darkroom.mono)
@@ -2407,7 +2387,7 @@ struct SpatialWorkbenchView: View {
         }()
         let maxShift = max(250.0, Double(max(model.bundle?.width ?? 512, model.bundle?.height ?? 512)) * 0.5)
 
-        return sectionCard(title: "Live 60 fps GPU Warp & Alignment", icon: "slider.horizontal.3") {
+        return sectionCard(title: "Alignment", icon: "slider.horizontal.3") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     DarkroomSegmentedSwitch(
@@ -2422,16 +2402,7 @@ struct SpatialWorkbenchView: View {
 
                     liveWarpResidualBadge
 
-                    Spacer(minLength: 4)
-
-                    Button {
-                        model.runAutoRegisterPartnerWithDIPSSpatial(backend: model.registrationBackend.rawValue)
-                    } label: {
-                        Label("Apply to Partner (dips-spatial)", systemImage: "checkmark.circle")
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                    .disabled(model.isRefittingRegistration)
-                    .help("Bake multi-channel 16-bit warped Partner TIFF and dense error map via dips-spatial")
+                    Spacer(minLength: 0)
                 }
 
                 if model.partnerLiveWarpMode == .manualNudge {
@@ -2507,10 +2478,11 @@ struct SpatialWorkbenchView: View {
                         Button {
                             model.savePartnerNudgeToBundle()
                         } label: {
-                            Label("Save to Bundle", systemImage: "square.and.arrow.down")
+                            Label("Save manual offsets", systemImage: "square.and.arrow.down")
                         }
                         .buttonStyle(DarkroomButtonStyle(compact: true))
                         .disabled(model.spatialBundle == nil)
+                        .help("Save manual alignment offsets into the loaded .fgspatial bundle")
                     }
                 } else if model.partnerLiveWarpMode == .externalField {
                     HStack(spacing: 8) {
@@ -2600,12 +2572,20 @@ struct SpatialWorkbenchView: View {
         step: Double,
         format: String
     ) -> some View {
-        HStack(spacing: 6) {
+        let steppedBinding = Binding<Double>(
+            get: { value.wrappedValue },
+            set: { val in
+                let snapped = step > 0 ? (val / step).rounded() * step : val
+                value.wrappedValue = min(range.upperBound, max(range.lowerBound, snapped))
+            }
+        )
+        return HStack(spacing: 6) {
             Text(verbatim: label)
                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(Darkroom.secondary)
                 .frame(width: 48, alignment: .leading)
-            Slider(value: value, in: range, step: step)
+            Slider(value: steppedBinding, in: range)
+                .controlSize(.small)
             Text(verbatim: String(format: format, value.wrappedValue))
                 .font(Darkroom.mono)
                 .foregroundStyle(Darkroom.text)

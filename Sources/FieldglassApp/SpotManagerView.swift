@@ -183,6 +183,44 @@ struct SpotManagerView: View {
 
     private func attachPrimaryObservers<V: View>(_ content: V) -> some View {
         content
+            .onChange(of: model.loadToken) { _, _ in
+                selectedSpotIDs = []
+                lastSelectedSpotID = nil
+                editingRunID = nil
+                renameDraft = ""
+                renameDidCancel = false
+                focusedRenameRunID = nil
+                colorPickerRunID = nil
+                showExportPopover = false
+                showDisplayPopover = false
+                showFiltersPopover = false
+                showRSFishSettings = false
+                rsFishCalibrationTask?.cancel()
+                rsFishCalibrationTask = nil
+                rsFishCalibrationInFlightKey = ""
+                rsFishCalibrationPendingApplyToFields = false
+                cachedRSFishBaseline = nil
+                cachedRSFishBaselineKey = ""
+                detectFeedback = nil
+                rsStatus = nil
+                rsError = nil
+                overlapCacheKey = ""
+                overlapResult = nil
+                compartmentHighlightEnabled = false
+                quickChip = .all
+                psfEvalToken &+= 1
+                isEvaluatingPSF = false
+                evaluatedPSFCacheKey = ""
+                evaluatedPSFBySpotID = [:]
+                if model.isLoading {
+                    tableComputeTask?.cancel()
+                    tableComputeTask = nil
+                    tableComputeToken &+= 1
+                    isComputingTable = false
+                } else if model.activeSpotsTab == .layers {
+                    scheduleTablePipeline(immediate: true, forceOverlap: true)
+                }
+            }
             .onChange(of: model.textureGeneration) { _, _ in
                 model.ensureSpotDetectionChannelsInitialized()
                 sanitizeUnavailableQuickFilters()
@@ -488,9 +526,9 @@ struct SpotManagerView: View {
     /// Opens the Spotiflow AI runner pre-populated with the selected channels and ROI scope
     /// from the Detect Spots panel so DoG + RS, Fiji RS-FISH, and Spotiflow share one unified workflow.
     private func openSpotiflowWithSelectedChannels() {
+        guard let b = model.bundle, !b.isLabelMask else { return }
         model.openRunner(.spots)
         model.runner.spotiflowROIScope = spotRunScope
-        guard let b = model.bundle else { return }
         let selectedIndices = model.resolvedSpotDetectionChannelIndices()
             .filter { b.channels.indices.contains($0) }
             .sorted()
@@ -521,7 +559,7 @@ struct SpotManagerView: View {
     }
 
     private func addManualPeakSpotFromActiveAnchor() {
-        guard let b = model.bundle, !b.channels.isEmpty else { return }
+        guard let b = model.bundle, !b.isLabelMask, !b.channels.isEmpty else { return }
         let anchorPt: CGPoint = {
             if let ctx = model.activeRegionContext {
                 let r = ctx.rect
@@ -693,7 +731,7 @@ struct SpotManagerView: View {
     private func launchFijiRSFish(interactiveOverride: Bool? = nil, channelIndicesOverride: [Int]? = nil) {
         NSApp.keyWindow?.makeFirstResponder(nil)
         Task { @MainActor in
-            guard model.bundle != nil else { return }
+            guard let b = model.bundle, !b.isLabelMask else { return }
             let targets: [Int] = {
                 if let explicit = channelIndicesOverride, !explicit.isEmpty { return explicit }
                 let picked = model.resolvedSpotDetectionChannelIndices()
@@ -1270,7 +1308,6 @@ struct SpotManagerView: View {
                             }()
                             return ScientificCellContent(
                                 "#\(cid)",
-                                badge: ScientificCellBadge("In", color: WorkbenchPalette.emerald),
                                 textColor: Darkroom.text,
                                 isMonospaced: true,
                                 sortNumber: Double(cid),
@@ -1864,7 +1901,7 @@ struct SpotManagerView: View {
             if spotsOverride != nil {
                 model.flashStatus("0 spots match the current filter in “\(model.spotLayerDisplayName(run))”")
             } else {
-                model.flashStatus(String(format: "0 spots pass p ≥ %.2f in “%@” — lower threshold to export", model.spotProbThreshold, model.spotLayerDisplayName(run)))
+                model.flashStatus(String(format: "0 spots pass prob ≥ %.2f in “%@” — lower threshold to export", model.spotProbThreshold, model.spotLayerDisplayName(run)))
             }
             return
         }
@@ -1920,7 +1957,9 @@ struct SpotManagerView: View {
     }
 
     private func headerBarRow(compact: Bool) -> some View {
-        HStack(spacing: compact ? 5 : 8) {
+        let isLabelMask = (model.bundle?.isLabelMask == true)
+        let canDetectSpots = (model.bundle != nil && !isLabelMask)
+        return HStack(spacing: compact ? 5 : 8) {
             Image(systemName: "dot.scope")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Darkroom.secondary)
@@ -1961,8 +2000,10 @@ struct SpotManagerView: View {
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .fixedSize()
-                .disabled(model.bundle == nil)
-                .help("Open Spotiflow AI spot detection runner (MPS/GPU)")
+                .disabled(!canDetectSpots)
+                .help(isLabelMask
+                      ? "Spot detection requires a fluorescence image"
+                      : "Open Spotiflow AI spot detection runner (MPS/GPU)")
             }
 
             Button {
@@ -1972,8 +2013,10 @@ struct SpotManagerView: View {
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .fixedSize()
-            .disabled(model.bundle == nil)
-            .help("Import Fiji RS-FISH, TrackMate, Big-FISH, or Spotiflow CSV detections as a new spot layer")
+            .disabled(!canDetectSpots)
+            .help(isLabelMask
+                  ? "Spot detection and CSV import require a fluorescence image"
+                  : "Import Fiji RS-FISH, TrackMate, Big-FISH, or Spotiflow CSV detections as a new spot layer")
 
             Button {
                 showExportPopover.toggle()
@@ -2094,6 +2137,8 @@ struct SpotManagerView: View {
 
     private var layersPane: some View {
         let runs = model.allSpotiflowRuns
+        let isLabelMask = (model.bundle?.isLabelMask == true)
+        let canDetectSpots = (model.bundle != nil && !isLabelMask)
         let channels = model.bundle?.channels ?? []
         let selectedChIndices = Set(model.resolvedSpotDetectionChannelIndices())
         let scopeROIs = model.resolveROIGeometries(for: spotRunScope)
@@ -2238,7 +2283,10 @@ struct SpotManagerView: View {
 
                 HStack(spacing: 8) {
                     HStack(spacing: 5) {
-                        Text("σ").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
+                        Text("DoG σ")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .fixedSize()
                         SpotLocaleSafeDoubleField(
                             placeholder: "1.5",
                             value: $instantSigma,
@@ -2249,7 +2297,10 @@ struct SpotManagerView: View {
                         )
                     }
                     HStack(spacing: 5) {
-                        Text("SNR").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Darkroom.tertiary)
+                        Text("SNR")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .fixedSize()
                         SpotLocaleSafeDoubleField(
                             placeholder: "5.0",
                             value: $instantSNR,
@@ -2275,12 +2326,14 @@ struct SpotManagerView: View {
                     }
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true, fill: true))
-                .disabled(model.isRunningInstantSpots || model.bundle == nil || selectedChIndices.isEmpty || scopeNeedsROI)
-                .help(selectedChIndices.isEmpty
-                      ? "Select at least one channel above"
-                      : (scopeNeedsROI
-                         ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
-                         : "Find subpixel spots with native 2D DoG + Radial Symmetry on selected channel(s)"))
+                .disabled(model.isRunningInstantSpots || !canDetectSpots || selectedChIndices.isEmpty || scopeNeedsROI)
+                .help(isLabelMask
+                      ? "Spot detection requires a fluorescence image"
+                      : (selectedChIndices.isEmpty
+                         ? "Select at least one channel above"
+                         : (scopeNeedsROI
+                            ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
+                            : "Find subpixel spots with native 2D DoG + Radial Symmetry on selected channel(s)")))
 
                 let spotiflowLabel = spotiflowButtonLabel(selectedChIndices: selectedChIndices)
                 HStack(spacing: 5) {
@@ -2291,16 +2344,18 @@ struct SpotManagerView: View {
                             .lineLimit(1)
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
-                    .disabled(model.bundle == nil || selectedChIndices.isEmpty || scopeNeedsROI || model.isFijiRSFISHBatchRunning)
-                    .help(scopeNeedsROI
-                          ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
-                          : (rsInstalled
-                             ? (selectedChIndices.count > 1
-                                ? "Run Fiji RS-FISH sequentially across all \(selectedChIndices.count) selected channels (\(spotRunScope.rawValue)) and auto-import each channel as a spot layer"
-                                : (rsInteractiveMode
-                                   ? "Open Fiji RS-FISH in Interactive slider preview mode on \(resolvedFijiRSFishTargetChannel().map(shortChannelTag(for:)) ?? "selected channel") (\(spotRunScope.rawValue)); click OK in Fiji to auto-import"
-                                   : "Run Fiji RS-FISH on \(resolvedFijiRSFishTargetChannel().map(shortChannelTag(for:)) ?? "selected channel") (\(spotRunScope.rawValue)) with exact ROI cropping and calibrated DoG/intensity thresholds"))
-                             : "Launch Fiji RS-FISH plugin (not detected in Fiji.app — enable Radial Symmetry update site in Fiji)"))
+                    .disabled(!canDetectSpots || selectedChIndices.isEmpty || scopeNeedsROI || model.isFijiRSFISHBatchRunning)
+                    .help(isLabelMask
+                          ? "Spot detection requires a fluorescence image"
+                          : (scopeNeedsROI
+                             ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
+                             : (rsInstalled
+                                ? (selectedChIndices.count > 1
+                                   ? "Run Fiji RS-FISH sequentially across all \(selectedChIndices.count) selected channels (\(spotRunScope.rawValue)) and auto-import each channel as a spot layer"
+                                   : (rsInteractiveMode
+                                      ? "Open Fiji RS-FISH in Interactive slider preview mode on \(resolvedFijiRSFishTargetChannel().map(shortChannelTag(for:)) ?? "selected channel") (\(spotRunScope.rawValue)); click OK in Fiji to auto-import"
+                                      : "Run Fiji RS-FISH on \(resolvedFijiRSFishTargetChannel().map(shortChannelTag(for:)) ?? "selected channel") (\(spotRunScope.rawValue)) with exact ROI cropping and calibrated DoG/intensity thresholds"))
+                                : "Launch Fiji RS-FISH plugin (not detected in Fiji.app — enable Radial Symmetry update site in Fiji)")))
 
                     Button {
                         NSApp.keyWindow?.makeFirstResponder(nil)
@@ -2316,8 +2371,10 @@ struct SpotManagerView: View {
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: showRSFishSettings || rsInteractiveMode || rsCustomThresholdEnabled || rsCustomSpotMinEnabled))
                     .fixedSize()
-                    .disabled(model.bundle == nil)
-                    .help("Configure Fiji RS-FISH channels, mode (Auto calibrated vs Interactive preview), and RANSAC thresholds")
+                    .disabled(!canDetectSpots)
+                    .help(isLabelMask
+                          ? "Spot detection requires a fluorescence image"
+                          : "Configure Fiji RS-FISH channels, mode (Auto calibrated vs Interactive preview), and RANSAC thresholds")
                     .popover(isPresented: $showRSFishSettings, arrowEdge: .trailing) {
                         fijiRSFishSettingsPopover(scopeNeedsROI: scopeNeedsROI)
                     }
@@ -2330,12 +2387,14 @@ struct SpotManagerView: View {
                         .lineLimit(1)
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
-                .disabled(model.bundle == nil || selectedChIndices.isEmpty || scopeNeedsROI)
-                .help(selectedChIndices.isEmpty
-                      ? "Select at least one channel above"
-                      : (scopeNeedsROI
-                         ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
-                         : "Open Spotiflow AI spot detection (MPS/GPU) pre-filled with the selected channel(s) and \(spotRunScope.rawValue) scope"))
+                .disabled(!canDetectSpots || selectedChIndices.isEmpty || scopeNeedsROI)
+                .help(isLabelMask
+                      ? "Spot detection requires a fluorescence image"
+                      : (selectedChIndices.isEmpty
+                         ? "Select at least one channel above"
+                         : (scopeNeedsROI
+                            ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
+                            : "Open Spotiflow AI spot detection (MPS/GPU) pre-filled with the selected channel(s) and \(spotRunScope.rawValue) scope")))
 
                 if let rsStatus, model.fijiRSFISHQueueProgress == nil {
                     Text(verbatim: rsStatus)
@@ -2369,7 +2428,12 @@ struct SpotManagerView: View {
                     .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(WorkbenchPalette.emerald.opacity(0.30)))
                 }
 
-                if selectedChIndices.isEmpty && !channels.isEmpty {
+                if isLabelMask {
+                    Text("Spot detection requires a fluorescence image.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Darkroom.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if selectedChIndices.isEmpty && !channels.isEmpty {
                     Text("Select at least one channel above.")
                         .font(.system(size: 10))
                         .foregroundStyle(Darkroom.amber)
@@ -2450,9 +2514,11 @@ struct SpotManagerView: View {
                         Text("No spot layers loaded")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(Darkroom.secondary)
-                        Text("Pick channels above and click Find Spots, run Spotiflow, or import a CSV (RS-FISH, TrackMate, Big-FISH).")
+                        Text(isLabelMask
+                             ? "Open a fluorescence image to detect or import spots (standalone label mask active)."
+                             : "Pick channels above and click Find Spots, run Spotiflow, or import a CSV (RS-FISH, TrackMate, Big-FISH).")
                             .font(.system(size: 10.5))
-                            .foregroundStyle(Darkroom.tertiary)
+                            .foregroundStyle(isLabelMask ? Darkroom.amber : Darkroom.tertiary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 14)
                         VStack(spacing: 6) {
@@ -2463,7 +2529,10 @@ struct SpotManagerView: View {
                                     .frame(maxWidth: 210)
                             }
                             .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .disabled(model.bundle == nil)
+                            .disabled(!canDetectSpots)
+                            .help(isLabelMask
+                                  ? "Spot detection requires a fluorescence image"
+                                  : "Open Spotiflow AI spot detection runner (MPS/GPU)")
 
                             Button {
                                 model.presentLoadSpotiflowCSVPanel()
@@ -2472,7 +2541,10 @@ struct SpotManagerView: View {
                                     .frame(maxWidth: 210)
                             }
                             .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .disabled(model.bundle == nil)
+                            .disabled(!canDetectSpots)
+                            .help(isLabelMask
+                                  ? "Spot detection and CSV import require a fluorescence image"
+                                  : "Import Fiji RS-FISH, TrackMate, Big-FISH, or Spotiflow CSV detections as a new spot layer")
                         }
                     }
                     .padding(.vertical, 20)
@@ -2711,9 +2783,9 @@ struct SpotManagerView: View {
                 Button {
                     model.toggleSpotiflowCompare(with: run.id)
                 } label: {
-                    Text("B")
+                    Text("vs")
                         .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                        .frame(width: 19, height: 20)
+                        .frame(width: 24, height: 20)
                         .foregroundStyle(isCompareB ? Color.black.opacity(0.88) : Darkroom.secondary)
                         .background(RoundedRectangle(cornerRadius: 4).fill(isCompareB ? WorkbenchPalette.amber : Color.white.opacity(0.08)))
                         .contentShape(Rectangle())
@@ -3178,7 +3250,9 @@ struct SpotManagerView: View {
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .fixedSize()
             .disabled(model.bundle == nil || model.bundle?.isLabelMask == true)
-            .help("Snap a manual spot to the brightest local peak near the active ROI or Ruler")
+            .help(model.bundle?.isLabelMask == true
+                  ? "Spot detection requires a fluorescence image"
+                  : "Snap a manual spot to the brightest local peak near the active ROI or Ruler")
 
             if excludedCount > 0 {
                 DarkroomTogglePill(
@@ -3299,12 +3373,14 @@ struct SpotManagerView: View {
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(Darkroom.sidebar.opacity(0.6))
 
-            // Row 2: Unified Filter Row (p slider + scope pills + Filters popover + Search)
+            // Row 2: Unified Filter Row (prob slider + scope pills + Filters popover + Search)
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
+                HStack(alignment: .top, spacing: 6) {
                     probSliderControl
+                        .frame(height: 24)
                     quickChipsControl(hasMultiChannel: hasMultiChannel)
                     filtersPopoverButton
+                        .frame(height: 24)
                     Spacer(minLength: 2)
                     searchFilterField.frame(minWidth: 112, maxWidth: 210)
                 }
@@ -3337,7 +3413,7 @@ struct SpotManagerView: View {
                         }
                     }
                     if hasPerChannelOverrides {
-                        spotActiveFilterToken("Per-ch p") {
+                        spotActiveFilterToken("Per-ch prob") {
                             model.resetSpotChannelThresholds()
                         }
                     }
@@ -3392,9 +3468,7 @@ struct SpotManagerView: View {
                         .fixedSize()
                     Spacer(minLength: 4)
                     Button("Stop A↔B") {
-                        model.compareSpotiflowRunID = nil
-                        model.spotCompareFilter = .all
-                        model.invalidateSpotCaches()
+                        model.toggleSpotiflowCompare(with: nil)
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .fixedSize()
@@ -3713,7 +3787,7 @@ struct SpotManagerView: View {
                         parts.append("\(model.spotCellFilter.rawValue) cell filter")
                     }
                     if model.spotProbThreshold > 0.001 || model.hasCustomPerChannelSpotThresholds {
-                        parts.append(model.hasCustomPerChannelSpotThresholds ? "per-channel p threshold" : String(format: "p ≥ %.2f", model.spotProbThreshold))
+                        parts.append(model.hasCustomPerChannelSpotThresholds ? "per-channel prob threshold" : String(format: "prob ≥ %.2f", model.spotProbThreshold))
                     }
                     return parts
                 }()
@@ -3740,13 +3814,13 @@ struct SpotManagerView: View {
     private var probSliderControl: some View {
         let hasOverrides = !model.spotChannelThresholds.isEmpty
         return HStack(spacing: 5) {
-            Text(verbatim: hasOverrides ? "p*" : String(format: "p ≥ %.2f", model.spotProbThreshold))
+            Text(verbatim: hasOverrides ? "prob*" : String(format: "prob ≥ %.2f", model.spotProbThreshold))
                 .font(.system(size: 10, weight: hasOverrides ? .bold : .semibold, design: .monospaced))
                 .foregroundStyle(hasOverrides ? Darkroom.amber : Darkroom.secondary)
                 .monospacedDigit()
                 .fixedSize()
                 .help(hasOverrides
-                      ? "Per-channel probability overrides are active — drag slider to apply a uniform threshold or clear the Per-ch p token"
+                      ? "Per-channel probability overrides are active — drag slider to apply a uniform threshold or clear the Per-ch prob token"
                       : "Global spot probability threshold")
             Slider(
                 value: Binding(
@@ -3761,6 +3835,16 @@ struct SpotManagerView: View {
         .fixedSize()
     }
 
+    private var activeMaskCaptionForInCells: String {
+        if let name = model.activeMaskLayer?.name.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return "Mask: \(name)"
+        }
+        if model.bundle?.hasMaskOverlay == true {
+            return "Mask: Active mask"
+        }
+        return "No mask"
+    }
+
     private func quickChipsControl(hasMultiChannel: Bool) -> some View {
         let activeDS = model.activeSpotiflowRun?.dataset
         let hasCellMembership = (model.bundle?.hasMaskOverlay == true)
@@ -3773,26 +3857,38 @@ struct SpotManagerView: View {
         if !hasMultiChannel {
             disabledChips.insert(.multiColor)
         }
-        return DarkroomSegmentedSwitch(
-            options: SpotQuickFilterChip.allCases.map { (value: $0, title: $0.rawValue) },
-            selection: quickChip,
-            compact: true,
-            disabledValues: disabledChips
-        ) { chip in
-            quickChip = chip
-            switch chip {
-            case .inCells:
-                model.spotCellFilter = .inCell
-            case .outside:
-                model.spotCellFilter = .outsideCell
-            case .all, .confident, .multiColor:
-                if model.spotCellFilter != .all {
-                    model.spotCellFilter = .all
+        let maskCaption = activeMaskCaptionForInCells
+        return VStack(alignment: .leading, spacing: 2) {
+            DarkroomSegmentedSwitch(
+                options: SpotQuickFilterChip.allCases.map { (value: $0, title: $0.rawValue) },
+                selection: quickChip,
+                compact: true,
+                disabledValues: disabledChips
+            ) { chip in
+                quickChip = chip
+                switch chip {
+                case .inCells:
+                    model.spotCellFilter = .inCell
+                case .outside:
+                    model.spotCellFilter = .outsideCell
+                case .all, .confident, .multiColor:
+                    if model.spotCellFilter != .all {
+                        model.spotCellFilter = .all
+                    }
                 }
+                model.invalidateSpotCaches()
             }
-            model.invalidateSpotCaches()
+            .fixedSize()
+
+            Text(verbatim: maskCaption)
+                .font(.system(size: 10))
+                .foregroundStyle(Darkroom.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: 260, alignment: .leading)
+                .padding(.leading, 4)
+                .help("Active segmentation mask used for In Cells / Outside filtering: \(maskCaption)")
         }
-        .fixedSize()
     }
 
     private var searchFilterField: some View {
@@ -4017,7 +4113,7 @@ struct SpotManagerView: View {
                     }
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: true))
-                .disabled(scopeNeedsROI || selectedIndices.isEmpty || model.isFijiRSFISHBatchRunning)
+                .disabled(model.bundle == nil || model.bundle?.isLabelMask == true || scopeNeedsROI || selectedIndices.isEmpty || model.isFijiRSFISHBatchRunning)
             }
         }
         .padding(11)

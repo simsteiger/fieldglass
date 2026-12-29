@@ -884,10 +884,14 @@ public enum MaskStatsEngine {
             var sc = [Int](repeating: 0, count: objN)
             var perCh = Array(repeating: [Int](repeating: 0, count: objN), count: chCount)
             let channels = bundle.channels
+            let maxX = Double(w) - 0.5
+            let maxY = Double(h) - 0.5
             labels.withUnsafeBufferPointer { mbuf in
                 guard let m = mbuf.baseAddress else { return }
                 for sp in spots {
-                    guard sp.xPx.isFinite, sp.yPx.isFinite else { continue }
+                    guard sp.xPx.isFinite, sp.yPx.isFinite,
+                          sp.xPx >= -0.5, sp.xPx < maxX,
+                          sp.yPx >= -0.5, sp.yPx < maxY else { continue }
                     let sx = Int(sp.xPx.rounded())
                     let sy = Int(sp.yPx.rounded())
                     guard sx >= 0 && sx < w && sy >= 0 && sy < h else { continue }

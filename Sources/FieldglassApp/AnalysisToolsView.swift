@@ -172,10 +172,19 @@ struct AnalysisToolsView: View {
         return ch.stats
     }
 
+    private var isLabelMaskBundle: Bool {
+        model.bundle?.isLabelMask == true
+    }
+
+    private var areaScopedROIs: [ImageJROI] {
+        model.managedROIs.filter { $0.type.isClosedArea }
+    }
+
     private func refreshRawThresholdStatsIfNeeded() {
         rawStatsTask?.cancel()
         rawStatsTask = nil
         guard model.showRaw,
+              !isLabelMaskBundle,
               let b = model.bundle,
               !b.channels.isEmpty else {
             return
@@ -209,6 +218,8 @@ struct AnalysisToolsView: View {
                 BatchQCConditionsPane(model: model)
             } else if model.bundle == nil {
                 emptyState
+            } else if isLabelMaskBundle {
+                labelMaskEmptyState
             } else {
                 unifiedScopeBar
                 if model.isDepthColorProjectionActive {
@@ -239,6 +250,13 @@ struct AnalysisToolsView: View {
                 lastScopedROIGeometrySignature = scopedROIGeometrySignature(for: id)
             } else {
                 lastScopedROIGeometrySignature = ""
+            }
+            if isLabelMaskBundle {
+                if model.thresholdEnabled {
+                    model.thresholdEnabled = false
+                    model.requestRedraw()
+                }
+                return
             }
             refreshRawThresholdStatsIfNeeded()
             if model.lastParticleSummary != nil && lastCountedParticleSignature.isEmpty {
@@ -273,12 +291,13 @@ struct AnalysisToolsView: View {
                 } else if tab == .threshold && oldTab != .threshold {
                     if suspendedThresholdForTab {
                         suspendedThresholdForTab = false
-                        if !model.isDepthColorProjectionActive {
+                        if !model.isDepthColorProjectionActive && !isLabelMaskBundle {
                             model.thresholdEnabled = true
                             model.requestRedraw()
                         }
                     }
                 }
+                guard !isLabelMaskBundle else { return }
                 if tab == .colocalization {
                     initializeSmartDefaults()
                     recomputeColocalization()
@@ -323,6 +342,20 @@ struct AnalysisToolsView: View {
             }
             .onChange(of: model.imagePixelGeneration) { _, _ in
                 invalidateThresholdCache(clearSummaryWhenManual: true)
+                if isLabelMaskBundle {
+                    liveCountTask?.cancel()
+                    liveCountTask = nil
+                    rawStatsTask?.cancel()
+                    rawStatsTask = nil
+                    isCountingParticles = false
+                    isComputingColoc = false
+                    suspendedThresholdForTab = false
+                    if model.thresholdEnabled {
+                        model.thresholdEnabled = false
+                        model.requestRedraw()
+                    }
+                    return
+                }
                 initializeSmartDefaults()
                 reconcileChannelIndices()
                 reconcileScopedROI()
@@ -383,12 +416,13 @@ struct AnalysisToolsView: View {
                 lastCountedParticleSignature = ""
                 if liveAutoCount && model.analysisStudioTab == .threshold
                     && activeScopePixelCount <= Self.liveCountPixelLimit
-                    && !model.isDepthColorProjectionActive {
+                    && !model.isDepthColorProjectionActive
+                    && !isLabelMaskBundle {
                     scheduleLiveParticleCount(immediate: true)
                 }
             }
             .onChange(of: model.activePartnerSamplingTransform) { _, _ in
-                if colocUsePartnerB && model.analysisStudioTab == .colocalization {
+                if colocUsePartnerB && model.analysisStudioTab == .colocalization && !isLabelMaskBundle {
                     recomputeColocalization()
                 }
             }
@@ -405,6 +439,19 @@ struct AnalysisToolsView: View {
                 lastCommittedColocManualThresholds = nil
                 manualThreshAText = ""
                 manualThreshBText = ""
+                if isLabelMaskBundle {
+                    liveCountTask?.cancel()
+                    liveCountTask = nil
+                    rawStatsTask?.cancel()
+                    rawStatsTask = nil
+                    isCountingParticles = false
+                    isComputingColoc = false
+                    if model.thresholdEnabled {
+                        model.thresholdEnabled = false
+                        model.requestRedraw()
+                    }
+                    return
+                }
                 if !model.isLoading && model.analysisStudioTab == .colocalization {
                     initializeSmartDefaults()
                     recomputeColocalization()
@@ -414,6 +461,7 @@ struct AnalysisToolsView: View {
 
     private func refreshAfterDataChange() {
         invalidateThresholdCache()
+        guard !isLabelMaskBundle else { return }
         if model.analysisStudioTab == .colocalization {
             recomputeColocalization()
         } else if model.analysisStudioTab == .threshold {
@@ -431,6 +479,10 @@ struct AnalysisToolsView: View {
     }
 
     private func commitLowerField() {
+        guard !isLabelMaskBundle else {
+            syncThresholdTextFields()
+            return
+        }
         if let clamped = Self.parseClampedUInt16(lowerText) {
             let nextUpper = max(clamped, model.thresholdUpper)
             if clamped != model.thresholdLower || nextUpper != model.thresholdUpper {
@@ -441,6 +493,10 @@ struct AnalysisToolsView: View {
     }
 
     private func commitUpperField() {
+        guard !isLabelMaskBundle else {
+            syncThresholdTextFields()
+            return
+        }
         if let clamped = Self.parseClampedUInt16(upperText) {
             let nextLower = min(clamped, model.thresholdLower)
             if nextLower != model.thresholdLower || clamped != model.thresholdUpper {
@@ -452,7 +508,7 @@ struct AnalysisToolsView: View {
 
     private func reconcileScopedROI() {
         if case .roi(let id) = model.analysisScope,
-           !model.managedROIs.contains(where: { $0.id == id }) {
+           !model.managedROIs.contains(where: { $0.id == id && $0.type.isClosedArea }) {
             model.setAnalysisScope(.fullImage)
         }
     }
@@ -593,7 +649,7 @@ struct AnalysisToolsView: View {
 
     private func scheduleLiveParticleCount(immediate: Bool) {
         liveCountTask?.cancel()
-        guard liveAutoCount, model.bundle != nil, !model.isDepthColorProjectionActive else { return }
+        guard liveAutoCount, model.bundle != nil, !isLabelMaskBundle, !model.isDepthColorProjectionActive else { return }
         let minPx = max(1, minParticleAreaPx)
         let maxPx = effectiveMaxAreaPx
         let excl = excludeEdgeParticles
@@ -622,7 +678,7 @@ struct AnalysisToolsView: View {
     }
 
     private func runManualParticleCount() {
-        guard !model.isDepthColorProjectionActive else { return }
+        guard !isLabelMaskBundle, !model.isDepthColorProjectionActive else { return }
         liveCountTask?.cancel()
         let runSignature = currentParticleInputSignature
         activeParticleRunToken &+= 1
@@ -643,7 +699,7 @@ struct AnalysisToolsView: View {
     }
 
     private func addCurrentParticlesToROIManager() {
-        guard !model.isDepthColorProjectionActive else { return }
+        guard !isLabelMaskBundle, !model.isDepthColorProjectionActive else { return }
         let needsRecompute = isParticleCountStale
             || model.lastParticleSummary == nil
             || (!lastCountedParticleSignature.isEmpty && lastCountedParticleSignature != currentParticleInputSignature)
@@ -696,7 +752,10 @@ struct AnalysisToolsView: View {
 
     private func recomputeColocalization() {
         guard model.analysisStudioTab == .colocalization else { return }
-        guard let b = model.bundle, !b.channels.isEmpty else { return }
+        guard let b = model.bundle, !b.isLabelMask, !b.channels.isEmpty else {
+            isComputingColoc = false
+            return
+        }
         let hasPartner = !(model.compareBundle?.channels.isEmpty ?? true)
         guard b.channels.count >= 2 || hasPartner else {
             model.lastColocalization = nil
@@ -766,6 +825,23 @@ struct AnalysisToolsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var labelMaskEmptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "circle.hexagongrid")
+                .font(.system(size: 30, weight: .light))
+                .foregroundStyle(Darkroom.tertiary)
+            Text("Standalone Label Mask")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(Darkroom.secondary)
+            Text("Threshold and Colocalization require a fluorescence image — standalone label masks contain integer cell IDs.")
+                .font(.system(size: 12))
+                .foregroundStyle(Darkroom.tertiary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private var topTabBar: some View {
         HStack(spacing: 10) {
             HStack(spacing: 7) {
@@ -804,9 +880,19 @@ struct AnalysisToolsView: View {
                         showToolsPopover = false
                         model.openMaskManager()
                     }
-                    popoverToolRow(title: "Cellpose Segmentation…", shortcut: "⌥⌘C", symbol: "brain.head.profile", active: false) {
+                    popoverToolRow(
+                        title: "Cellpose Segmentation…",
+                        shortcut: "⌥⌘C",
+                        symbol: "brain.head.profile",
+                        active: false,
+                        disabled: model.bundle == nil || isLabelMaskBundle
+                    ) {
                         showToolsPopover = false
-                        model.openCellposeForActiveRegion(restrictToROI: model.analysisScope != .fullImage)
+                        if case .roi(let id) = model.analysisScope {
+                            model.openCellposeForROI(id)
+                        } else {
+                            model.openCellposeForActiveRegion(restrictToROI: model.analysisScope != .fullImage)
+                        }
                     }
                     popoverToolRow(title: "9×9 Pixel Matrix", shortcut: "", symbol: "grid", active: model.showPixelMatrix) {
                         showToolsPopover = false
@@ -826,7 +912,14 @@ struct AnalysisToolsView: View {
         .background(Darkroom.sidebar)
     }
 
-    private func popoverToolRow(title: String, shortcut: String, symbol: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func popoverToolRow(
+        title: String,
+        shortcut: String,
+        symbol: String,
+        active: Bool,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             HStack(spacing: 7) {
                 Image(systemName: symbol)
@@ -847,8 +940,10 @@ struct AnalysisToolsView: View {
             .padding(.vertical, 5)
             .background(RoundedRectangle(cornerRadius: 5).fill(active ? Color.white.opacity(0.08) : Color.clear))
             .contentShape(Rectangle())
+            .opacity(disabled ? 0.45 : 1.0)
         }
         .buttonStyle(.plain)
+        .disabled(disabled)
     }
 
     private var unifiedScopeBar: some View {
@@ -873,7 +968,7 @@ struct AnalysisToolsView: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: model.analysisScope == .quickCrop))
             }
 
-            if !model.managedROIs.isEmpty {
+            if !areaScopedROIs.isEmpty {
                 roiScopePickerButton
             }
 
@@ -912,6 +1007,7 @@ struct AnalysisToolsView: View {
     }
 
     private var roiScopePickerButton: some View {
+        let areaROIs = areaScopedROIs
         let isROIScope: Bool = {
             if case .roi = model.analysisScope { return true }
             return false
@@ -921,7 +1017,7 @@ struct AnalysisToolsView: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "selection.pin.in.out").font(.system(size: 10))
-                Text(verbatim: isROIScope ? model.analysisScopeDisplayLabel : "ROI (\(model.managedROIs.count))")
+                Text(verbatim: isROIScope ? model.analysisScopeDisplayLabel : "ROI (\(areaROIs.count))")
                     .font(.system(size: 11.5, weight: .medium))
                 Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
             }
@@ -935,7 +1031,7 @@ struct AnalysisToolsView: View {
                     .padding(.bottom, 2)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 3) {
-                        ForEach(model.managedROIs) { roi in
+                        ForEach(areaROIs) { roi in
                             let isSelected: Bool = {
                                 if case .roi(let cur) = model.analysisScope { return cur == roi.id }
                                 return false
@@ -1322,7 +1418,7 @@ struct AnalysisToolsView: View {
 
             HStack(spacing: 6) {
                 DarkroomSwitchToggle(
-                    "Exclude edges",
+                    "Exclude border",
                     isOn: $excludeEdgeParticles,
                     compact: true,
                     helpText: "Skip objects touching the image or ROI border"
@@ -1645,7 +1741,7 @@ struct AnalysisToolsView: View {
                         Text("No objects match the current threshold and size filters.")
                             .font(.system(size: 12))
                             .foregroundStyle(Darkroom.secondary)
-                        Text("Lower the threshold, decrease Min px, or disable Exclude edges.")
+                        Text("Lower the threshold, decrease Min px, or disable Exclude border.")
                             .font(.system(size: 11))
                             .foregroundStyle(Darkroom.tertiary)
                     }
@@ -2001,18 +2097,18 @@ struct AnalysisToolsView: View {
 
                 // Metrics
                 if let r = model.lastColocalization {
-                    let interp = colocalizationInterpretation(r)
                     HStack(spacing: 7) {
-                        Circle().fill(interp.color).frame(width: 7, height: 7)
-                        Text(verbatim: interp.text)
-                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(verbatim: colocalizationSummary(r))
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
                             .foregroundStyle(Darkroom.text)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 10).padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(interp.color.opacity(0.10)))
+                    .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
+                    .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).strokeBorder(Darkroom.hairline))
 
                     // Unified borderless 2-column hairline-divided instrument readout panel
                     VStack(spacing: 0) {
@@ -2034,9 +2130,9 @@ struct AnalysisToolsView: View {
                             instrumentKPICell(
                                 "A+B+ Overlap",
                                 value: String(format: "%.1f%%", r.doublePositivePercent),
-                                detail: String(format: "IoU %.1f%%", r.jaccardOverlapPercent)
+                                detail: String(format: "Jaccard %.1f%%", r.jaccardOverlapPercent)
                             )
-                            .help(String(format: "Double-positive pixels: %.2f%% of total · %.1f%% Jaccard IoU among above-threshold pixels",
+                            .help(String(format: "Double-positive pixels: %.2f%% of total · %.1f%% pixel overlap (Jaccard) among above-threshold pixels",
                                          r.doublePositivePercent, r.jaccardOverlapPercent))
                         }
                     }
@@ -2175,11 +2271,8 @@ struct AnalysisToolsView: View {
 
     // MARK: Formatting, Export & Helpers
 
-    private func colocalizationInterpretation(_ r: ColocalizationResult) -> (text: String, color: Color) {
-        if r.pearsonR >= 0.70 { return ("Strong positive correlation", WorkbenchPalette.emerald) }
-        if r.pearsonR >= 0.35 { return ("Moderate positive overlap", Color(hex: 0x56B4D3)) }
-        if r.pearsonR >= -0.15 { return ("Weak or independent distribution", Darkroom.secondary) }
-        return ("Mutually exclusive distribution", Color(red: 0.98, green: 0.44, blue: 0.62))
+    private func colocalizationSummary(_ r: ColocalizationResult) -> String {
+        "Pearson r \(String(format: "%.3f", r.pearsonR)) · A+B+ \(String(format: "%.1f%%", r.doublePositivePercent))"
     }
 
     private func csvEscape(_ raw: String) -> String {
@@ -2992,11 +3085,10 @@ private struct CytofluorogramCanvas: View {
             ctx.fill(Path(r), with: .color(Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z))))
         }
         ctx.stroke(Path(barRect), with: .color(Color.white.opacity(0.24)), lineWidth: 0.8)
-        let headerCenterX = min(size.width - 28, barCenterX + 2)
         ctx.draw(
             Text("Density (log)").font(.system(size: 10, weight: .semibold)).foregroundColor(Darkroom.secondary),
-            at: CGPoint(x: headerCenterX, y: plotRect.minY - 4),
-            anchor: .bottom
+            at: CGPoint(x: size.width - CGFloat(4), y: plotRect.minY - CGFloat(4)),
+            anchor: .bottomTrailing
         )
         ctx.draw(Text("Hi").font(.system(size: 10, design: .monospaced)).foregroundColor(Darkroom.tertiary),
                  at: CGPoint(x: barRect.midX, y: barRect.minY - 3), anchor: .bottom)

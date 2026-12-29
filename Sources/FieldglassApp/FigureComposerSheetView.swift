@@ -11,6 +11,19 @@ private struct PanelFOVMetadata: Equatable, Sendable {
     let width: Int
     let height: Int
     let physicalSizeXUm: Double?
+    let physicalSizeYUm: Double?
+
+    init(
+        width: Int,
+        height: Int,
+        physicalSizeXUm: Double?,
+        physicalSizeYUm: Double? = nil
+    ) {
+        self.width = width
+        self.height = height
+        self.physicalSizeXUm = physicalSizeXUm
+        self.physicalSizeYUm = physicalSizeYUm
+    }
 }
 
 private struct SelectedCellCropInfo: Equatable, Sendable {
@@ -31,7 +44,8 @@ private enum PanelFOVProbe {
                 return PanelFOVMetadata(
                     width: stack.width,
                     height: stack.height,
-                    physicalSizeXUm: stack.physicalSizeXUm
+                    physicalSizeXUm: stack.physicalSizeXUm,
+                    physicalSizeYUm: stack.physicalSizeYUm
                 )
             }
         }
@@ -74,6 +88,7 @@ private enum PanelFOVProbe {
 struct FigureComposerSheetView: View {
     let model: AppModel
     var seedURLs: [URL] = []
+    var initialPrimaryCropRect: CGRect? = nil
 
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focusedTitlePanelID: UUID?
@@ -1117,10 +1132,15 @@ struct FigureComposerSheetView: View {
 
     private func bootstrapPanels() {
         let hasExplicitSeeds = !seedURLs.isEmpty || !model.figureComposerSeedURLs.isEmpty
+        let initialPrimaryCrop: ExportCropRect? = {
+            guard let rect = initialPrimaryCropRect, let bundle = model.bundle else { return nil }
+            return Self.exportCropRect(from: rect, maxWidth: bundle.width, maxHeight: bundle.height)
+        }()
         let otherFolderFOVs = model.folderTIFFs.filter {
             !activeBundleSourcePathSet.contains($0.standardizedFileURL.resolvingSymlinksInPath().path)
         }
         if !hasExplicitSeeds,
+           initialPrimaryCrop == nil,
            (model.folderTIFFs.count <= 1 || otherFolderFOVs.isEmpty),
            let bundle = model.bundle,
            let primaryURL = currentOpenFOVURL {
@@ -1211,7 +1231,14 @@ struct FigureComposerSheetView: View {
             }
             seen.insert(std)
             let letter = Self.panelLetters[built.count % Self.panelLetters.count]
-            built.append(makePanelItem(url: url, sourceURLs: resolved, panelLetter: letter))
+            let applyInitialCrop = built.isEmpty && initialPrimaryCrop != nil
+            built.append(makePanelItem(
+                url: url,
+                sourceURLs: resolved,
+                panelLetter: letter,
+                cropRect: applyInitialCrop ? initialPrimaryCrop : nil,
+                cropLabel: applyInitialCrop ? "Export Crop" : nil
+            ))
         }
         panels = built
         if config.tileEdgePx != 512 && config.tileEdgePx != 768 && config.tileEdgePx != 1024 {
@@ -1353,7 +1380,8 @@ struct FigureComposerSheetView: View {
             return PanelFOVMetadata(
                 width: bundle.width,
                 height: bundle.height,
-                physicalSizeXUm: bundle.physicalSizeXUm
+                physicalSizeXUm: bundle.physicalSizeXUm,
+                physicalSizeYUm: bundle.effectivePhysicalSizeYUm
             )
         }
         let path = panel.url.standardizedFileURL.resolvingSymlinksInPath().path
@@ -1403,7 +1431,12 @@ struct FigureComposerSheetView: View {
     private func loadMetadataAndSidecarROIsIfNeeded(for currentPanels: [MultiFOVPanelItem]) {
         let activePaths = activeBundleSourcePathSet
         let activeDims: PanelFOVMetadata? = model.bundle.map {
-            PanelFOVMetadata(width: $0.width, height: $0.height, physicalSizeXUm: $0.physicalSizeXUm)
+            PanelFOVMetadata(
+                width: $0.width,
+                height: $0.height,
+                physicalSizeXUm: $0.physicalSizeXUm,
+                physicalSizeYUm: $0.effectivePhysicalSizeYUm
+            )
         }
 
         var toProbe: [(path: String, url: URL)] = []
@@ -2282,9 +2315,10 @@ private struct PanelCustomCropPopoverButton: View {
     private var liveSummaryText: String {
         let w = max(1, Int(wText.trimmingCharacters(in: .whitespaces)) ?? 0)
         let h = max(1, Int(hText.trimmingCharacters(in: .whitespaces)) ?? 0)
-        if let um = effectiveMeta?.physicalSizeXUm, um.isFinite, um > 0 {
-            let wUm = Double(w) * um
-            let hUm = Double(h) * um
+        if let umX = effectiveMeta?.physicalSizeXUm, umX.isFinite, umX > 0 {
+            let effectiveY = effectiveMeta?.physicalSizeYUm.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil } ?? umX
+            let wUm = Double(w) * umX
+            let hUm = Double(h) * effectiveY
             return String(format: "%d × %d px · %.1f × %.1f µm", w, h, wUm, hUm)
         }
         return "\(w) × \(h) px"

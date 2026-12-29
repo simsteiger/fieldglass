@@ -19,6 +19,7 @@ private enum MaskRightPaneMode: String, CaseIterable, Identifiable, Hashable {
     case detail = "Detail"
     case summary = "Summary"
     case scatterGate = "Scatter & Gate"
+    case compare = "Compare"
     var id: String { rawValue }
 }
 
@@ -46,6 +47,8 @@ struct MaskManagerView: View {
     @ViewState private var renameDidCancel = false
     @ViewState private var selectedLayerIDs: Set<UUID> = []
     @ViewState private var lastClickedLayerID: UUID? = nil
+    @ViewState private var armedTrashLayerID: UUID? = nil
+    @ViewState private var armedTrashDisarmTask: Task<Void, Never>? = nil
     @ViewState private var pendingConfirmation: MaskManagerConfirmation? = nil
     @FocusState private var focusedRenameLayerID: UUID?
     @ViewState private var colorPickerLayerID: UUID?
@@ -260,6 +263,22 @@ struct MaskManagerView: View {
                 if curationFilter == .hidden { curationFilter = .active }
                 paneMode = .scatterGate
             }
+            if model.pendingOpenMaskCompareTab {
+                model.pendingOpenMaskCompareTab = false
+                if curationFilter == .hidden { curationFilter = .active }
+                if model.maskLayers.count >= 2 {
+                    paneMode = .compare
+                } else {
+                    model.flashStatus("Load at least 2 mask layers to compare segmentations")
+                }
+            }
+            model.registerSubwindowEscapeHandler(for: .maskManager) {
+                if armedTrashLayerID != nil {
+                    disarmTrashLayer()
+                    return true
+                }
+                return false
+            }
             if model.lastMaskStats == nil && !model.maskLayers.isEmpty && !model.isExtractingMaskStats {
                 model.extractActiveMaskStats()
             }
@@ -267,8 +286,15 @@ struct MaskManagerView: View {
             refreshMultiLayerSummaryIfNeeded()
         }
         .onDisappear {
+            model.unregisterSubwindowEscapeHandler(for: .maskManager)
+            disarmTrashLayer()
             multiLayerSummaryTask?.cancel()
             multiLayerSummaryTask = nil
+        }
+        .onExitCommand {
+            if armedTrashLayerID != nil {
+                disarmTrashLayer()
+            }
         }
     }
 
@@ -282,6 +308,21 @@ struct MaskManagerView: View {
                 model.pendingOpenMaskScatterTab = false
                 if curationFilter == .hidden { curationFilter = .active }
                 paneMode = .scatterGate
+            }
+            .onChange(of: model.pendingOpenMaskCompareTab) { _, shouldOpen in
+                guard shouldOpen else { return }
+                model.pendingOpenMaskCompareTab = false
+                if curationFilter == .hidden { curationFilter = .active }
+                if model.maskLayers.count >= 2 {
+                    paneMode = .compare
+                } else {
+                    model.flashStatus("Load at least 2 mask layers to compare segmentations")
+                }
+            }
+            .onChange(of: model.maskLayers.count) { _, newCount in
+                if newCount < 2 && paneMode == .compare {
+                    paneMode = .detail
+                }
             }
             .onChange(of: model.activeMaskLayerID) { _, newID in
                 if selectedLayerIDs.count <= 1 {
@@ -298,8 +339,36 @@ struct MaskManagerView: View {
                 }
                 refreshMultiLayerSummaryIfNeeded()
             }
+            .onChange(of: model.loadToken) { _, _ in
+                disarmTrashLayer()
+                pendingConfirmation = nil
+                curationFilter = .active
+                if model.maskLayers.count < 2 {
+                    paneMode = .detail
+                }
+                selectedObjectID = nil
+                selectedHiddenID = nil
+                editingLayerID = nil
+                renameDidCancel = false
+                colorPickerLayerID = nil
+                showObjectActionsPopover = false
+                cachedScatterStats = nil
+                cachedScatterLayerID = nil
+                selectedLayerIDs = model.activeMaskLayerID.map { [$0] } ?? []
+                lastClickedLayerID = model.activeMaskLayerID
+            }
             .onChange(of: model.maskLayers.isEmpty) { _, isEmpty in
                 if isEmpty {
+                    disarmTrashLayer()
+                    pendingConfirmation = nil
+                    curationFilter = .active
+                    paneMode = .detail
+                    selectedObjectID = nil
+                    selectedHiddenID = nil
+                    editingLayerID = nil
+                    renameDidCancel = false
+                    colorPickerLayerID = nil
+                    showObjectActionsPopover = false
                     cachedScatterStats = nil
                     cachedScatterLayerID = nil
                     selectedLayerIDs = []
@@ -313,6 +382,9 @@ struct MaskManagerView: View {
                 }
                 if let last = lastClickedLayerID, !valid.contains(last) {
                     lastClickedLayerID = nil
+                }
+                if let armed = armedTrashLayerID, !valid.contains(armed) {
+                    disarmTrashLayer()
                 }
             }
             .onChange(of: model.imagePixelGeneration) { _, _ in
@@ -482,6 +554,25 @@ struct MaskManagerView: View {
             cachedScatterStats = buildFilteredMaskStatsSummary(from: s, objects: cachedSortedObjects)
             cachedScatterLayerID = activeLayerID
         }
+    }
+
+    private func armTrashLayer(_ layerID: UUID) {
+        armedTrashDisarmTask?.cancel()
+        armedTrashLayerID = layerID
+        armedTrashDisarmTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            if armedTrashLayerID == layerID {
+                armedTrashLayerID = nil
+                armedTrashDisarmTask = nil
+            }
+        }
+    }
+
+    private func disarmTrashLayer() {
+        armedTrashDisarmTask?.cancel()
+        armedTrashDisarmTask = nil
+        armedTrashLayerID = nil
     }
 
     private func beginRename(for layer: SegmentationMaskLayer) {
@@ -829,7 +920,7 @@ struct MaskManagerView: View {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 10.5, weight: .semibold))
                             .frame(width: 14, height: 14)
-                        if !model.autoSaveROIsAndMasks || model.hasRemovedDiscoveredMaskLayers {
+                        if model.hasRemovedDiscoveredMaskLayers {
                             Circle()
                                 .fill(Darkroom.amber)
                                 .frame(width: 4.5, height: 4.5)
@@ -1025,13 +1116,13 @@ struct MaskManagerView: View {
                             lastClickedLayerID = nil
                             model.removeMaskLayers(ids, trashGeneratedFiles: true)
                         } label: {
-                            Label {
-                                Text(verbatim: "Trash \(generatedCount)")
-                            } icon: {
+                            HStack(spacing: 4) {
                                 Image(systemName: "trash")
+                                    .foregroundStyle(Darkroom.clipRed)
+                                Text(verbatim: "Trash \(generatedCount)")
                             }
                         }
-                        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
                         .fixedSize()
                         .help("Move \(generatedCount) Fieldglass-generated mask file(s) to Trash & remove selected layers (protected upstream files stay on disk · ⌘Z to undo)")
                     }
@@ -1298,24 +1389,52 @@ struct MaskManagerView: View {
 
                     let isProtected = model.isProtectedMaskLayer(layer)
                     let canTrashGenerated = !isProtected && layer.url != nil
-                    Button {
-                        selectedLayerIDs.remove(layer.id)
-                        if canTrashGenerated {
+                    let isTrashArmed = canTrashGenerated && armedTrashLayerID == layer.id
+                    if isTrashArmed {
+                        Button {
+                            disarmTrashLayer()
+                            selectedLayerIDs.remove(layer.id)
                             model.trashMaskLayerFile(layer.id)
-                        } else {
-                            model.removeMaskLayer(layer.id)
+                        } label: {
+                            Text("Trash?")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Darkroom.clipRed)
+                                .padding(.horizontal, 6)
+                                .frame(height: 22)
+                                .background(
+                                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                                        .fill(Darkroom.clipRed.opacity(0.16))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                                        .strokeBorder(Darkroom.clipRed.opacity(0.55), lineWidth: 0.75)
+                                )
+                                .contentShape(Rectangle())
                         }
-                    } label: {
-                        Image(systemName: canTrashGenerated ? "trash" : "xmark")
-                            .font(.system(size: 10.5, weight: canTrashGenerated ? .regular : .semibold))
-                            .foregroundStyle(Darkroom.tertiary)
-                            .frame(width: 22, height: 22)
-                            .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help("Click again to move generated mask in _fieldglass_masks/ to Trash (Esc to cancel · ⌘Z to undo)")
+                    } else {
+                        Button {
+                            if canTrashGenerated {
+                                armTrashLayer(layer.id)
+                            } else {
+                                disarmTrashLayer()
+                                selectedLayerIDs.remove(layer.id)
+                                model.removeMaskLayer(layer.id)
+                            }
+                        } label: {
+                            Image(systemName: canTrashGenerated ? "trash" : "xmark")
+                                .font(.system(size: 10.5, weight: canTrashGenerated ? .regular : .semibold))
+                                .foregroundStyle(Darkroom.tertiary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(canTrashGenerated
+                            ? "Click once to arm, then click again to move generated mask in _fieldglass_masks/ to Trash (⌘Z to undo)"
+                            : "Remove mask layer from view without deleting original file (⌘Z to undo)")
                     }
-                    .buttonStyle(.plain)
-                    .help(canTrashGenerated
-                        ? "Move generated mask in _fieldglass_masks/ to Trash (⌘Z to undo)"
-                        : "Remove mask layer from view without deleting original file (⌘Z to undo)")
                 }
             }
         }
@@ -1325,7 +1444,7 @@ struct MaskManagerView: View {
         .overlay(alignment: .leading) {
             if isActive {
                 Rectangle()
-                    .fill(col)
+                    .fill(isPerCellRainbow ? Color.white.opacity(0.85) : col)
                     .frame(width: 2)
             } else if isMultiSelected {
                 Rectangle()
@@ -1337,10 +1456,14 @@ struct MaskManagerView: View {
         .contentShape(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard))
         .onTapGesture(count: 2) {
             guard !isLabelMask, editingLayerID != layer.id else { return }
+            disarmTrashLayer()
             beginRename(for: layer)
         }
         .onTapGesture(count: 1) {
             guard editingLayerID != layer.id else { return }
+            if armedTrashLayerID != nil && armedTrashLayerID != layer.id {
+                disarmTrashLayer()
+            }
             let mods = NSEvent.modifierFlags
             if !isLabelMask && mods.contains(.command) {
                 if selectedLayerIDs.isEmpty, let activeID = model.activeMaskLayer?.id {
@@ -1584,7 +1707,7 @@ struct MaskManagerView: View {
             columns.append(ScientificTableColumn(
                 id: "status",
                 title: "Status",
-                width: .fixed(hasPredictedStatus ? 124 : 92),
+                width: .fixed(hasPredictedStatus ? 146 : 92),
                 alignment: .center,
                 help: "Assigned / predicted phenotype class, flag status, or border-touching edge indicator"
             ))
@@ -1704,14 +1827,14 @@ struct MaskManagerView: View {
                     if isPred || (activeCellClasses[obj.id] == nil && obj.isPredictedClass) {
                         let conf = pred?.confidence ?? obj.cellClassConfidence
                         let pct = conf.map { Int(($0 * 100.0).rounded()) }
-                        let badgeTitle = pct.map { "\(name) · \($0)%" } ?? "\(name) · pred"
+                        let badgeTitle = pct.map { "\(name) · \($0)% pred" } ?? "\(name) · pred"
                         let helpBase = pct.map {
                             "Predicted by Random Forest (\($0)% confidence) — click in Classify mode to confirm or relabel"
                         } ?? "Predicted by Random Forest — click in Classify mode to confirm or relabel"
                         return ScientificCellContent(
                             "",
                             dotColor: obj.isFlagged ? Darkroom.amber : nil,
-                            badge: ScientificCellBadge(badgeTitle, color: col.opacity(0.85)),
+                            badge: ScientificCellBadge(badgeTitle, color: col.opacity(0.90), isOutlined: true),
                             sortNumber: Double(cls) + (conf.map { (1.0 - $0) * 0.4 } ?? 0.25) + (obj.isFlagged ? 0.5 : 0.0),
                             sortText: obj.isFlagged ? "\(cls) \(badgeTitle) Flagged" : "\(cls) \(badgeTitle)",
                             help: obj.isFlagged ? "\(helpBase) (Flagged)" : helpBase
@@ -1957,6 +2080,7 @@ struct MaskManagerView: View {
         let isHiddenTab = (curationFilter == .hidden)
         let showingSummary = !isHiddenTab && paneMode == .summary && (summaryResult != nil) && !sortedObjects.isEmpty
         let showingScatterGate = !isHiddenTab && paneMode == .scatterGate
+        let showingCompare = !isHiddenTab && paneMode == .compare && model.maskLayers.count >= 2
         let canExportCurrentTab: Bool = {
             if isHiddenTab { return !sortedHiddenRows.isEmpty }
             if showingSummary, let summaryResult { return !summaryResult.rows.isEmpty }
@@ -1984,14 +2108,16 @@ struct MaskManagerView: View {
                         : "\(Fmt.grouped(s.objectCount)) active"
                     Text(verbatim: countText)
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .padding(.horizontal, 6.5).padding(.vertical, 2)
-                        .foregroundStyle(WorkbenchPalette.emerald)
-                        .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
+                        .monospacedDigit()
+                        .foregroundStyle(Darkroom.secondary)
                         .lineLimit(1)
                         .fixedSize()
                         .help(String(format: "Extracted in %.0f ms", s.elapsedMs))
                 }
             }
+
+            let showModeSwitch = !isHiddenTab && (stats != nil || paneMode == .scatterGate || paneMode == .compare || model.maskLayers.count >= 2)
+            let modeSwitchView = paneModeSwitch(hasSortedObjects: !sortedObjects.isEmpty)
 
             let isClassifyingMasks = model.isCellCounterMode && model.cellCounterTarget == .masks
             let showPhenotypeStrip = !isHiddenTab
@@ -2034,7 +2160,7 @@ struct MaskManagerView: View {
                                 HStack(spacing: 4) {
                                     Text("Actions")
                                     Image(systemName: "chevron.down")
-                                        .font(.system(size: 8.5, weight: .semibold))
+                                        .font(.system(size: 10, weight: .semibold))
                                         .foregroundStyle(Darkroom.tertiary)
                                 }
                             }
@@ -2065,104 +2191,115 @@ struct MaskManagerView: View {
                         .disabled(model.maskLayers.isEmpty || model.isExtractingMaskStats)
                         .help("Refresh object stats")
 
-                        TableExportToolbarButtons(
-                            showSummary: !isHiddenTab && showingSummary,
-                            isDisabled: !canExportCurrentTab,
-                            detailCopyLabel: compact ? "TSV" : (isHiddenTab ? "Copy Hidden TSV" : "Copy TSV"),
-                            summaryCopyLabel: compact ? "TSV" : "Copy Summary TSV",
-                            detailCSVLabel: compact ? "CSV…" : (isHiddenTab ? "Hidden CSV…" : "CSV…"),
-                            summaryCSVLabel: compact ? "CSV…" : "Summary CSV…",
-                            copyHelp: isHiddenTab
-                                ? "Copy visible hidden/excluded objects as tab-separated values"
-                                : (showingSummary
-                                   ? "Copy the displayed mask summary table as tab-separated values"
-                                   : "Copy visible filtered & sorted table rows as tab-separated values"),
-                            csvHelp: isHiddenTab
-                                ? "Export visible hidden/excluded objects as CSV"
-                                : (showingSummary
-                                   ? "Export the displayed mask summary table as CSV"
-                                   : "Export visible filtered & sorted table rows as CSV"),
-                            onCopyTSV: {
-                                if isHiddenTab {
-                                    let tsv = ScientificDataTableExporter.format(
-                                        columns: hiddenTable.columns,
-                                        rows: sortedHiddenRows,
-                                        delimiter: "\t"
-                                    )
-                                    ClipboardAndSaveHelper.copyText(
-                                        tsv,
-                                        status: "Copied \(Fmt.grouped(sortedHiddenRows.count)) hidden object\(sortedHiddenRows.count == 1 ? "" : "s") (TSV)",
-                                        model: model
-                                    )
-                                } else if showingSummary, let summaryResult {
-                                    ClipboardAndSaveHelper.exportSummaryOrDetailTSV(
-                                        showSummary: true,
-                                        summary: summaryResult,
-                                        summarySortSpec: summarySortSpec,
-                                        detailTSV: { "" },
-                                        summaryStatus: "Copied mask summary TSV (\(summaryResult.rows.count) rows)",
-                                        detailStatus: "",
-                                        model: model
-                                    )
-                                } else {
-                                    model.copyMaskStatsTSV(objects: sortedObjects)
+                        if !showingCompare && !showingScatterGate {
+                            TableExportToolbarButtons(
+                                showSummary: !isHiddenTab && showingSummary,
+                                isDisabled: !canExportCurrentTab,
+                                detailCopyLabel: compact ? "TSV" : (isHiddenTab ? "Copy Hidden TSV" : "Copy TSV"),
+                                summaryCopyLabel: compact ? "TSV" : "Copy Summary TSV",
+                                detailCSVLabel: compact ? "CSV…" : (isHiddenTab ? "Hidden CSV…" : "CSV…"),
+                                summaryCSVLabel: compact ? "CSV…" : "Summary CSV…",
+                                copyHelp: isHiddenTab
+                                    ? "Copy visible hidden/excluded objects as tab-separated values"
+                                    : (showingSummary
+                                       ? "Copy the displayed mask summary table as tab-separated values"
+                                       : "Copy visible filtered & sorted table rows as tab-separated values"),
+                                csvHelp: isHiddenTab
+                                    ? "Export visible hidden/excluded objects as CSV"
+                                    : (showingSummary
+                                       ? "Export the displayed mask summary table as CSV"
+                                       : "Export visible filtered & sorted table rows as CSV"),
+                                onCopyTSV: {
+                                    if isHiddenTab {
+                                        let tsv = ScientificDataTableExporter.format(
+                                            columns: hiddenTable.columns,
+                                            rows: sortedHiddenRows,
+                                            delimiter: "\t"
+                                        )
+                                        ClipboardAndSaveHelper.copyText(
+                                            tsv,
+                                            status: "Copied \(Fmt.grouped(sortedHiddenRows.count)) hidden object\(sortedHiddenRows.count == 1 ? "" : "s") (TSV)",
+                                            model: model
+                                        )
+                                    } else if showingSummary, let summaryResult {
+                                        ClipboardAndSaveHelper.exportSummaryOrDetailTSV(
+                                            showSummary: true,
+                                            summary: summaryResult,
+                                            summarySortSpec: summarySortSpec,
+                                            detailTSV: { "" },
+                                            summaryStatus: "Copied mask summary TSV (\(summaryResult.rows.count) rows)",
+                                            detailStatus: "",
+                                            model: model
+                                        )
+                                    } else {
+                                        model.copyMaskStatsTSV(objects: sortedObjects)
+                                    }
+                                },
+                                onExportCSV: {
+                                    if isHiddenTab {
+                                        let csv = ScientificDataTableExporter.format(
+                                            columns: hiddenTable.columns,
+                                            rows: sortedHiddenRows,
+                                            delimiter: ","
+                                        )
+                                        let safeLayer = FilenameSlugifier.slug(from: activeLayerName, fallback: "mask")
+                                        ClipboardAndSaveHelper.presentTextSavePanel(
+                                            title: "Export Hidden Mask Objects (CSV)",
+                                            defaultFilename: "\(stem)_\(safeLayer)_hidden_objects.csv",
+                                            allowedContentTypes: [.commaSeparatedText],
+                                            content: csv,
+                                            successStatus: { url in
+                                                "Exported \(Fmt.grouped(sortedHiddenRows.count)) hidden objects to \(url.lastPathComponent)"
+                                            },
+                                            model: model
+                                        )
+                                    } else if showingSummary, let summaryResult {
+                                        ClipboardAndSaveHelper.exportSummaryOrDetailCSV(
+                                            showSummary: true,
+                                            summary: summaryResult,
+                                            summarySortSpec: summarySortSpec,
+                                            detailCSV: { "" },
+                                            summaryFilename: "\(stem)_mask_summary.csv",
+                                            detailFilename: "\(stem)_mask_stats.csv",
+                                            summaryTitle: "Export Mask Summary (CSV)",
+                                            summarySuccessStatus: { url, count in
+                                                "Exported mask summary (\(count) rows) to \(url.lastPathComponent)"
+                                            },
+                                            model: model
+                                        )
+                                    } else {
+                                        model.exportMaskStatsCSV(objects: sortedObjects)
+                                    }
                                 }
-                            },
-                            onExportCSV: {
-                                if isHiddenTab {
-                                    let csv = ScientificDataTableExporter.format(
-                                        columns: hiddenTable.columns,
-                                        rows: sortedHiddenRows,
-                                        delimiter: ","
-                                    )
-                                    let safeLayer = FilenameSlugifier.slug(from: activeLayerName, fallback: "mask")
-                                    ClipboardAndSaveHelper.presentTextSavePanel(
-                                        title: "Export Hidden Mask Objects (CSV)",
-                                        defaultFilename: "\(stem)_\(safeLayer)_hidden_objects.csv",
-                                        allowedContentTypes: [.commaSeparatedText],
-                                        content: csv,
-                                        successStatus: { url in
-                                            "Exported \(Fmt.grouped(sortedHiddenRows.count)) hidden objects to \(url.lastPathComponent)"
-                                        },
-                                        model: model
-                                    )
-                                } else if showingSummary, let summaryResult {
-                                    ClipboardAndSaveHelper.exportSummaryOrDetailCSV(
-                                        showSummary: true,
-                                        summary: summaryResult,
-                                        summarySortSpec: summarySortSpec,
-                                        detailCSV: { "" },
-                                        summaryFilename: "\(stem)_mask_summary.csv",
-                                        detailFilename: "\(stem)_mask_stats.csv",
-                                        summaryTitle: "Export Mask Summary (CSV)",
-                                        summarySuccessStatus: { url, count in
-                                            "Exported mask summary (\(count) rows) to \(url.lastPathComponent)"
-                                        },
-                                        model: model
-                                    )
-                                } else {
-                                    model.exportMaskStatsCSV(objects: sortedObjects)
-                                }
-                            }
-                        )
+                            )
+                        }
                     }
                 )
             }
 
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     titleAndBadge
+                    if showModeSwitch {
+                        modeSwitchView
+                    }
                     Spacer(minLength: 4)
                     curationAndExportButtons(false)
                 }
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     titleAndBadge
+                    if showModeSwitch {
+                        modeSwitchView
+                    }
                     Spacer(minLength: 4)
                     curationAndExportButtons(true)
                 }
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack {
+                    HStack(spacing: 6) {
                         titleAndBadge
+                        if showModeSwitch {
+                            modeSwitchView
+                        }
                         Spacer(minLength: 4)
                     }
                     HStack {
@@ -2176,7 +2313,12 @@ struct MaskManagerView: View {
                         Spacer(minLength: 4)
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
-                        curationAndExportButtons(true)
+                        HStack(spacing: 6) {
+                            if showModeSwitch {
+                                modeSwitchView
+                            }
+                            curationAndExportButtons(true)
+                        }
                     }
                 }
             }
@@ -2185,88 +2327,69 @@ struct MaskManagerView: View {
             .background(Darkroom.sidebar.opacity(0.6))
 
             // Row 2: Compact Recessed Curation Switch + Scope + Single No Border Filter + 24 pt Search
-            let curationPills = DarkroomSegmentedSwitch(
-                options: [
-                    (value: MaskCurationFilter.active, title: "Active"),
-                    (value: MaskCurationFilter.flagged, title: flaggedCount > 0 ? "Flagged (\(flaggedCount))" : "Flagged"),
-                    (value: MaskCurationFilter.hidden, title: allHiddenIDs.isEmpty ? "Hidden" : "Hidden (\(allHiddenIDs.count))"),
-                ],
-                selection: Binding(
-                    get: { curationFilter },
-                    set: { next in
-                        curationFilter = next
-                        if next == .flagged && flaggedCount > 0 && (model.gatedCellHighlightIDs == nil || model.isHighlightingFlaggedCells) {
-                            model.setFlaggedCellHighlight(true)
+            if !showingCompare {
+                let curationPills = DarkroomSegmentedSwitch(
+                    options: [
+                        (value: MaskCurationFilter.active, title: "Active"),
+                        (value: MaskCurationFilter.flagged, title: flaggedCount > 0 ? "Flagged (\(flaggedCount))" : "Flagged"),
+                        (value: MaskCurationFilter.hidden, title: allHiddenIDs.isEmpty ? "Hidden" : "Hidden (\(allHiddenIDs.count))"),
+                    ],
+                    selection: Binding(
+                        get: { curationFilter },
+                        set: { next in
+                            curationFilter = next
+                            if next == .flagged && flaggedCount > 0 && (model.gatedCellHighlightIDs == nil || model.isHighlightingFlaggedCells) {
+                                model.setFlaggedCellHighlight(true)
+                            }
                         }
-                    }
-                ),
-                compact: true
-            )
-            .fixedSize()
+                    ),
+                    compact: true
+                )
+                .fixedSize()
 
-            let scopePicker = DarkroomPopUp(
-                options: ROIRunScope.allCases.map { (value: $0, title: $0.rawValue) },
-                selection: model.maskStatsScope,
-                compact: true
-            ) { next in
-                model.extractActiveMaskStats(scope: next)
-            }
-            .fixedSize()
-
-            let searchBox = HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
-                TextField("Filter #ID or ROI…", text: $objectFilterText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Darkroom.text)
-                    .focused($isObjectSearchFocused)
-                    .onSubmit {
-                        isObjectSearchFocused = false
-                    }
-                    .onExitCommand {
-                        isObjectSearchFocused = false
-                    }
-                if !objectFilterText.isEmpty {
-                    Button { objectFilterText = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Darkroom.tertiary)
-                            .frame(width: 18, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+                let scopePicker = DarkroomPopUp(
+                    options: ROIRunScope.allCases.map { (value: $0, title: $0.rawValue) },
+                    selection: model.maskStatsScope,
+                    compact: true
+                ) { next in
+                    model.extractActiveMaskStats(scope: next)
                 }
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 24)
-            .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Darkroom.well))
-            .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
+                .fixedSize()
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
-                    curationPills
-                    if !isHiddenTab {
-                        scopePicker
-                        if stats != nil {
-                            borderFilterControls(borderTouchingIDs: borderTouchingIDs)
+                let searchBox = HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 10)).foregroundStyle(Darkroom.tertiary)
+                    TextField("Filter #ID or ROI…", text: $objectFilterText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Darkroom.text)
+                        .focused($isObjectSearchFocused)
+                        .onSubmit {
+                            isObjectSearchFocused = false
                         }
-                        if let fallback = roiScopeFallbackText {
-                            scopeFallbackPill(fallback)
+                        .onExitCommand {
+                            isObjectSearchFocused = false
                         }
+                    if !objectFilterText.isEmpty {
+                        Button { objectFilterText = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Darkroom.tertiary)
+                                .frame(width: 18, height: 18)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    Spacer(minLength: 4)
-                    searchBox.frame(minWidth: 120, maxWidth: 220)
                 }
-                VStack(alignment: .leading, spacing: 5) {
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).fill(Darkroom.well))
+                .overlay(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
+
+                ViewThatFits(in: .horizontal) {
                     HStack(spacing: 6) {
                         curationPills
-                        Spacer(minLength: 4)
                         if !isHiddenTab {
                             scopePicker
-                        }
-                    }
-                    if !isHiddenTab && (stats != nil || roiScopeFallbackText != nil) {
-                        HStack(spacing: 6) {
                             if stats != nil {
                                 borderFilterControls(borderTouchingIDs: borderTouchingIDs)
                             }
@@ -2274,13 +2397,34 @@ struct MaskManagerView: View {
                                 scopeFallbackPill(fallback)
                             }
                         }
+                        Spacer(minLength: 4)
+                        searchBox.frame(minWidth: 120, maxWidth: 220)
                     }
-                    searchBox.frame(minWidth: 0, maxWidth: .infinity)
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            curationPills
+                            Spacer(minLength: 4)
+                            if !isHiddenTab {
+                                scopePicker
+                            }
+                        }
+                        if !isHiddenTab && (stats != nil || roiScopeFallbackText != nil) {
+                            HStack(spacing: 6) {
+                                if stats != nil {
+                                    borderFilterControls(borderTouchingIDs: borderTouchingIDs)
+                                }
+                                if let fallback = roiScopeFallbackText {
+                                    scopeFallbackPill(fallback)
+                                }
+                            }
+                        }
+                        searchBox.frame(minWidth: 0, maxWidth: .infinity)
+                    }
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Darkroom.sidebar.opacity(0.35))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .background(Darkroom.sidebar.opacity(0.35))
 
             if model.isDepthColorProjectionActive {
                 Divider().overlay(Darkroom.hairline)
@@ -2304,15 +2448,26 @@ struct MaskManagerView: View {
                 .background(Darkroom.amber.opacity(0.11))
             }
 
-            // Unified View Mode Switcher (`Detail | Summary | Scatter & Gate`) + Live Summary Controls
-            if !isHiddenTab && (stats != nil || paneMode == .scatterGate) {
+            // Live Summary Controls (only shown in Summary mode when objects exist)
+            if !isHiddenTab && paneMode == .summary, let summaryResult, !sortedObjects.isEmpty {
                 Divider().overlay(Darkroom.hairline)
-                maskModeAndSummaryStrip(
-                    summaryResult: summaryResult,
-                    hasSortedObjects: !sortedObjects.isEmpty,
-                    availableSummaryGroupings: availableSummaryGroupings,
-                    chLabels: chLabels,
-                    stem: stem
+                ScientificSummaryBar(
+                    summary: summaryResult,
+                    config: Binding(
+                        get: { model.sharedSummaryConfig },
+                        set: { model.sharedSummaryConfig = $0 }
+                    ),
+                    availableGroupings: availableSummaryGroupings,
+                    availableChannels: chLabels,
+                    effectiveGrouping: summaryResult.effectiveGrouping,
+                    showCategoryToggles: true,
+                    showModeToggle: false,
+                    showSummaryTable: .constant(true),
+                    summarySortSpec: summarySortSpec,
+                    hideDuplicateTSVCSV: true,
+                    suggestedCSVFilename: "\(stem)_mask_summary.csv",
+                    exportDirectoryURL: model.bundle?.sourceDirectory,
+                    onFeedback: { model.flashStatus($0) }
                 )
             }
 
@@ -2338,6 +2493,9 @@ struct MaskManagerView: View {
                             hiddenColumns: hiddenTable.columns,
                             hiddenRows: sortedHiddenRows
                         )
+                    } else if showingCompare {
+                        SegmentationCompareView(model: model)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if showingScatterGate {
                         let effectiveScatterStats: MaskStatsSummary? = {
                             if let s = stats {
@@ -2593,97 +2751,72 @@ struct MaskManagerView: View {
         }
     }
 
-    private func maskModeAndSummaryStrip(
-        summaryResult: SummaryTableResult?,
-        hasSortedObjects: Bool,
-        availableSummaryGroupings: [SummaryGrouping],
-        chLabels: [String],
-        stem: String
-    ) -> some View {
-        let gateLive = model.gatedCellHighlightIDs != nil
-        let modeSwitch = DarkroomSegmentedSwitch(
-            richOptions: [
-                (value: MaskRightPaneMode.detail, title: "Detail", systemImage: nil, dotColor: nil),
-                (value: MaskRightPaneMode.summary, title: "Summary", systemImage: nil, dotColor: nil),
-                (value: MaskRightPaneMode.scatterGate, title: "Scatter & Gate", systemImage: nil, dotColor: gateLive ? WorkbenchPalette.emerald : nil),
-            ],
+    private func paneModeSwitch(hasSortedObjects: Bool) -> some View {
+        let gateLive: Bool = {
+            guard model.gatedCellHighlightIDs != nil,
+                  case .gate = model.cellHighlightSource else { return false }
+            return true
+        }()
+        let compareLive: Bool = {
+            guard model.gatedCellHighlightIDs != nil,
+                  case .compare = model.cellHighlightSource else { return false }
+            return true
+        }()
+        var richOptions: [(value: MaskRightPaneMode, title: String, systemImage: String?, dotColor: Color?)] = [
+            (value: MaskRightPaneMode.detail, title: "Detail", systemImage: nil, dotColor: nil),
+            (value: MaskRightPaneMode.summary, title: "Summary", systemImage: nil, dotColor: nil),
+            (value: MaskRightPaneMode.scatterGate, title: "Scatter & Gate", systemImage: nil, dotColor: gateLive ? WorkbenchPalette.emerald : nil),
+        ]
+        if model.maskLayers.count >= 2 {
+            richOptions.append((value: MaskRightPaneMode.compare, title: "Compare", systemImage: nil, dotColor: compareLive ? Darkroom.amber : nil))
+        }
+        return DarkroomSegmentedSwitch(
+            richOptions: richOptions,
             selection: paneMode,
             compact: true,
             disabledValues: (hasSortedObjects || paneMode == .summary) ? [] : [.summary],
-            helpText: "Switch between individual objects, summary statistics, and interactive 2D cytometry gating"
+            helpText: model.maskLayers.count >= 2
+                ? "Switch between individual objects, summary statistics, 2D cytometry gating, and segmentation comparison"
+                : "Switch between individual objects, summary statistics, and interactive 2D cytometry gating"
         ) { next in
             paneMode = next
         }
         .fixedSize()
-
-        return VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                modeSwitch
-                Spacer(minLength: 4)
-                if paneMode == .scatterGate, let gated = model.gatedCellHighlightIDs {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(WorkbenchPalette.emerald)
-                            .frame(width: 6, height: 6)
-                        Text(verbatim: "Canvas Gate Live · \(Fmt.grouped(gated.count)) cell\(gated.count == 1 ? "" : "s")")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(WorkbenchPalette.emerald)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(WorkbenchPalette.emerald.opacity(0.14)))
-                    .overlay(Capsule().strokeBorder(WorkbenchPalette.emerald.opacity(0.32), lineWidth: 0.75))
-                    .fixedSize()
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Darkroom.sidebar.opacity(0.92))
-
-            if paneMode == .summary, let summaryResult, hasSortedObjects {
-                Divider().overlay(Darkroom.hairline)
-                ScientificSummaryBar(
-                    summary: summaryResult,
-                    config: Binding(
-                        get: { model.sharedSummaryConfig },
-                        set: { model.sharedSummaryConfig = $0 }
-                    ),
-                    availableGroupings: availableSummaryGroupings,
-                    availableChannels: chLabels,
-                    effectiveGrouping: summaryResult.effectiveGrouping,
-                    showCategoryToggles: true,
-                    showModeToggle: false,
-                    showSummaryTable: .constant(true),
-                    summarySortSpec: summarySortSpec,
-                    hideDuplicateTSVCSV: true,
-                    suggestedCSVFilename: "\(stem)_mask_summary.csv",
-                    exportDirectoryURL: model.bundle?.sourceDirectory,
-                    onFeedback: { model.flashStatus($0) }
-                )
-            }
-        }
     }
 
+    @ViewBuilder
     private func borderFilterControls(borderTouchingIDs: Set<UInt32>) -> some View {
         let count = borderTouchingIDs.count
-        return DarkroomTogglePill(
-            title: "No Border (\(count))",
-            systemImage: "square.dashed",
-            isOn: excludeBorderObjects && count > 0,
-            activeTint: Darkroom.amber,
-            compact: true,
-            helpText: count > 0
-                ? "Hide \(count) cell\(count == 1 ? "" : "s") touching the image, stitch-pad, or ROI border from table, summary, scatter & export (use Actions → Exclude Border to hide on canvas)"
-                : "0 cells currently touch the image, stitch-pad, or ROI border"
-        ) {
-            if count > 0 {
+        if count == 0 {
+            HStack(spacing: 5) {
+                Image(systemName: "square.dashed")
+                    .font(.system(size: 10.5, weight: .medium))
+                Text(verbatim: "Filter edges (0)")
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Darkroom.tertiary)
+            .padding(.horizontal, 7.5)
+            .frame(height: 24)
+            .overlay(
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                    .strokeBorder(Darkroom.hairline, lineWidth: 0.75)
+            )
+            .fixedSize()
+            .help("0 cells currently touch the image, stitch-pad, or ROI border")
+        } else {
+            DarkroomTogglePill(
+                title: "Filter edges (\(count))",
+                systemImage: "square.dashed",
+                isOn: excludeBorderObjects,
+                activeTint: Darkroom.amber,
+                compact: true,
+                helpText: "Hide \(count) edge-touching cell\(count == 1 ? "" : "s") from table, summary, scatter & export only (use Actions → Exclude edge cells to hide on canvas)"
+            ) {
                 excludeBorderObjects.toggle()
             }
+            .fixedSize()
         }
-        .disabled(count == 0)
-        .opacity(count == 0 ? 0.72 : 1.0)
-        .fixedSize()
     }
 
     private func objectActionsPopover(
@@ -2710,14 +2843,14 @@ struct MaskManagerView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "square.dashed")
-                        Text(verbatim: borderCount > 0 ? "Exclude Border Cells (\(borderCount))" : "Exclude Border Cells (0)")
+                        Text(verbatim: borderCount > 0 ? "Exclude edge cells (\(borderCount))" : "Exclude edge cells (0)")
                         Spacer(minLength: 8)
                     }
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
                 .disabled(borderCount == 0)
                 .help(borderCount > 0
-                    ? "Non-destructively exclude \(borderCount) cells touching the image, stitch-pad, or ROI border (⌘Z to undo)"
+                    ? "Non-destructively exclude \(borderCount) edge-touching cell\(borderCount == 1 ? "" : "s") from the active mask layer & canvas (⌘Z to undo)"
                     : "0 cells touch the image, stitch-pad, or ROI border")
             }
 
@@ -2741,7 +2874,7 @@ struct MaskManagerView: View {
                     }
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isHighlightingFlaggedCells, fill: true))
-                .disabled(flaggedCount == 0)
+                .disabled(flaggedCount == 0 && !model.isHighlightingFlaggedCells)
 
                 if model.gatedCellHighlightIDs != nil {
                     HStack(spacing: 6) {

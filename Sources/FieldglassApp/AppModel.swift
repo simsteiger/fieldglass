@@ -601,6 +601,7 @@ final class AppModel {
         guard abs(clamped - maskOpacity) > 0.0005 else { return }
         recordCoalescedUndo("Adjust Mask Opacity", window: 0.5)
         maskOpacity = clamped
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -805,13 +806,20 @@ final class AppModel {
     /// Controls the DIPS provenance & physical calibration `(i)` popover (also toggled via `i` key).
     var showProvenancePopover = false {
         didSet {
-            if !showProvenancePopover && showCalibrationPopover {
-                showCalibrationPopover = false
+            if !showProvenancePopover {
+                if showCalibrationPopover {
+                    showCalibrationPopover = false
+                }
+                if pendingOpenInfoQCTab {
+                    pendingOpenInfoQCTab = false
+                }
             }
         }
     }
     /// When true, highlights/focuses the Physical Calibration section inside `DIPSInfoPopoverView`.
     var showCalibrationPopover = false
+    /// When true, `DIPSInfoPopoverView` opens directly on its `QC` tab (e.g. from `ScientificQualityPill`).
+    var pendingOpenInfoQCTab = false
     /// Original file-metadata physical calibration captured when the primary bundle opened.
     private(set) var originalPhysicalSizeXUm: Double? = nil
     private(set) var originalPhysicalSizeYUm: Double? = nil
@@ -897,7 +905,23 @@ final class AppModel {
     /// Residual amplification for difference mode (1×–10×).
     var diffGain: Float = 3.0
     /// Partner stage decoded for comparison (never shown as the main display).
-    var compareBundle: ChannelBundle?
+    var compareBundle: ChannelBundle? {
+        didSet {
+            if pinnedPixelMatrixIsPartner {
+                let partnerChanged = compareBundle == nil
+                    || oldValue == nil
+                    || compareBundle?.title != oldValue?.title
+                    || compareBundle?.width != oldValue?.width
+                    || compareBundle?.height != oldValue?.height
+                    || compareBundle?.sourceURLs != oldValue?.sourceURLs
+                if partnerChanged {
+                    pinnedPixelMatrixCoord = nil
+                    pinnedPixelMatrixIsPartner = false
+                    pinnedPixelMatrixIsRawWipe = false
+                }
+            }
+        }
+    }
     /// Where the partner planes come from.
     var compareSource: CompareSource?
     var isCompareLoading = false
@@ -1044,10 +1068,11 @@ final class AppModel {
         case gate(String)
         case flagged
         case profile(String)
+        case compare(String)
 
         var accentKind: UInt32 {
             switch self {
-            case .flagged: return 1
+            case .flagged, .compare: return 1
             case .gate, .profile: return 0
             }
         }
@@ -1061,9 +1086,22 @@ final class AppModel {
                 return "\(name) · \(Fmt.grouped(count)) \(noun)"
             case .profile(let name):
                 return "\(name) · \(Fmt.grouped(count)) \(noun)"
+            case .compare(let name):
+                return name.hasPrefix("Compare")
+                    ? "\(name) · \(Fmt.grouped(count)) \(noun)"
+                    : "Compare · \(name) · \(Fmt.grouped(count)) \(noun)"
             }
         }
     }
+
+    /// Most recently selected inspectable measurement target for universal provenance prioritization.
+    enum InspectableSelectionKind: Equatable, Sendable {
+        case cell
+        case roi
+        case spot
+    }
+
+    var lastInspectableSelectionKind: InspectableSelectionKind? = nil
 
     /// Live 2D Cell Scatter & Quadrant Gating or Flagged-Cell spotlight (linked directly to GPU `filterBuffer`).
     var gatedCellHighlightIDs: Set<UInt32>? = nil
@@ -1071,6 +1109,7 @@ final class AppModel {
     var cellHighlightEmphasis: CellHighlightEmphasis = .vivid
     private(set) var gatedCellFilterToken: Int = 0
     var pendingOpenMaskScatterTab: Bool = false
+    var pendingOpenMaskCompareTab: Bool = false
 
     var isHighlightingFlaggedCells: Bool {
         cellHighlightSource == .flagged && gatedCellHighlightIDs != nil
@@ -1197,6 +1236,11 @@ final class AppModel {
         openMaskManager()
     }
 
+    func openMaskCompare() {
+        pendingOpenMaskCompareTab = true
+        openMaskManager()
+    }
+
     func clearAllPhenotypeState() {
         cellPredictionsByLayer.removeAll()
         lastPhenotypeResultByLayer.removeAll()
@@ -1212,7 +1256,15 @@ final class AppModel {
             cellHighlightSource = nil
             gatedCellFilterToken &+= 1
         }
+        pinnedPixelMatrixCoord = nil
+        pinnedPixelMatrixIsPartner = false
+        pinnedPixelMatrixIsRawWipe = false
         pendingOpenMaskScatterTab = false
+        pendingOpenMaskCompareTab = false
+        pendingOpenInfoQCTab = false
+        lastInspectableSelectionKind = nil
+        maskStatsFingerprintCache = nil
+        channelSaturationPercentCache = nil
         enhanceTask?.cancel()
         enhanceTask = nil
         enhanceRequestToken &+= 1
@@ -1539,7 +1591,15 @@ final class AppModel {
 
     /// Managed ImageJ-compatible ROIs (`RoiSet.zip` lossless round-trip + multi-channel `Measure`).
     var managedROIs: [ImageJROI] = []
-    var selectedROIID: UUID?
+    var selectedROIID: UUID? {
+        didSet {
+            if selectedROIID != nil {
+                lastInspectableSelectionKind = .roi
+            } else if lastInspectableSelectionKind == .roi {
+                lastInspectableSelectionKind = nil
+            }
+        }
+    }
     /// Multi-selection set in ROI Manager for batch delete, recolor, hide/show, and Multi-ROI CellposeSAM/Spotiflow!
     var selectedROIIDs: Set<UUID> = []
     var hoveredROIID: UUID?
@@ -1604,6 +1664,73 @@ final class AppModel {
 
     /// Ordered history of cell-mask classification clicks for `⌫` / HUD Undo.
     @ObservationIgnored var cellCounterMaskHistory: [CellCounterMaskHistoryEntry] = []
+    /// Observed revision bumped whenever `cellCounterMaskHistory` changes so HUD/toolbar Undo buttons stay live.
+    var cellCounterMaskHistoryVersion: Int = 0
+
+    func bumpCellCounterMaskHistoryVersion() {
+        cellCounterMaskHistoryVersion &+= 1
+    }
+
+    func clearCellCounterMaskHistory() {
+        guard !cellCounterMaskHistory.isEmpty else { return }
+        cellCounterMaskHistory.removeAll()
+        cellCounterMaskHistoryVersion &+= 1
+    }
+
+    func pruneCellCounterMaskHistory(where shouldRemove: (CellCounterMaskHistoryEntry) -> Bool) {
+        let before = cellCounterMaskHistory.count
+        cellCounterMaskHistory.removeAll(where: shouldRemove)
+        if cellCounterMaskHistory.count != before {
+            cellCounterMaskHistoryVersion &+= 1
+        }
+    }
+
+    /// True when the Cell Counter Undo action (`⌫` / HUD Undo) can revert a mask classification on the active mask layer.
+    var canUndoCellCounterMaskAction: Bool {
+        _ = cellCounterMaskHistoryVersion
+        guard let activeLayer = activeMaskLayer else { return false }
+        return cellCounterMaskHistory.contains(where: { $0.layerID == activeLayer.id })
+    }
+
+    private struct MaskStatsFingerprintCacheKey: Equatable {
+        let layerID: UUID
+        let layerName: String
+        let layerObjectCount: Int
+        let layerExcludedCount: Int
+        let layerFlaggedCount: Int
+        let layerClassCount: Int
+        let layerPredictedCount: Int
+        let maskLayerVersionToken: Int
+        let imagePixelGeneration: Int
+        let loadToken: Int
+        let spotCurationVersion: Int
+        let spotRevisionToken: Int
+        let activeSpotiflowRunID: String?
+        let spotProbThreshold: Double
+        let spotChannelThresholds: [String: Double]
+        let hiddenSpotChannels: Set<String>
+        let spotCellFilter: SpotCellFilter
+        let spotColocOnlyOverlay: Bool
+        let spotColocHighlightCount: Int
+        let roiGeometryRevision: Int
+        let managedROICount: Int
+        let showRaw: Bool
+        let calX: Double?
+        let calY: Double?
+        let stackZ: Int
+        let stackT: Int
+        let stackMIP: Bool
+        let channelLabels: [String]
+    }
+
+    @ObservationIgnored private var maskStatsFingerprintCache: (key: MaskStatsFingerprintCacheKey, fingerprint: String)? = nil
+
+    @ObservationIgnored var channelSaturationPercentCache: (
+        loadToken: Int,
+        pixelGen: Int,
+        showRaw: Bool,
+        perChannelPct: [UUID: Double]
+    )? = nil
 
     /// Canonical full mask-stats freshness fingerprint matching `DataStatsExporter` across every scientific axis
     /// (layer identity/exclusions/flags/classes/predictions, `showRaw`, Z/T/MIP pixel generation, calibration,
@@ -1613,20 +1740,81 @@ final class AppModel {
         bundle b: ChannelBundle,
         spots: [SpotiflowSpot]? = nil
     ) -> String {
-        let resolvedSpots = spots ?? (effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : [])
+        let calX = b.hasValidCalibration ? b.physicalSizeXUm : nil
+        let calY = b.hasValidCalibration ? b.effectivePhysicalSizeYUm : nil
+        if spots == nil {
+            let key = MaskStatsFingerprintCacheKey(
+                layerID: layer.id,
+                layerName: layer.name,
+                layerObjectCount: layer.objectCount,
+                layerExcludedCount: layer.excludedCellIDs.count,
+                layerFlaggedCount: layer.flaggedCellIDs.count,
+                layerClassCount: layer.cellClasses.count,
+                layerPredictedCount: layer.predictedCellIDs.count,
+                maskLayerVersionToken: maskLayerVersionToken,
+                imagePixelGeneration: imagePixelGeneration,
+                loadToken: loadToken,
+                spotCurationVersion: spotCurationVersion,
+                spotRevisionToken: spotRevisionToken,
+                activeSpotiflowRunID: activeSpotiflowRunID,
+                spotProbThreshold: spotProbThreshold,
+                spotChannelThresholds: spotChannelThresholds,
+                hiddenSpotChannels: hiddenSpotChannels,
+                spotCellFilter: spotCellFilter,
+                spotColocOnlyOverlay: spotColocOnlyOverlay,
+                spotColocHighlightCount: spotColocHighlightIDs.count,
+                roiGeometryRevision: roiGeometryRevision,
+                managedROICount: managedROIs.count,
+                showRaw: showRaw,
+                calX: calX,
+                calY: calY,
+                stackZ: b.stackDimensions?.currentZ ?? 0,
+                stackT: b.stackDimensions?.currentT ?? 0,
+                stackMIP: b.stackDimensions?.isMIP ?? false,
+                channelLabels: b.channels.map(\.label)
+            )
+            if let cached = maskStatsFingerprintCache, cached.key == key {
+                return cached.fingerprint
+            }
+            let resolvedSpots = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : []
+            let fp = DataStatsExporter.maskStatsFingerprint(
+                for: layer,
+                bundle: b,
+                showRaw: showRaw,
+                spots: resolvedSpots,
+                imagePixelGeneration: imagePixelGeneration,
+                physicalSizeXUm: calX,
+                physicalSizeYUm: calY,
+                spotCurationVersion: spotCurationVersion,
+                spotChannelThresholds: spotChannelThresholds,
+                partnerTransformSummary: nil,
+                managedROIs: managedROIs
+            )
+            maskStatsFingerprintCache = (key, fp)
+            return fp
+        }
+        let resolvedSpots = spots ?? []
         return DataStatsExporter.maskStatsFingerprint(
             for: layer,
             bundle: b,
             showRaw: showRaw,
             spots: resolvedSpots,
             imagePixelGeneration: imagePixelGeneration,
-            physicalSizeXUm: b.hasValidCalibration ? b.physicalSizeXUm : nil,
-            physicalSizeYUm: b.hasValidCalibration ? b.effectivePhysicalSizeYUm : nil,
+            physicalSizeXUm: calX,
+            physicalSizeYUm: calY,
             spotCurationVersion: spotCurationVersion,
             spotChannelThresholds: spotChannelThresholds,
             partnerTransformSummary: nil,
             managedROIs: managedROIs
         )
+    }
+
+    /// Cached mask-stats fingerprint lookup avoiding repeated O(N log N) cell-ID sorting during SwiftUI render ticks.
+    func cachedCurrentMaskStatsFingerprint(
+        for layer: SegmentationMaskLayer,
+        bundle b: ChannelBundle
+    ) -> String {
+        currentMaskStatsFingerprint(for: layer, bundle: b, spots: nil)
     }
 
     /// Returns cached Full-Image `lastMaskStats` ONLY when its full scientific fingerprint strictly matches
@@ -2389,7 +2577,18 @@ final class AppModel {
     /// Live 9×9 raw uint16 Pixel Matrix Inspector floating pill.
     var showPixelMatrix = false
     /// Optional frozen pixel coordinate in the 9×9 matrix so you can move the cursor to Copy TSV without numbers shifting.
-    var pinnedPixelMatrixCoord: PixelCoord? = nil
+    var pinnedPixelMatrixCoord: PixelCoord? = nil {
+        didSet {
+            if pinnedPixelMatrixCoord == nil {
+                if pinnedPixelMatrixIsPartner { pinnedPixelMatrixIsPartner = false }
+                if pinnedPixelMatrixIsRawWipe { pinnedPixelMatrixIsRawWipe = false }
+            }
+        }
+    }
+    /// Whether the pinned 9×9 matrix targets the Partner compare tile/bundle instead of the Primary image.
+    var pinnedPixelMatrixIsPartner: Bool = false
+    /// Whether the pinned 9×9 matrix targets the Raw side of a Raw Sibling wipe/compare instead of Processed pixels.
+    var pinnedPixelMatrixIsRawWipe: Bool = false
     /// Synchronize pan/zoom/Z/cursor across multiple Fieldglass windows.
     var syncWindowsEnabled = false
     /// Active Z-projection mode when projection is enabled (`max`, `mean`, `sum`, `stdDev`, `depthColor`).
@@ -2441,7 +2640,15 @@ final class AppModel {
     var spotROIRect: CGRect?
     @ObservationIgnored var spotROIDragStart: CGPoint?
     var spotInvestigationScope: SpotInvestigationScope = .fullImage
-    var selectedSpotID: Int?
+    var selectedSpotID: Int? {
+        didSet {
+            if selectedSpotID != nil {
+                lastInspectableSelectionKind = .spot
+            } else if lastInspectableSelectionKind == .spot {
+                lastInspectableSelectionKind = nil
+            }
+        }
+    }
     var selectedSpotRunID: String? = nil
     var hoveredSpotID: Int? {
         didSet {
@@ -2768,7 +2975,8 @@ final class AppModel {
             }
             activeSignalProfileFilter = nil
             isCellCounterMode = false
-            cellCounterMaskHistory.removeAll()
+            clearCellCounterMaskHistory()
+            pinnedPixelMatrixCoord = nil
             clearAllPhenotypeState()
             selectedSpotID = nil
             selectedSpotRunID = nil
@@ -2792,7 +3000,7 @@ final class AppModel {
         stopCine()
         bundle = nil
         isCellCounterMode = false
-        cellCounterMaskHistory.removeAll()
+        clearCellCounterMaskHistory()
         activeInspectorTab = .channels
         selectedChannelID = nil
         enhanceTargetChannelID = nil
@@ -2828,7 +3036,7 @@ final class AppModel {
         cachedFocusCurve = nil
         isComputingFocusCurve = false
         isCellCounterMode = false
-        cellCounterMaskHistory.removeAll()
+        clearCellCounterMaskHistory()
         closeSubwindow(.kymograph)
         backgroundMeanCache = nil
         comparePartnerFolderIndex = nil
@@ -3178,7 +3386,7 @@ final class AppModel {
         stageHUDToken += 1
         bundle = nil
         isCellCounterMode = false
-        cellCounterMaskHistory.removeAll()
+        clearCellCounterMaskHistory()
         activeInspectorTab = .channels
         selectedChannelID = nil
         enhanceTargetChannelID = nil
@@ -3852,7 +4060,7 @@ final class AppModel {
             flushPendingAutoSaveSidecarIfNeeded(synchronous: targetMatchesPendingAutoSave)
             bundle = nil
             isCellCounterMode = false
-            cellCounterMaskHistory.removeAll()
+            clearCellCounterMaskHistory()
             stageCache = nil
             ruler = nil
             rulerMode = false
@@ -4165,7 +4373,7 @@ final class AppModel {
             cachedFocusCurve = nil
             isComputingFocusCurve = false
             isCellCounterMode = false
-            cellCounterMaskHistory.removeAll()
+            clearCellCounterMaskHistory()
             closeSubwindow(.kymograph)
             backgroundMeanCache = nil
             comparePartnerFolderIndex = nil
@@ -5332,6 +5540,11 @@ final class AppModel {
         let changed = (selectedCellID32 != id32) || (selectedCellID != id16)
         selectedCellID32 = id32
         selectedCellID = id16
+        if id32 != nil {
+            lastInspectableSelectionKind = .cell
+        } else if lastInspectableSelectionKind == .cell {
+            lastInspectableSelectionKind = nil
+        }
         if id32 == nil || changed {
             selectedSpatialCellForensics = nil
         }
@@ -6059,8 +6272,18 @@ final class AppModel {
     /// Non-destructively overrides the active bundle's physical XY (µm/px) and optional Z-step (µm) calibration
     /// and immediately recalculates all calibrated overlays, ROIs, masks, ruler profiles, and spot metrics.
     func setPhysicalCalibration(xyUm: Double?, zSpacingUm: Double?, recordUndo shouldRecordUndo: Bool = true) {
+        setPhysicalCalibration(xUm: xyUm, yUm: xyUm, zSpacingUm: zSpacingUm, recordUndo: shouldRecordUndo)
+    }
+
+    /// Non-destructively overrides the active bundle's physical X/Y (µm/px) and optional Z-step (µm) calibration
+    /// while preserving full-precision anisotropic pixel sizes when `xUm` and `yUm` differ.
+    func setPhysicalCalibration(xUm: Double?, yUm: Double?, zSpacingUm: Double?, recordUndo shouldRecordUndo: Bool = true) {
         guard let cur = bundle else { return }
-        if let xy = xyUm, !(xy.isFinite && xy > 0) {
+        if let x = xUm, !(x.isFinite && x > 0) {
+            flashStatus("XY pixel size must be a positive number (µm/px)")
+            return
+        }
+        if let y = yUm, !(y.isFinite && y > 0) {
             flashStatus("XY pixel size must be a positive number (µm/px)")
             return
         }
@@ -6071,15 +6294,23 @@ final class AppModel {
         if shouldRecordUndo {
             recordUndo("Set Physical Calibration")
         }
-        bundle = cur.withPhysicalCalibration(xyUm: xyUm, zSpacingUm: zSpacingUm)
+        bundle = cur.withPhysicalCalibration(xUm: xUm, yUm: yUm, zSpacingUm: zSpacingUm)
         manualCalibrationZUm = zSpacingUm
         hasManualCalibrationOverride = true
         refreshAfterCalibrationChange()
 
-        if let xy = xyUm, let z = zSpacingUm {
-            flashStatus(String(format: "Calibration set: %.4g µm/px · Z %.4g µm", xy, z))
-        } else if let xy = xyUm {
-            flashStatus(String(format: "Calibration set: %.4g µm/px", xy))
+        let xyText: String? = {
+            guard let x = xUm else { return nil }
+            let y = yUm ?? x
+            if abs(y - x) > x * 0.001 {
+                return String(format: "%.4g × %.4g µm/px", x, y)
+            }
+            return String(format: "%.4g µm/px", x)
+        }()
+        if let xy = xyText, let z = zSpacingUm {
+            flashStatus(String(format: "Calibration set: %@ · Z %.4g µm", xy, z))
+        } else if let xy = xyText {
+            flashStatus("Calibration set: \(xy)")
         } else if let z = zSpacingUm {
             flashStatus(String(format: "Z calibration set: %.4g µm", z))
         } else {
@@ -7291,7 +7522,8 @@ final class AppModel {
         flashStatus("Full range applied to all channels")
     }
 
-    /// Clean 1-click display reset: restores all channels visible, 1–99% (or linear RGB), γ 1.0, Tint LUT, Clip/Raw off.
+    /// Clean 1-click display reset: restores all channels visible, 1–99% (or linear RGB), γ 1.0, Tint LUT,
+    /// Enhance preview off, and Clip off — while keeping `showRaw` (the underlying Raw vs. Processed data plane) unchanged.
     func resetDisplayAll() {
         guard var b = bundle, !b.isLabelMask else { return }
         recordUndo("Reset Display")
@@ -7300,7 +7532,16 @@ final class AppModel {
         preFullDisplay.removeAll()
         preSoloVisibility = nil
         showClipOverlay = false
-        showRaw = false
+        if enhanceConfig.isActive || !enhancedPlanesByChannel.isEmpty || enhanceBeforeAfterHold {
+            enhanceTask?.cancel()
+            enhanceTask = nil
+            enhanceRequestToken &+= 1
+            isComputingEnhancePreview = false
+            enhanceConfig = .off
+            enhanceBeforeAfterHold = false
+            enhancedPlanesByChannel = [:]
+            enhanceTextureGeneration &+= 1
+        }
         for i in b.channels.indices {
             b.channels[i].display.isVisible = true
             b.channels[i].display.gamma = 1.0
@@ -8710,9 +8951,16 @@ extension AppModel {
         showMasks = false
         setSelectedCell(id32: nil)
         activeSignalProfileFilter = nil
-        if gatedCellHighlightIDs != nil {
+        if gatedCellHighlightIDs != nil || cellHighlightSource != nil {
             gatedCellHighlightIDs = nil
+            cellHighlightSource = nil
             gatedCellFilterToken &+= 1
+        }
+        clearCellCounterMaskHistory()
+        if maskLayers.isEmpty && isCellCounterMode && cellCounterTarget == .masks {
+            cellCounterTarget = .points
+            showManagedROIs = true
+            flashStatus("No mask layers left — Cell Counter switched to Points mode")
         }
         showPopulationPopover = false
         lastMaskStats = nil

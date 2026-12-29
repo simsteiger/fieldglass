@@ -3618,8 +3618,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             item.title = model.showRaw ? "Show Corrected (Raw Blink)" : "Show Raw (Raw Blink)"
             return true
         case #selector(menuMasks):
+            if isLabelMask {
+                item.state = .off
+                return false
+            }
             let hasLoaded = model.bundle?.hasMaskOverlay == true || model.spatialMaskA != nil || !model.maskLayers.isEmpty
-            let hasDeferred = !isLabelMask && model.bundle?.maskURL != nil
+            let hasDeferred = model.bundle?.maskURL != nil
             item.state = model.showMasks && hasLoaded ? .on : .off
             return (hasLoaded || hasDeferred) && !model.isMaskLoading
         case #selector(menuZPrev), #selector(menuZNext):

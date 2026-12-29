@@ -441,6 +441,15 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
         self.model = model
         bindModelHooks(model)
         let kind = request.windowKind
+        if kind == .spotManager && model.bundle?.isLabelMask == true {
+            if windows[.spotManager] != nil {
+                close(.spotManager)
+            } else {
+                model.openWorkbenchWindows.remove(.spotManager)
+            }
+            model.flashStatus("Spots require a fluorescence image — standalone label masks contain integer cell IDs.")
+            return
+        }
         let effectiveAnchor = anchorWindow ?? model.window
         anchorWindows[kind] = WeakWindowBox(effectiveAnchor)
 
@@ -627,7 +636,18 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
         }
     }
 
+    private func closeFluorescenceOnlyWindowsForLabelMask(model: AppModel) {
+        guard model.bundle?.isLabelMask == true else { return }
+        if windows[.spotManager] != nil {
+            close(.spotManager)
+        }
+        if windows[.analysisStudio] != nil && model.analysisStudioTab != .batchQC {
+            close(.analysisStudio)
+        }
+    }
+
     func refreshDataBoundTitles(model: AppModel) {
+        closeFluorescenceOnlyWindowsForLabelMask(model: model)
         for (kind, win) in windows where kind.isDataBound {
             if let req = activeRequests[kind] {
                 win.title = windowTitle(for: req, model: model)
@@ -645,9 +665,16 @@ final class WorkbenchWindowManager: NSObject, NSWindowDelegate {
     }
 
     func closeDataBoundWindows(keepRunningRunner: Bool = true, preserveReactiveManagers: Bool = false) {
+        let isLabelMask = model?.bundle?.isLabelMask == true
         for kind in Array(windows.keys) {
             if preserveReactiveManagers && kind.survivesFolderStep {
-                continue
+                let closeForLabelMask = isLabelMask && (
+                    kind == .spotManager
+                    || (kind == .analysisStudio && model?.analysisStudioTab != .batchQC)
+                )
+                if !closeForLabelMask {
+                    continue
+                }
             }
             if kind.isDataBound {
                 close(kind)

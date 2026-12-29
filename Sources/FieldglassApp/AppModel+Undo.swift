@@ -7,6 +7,7 @@ struct FieldglassUndoSnapshot: Sendable {
     let actionName: String
     let managedROIs: [ImageJROI]
     let counterClassNames: [Int: String]
+    let cellCounterTarget: CellCounterTarget
     let selectedROIID: UUID?
     let selectedROIIDs: Set<UUID>
     let showManagedROIs: Bool
@@ -70,6 +71,7 @@ extension AppModel {
             actionName: actionName,
             managedROIs: managedROIs,
             counterClassNames: counterClassNames,
+            cellCounterTarget: cellCounterTarget,
             selectedROIID: selectedROIID,
             selectedROIIDs: selectedROIIDs,
             showManagedROIs: showManagedROIs,
@@ -377,6 +379,12 @@ extension AppModel {
             rebindSpotCellIDsToActiveMask()
             lastMaskStats = nil
             lastMaskStatsFingerprint = nil
+        }
+
+        if snap.cellCounterTarget == .masks && maskLayers.isEmpty && bundle?.hasMaskOverlay != true {
+            cellCounterTarget = .points
+        } else {
+            cellCounterTarget = snap.cellCounterTarget
         }
 
         if !snap.retrashMaskPaths.isEmpty {

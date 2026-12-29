@@ -200,8 +200,6 @@ struct WorkbenchWindowTrailingControls: View {
     var showPin: Bool = true
     var onClose: (() -> Void)? = nil
 
-    private static let pinnedTint = Color(red: 0.28, green: 0.85, blue: 0.72)
-
     var body: some View {
         HStack(spacing: 6) {
             if showPin {
@@ -211,7 +209,7 @@ struct WorkbenchWindowTrailingControls: View {
                 } label: {
                     Image(systemName: isPinned ? "pin.fill" : "pin")
                         .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(isPinned ? Self.pinnedTint : Darkroom.secondary)
+                        .foregroundStyle(isPinned ? Darkroom.text : Darkroom.secondary)
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: isPinned))
                 .fixedSize()

@@ -1186,7 +1186,7 @@ struct CellScatterGatingView: View {
             .onAppear {
                 ensureAxesInitialized(resetGateIfNewDataset: true)
                 rebuildPreparedData(autoResetGate: !hasInitializedAxes)
-                syncLiveCanvasGate()
+                syncLiveCanvasGate(allowReplacingExternalHighlight: false)
             }
     }
 
@@ -1196,7 +1196,7 @@ struct CellScatterGatingView: View {
                 let isLayerSwitch = activeLayerIdentity != lastLayerIdentity
                 ensureAxesInitialized(resetGateIfNewDataset: isLayerSwitch)
                 rebuildPreparedData(autoResetGate: isLayerSwitch)
-                syncLiveCanvasGate()
+                syncLiveCanvasGate(allowReplacingExternalHighlight: false)
             }
             .onChange(of: axisSelectionKey) { _, _ in
                 if suppressNextAxisAutoGate {
@@ -1872,12 +1872,18 @@ struct CellScatterGatingView: View {
         }
     }
 
-    private func syncLiveCanvasGate() {
+    /// Synchronizes quadrant-gate canvas highlights strictly for `.gate(...)` sources;
+    /// never wipes or passively overwrites `.compare(...)` or `.flagged` highlights.
+    private func syncLiveCanvasGate(allowReplacingExternalHighlight: Bool = true) {
         guard liveCanvasHighlight, activeQuadrant != .all, !cachedData.points.isEmpty else {
             if case .gate = model.cellHighlightSource {
                 model.clearCellHighlight()
             }
             return
+        }
+        if !allowReplacingExternalHighlight {
+            if case .compare = model.cellHighlightSource { return }
+            if case .flagged = model.cellHighlightSource { return }
         }
         let ids = cachedData.gatedCellIDs(for: activeQuadrant, xThresh: xThreshold, yThresh: yThreshold)
         let src: AppModel.CellHighlightSource = .gate(activeQuadrant.rawValue)

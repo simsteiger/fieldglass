@@ -1740,12 +1740,16 @@ struct DIPSRunnerSheet: View {
         .disabled(session.isRunning)
     }
 
-    private var availableSpotChannelOptions: [(token: Int, label: String)] {
+    private var availableSpotChannelOptions: [(token: Int, label: String, color: Color)] {
         guard let b = model.bundle, !b.channels.isEmpty else {
-            return [(488, "488"), (561, "561"), (637, "637")]
+            return [
+                (488, "488", ChannelTint.green.color),
+                (561, "561", ChannelTint.magenta.color),
+                (637, "637", ChannelTint.cyan.color),
+            ]
         }
         var seen = Set<Int>()
-        var options: [(token: Int, label: String)] = []
+        var options: [(token: Int, label: String, color: Color)] = []
         for (idx, ch) in b.channels.enumerated() {
             let token = ch.wavelengthNm ?? (idx + 1)
             guard seen.insert(token).inserted else { continue }
@@ -1756,7 +1760,9 @@ struct DIPSRunnerSheet: View {
                 let trimmed = ch.label.trimmingCharacters(in: .whitespacesAndNewlines)
                 label = (!trimmed.isEmpty && trimmed.count <= 8) ? trimmed : "C\(idx + 1)"
             }
-            options.append((token, label))
+            let rgb = ch.display.representativeRGB()
+            let color = Color(red: Double(rgb.r), green: Double(rgb.g), blue: Double(rgb.b))
+            options.append((token, label, color))
         }
         return options
     }
@@ -1949,12 +1955,25 @@ struct DIPSRunnerSheet: View {
                                 session.spotiflowRuns[index].channels.append(opt.token)
                             }
                         } label: {
-                            Text(verbatim: opt.label)
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 5).padding(.vertical, 2)
-                                .foregroundStyle(on ? Color.black.opacity(0.88) : Darkroom.secondary)
-                                .background(RoundedRectangle(cornerRadius: 4).fill(on ? WorkbenchPalette.emerald : Color.white.opacity(0.08)))
-                                .contentShape(Rectangle())
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(opt.color)
+                                    .opacity(on ? 1.0 : 0.45)
+                                    .frame(width: 5.5, height: 5.5)
+                                Text(verbatim: opt.label)
+                                    .font(.system(size: 10, weight: on ? .semibold : .medium, design: .monospaced))
+                            }
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .foregroundStyle(on ? Darkroom.text : Darkroom.secondary)
+                            .background(
+                                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                                    .fill(on ? Color.white.opacity(0.16) : Color.white.opacity(0.06))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                                    .strokeBorder(Color.white.opacity(on ? 0.16 : 0.0), lineWidth: 0.5)
+                            )
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -1983,7 +2002,7 @@ struct DIPSRunnerSheet: View {
             }
 
             DarkroomSwitchToggle(
-                "HM",
+                "Heatmap",
                 isOn: Binding(
                     get: { session.spotiflowRuns.indices.contains(index) ? session.spotiflowRuns[index].saveHeatmap : true },
                     set: { if session.spotiflowRuns.indices.contains(index) { session.spotiflowRuns[index].saveHeatmap = $0 } }

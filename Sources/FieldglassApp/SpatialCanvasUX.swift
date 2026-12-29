@@ -190,9 +190,7 @@ struct SpatialCanvasTopRibbon: View {
                 .fixedSize()
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(Capsule().fill(Color.black.opacity(0.82)))
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14)))
-                .shadow(color: .black.opacity(0.50), radius: 10, y: 3)
+                .canvasHUDShell(cornerRadius: 10)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 ribbonRow
@@ -200,9 +198,8 @@ struct SpatialCanvasTopRibbon: View {
                     .padding(.vertical, 5)
             }
             .fixedSize(horizontal: false, vertical: true)
-            .background(Capsule().fill(Color.black.opacity(0.82)))
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14)))
-            .shadow(color: .black.opacity(0.50), radius: 10, y: 3)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .canvasHUDShell(cornerRadius: 10)
             .frame(maxWidth: maxWidth ?? .infinity)
         }
         .frame(maxWidth: maxWidth)
@@ -214,37 +211,41 @@ struct SpatialCanvasTopRibbon: View {
         let hasMiddlePills = hasSpatialOnlyPills || !model.bigWarpLandmarks.isEmpty
         HStack(spacing: 6) {
             if model.canCompare {
-                Group {
-                    ribbonPill("Wipe", shortcut: "W", active: model.activeCompare == .wipe) {
-                        model.toggleCompare(.wipe)
-                    }
-                    ribbonPill("Anaglyph", shortcut: nil, active: model.activeCompare == .anaglyph) {
-                        model.toggleCompare(.anaglyph)
-                    }
-                    ribbonPill("Overlay", shortcut: nil, active: model.activeCompare == .partnerOverlay) {
-                        model.toggleCompare(.partnerOverlay)
-                    }
-                    ribbonPill("Residual", shortcut: "D", active: model.activeCompare == .difference) {
-                        model.toggleCompare(.difference)
-                    }
-                    ribbonPill("Blink", shortcut: nil, active: model.showPartnerBlink) {
-                        model.togglePartnerBlink()
-                    }
-                    .help("Blink full-frame Primary ↔ Partner (Space)")
+                DarkroomSegmentedSwitch(
+                    options: [
+                        (value: StageCompareMode.off, title: "Off"),
+                        (value: StageCompareMode.wipe, title: "Wipe"),
+                        (value: StageCompareMode.anaglyph, title: "Anaglyph"),
+                        (value: StageCompareMode.partnerOverlay, title: "Overlay"),
+                        (value: StageCompareMode.difference, title: "Residual"),
+                    ],
+                    selection: model.activeCompare,
+                    compact: true,
+                    helpText: "Switch compare mode: Off, Wipe (W), Anaglyph, Overlay, or Residual (D)"
+                ) { mode in
+                    model.selectRegistrationCompareMode(mode)
                 }
+
+                ribbonToggle("Blink", shortcut: nil, active: model.showPartnerBlink) {
+                    model.togglePartnerBlink()
+                }
+                .help("Blink full-frame Primary ↔ Partner (Space)")
             }
             if model.canSplitGrid {
-                ribbonPill("Grid", shortcut: "G", active: model.splitGrid) {
+                ribbonToggle("Grid", shortcut: "G", active: model.splitGrid) {
                     model.toggleSplitGrid()
                 }
                 .help("Cross-Modality Synchronized Split Grid: all Primary + Confocal channels side-by-side (G)")
             }
             if model.splitGrid && model.hasExternalPartnerChannels {
                 Divider().frame(height: 14).overlay(Darkroom.hairline)
-                ForEach(SplitGridScope.allCases, id: \.self) { scope in
-                    ribbonPill(scope.rawValue, shortcut: nil, active: model.splitGridScope == scope) {
-                        model.setSplitGridScope(scope)
-                    }
+                DarkroomSegmentedSwitch(
+                    options: SplitGridScope.allCases.map { (value: $0, title: $0.rawValue) },
+                    selection: model.splitGridScope,
+                    compact: true,
+                    helpText: "Choose which channels appear in Split Grid"
+                ) { scope in
+                    model.setSplitGridScope(scope)
                 }
             }
             if (model.canCompare || model.canSplitGrid) && hasMiddlePills {
@@ -252,22 +253,22 @@ struct SpatialCanvasTopRibbon: View {
             }
 
             if spatial != nil, model.canShowDualMask {
-                ribbonPill("Dual Masks", shortcut: nil, active: model.showDualMaskOverlay) {
+                ribbonToggle("Dual Masks", shortcut: nil, active: model.showDualMaskOverlay) {
                     model.toggleDualMaskOverlay()
                 }
             }
             if spatial != nil, model.canShowSpatialPoints {
-                ribbonPill("RNA", shortcut: nil, active: model.showSpatialPoints) {
+                ribbonToggle("RNA", shortcut: nil, active: model.showSpatialPoints) {
                     model.toggleSpatialPoints()
                 }
             }
             if spatial != nil, model.canShowErrorHeatmap {
-                ribbonPill("Err", shortcut: nil, active: model.showRegistrationErrorHeatmap) {
+                ribbonToggle("Err", shortcut: nil, active: model.showRegistrationErrorHeatmap) {
                     model.toggleRegistrationErrorHeatmap()
                 }
             }
             if !model.bigWarpLandmarks.isEmpty {
-                ribbonPill("Pts", shortcut: nil, active: model.showBigWarpLandmarks) {
+                ribbonToggle("Pts", shortcut: nil, active: model.showBigWarpLandmarks) {
                     model.toggleBigWarpLandmarks()
                 }
                 .help("Show/hide \(model.bigWarpLandmarks.count) BigWarp registration landmarks on canvas")
@@ -349,24 +350,18 @@ struct SpatialCanvasTopRibbon: View {
         }
     }
 
-    private func ribbonPill(_ title: String, shortcut: String?, active: Bool, action: @escaping () -> Void) -> some View {
+    private func ribbonToggle(_ title: String, shortcut: String?, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Text(title)
-                    .font(.system(size: 11, weight: .semibold))
                 if let shortcut {
                     Text(shortcut)
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(active ? Color.black.opacity(0.65) : Darkroom.tertiary)
+                        .foregroundStyle(active ? Darkroom.secondary : Darkroom.tertiary)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Capsule().fill(active ? Color.white.opacity(0.92) : Color.white.opacity(0.08)))
-            .foregroundStyle(active ? Color.black : Darkroom.text)
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DarkroomButtonStyle(compact: true, active: active))
     }
 
     private func stepROI(delta: Int) {

@@ -791,6 +791,8 @@ struct ExportStudioView: View {
     @ViewState private var colocExportMode: Int = 0
     @ViewState private var colocPairA: Int = 0
     @ViewState private var colocPairB: Int = 1
+    @ViewState private var colocUsePartnerB: Bool = false
+    @ViewState private var colocNeedsRecompute: Bool = false
     @ViewState private var exportAllPairsColoc: [ColocalizationResult] = []
     @ViewState private var exportSinglePairColoc: ColocalizationResult? = nil
     @ViewState private var isComputingExportColoc: Bool = false
@@ -833,10 +835,17 @@ struct ExportStudioView: View {
     @ViewState private var previewToken = 0
     @ViewState private var basePreviewToken = 0
     @ViewState private var dataPreviewToken = 0
+    @ViewState private var plannedFilesToken = 0
+    @ViewState private var hasResolvedPlannedFiles = false
+    @ViewState private var isResolvingPlannedFiles = false
     @ViewState private var displayRefreshToken = 0
     @ViewState private var lastDataVisMask: String = ""
     @ViewState private var basePreviewNeedsRefresh = false
     @ViewState private var didCompleteBootstrap = false
+    @ViewState private var lastResetLoadToken: Int = -1
+    @ViewState private var lastResetBundleWidth: Int = 0
+    @ViewState private var lastResetBundleHeight: Int = 0
+    @ViewState private var pendingLoadReset: Bool = false
 
     private var currentChannelVisMask: String {
         model.bundle?.channels.map { $0.display.isVisible ? "1" : "0" }.joined() ?? ""
@@ -859,10 +868,56 @@ struct ExportStudioView: View {
         let rStr = model.ruler.map {
             String(format: "%.1f,%.1f-%.1f,%.1f,%d", Double($0.start.x), Double($0.start.y), Double($0.end.x), Double($0.end.y), model.rulerLineWidthPx)
         } ?? "none"
-        let colocStr = model.lastColocalization.map { String(format: "%.4f", $0.pearsonR) } ?? "none"
+        let colocStr = model.lastColocalization.map {
+            "\($0.channelALabel)|\($0.channelBLabel)|\($0.pixelCount)|\(String(format: "%.4f", $0.pearsonR))"
+        } ?? "none"
         let tsStr = model.timeSeriesProfile.map { "\($0.frameCount)" } ?? "none"
         let hiddenSpotRuns = model.hiddenSpotLayerIDs.sorted().joined(separator: ",")
-        return "\(model.thresholdEnabled)|\(model.thresholdChannelIndex)|\(model.thresholdLower)|\(model.thresholdUpper)|\(model.analysisScopeDisplayLabel)|\(rStr)|\(String(format: "%.3f", model.spotProbThreshold))|\(model.spotColocOnlyOverlay)|\(model.spotColocHighlightIDs.count)|\(model.spotCompartmentHighlightIDs.count)|\(model.spotCompartmentHighlightRunID ?? "none")|\(model.allSpotiflowRuns.count)|\(hiddenSpotRuns)|\(model.spotLayerColors.count)|\(model.spotMarkerStyle)|\(model.spotColorMode.rawValue)|\(model.spotCompareFilter.rawValue)|\(model.compareSpotiflowRunID ?? "none")|\(model.customColoredMaskLayerIDs.count)|\(model.compareMode.rawValue)|\(model.compareGeneration)|\(colocStr)|\(tsStr)"
+        let spotColorsSig = model.spotLayerColors.keys.sorted().map { key in
+            "\(key)=\(String(format: "%08X", model.spotLayerColors[key] ?? 0))"
+        }.joined(separator: ",")
+        let spotNamesSig = model.spotLayerCustomNames.keys.sorted().map { key in
+            "\(key)=\(model.spotLayerCustomNames[key] ?? "")"
+        }.joined(separator: ",")
+        let spotPerChSig = model.spotChannelThresholds.keys.sorted().map { key in
+            "\(key)=\(String(format: "%.3f", model.spotChannelThresholds[key] ?? model.spotProbThreshold))"
+        }.joined(separator: ";")
+        let hiddenSpotChannelsSig = model.hiddenSpotChannels.sorted().joined(separator: ",")
+        return [
+            "\(model.thresholdEnabled)",
+            "\(model.thresholdChannelIndex)",
+            "\(model.thresholdLower)",
+            "\(model.thresholdUpper)",
+            "\(model.thresholdOverlayMode)",
+            String(format: "%.3f", Double(model.thresholdOpacity)),
+            String(format: "%.3f", Double(model.maskOpacity)),
+            model.analysisScopeDisplayLabel,
+            rStr,
+            String(format: "%.3f", model.spotProbThreshold),
+            "\(model.spotCurationVersion)",
+            "\(model.spotRevisionToken)",
+            spotPerChSig,
+            hiddenSpotChannelsSig,
+            "\(model.spotSyncWithImageChannels)",
+            model.spotCellFilter.rawValue,
+            "\(model.spotColocOnlyOverlay)",
+            "\(model.spotColocHighlightIDs.count)",
+            "\(model.spotCompartmentHighlightIDs.count)",
+            model.spotCompartmentHighlightRunID ?? "none",
+            "\(model.allSpotiflowRuns.count)",
+            hiddenSpotRuns,
+            spotColorsSig,
+            spotNamesSig,
+            "\(model.spotMarkerStyle)",
+            model.spotColorMode.rawValue,
+            model.spotCompareFilter.rawValue,
+            model.compareSpotiflowRunID ?? "none",
+            "\(model.customColoredMaskLayerIDs.count)",
+            model.compareMode.rawValue,
+            "\(model.compareGeneration)",
+            colocStr,
+            tsStr
+        ].joined(separator: "|")
     }
 
     private var plannedFilesTrigger: String {
@@ -940,7 +995,10 @@ struct ExportStudioView: View {
             get: { model.showFigureComposer },
             set: { model.showFigureComposer = $0 }
         )) {
-            FigureComposerSheetView(model: model)
+            FigureComposerSheetView(
+                model: model,
+                initialPrimaryCropRect: activeFigureComposerSeedCropRect
+            )
         }
         .onAppear { bootstrap() }
         .onDisappear {
@@ -963,8 +1021,14 @@ struct ExportStudioView: View {
             }
             .onChange(of: studioMode) {
                 if studioMode == .dataStats {
-                    syncNewlyAvailableDataKinds()
-                    refreshDataPreview()
+                    if colocNeedsRecompute && !colocExcludedFromExport && canConfigureExportColocalization
+                        && (previewDataKind == .colocalization || selectedDataKinds.contains(.colocalization)) {
+                        computeExportColocalization()
+                    } else {
+                        colocNeedsRecompute = false
+                        syncNewlyAvailableDataKinds()
+                        refreshDataPreview()
+                    }
                 } else if basePreviewNeedsRefresh, let b = model.bundle {
                     basePreviewNeedsRefresh = false
                     refreshBasePreviewImage(bundle: b, triggerOutputPreviewWhenDone: true)
@@ -974,10 +1038,41 @@ struct ExportStudioView: View {
             }
             .onChange(of: model.textureGeneration) {
                 lastDataVisMask = currentChannelVisMask
-                exportColocTask?.cancel()
-                exportAllPairsColoc = []
-                exportSinglePairColoc = nil
-                reconcileExportColocPairIndices()
+                let needsLoadReset = pendingLoadReset || (model.loadToken != lastResetLoadToken)
+                if needsLoadReset {
+                    if let b = model.bundle, !model.isLoading {
+                        resetStateForNewMountedBundle(b)
+                    } else {
+                        pendingLoadReset = true
+                    }
+                } else {
+                    exportColocTask?.cancel()
+                    exportColocTask = nil
+                    isComputingExportColoc = false
+                    exportAllPairsColoc = []
+                    exportSinglePairColoc = nil
+                    reconcileExportColocPairIndices()
+                    if let b = model.bundle {
+                        if b.width != lastResetBundleWidth || b.height != lastResetBundleHeight {
+                            let wasFull = (scope == .full)
+                                || (lastResetBundleWidth > 0 && lastResetBundleHeight > 0
+                                    && cropX == 0 && cropY == 0
+                                    && cropW == lastResetBundleWidth && cropH == lastResetBundleHeight)
+                            if wasFull {
+                                cropX = 0
+                                cropY = 0
+                                cropW = b.width
+                                cropH = b.height
+                                scope = .full
+                            } else {
+                                clampCrop(bundle: b)
+                            }
+                            lastResetBundleWidth = b.width
+                            lastResetBundleHeight = b.height
+                        }
+                        reconcileUnsupportedLayout(for: b)
+                    }
+                }
                 guard let b = model.bundle else { return }
                 if studioMode == .dataStats {
                     basePreviewNeedsRefresh = true
@@ -1027,12 +1122,25 @@ struct ExportStudioView: View {
             .onChange(of: liveOverlayModelTrigger) { _, _ in
                 if !model.thresholdEnabled { showThreshold = false }
                 if model.ruler == nil { showRuler = false }
+                if colocUsePartnerB && !hasExternalPartnerChannels {
+                    colocUsePartnerB = false
+                    reconcileExportColocPairIndices()
+                    if colocExportMode == 1 {
+                        invalidateExportColocForSourceOrScopeChange()
+                    }
+                }
+                if let b = model.bundle {
+                    reconcileUnsupportedLayout(for: b)
+                }
                 if model.lastColocalization != lastSeenModelColoc {
+                    let previousSeenColoc = lastSeenModelColoc
                     lastSeenModelColoc = model.lastColocalization
                     if let latest = model.lastColocalization {
                         colocExcludedFromExport = false
-                        if exportAllPairsColoc.isEmpty && exportSinglePairColoc == nil {
+                        let wasMirroringModelColoc = (exportSinglePairColoc != nil && exportSinglePairColoc == previousSeenColoc)
+                        if (exportAllPairsColoc.isEmpty && exportSinglePairColoc == nil) || wasMirroringModelColoc {
                             colocExportMode = 1
+                            colocNeedsRecompute = false
                             exportSinglePairColoc = latest
                             syncExportColocPairIndices(to: latest)
                         }
@@ -1092,12 +1200,140 @@ struct ExportStudioView: View {
                 invalidateExportColocForSourceOrScopeChange()
             }
             .onChange(of: model.loadToken) { _, _ in
-                customChannelNames = [:]
-                showRenameChannelsPopover = false
+                handleLoadTokenChange()
+            }
+            .onChange(of: model.isLoading) { _, loading in
+                if !loading, pendingLoadReset || model.loadToken != lastResetLoadToken, let b = model.bundle {
+                    resetStateForNewMountedBundle(b)
+                    if studioMode == .imageFigure {
+                        basePreviewNeedsRefresh = false
+                        refreshBasePreviewImage(bundle: b, triggerOutputPreviewWhenDone: true)
+                        syncNewlyAvailableDataKinds()
+                    } else {
+                        basePreviewNeedsRefresh = true
+                        refreshDataPreview()
+                    }
+                }
             }
     }
 
+    private func reconcileUnsupportedLayout(for b: ChannelBundle) {
+        switch layout {
+        case .composite:
+            break
+        case .splitGrid:
+            let canSplit = !b.isLabelMask && (b.channels.count >= 2 || model.compareBundle != nil)
+            if !canSplit || format == .rawTIFF16 {
+                layout = .composite
+            }
+        case .figureInset:
+            if !isCropped(bundle: b) || format == .rawTIFF16 {
+                layout = .composite
+            }
+        case .individualChannels:
+            let canPerChannel = b.channels.count >= 2 && !b.isLabelMask
+            if !canPerChannel {
+                layout = .composite
+            }
+        case .stageDifference:
+            let hasDiff = (model.compareBundle != nil || b.hasAnyRawSibling)
+                && (model.activeCompare == .difference || model.compareBundle != nil)
+            if !hasDiff || format == .rawTIFF16 {
+                layout = .composite
+            }
+        }
+    }
+
+    private func clearPerFOVTransientStateForLoadSwitch() {
+        customChannelNames = [:]
+        showRenameChannelsPopover = false
+        showROISnapPopover = false
+        selectedMaskLayerID = nil
+        colocExcludedFromExport = false
+        hasExplicitSecondaryMaskChoice = false
+        colocUsePartnerB = false
+        colocNeedsRecompute = false
+        activeDrag = nil
+        dragStartCrop = nil
+        exportColocTask?.cancel()
+        exportColocTask = nil
+        isComputingExportColoc = false
+        exportAllPairsColoc = []
+        exportSinglePairColoc = nil
+        lastSeenModelColoc = model.lastColocalization
+        cachedPlannedFiles = []
+        hasResolvedPlannedFiles = false
+        isResolvingPlannedFiles = false
+    }
+
+    private func resetStateForNewMountedBundle(_ b: ChannelBundle) {
+        clearPerFOVTransientStateForLoadSwitch()
+        let sameDimensions = (
+            lastResetBundleWidth == b.width
+                && lastResetBundleHeight == b.height
+                && lastResetBundleWidth > 0
+                && lastResetBundleHeight > 0
+        )
+        let preserveCustomCrop = sameDimensions && isCropped(bundle: b)
+        if preserveCustomCrop {
+            clampCrop(bundle: b)
+        } else {
+            cropX = 0
+            cropY = 0
+            cropW = b.width
+            cropH = b.height
+            scope = .full
+            isCropCoordinatesExpanded = false
+        }
+        showScaleBar = model.showScaleBar && b.hasValidCalibration
+        splitGridIncludePartner = (model.compareBundle != nil)
+        reconcileUnsupportedLayout(for: b)
+        initializeSmartExportColocPair(bundle: b)
+        if let existingColoc = model.lastColocalization {
+            colocExportMode = 1
+            exportSinglePairColoc = existingColoc
+            syncExportColocPairIndices(to: existingColoc)
+        }
+        lastResetLoadToken = model.loadToken
+        lastResetBundleWidth = b.width
+        lastResetBundleHeight = b.height
+        pendingLoadReset = false
+    }
+
+    private func handleLoadTokenChange() {
+        if model.loadToken == lastResetLoadToken && !pendingLoadReset {
+            return
+        }
+        clearPerFOVTransientStateForLoadSwitch()
+        if let b = model.bundle, !model.isLoading {
+            resetStateForNewMountedBundle(b)
+            if studioMode == .imageFigure {
+                basePreviewNeedsRefresh = false
+                refreshBasePreviewImage(bundle: b, triggerOutputPreviewWhenDone: true)
+                syncNewlyAvailableDataKinds()
+            } else {
+                basePreviewNeedsRefresh = true
+                refreshDataPreview()
+            }
+        } else {
+            pendingLoadReset = true
+            if model.bundle == nil {
+                basePreviewImage = nil
+                outputPreviewImage = nil
+                lastResetBundleWidth = 0
+                lastResetBundleHeight = 0
+            }
+        }
+    }
+
     private func invalidateExportColocForSourceOrScopeChange() {
+        if !colocUsePartnerB,
+           colocExportMode == 1,
+           hasExternalPartnerChannels,
+           let prev = exportSinglePairColoc ?? model.lastColocalization,
+           prev.channelBLabel.hasPrefix("Partner:") {
+            syncExportColocPairIndices(to: prev)
+        }
         exportColocTask?.cancel()
         exportColocTask = nil
         isComputingExportColoc = false
@@ -1105,6 +1341,7 @@ struct ExportStudioView: View {
         exportSinglePairColoc = nil
         guard model.bundle != nil else { return }
         if studioMode == .dataStats {
+            colocNeedsRecompute = false
             if !colocExcludedFromExport && canConfigureExportColocalization
                 && (previewDataKind == .colocalization || selectedDataKinds.contains(.colocalization)) {
                 computeExportColocalization()
@@ -1113,6 +1350,7 @@ struct ExportStudioView: View {
                 refreshDataPreview()
             }
         } else {
+            colocNeedsRecompute = true
             syncNewlyAvailableDataKinds()
         }
     }
@@ -1844,6 +2082,7 @@ struct ExportStudioView: View {
                 } label: {
                     Text("Pub Figure")
                         .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
                 .help("PNG 300 DPI · Footer Strip (Legend + Scale Bar) · External Panel Headers · Colorbar (scientific LUTs) · Preview")
@@ -1853,6 +2092,7 @@ struct ExportStudioView: View {
                 } label: {
                     Text("Full Bundle")
                         .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
                 .help("Switch to Measurements mode with all available tables, Custom Summary, Compartments, Overlaps, ROI Coordinates (CSV/GeoJSON), Display Recipe & Manifest")
@@ -1860,12 +2100,14 @@ struct ExportStudioView: View {
                 Button {
                     exportFijiPackFolder(bundle: bundle)
                 } label: {
-                    Text("Fiji Pack")
+                    Text("Fiji Pack (Full)")
                         .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.90)
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
                 .disabled(isExporting || isBatchExporting)
-                .help("Export calibrated Raw 16-bit TIFF + RoiSet.zip + ROI Coordinates (CSV/GeoJSON) + lossless Mask TIFFs + Spots CSV into <name>_fiji_pack/")
+                .help("Export full-image uncropped OME-TIFF (raw 16-bit) + RoiSet.zip + ROI Coordinates (CSV/GeoJSON) + lossless Mask TIFFs + Spots CSV into <name>_fiji_pack/")
             }
         }
     }
@@ -2052,6 +2294,13 @@ struct ExportStudioView: View {
                             dpi = d
                         }
                     }
+
+                    Text(verbatim: outputResolutionDetailLine(bundle: bundle))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Darkroom.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 2)
                 }
             }
 
@@ -2459,7 +2708,7 @@ struct ExportStudioView: View {
 
                 if hasExportableSpots {
                     let visLayers = model.visibleSpotLayers.filter { !$0.dataset.spots.isEmpty }
-                    let pText = model.hasCustomPerChannelSpotThresholds ? "per-ch p" : String(format: "p ≥ %.2f", model.spotProbThreshold)
+                    let pText = model.hasCustomPerChannelSpotThresholds ? "per-ch prob" : String(format: "prob ≥ %.2f", model.spotProbThreshold)
                     let layerSuffix = visLayers.count > 1 ? "\(visLayers.count) layers · \(pText)" : pText
                     DarkroomSwitchToggle(
                         "Spotiflow Spots (\(layerSuffix))",
@@ -3119,7 +3368,7 @@ struct ExportStudioView: View {
                         Button {
                             copySingleDatasetTSV(kind: previewDataKind)
                         } label: {
-                            Label("Copy TSV", systemImage: "doc.on.clipboard")
+                            Label("Copy Table", systemImage: "doc.on.clipboard")
                         }
                         .buttonStyle(DarkroomButtonStyle(compact: true))
                         .fixedSize()
@@ -3612,6 +3861,7 @@ struct ExportStudioView: View {
     ) -> some View {
         let bundleSlug = Self.bundleStemSlug(from: bundle.title, maxLength: 48)
         let plannedCount = cachedPlannedFiles.count
+        let isResolvingPlanned = (isBuildingDataPreview || isResolvingPlannedFiles || !hasResolvedPlannedFiles) && plannedCount == 0
 
         return VStack(alignment: .leading, spacing: 8) {
             Button {
@@ -3619,20 +3869,27 @@ struct ExportStudioView: View {
                 showPlannedFilesPopover.toggle()
             } label: {
                 HStack(spacing: 5) {
-                    HStack(spacing: 0) {
-                        Text(verbatim: "→ \(bundleSlug)")
+                    if isResolvingPlanned {
+                        Text("Preparing file list…")
                             .lineLimit(1)
-                            .truncationMode(.tail)
-                        Text(verbatim: "_data_bundle/")
-                            .lineLimit(1)
-                            .fixedSize()
-                        Text(verbatim: " · \(plannedCount) file\(plannedCount == 1 ? "" : "s")")
-                            .lineLimit(1)
-                            .fixedSize()
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(Darkroom.secondary)
+                    } else {
+                        HStack(spacing: 0) {
+                            Text(verbatim: "→ \(bundleSlug)")
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Text(verbatim: "_data_bundle/")
+                                .lineLimit(1)
+                                .fixedSize()
+                            Text(verbatim: " · \(plannedCount) file\(plannedCount == 1 ? "" : "s")")
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(plannedCount > 0 ? Darkroom.secondary : Darkroom.amber)
                     }
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(plannedCount > 0 ? Darkroom.secondary : Darkroom.amber)
                     Spacer(minLength: 4)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .semibold))
@@ -3654,7 +3911,7 @@ struct ExportStudioView: View {
                 Button {
                     copyCombinedTSV()
                 } label: {
-                    Label("Copy TSV", systemImage: "doc.on.clipboard")
+                    Label("Copy Checked", systemImage: "doc.on.clipboard")
                         .lineLimit(1)
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: false, fill: false))
@@ -3778,7 +4035,8 @@ struct ExportStudioView: View {
     }
 
     private func plannedFilesPopoverContent(bundleSlug: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let isResolvingPlanned = (isBuildingDataPreview || isResolvingPlannedFiles || !hasResolvedPlannedFiles) && cachedPlannedFiles.isEmpty
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 HStack(spacing: 0) {
                     Text(verbatim: bundleSlug)
@@ -3791,13 +4049,17 @@ struct ExportStudioView: View {
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .foregroundStyle(Darkroom.text)
                 Spacer(minLength: 8)
-                Text(verbatim: "\(cachedPlannedFiles.count) file\(cachedPlannedFiles.count == 1 ? "" : "s")")
+                Text(verbatim: isResolvingPlanned ? "Preparing…" : "\(cachedPlannedFiles.count) file\(cachedPlannedFiles.count == 1 ? "" : "s")")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(WorkbenchPalette.emerald)
+                    .foregroundStyle(isResolvingPlanned ? Darkroom.secondary : WorkbenchPalette.emerald)
             }
             Divider().overlay(Darkroom.hairline)
-            if cachedPlannedFiles.isEmpty {
+            if isResolvingPlanned {
+                Text("Preparing file list…")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.secondary)
+            } else if cachedPlannedFiles.isEmpty {
                 Text("Select at least one dataset to preview exported files.")
                     .font(.system(size: 10.5))
                     .foregroundStyle(Darkroom.tertiary)
@@ -4277,9 +4539,13 @@ struct ExportStudioView: View {
         .background(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusCard).fill(Darkroom.card))
     }
 
+    private var hasExternalPartnerChannels: Bool {
+        model.compareSource == .externalPartner && !(model.compareBundle?.channels.isEmpty ?? true)
+    }
+
     private var canConfigureExportColocalization: Bool {
         guard let b = model.bundle, !b.isLabelMask, !model.isDepthColorProjectionActive else { return false }
-        return b.channels.count >= 2
+        return b.channels.count >= 2 || (!b.channels.isEmpty && hasExternalPartnerChannels)
     }
 
     private var effectiveExportColocalizations: [ColocalizationResult] {
@@ -4344,11 +4610,27 @@ struct ExportStudioView: View {
         guard let b = model.bundle, !b.channels.isEmpty else {
             colocPairA = 0
             colocPairB = 0
+            colocUsePartnerB = false
             return
         }
         if !b.channels.indices.contains(colocPairA) { colocPairA = 0 }
+        if colocUsePartnerB {
+            if model.compareSource == .externalPartner,
+               let pb = model.compareBundle,
+               !pb.channels.isEmpty {
+                if !pb.channels.indices.contains(colocPairB) { colocPairB = 0 }
+                return
+            }
+            colocUsePartnerB = false
+            colocPairB = b.channels.count >= 2 ? (colocPairA == 0 ? 1 : 0) : 0
+            return
+        }
         if !b.channels.indices.contains(colocPairB) {
             colocPairB = b.channels.count >= 2 ? (colocPairA == 0 ? 1 : 0) : 0
+        }
+        if b.channels.count < 2 && hasExternalPartnerChannels {
+            colocUsePartnerB = true
+            colocPairB = 0
         }
     }
 
@@ -4357,8 +4639,24 @@ struct ExportStudioView: View {
         if let idxA = b.channels.firstIndex(where: { $0.label == result.channelALabel }) {
             colocPairA = idxA
         }
-        if let idxB = b.channels.firstIndex(where: { $0.label == result.channelBLabel }) {
-            colocPairB = idxB
+        if result.channelBLabel.hasPrefix("Partner:"),
+           model.compareSource == .externalPartner,
+           let pb = model.compareBundle,
+           !pb.channels.isEmpty {
+            colocUsePartnerB = true
+            let stripped = result.channelBLabel
+                .dropFirst("Partner:".count)
+                .trimmingCharacters(in: .whitespaces)
+            if let idxB = pb.channels.firstIndex(where: { $0.label == stripped }) {
+                colocPairB = idxB
+            } else if !pb.channels.indices.contains(colocPairB) {
+                colocPairB = 0
+            }
+        } else {
+            colocUsePartnerB = false
+            if let idxB = b.channels.firstIndex(where: { $0.label == result.channelBLabel }) {
+                colocPairB = idxB
+            }
         }
         reconcileExportColocPairIndices()
     }
@@ -4366,34 +4664,73 @@ struct ExportStudioView: View {
     private func computeExportColocalization() {
         exportColocTask?.cancel()
         exportColocTask = nil
-        guard let b = model.bundle, b.channels.count >= 2, !b.isLabelMask, !model.isDepthColorProjectionActive else {
+        colocNeedsRecompute = false
+        guard let b = model.bundle, !b.channels.isEmpty, !b.isLabelMask, !model.isDepthColorProjectionActive else {
             isComputingExportColoc = false
             return
         }
         reconcileExportColocPairIndices()
+        let partnerBundle: ChannelBundle? = (model.compareSource == .externalPartner && !(model.compareBundle?.channels.isEmpty ?? true))
+            ? model.compareBundle
+            : nil
+        if colocExportMode == 0 && b.channels.count < 2 {
+            if partnerBundle != nil {
+                colocExportMode = 1
+                colocUsePartnerB = true
+                reconcileExportColocPairIndices()
+            } else {
+                isComputingExportColoc = false
+                return
+            }
+        }
+        let mode = colocExportMode
+        let usePartnerB = (mode == 1 && colocUsePartnerB && partnerBundle != nil)
+        guard b.channels.count >= 2 || usePartnerB else {
+            isComputingExportColoc = false
+            return
+        }
         colocExcludedFromExport = false
         exportColocToken &+= 1
         let token = exportColocToken
-        let mode = colocExportMode
         let useRaw = model.showRaw
         let colocROI = model.resolvedAnalysisROI
+        let partnerTransform = model.activePartnerSamplingTransform
 
-        let workPairs: [(labelA: String, planeA: TIFFPlane, labelB: String, planeB: TIFFPlane)]
+        let workPairs: [(labelA: String, planeA: TIFFPlane, labelB: String, planeB: TIFFPlane, isPartner: Bool)]
         if mode == 0 {
             let visible = b.channels.indices.filter { b.channels[$0].display.isVisible }
             let base = visible.count >= 2 ? visible : Array(b.channels.indices)
             let capped = Array(base.prefix(8))
-            var pairs: [(String, TIFFPlane, String, TIFFPlane)] = []
+            var pairs: [(String, TIFFPlane, String, TIFFPlane, Bool)] = []
             for a in 0..<capped.count {
                 for bIdx in (a + 1)..<capped.count {
                     let chA = b.channels[capped[a]]
                     let chB = b.channels[capped[bIdx]]
                     let pA = useRaw ? (chA.rawPlane ?? chA.plane) : chA.plane
                     let pB = useRaw ? (chB.rawPlane ?? chB.plane) : chB.plane
-                    pairs.append((chA.label, pA, chB.label, pB))
+                    pairs.append((chA.label, pA, chB.label, pB, false))
                 }
             }
             workPairs = pairs
+        } else if usePartnerB, let pb = partnerBundle {
+            let safeA = min(max(0, colocPairA), b.channels.count - 1)
+            let chA = b.channels[safeA]
+            let chB: LoadedChannel = {
+                if pb.channels.indices.contains(colocPairB) {
+                    return pb.channels[colocPairB]
+                }
+                if let lastLabel = model.lastColocalization?.channelBLabel,
+                   lastLabel.hasPrefix("Partner:") {
+                    let stripped = lastLabel.dropFirst("Partner:".count).trimmingCharacters(in: .whitespaces)
+                    if let matched = pb.channels.first(where: { $0.label == stripped }) {
+                        return matched
+                    }
+                }
+                return pb.channels[0]
+            }()
+            let pA = useRaw ? (chA.rawPlane ?? chA.plane) : chA.plane
+            let pB = useRaw ? (chB.rawPlane ?? chB.plane) : chB.plane
+            workPairs = [(chA.label, pA, "Partner: \(chB.label)", pB, true)]
         } else {
             let safeA = min(max(0, colocPairA), b.channels.count - 1)
             let safeB = min(max(0, colocPairB), b.channels.count - 1)
@@ -4407,7 +4744,7 @@ struct ExportStudioView: View {
             let chB = b.channels[safeB]
             let pA = useRaw ? (chA.rawPlane ?? chA.plane) : chA.plane
             let pB = useRaw ? (chB.rawPlane ?? chB.plane) : chB.plane
-            workPairs = [(chA.label, pA, chB.label, pB)]
+            workPairs = [(chA.label, pA, chB.label, pB, false)]
         }
 
         guard !workPairs.isEmpty else {
@@ -4423,13 +4760,26 @@ struct ExportStudioView: View {
                 out.reserveCapacity(workPairs.count)
                 for pair in workPairs {
                     if Task.isCancelled { return [] }
-                    if let res = ColocalizationEngine.analyze(
-                        planeA: pair.planeA,
-                        labelA: pair.labelA,
-                        planeB: pair.planeB,
-                        labelB: pair.labelB,
-                        roi: colocROI
-                    ) {
+                    let res: ColocalizationResult?
+                    if pair.isPartner {
+                        res = ColocalizationEngine.analyze(
+                            planeA: pair.planeA,
+                            labelA: pair.labelA,
+                            planeB: pair.planeB,
+                            labelB: pair.labelB,
+                            partnerTransform: partnerTransform,
+                            roi: colocROI
+                        )
+                    } else {
+                        res = ColocalizationEngine.analyze(
+                            planeA: pair.planeA,
+                            labelA: pair.labelA,
+                            planeB: pair.planeB,
+                            labelB: pair.labelB,
+                            roi: colocROI
+                        )
+                    }
+                    if let res {
                         out.append(res)
                     }
                 }
@@ -4453,6 +4803,8 @@ struct ExportStudioView: View {
         exportColocTask = nil
         isComputingExportColoc = false
         colocExcludedFromExport = true
+        colocUsePartnerB = false
+        colocNeedsRecompute = false
         exportAllPairsColoc = []
         exportSinglePairColoc = nil
         colocExportMode = 0
@@ -4469,24 +4821,29 @@ struct ExportStudioView: View {
         let cappedCount = min(8, effectiveCount)
         let expectedPairs = (cappedCount * max(0, cappedCount - 1)) / 2
         let isIncluded = selectedDataKinds.contains(.colocalization)
+        let partnerChannels: [LoadedChannel] = (model.compareSource == .externalPartner ? model.compareBundle?.channels : nil) ?? []
+        let canAllPairs = bundle.channels.count >= 2
+        let usingPartnerB = (colocUsePartnerB || !canAllPairs) && !partnerChannels.isEmpty
 
         return HStack(spacing: 8) {
-            DarkroomSegmentedSwitch(
-                options: [(0, "All Visible Pairs"), (1, "Single Pair")],
-                selection: Binding(
-                    get: { colocExportMode },
-                    set: { next in
-                        colocExportMode = next
-                        colocExcludedFromExport = false
-                        selectedDataKinds.insert(.colocalization)
-                        computeExportColocalization()
-                    }
-                ),
-                compact: true,
-                helpText: "Compute all visible channel pairs or a specific single pair for colocalization.csv"
-            )
+            if canAllPairs {
+                DarkroomSegmentedSwitch(
+                    options: [(0, "All Visible Pairs"), (1, "Single Pair")],
+                    selection: Binding(
+                        get: { colocExportMode },
+                        set: { next in
+                            colocExportMode = next
+                            colocExcludedFromExport = false
+                            selectedDataKinds.insert(.colocalization)
+                            computeExportColocalization()
+                        }
+                    ),
+                    compact: true,
+                    helpText: "Compute all visible channel pairs or a specific single pair for colocalization.csv"
+                )
+            }
 
-            if colocExportMode == 0 {
+            if colocExportMode == 0 && canAllPairs {
                 if isComputingExportColoc {
                     ProgressView().controlSize(.mini)
                     Text(verbatim: "Computing \(expectedPairs) pair\(expectedPairs == 1 ? "" : "s")…")
@@ -4504,18 +4861,28 @@ struct ExportStudioView: View {
                         .truncationMode(.tail)
                 }
             } else {
-                let colocChannelOptions: [(value: Int, title: String)] =
+                let colocChannelAOptions: [(value: Int, title: String)] =
                     Array(bundle.channels.enumerated()).map { idx, ch in
                         (value: idx, title: "Ch \(idx + 1) · \(ch.label)")
                     }
-                let isSameChannelPair = (colocPairA == colocPairB)
+                let colocChannelBOptions: [(value: Int, title: String)] = usingPartnerB
+                    ? Array(partnerChannels.enumerated()).map { idx, ch in
+                        (value: idx, title: "Partner \(idx + 1) · \(ch.label)")
+                    }
+                    : colocChannelAOptions
+                let safeSelA = bundle.channels.indices.contains(colocPairA) ? colocPairA : 0
+                let safeSelB = usingPartnerB
+                    ? (partnerChannels.indices.contains(colocPairB) ? colocPairB : 0)
+                    : (bundle.channels.indices.contains(colocPairB) ? colocPairB : 0)
+                let isSameChannelPair = !usingPartnerB && (safeSelA == safeSelB)
                 DarkroomPopUp(
-                    options: colocChannelOptions,
-                    selection: colocPairA,
+                    options: colocChannelAOptions,
+                    selection: safeSelA,
                     compact: true,
                     fill: true
                 ) { next in
                     colocPairA = next
+                    if usingPartnerB { colocUsePartnerB = true }
                     colocExcludedFromExport = false
                     selectedDataKinds.insert(.colocalization)
                     computeExportColocalization()
@@ -4527,32 +4894,57 @@ struct ExportStudioView: View {
                     .foregroundStyle(Darkroom.tertiary)
 
                 DarkroomPopUp(
-                    options: colocChannelOptions,
-                    selection: colocPairB,
+                    options: colocChannelBOptions,
+                    selection: safeSelB,
                     compact: true,
                     fill: true
                 ) { next in
                     colocPairB = next
+                    if usingPartnerB { colocUsePartnerB = true }
                     colocExcludedFromExport = false
                     selectedDataKinds.insert(.colocalization)
                     computeExportColocalization()
                 }
                 .frame(maxWidth: 148)
 
-                Button {
-                    let tmp = colocPairA
-                    colocPairA = colocPairB
-                    colocPairB = tmp
-                    colocExcludedFromExport = false
-                    selectedDataKinds.insert(.colocalization)
-                    computeExportColocalization()
-                } label: {
-                    Label("Swap", systemImage: "arrow.left.arrow.right")
+                if !partnerChannels.isEmpty {
+                    Button("Partner B") {
+                        if usingPartnerB {
+                            guard canAllPairs else { return }
+                            colocUsePartnerB = false
+                            colocPairB = (colocPairA == 0 ? 1 : 0)
+                        } else {
+                            colocUsePartnerB = true
+                            colocPairB = 0
+                        }
+                        colocExcludedFromExport = false
+                        selectedDataKinds.insert(.colocalization)
+                        computeExportColocalization()
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: usingPartnerB))
+                    .fixedSize()
+                    .disabled(usingPartnerB && !canAllPairs)
+                    .help(usingPartnerB
+                          ? (canAllPairs ? "Using external Partner channel for B — click to switch back to Primary channel" : "Single-channel primary requires external Partner channel for B")
+                          : "Compare Channel A against an external Partner channel")
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .fixedSize()
-                .disabled(isSameChannelPair)
-                .help("Swap Channel A and Channel B")
+
+                if !usingPartnerB && canAllPairs {
+                    Button {
+                        let tmp = colocPairA
+                        colocPairA = colocPairB
+                        colocPairB = tmp
+                        colocExcludedFromExport = false
+                        selectedDataKinds.insert(.colocalization)
+                        computeExportColocalization()
+                    } label: {
+                        Label("Swap", systemImage: "arrow.left.arrow.right")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                    .fixedSize()
+                    .disabled(isSameChannelPair)
+                    .help("Swap Channel A and Channel B")
+                }
 
                 if isSameChannelPair {
                     HStack(spacing: 4) {
@@ -4783,17 +5175,21 @@ struct ExportStudioView: View {
             cachedAvailability = []
             cachedCustomSummary = nil
             cachedPlannedFiles = []
+            hasResolvedPlannedFiles = false
+            isResolvingPlannedFiles = false
             return
         }
         reconcileDataSelections()
         dataPreviewToken += 1
         let token = dataPreviewToken
         isBuildingDataPreview = true
+        isResolvingPlannedFiles = true
         Task { @MainActor in
             let precomputedMaskPx = await ExportDataBridge.resolveActiveMaskPositivePixelsAsync(for: model)
             guard dataPreviewToken == token else { return }
             guard let input = buildExportInputForStudio(precomputedMaskPositivePixels: precomputedMaskPx) else {
                 isBuildingDataPreview = false
+                isResolvingPlannedFiles = false
                 dataPreviewText = ""
                 cachedAvailability = []
                 cachedCustomSummary = nil
@@ -4910,6 +5306,9 @@ struct ExportStudioView: View {
             await MainActor.run {
                 guard dataPreviewToken == token else { return }
                 isBuildingDataPreview = false
+                isResolvingPlannedFiles = false
+                hasResolvedPlannedFiles = true
+                plannedFilesToken &+= 1
                 dataPreviewText = result.preview
                 cachedAvailability = result.availability
                 cachedCustomSummary = result.customSummary
@@ -4956,15 +5355,22 @@ struct ExportStudioView: View {
     private func updatePlannedBundleFiles() {
         guard let input = buildExportInputForStudio() else {
             cachedPlannedFiles = []
+            isResolvingPlannedFiles = false
             return
         }
         let selection = buildDataSelection()
+        plannedFilesToken &+= 1
+        let token = plannedFilesToken
+        isResolvingPlannedFiles = true
         Task {
             let planned = await Task.detached(priority: .utility) {
                 DataStatsExporter.plannedBundleFileNames(for: input, selection: selection)
             }.value
             await MainActor.run {
+                guard plannedFilesToken == token else { return }
                 cachedPlannedFiles = planned
+                hasResolvedPlannedFiles = true
+                isResolvingPlannedFiles = false
             }
         }
     }
@@ -5022,6 +5428,7 @@ struct ExportStudioView: View {
         let selection = buildDataSelection()
         availabilitySyncToken &+= 1
         let token = availabilitySyncToken
+        isResolvingPlannedFiles = true
         availabilitySyncTask = Task {
             let (avail, planned) = await Task.detached(priority: .userInitiated) { () -> ([DataDatasetAvailability], [String]) in
                 let a = DataStatsExporter.availability(for: input, selection: selection)
@@ -5032,6 +5439,9 @@ struct ExportStudioView: View {
                 guard availabilitySyncToken == token, !Task.isCancelled else { return }
                 cachedAvailability = avail
                 cachedPlannedFiles = planned
+                hasResolvedPlannedFiles = true
+                isResolvingPlannedFiles = false
+                plannedFilesToken &+= 1
                 let nonManifest = avail.filter { $0.kind != .manifest }
                 let currentAvail = Set(nonManifest.filter(\.isAvailable).map(\.kind))
                 if selectInitialPreview {
@@ -5127,7 +5537,14 @@ struct ExportStudioView: View {
         model.pendingExportInitialMode = nil
         studioMode = startMode
         stageTab = initialStageTab
-        guard let b = model.bundle else { return }
+        guard let b = model.bundle else {
+            pendingLoadReset = true
+            return
+        }
+        lastResetLoadToken = model.loadToken
+        lastResetBundleWidth = b.width
+        lastResetBundleHeight = b.height
+        pendingLoadReset = model.isLoading
         model.syncMaskLayersFromBundle()
         lastDataVisMask = currentChannelVisMask
         basePreviewNeedsRefresh = false
@@ -5213,6 +5630,8 @@ struct ExportStudioView: View {
         // Initialize transparent 2D Colocalization state: only auto-checked if already computed in Analysis Studio
         lastSeenModelColoc = model.lastColocalization
         colocExcludedFromExport = false
+        colocUsePartnerB = false
+        colocNeedsRecompute = false
         exportAllPairsColoc = []
         if let existingColoc = model.lastColocalization {
             colocExportMode = 1
@@ -5887,6 +6306,35 @@ struct ExportStudioView: View {
             return String(format: "%d × %d px (%.1f × %.1f µm)", c.width, c.height, Double(c.width) * umX, Double(c.height) * umY)
         }
         return "\(c.width) × \(c.height) px"
+    }
+
+    private var activeFigureComposerSeedCropRect: CGRect? {
+        guard let b = model.bundle, isCropped(bundle: b) else { return nil }
+        let c = currentCropRect(for: b)
+        return CGRect(x: CGFloat(c.x), y: CGFloat(c.y), width: CGFloat(c.width), height: CGFloat(c.height))
+    }
+
+    private func outputResolutionDetailLine(bundle: ChannelBundle) -> String {
+        let cfg = buildConfig(bundle: bundle)
+        let pred = HeadlessExporter.predictedOutputLayout(
+            bundle: bundle,
+            partner: model.compareBundle,
+            config: cfg
+        )
+        let isClampedByMaxEdge: Bool = {
+            guard cfg.maxOutputEdge != nil else { return false }
+            var unclampedCfg = cfg
+            unclampedCfg.maxOutputEdge = nil
+            let unclamped = HeadlessExporter.predictedOutputLayout(
+                bundle: bundle,
+                partner: model.compareBundle,
+                config: unclampedCfg
+            )
+            return pred.width < unclamped.width || pred.height < unclamped.height
+        }()
+        let clampNote = isClampedByMaxEdge ? " · clamped by Max Edge" : ""
+        let perFileNote = layout == .individualChannels ? " / file" : ""
+        return "Output \(Fmt.grouped(pred.width)) × \(Fmt.grouped(pred.height)) px\(perFileNote) · \(dpi) DPI\(clampNote)"
     }
 
     private func predictedExportLayout(for bundle: ChannelBundle) -> PredictedOutputLayout {

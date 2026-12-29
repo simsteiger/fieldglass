@@ -685,7 +685,15 @@ struct StitchInspectorView: View {
     }
 
     private func shiftSlider(axis: String, stepValue: Double, delta: Binding<Double>, limit: Double, disabled: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let step: Double = 0.5
+        let snappedDelta = Binding<Double>(
+            get: { delta.wrappedValue },
+            set: { val in
+                let rounded = (val / step).rounded() * step
+                delta.wrappedValue = min(limit, max(-limit, rounded))
+            }
+        )
+        return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
                 Text(verbatim: axis)
                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
@@ -701,7 +709,7 @@ struct StitchInspectorView: View {
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .disabled(disabled)
             }
-            Slider(value: delta, in: -limit...limit, step: 0.5)
+            Slider(value: snappedDelta, in: -limit...limit)
                 .controlSize(.small)
                 .disabled(disabled)
         }

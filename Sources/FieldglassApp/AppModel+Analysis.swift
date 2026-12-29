@@ -3786,6 +3786,7 @@ extension AppModel {
         if cellCounterMaskHistory.count > 500 {
             cellCounterMaskHistory.removeFirst(cellCounterMaskHistory.count - 500)
         }
+        bumpCellCounterMaskHistoryVersion()
         syncLastMaskStatsPhenotypeAnnotationsIfMatching(layer: maskLayers[idx])
         maskLayerEditGenerations[activeID, default: 0] &+= 1
         bumpMaskLayerVersion()
@@ -3830,6 +3831,7 @@ extension AppModel {
             if cls == nil,
                let histIdx = cellCounterMaskHistory.lastIndex(where: { $0.layerID == activeID }) {
                 let entry = cellCounterMaskHistory.remove(at: histIdx)
+                bumpCellCounterMaskHistoryVersion()
                 recordUndo("Undo Cell Classification")
                 if let prev = entry.previousClass {
                     maskLayers[idx].cellClasses[entry.cellID] = prev
@@ -3873,7 +3875,7 @@ extension AppModel {
             recordUndo("Unclassify Cell #\(removeID)")
             maskLayers[idx].cellClasses.removeValue(forKey: removeID)
             prunePhenotypePredictions(forLayerID: activeID, cellIDs: [removeID])
-            cellCounterMaskHistory.removeAll { $0.layerID == activeID && $0.cellID == removeID }
+            pruneCellCounterMaskHistory { $0.layerID == activeID && $0.cellID == removeID }
             syncLastMaskStatsPhenotypeAnnotationsIfMatching(layer: maskLayers[idx])
             maskLayerEditGenerations[activeID, default: 0] &+= 1
             bumpMaskLayerVersion()
@@ -3921,7 +3923,7 @@ extension AppModel {
                     maskLayers[idx].cellClasses.removeValue(forKey: cid)
                 }
                 prunePhenotypePredictions(forLayerID: activeID, cellIDs: matchingIDs)
-                cellCounterMaskHistory.removeAll { $0.layerID == activeID && matchingIDs.contains($0.cellID) }
+                pruneCellCounterMaskHistory { $0.layerID == activeID && matchingIDs.contains($0.cellID) }
                 syncLastMaskStatsPhenotypeAnnotationsIfMatching(layer: maskLayers[idx])
                 maskLayerEditGenerations[activeID, default: 0] &+= 1
                 bumpMaskLayerVersion()
@@ -3934,7 +3936,7 @@ extension AppModel {
                 recordUndo("Clear All Cell Classifications")
                 maskLayers[idx].cellClasses.removeAll()
                 clearPhenotypeState(forLayerID: activeID)
-                cellCounterMaskHistory.removeAll { $0.layerID == activeID }
+                pruneCellCounterMaskHistory { $0.layerID == activeID }
                 syncLastMaskStatsPhenotypeAnnotationsIfMatching(layer: maskLayers[idx])
                 maskLayerEditGenerations[activeID, default: 0] &+= 1
                 bumpMaskLayerVersion()
@@ -4159,13 +4161,7 @@ extension AppModel {
         lastMaskStats = syncingPhenotypeAnnotations(in: stats, for: layer)
         if let b = bundle {
             let spotsForFP = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : []
-            lastMaskStatsFingerprint = DataStatsExporter.maskStatsFingerprint(
-                for: layer,
-                bundle: b,
-                showRaw: showRaw,
-                spots: spotsForFP,
-                imagePixelGeneration: imagePixelGeneration
-            )
+            lastMaskStatsFingerprint = currentMaskStatsFingerprint(for: layer, bundle: b, spots: spotsForFP)
         }
     }
 
@@ -5820,10 +5816,14 @@ extension AppModel {
         ClipboardAndSaveHelper.copyText(text, status: "Copied raw 16-bit values at (\(coord.x), \(coord.y))", model: self)
     }
 
-    func pinPixelMatrix(at coord: PixelCoord) {
+    func pinPixelMatrix(at coord: PixelCoord, isPartner: Bool = false, isRawWipe: Bool = false) {
         showPixelMatrix = true
+        let usePartner = isPartner && (compareBundle != nil)
+        pinnedPixelMatrixIsPartner = usePartner
+        pinnedPixelMatrixIsRawWipe = !usePartner && isRawWipe
         pinnedPixelMatrixCoord = coord
-        flashStatus("Pinned 9×9 raw uint16 matrix at (\(coord.x), \(coord.y))")
+        let sourceDesc = usePartner ? "partner " : (pinnedPixelMatrixIsRawWipe ? "raw " : "")
+        flashStatus("Pinned 9×9 \(sourceDesc)uint16 matrix at (\(coord.x), \(coord.y))")
     }
 
     // MARK: Thoughtful Context-Sensitive Right-Click Menu on Canvas
@@ -5841,6 +5841,12 @@ extension AppModel {
         let clickedTile: RenderTile? = validTileIndex.map { tiles[$0] }
         let isPartnerTile = (clickedTile?.source == .partner)
         let imgPt: CGPoint? = validTileIndex != nil ? imagePoint(fromDevice: device) : nil
+        let isWipeLeftHalf: Bool = {
+            guard gpuCompareCode == 1, viewportPixelSize.width > 0 else { return false }
+            let wipeX = (wipePosition * Double(viewportPixelSize.width)).rounded(.down) + 0.5
+            return Double(device.x) < wipeX
+        }()
+        let isRightClickRawWipe = !isPartnerTile && isWipeLeftHalf && compareBundle == nil && compareSource == .rawSibling
         let pixelCoord: PixelCoord? = {
             guard !isPartnerTile, let imgPt else { return nil }
             let ix = Int(imgPt.x.rounded(.down))
@@ -6022,8 +6028,10 @@ extension AppModel {
 
             let isClosedArea = roi.type.isClosedArea
             let umSuffix: String = {
-                guard let um = b.physicalSizeXUm, um > 0 else { return "" }
-                return String(format: " · %.1f×%.1f µm", roi.bounds.width * um, roi.bounds.height * um)
+                guard let umX = b.physicalSizeXUm, umX > 0 else { return "" }
+                let resolvedY = b.effectivePhysicalSizeYUm ?? umX
+                let umY = (resolvedY.isFinite && resolvedY > 0) ? resolvedY : umX
+                return String(format: " · %.1f×%.1f µm", Double(roi.bounds.width) * umX, Double(roi.bounds.height) * umY)
             }()
             var headerText = "ROI: \(roi.name) · \(Int(roi.bounds.width.rounded()))×\(Int(roi.bounds.height.rounded())) px\(umSuffix)"
             if let m = roiMeasurements.first(where: { $0.roiID == roiID }) {
@@ -6288,7 +6296,7 @@ extension AppModel {
                     self?.copyPixelValues(at: p)
                 })
                 menu.addItem(target.makeItem(title: "Pin 9×9 Pixel Matrix at (\(p.x), \(p.y))", symbol: "grid") { [weak self] in
-                    self?.pinPixelMatrix(at: p)
+                    self?.pinPixelMatrix(at: p, isPartner: false, isRawWipe: isRightClickRawWipe)
                 })
                 return menu
             }
@@ -6340,13 +6348,16 @@ extension AppModel {
                     model: self
                 )
             })
+            menu.addItem(target.makeItem(title: "Pin 9×9 Partner Pixel Matrix Here", symbol: "grid") { [weak self] in
+                self?.pinPixelMatrix(at: pInfo.coord, isPartner: true, isRawWipe: false)
+            })
         } else if let p = pixelCoord {
             menu.addItem(.separator())
             menu.addItem(target.makeItem(title: "Copy Raw 16-bit Pixel Values", symbol: "doc.on.doc") { [weak self] in
                 self?.copyPixelValues(at: p)
             })
             menu.addItem(target.makeItem(title: "Pin 9×9 Pixel Matrix Here", symbol: "grid") { [weak self] in
-                self?.pinPixelMatrix(at: p)
+                self?.pinPixelMatrix(at: p, isPartner: false, isRawWipe: isRightClickRawWipe)
             })
         }
 
@@ -6941,6 +6952,7 @@ extension AppModel {
             )
         }
         guard let result else {
+            lastColocalization = nil
             flashStatus(sampledFromPartner
                 ? "Colocalization unavailable (no overlapping partner pixels under active transform)"
                 : "Colocalization requires matching pixel dimensions")
@@ -7048,32 +7060,62 @@ extension AppModel {
 
     func togglePixelMatrix() {
         showPixelMatrix.toggle()
-        if !showPixelMatrix { pinnedPixelMatrixCoord = nil }
+        if !showPixelMatrix {
+            pinnedPixelMatrixCoord = nil
+            pinnedPixelMatrixIsPartner = false
+            pinnedPixelMatrixIsRawWipe = false
+        }
         flashStatus(showPixelMatrix ? "9×9 Raw Pixel Matrix Inspector on" : "Pixel Matrix Inspector off")
     }
 
     func togglePinPixelMatrix() {
         if pinnedPixelMatrixCoord != nil {
             pinnedPixelMatrixCoord = nil
+            pinnedPixelMatrixIsPartner = false
+            pinnedPixelMatrixIsRawWipe = false
+        } else if hoveredCursorIsPartner,
+                  let pPt = hoveredPartnerImagePoint,
+                  let pb = compareBundle {
+            let px = Int(pPt.x.rounded(.down))
+            let py = Int(pPt.y.rounded(.down))
+            if px >= 0, py >= 0, px < pb.width, py < pb.height {
+                pinnedPixelMatrixIsPartner = true
+                pinnedPixelMatrixIsRawWipe = false
+                pinnedPixelMatrixCoord = PixelCoord(x: px, y: py)
+            }
         } else if let c = cursor {
+            let isRawWipe = hoveredCursorIsPartner && compareBundle == nil && compareSource == .rawSibling
+            pinnedPixelMatrixIsPartner = false
+            pinnedPixelMatrixIsRawWipe = isRawWipe
             pinnedPixelMatrixCoord = c
         } else if let b = bundle {
+            pinnedPixelMatrixIsPartner = false
+            pinnedPixelMatrixIsRawWipe = false
             pinnedPixelMatrixCoord = PixelCoord(x: b.width / 2, y: b.height / 2)
         }
     }
 
     func pixelMatrixAroundCursor(channelIndex: Int, radius: Int = 4) -> (center: PixelCoord, rows: [[UInt16?]])? {
-        if pinnedPixelMatrixCoord == nil,
-           hoveredCursorIsPartner,
-           let pPt = hoveredPartnerImagePoint,
-           let pb = compareBundle,
-           !pb.channels.isEmpty {
+        let isPinned = (pinnedPixelMatrixCoord != nil)
+        let usePartner = isPinned
+            ? (pinnedPixelMatrixIsPartner && compareBundle != nil)
+            : (hoveredCursorIsPartner && hoveredPartnerImagePoint != nil && compareBundle != nil)
+        if usePartner, let pb = compareBundle, !pb.channels.isEmpty {
             let safeIdx = pb.channels.indices.contains(channelIndex) ? channelIndex : 0
-            let px = Int(pPt.x.rounded(.down))
-            let py = Int(pPt.y.rounded(.down))
-            guard px >= 0, py >= 0, px < pb.width, py < pb.height else { return nil }
-            let center = PixelCoord(x: px, y: py)
-            let plane = pb.channels[safeIdx].plane
+            let center: PixelCoord
+            if let pinned = pinnedPixelMatrixCoord {
+                guard pinned.x >= 0, pinned.y >= 0, pinned.x < pb.width, pinned.y < pb.height else { return nil }
+                center = pinned
+            } else if let pPt = hoveredPartnerImagePoint {
+                let px = Int(pPt.x.rounded(.down))
+                let py = Int(pPt.y.rounded(.down))
+                guard px >= 0, py >= 0, px < pb.width, py < pb.height else { return nil }
+                center = PixelCoord(x: px, y: py)
+            } else {
+                return nil
+            }
+            let ch = pb.channels[safeIdx]
+            let plane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
             var rows: [[UInt16?]] = []
             for dy in -radius...radius {
                 var row: [UInt16?] = []
@@ -7087,7 +7129,10 @@ extension AppModel {
         guard let b = bundle, b.channels.indices.contains(channelIndex) else { return nil }
         guard let c = pinnedPixelMatrixCoord ?? cursor else { return nil }
         let ch = b.channels[channelIndex]
-        let plane = showRaw ? (ch.rawPlane ?? ch.plane) : ch.plane
+        let useRawWipe = isPinned
+            ? pinnedPixelMatrixIsRawWipe
+            : (hoveredCursorIsPartner && compareBundle == nil && compareSource == .rawSibling)
+        let plane = (useRawWipe || showRaw) ? (ch.rawPlane ?? ch.plane) : ch.plane
         var rows: [[UInt16?]] = []
         for dy in -radius...radius {
             var row: [UInt16?] = []
@@ -7146,6 +7191,10 @@ extension AppModel {
     }
 
     func computeTimeSeriesProfile() {
+        if isDepthColorProjectionActive {
+            warnDepthColorQuantificationBlocked()
+            return
+        }
         guard let b = bundle, !isComputingTimeSeries else { return }
         if let sidecar = TimeSeriesAnalyzer.loadPhotobleachingSidecar(for: b), b.stackDimensions?.hasT != true {
             timeSeriesProfile = sidecar

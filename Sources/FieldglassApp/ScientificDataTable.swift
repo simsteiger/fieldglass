@@ -89,10 +89,12 @@ struct ScientificSortSpec: Equatable, Sendable {
 struct ScientificCellBadge: Equatable, Sendable {
     let text: String
     let color: Color
+    let isOutlined: Bool
 
-    init(_ text: String, color: Color) {
+    init(_ text: String, color: Color, isOutlined: Bool = false) {
         self.text = text
         self.color = color
+        self.isOutlined = isOutlined
     }
 }
 
@@ -857,7 +859,11 @@ private struct ScientificTableRowView: View {
                     .foregroundStyle(badge.color)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(badge.color.opacity(0.16), in: Capsule())
+                    .background(badge.color.opacity(badge.isOutlined ? 0.07 : 0.16), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(badge.isOutlined ? badge.color.opacity(0.65) : .clear, lineWidth: 0.75)
+                    )
                     .lineLimit(1)
                     .fixedSize()
             }

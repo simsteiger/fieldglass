@@ -5,6 +5,33 @@ import FieldglassCore
 
 // MARK: - Multi-Layer Spot & RS-FISH Manager Engine (Pure Swift 6 · Non-Destructive Layer Stack)
 
+@MainActor
+private enum InstantSpotRequestLedger {
+    private final class WeakBox {
+        weak var model: AppModel?
+        var requestID: UInt64
+        init(model: AppModel, requestID: UInt64) {
+            self.model = model
+            self.requestID = requestID
+        }
+    }
+
+    private static var nextID: UInt64 = 0
+    private static var entries: [ObjectIdentifier: WeakBox] = [:]
+
+    static func begin(for model: AppModel) -> UInt64 {
+        entries = entries.filter { $0.value.model != nil }
+        nextID &+= 1
+        entries[ObjectIdentifier(model)] = WeakBox(model: model, requestID: nextID)
+        return nextID
+    }
+
+    static func isCurrent(_ id: UInt64, for model: AppModel) -> Bool {
+        guard let box = entries[ObjectIdentifier(model)], box.model === model else { return false }
+        return box.requestID == id
+    }
+}
+
 extension AppModel {
 
     // MARK: Unified Spots Workspace Window
@@ -147,6 +174,8 @@ extension AppModel {
         withImplicitUndoSuppressed {
             spotLayerColors[runID] = argb
         }
+        invalidateSpotCaches(clearSpatialIndices: false)
+        bumpDisplayRevision()
         requestRedraw()
     }
 
@@ -157,6 +186,10 @@ extension AppModel {
         withImplicitUndoSuppressed {
             spotLayerCustomNames[runID] = trimmed
         }
+        invalidateSpotCaches(clearSpatialIndices: false)
+        scheduleReactiveSpotStatsSync()
+        bumpDisplayRevision()
+        requestRedraw()
     }
 
     /// Removes a spot layer from the active Fieldglass session ONLY (NEVER deletes any files on disk!).
@@ -248,7 +281,12 @@ extension AppModel {
         channelIndices: [Int]? = nil,
         completion: (@MainActor (String) -> Void)? = nil
     ) {
-        guard let b = bundle, !isRunningInstantSpots else { return }
+        guard let b = bundle, !b.isLabelMask else { return }
+        if isDepthColorProjectionActive {
+            warnDepthColorQuantificationBlocked()
+            return
+        }
+        guard !isRunningInstantSpots else { return }
         let clampedSigma = min(max(sigma, 0.8), 5.0)
         let clampedSNR = min(max(snr, 1.5), 20.0)
         let params = RadialSymmetryParams(
@@ -294,6 +332,8 @@ extension AppModel {
         let maskPlane = activeMaskLayer.map { cachedEffectiveMask16Plane(for: $0) } ?? b.maskPlane
         let maskPlane32 = activeMask32Plane(for: b) ?? b.maskPlane32
         let token = loadToken
+        let startTextureGen = textureGeneration
+        let requestID = InstantSpotRequestLedger.begin(for: self)
         isRunningInstantSpots = true
 
         Task { [weak self] in
@@ -312,9 +352,19 @@ extension AppModel {
             }.value
 
             await MainActor.run {
-                guard let self else { return }
+                guard let self,
+                      InstantSpotRequestLedger.isCurrent(requestID, for: self) else { return }
+                let sameLoad = (self.loadToken == token)
+                let sameMount = (self.textureGeneration == startTextureGen)
+                guard sameLoad || sameMount else { return }
                 self.isRunningInstantSpots = false
-                guard self.loadToken == token else { return }
+                if sameLoad && !sameMount {
+                    let msg = "Find Spots discarded — image plane changed"
+                    self.flashStatus(msg)
+                    completion?(msg)
+                    return
+                }
+                guard sameLoad && sameMount else { return }
 
                 guard ds.totalCount > 0 else {
                     let msg = String(
@@ -327,8 +377,8 @@ extension AppModel {
                 }
 
                 let baseName = scope == .fullImage
-                    ? String(format: "RS-FISH · %@ (σ=%.1f)", channelTag, clampedSigma)
-                    : String(format: "RS-FISH · %@ · %@ (σ=%.1f)", channelTag, scopeLabel, clampedSigma)
+                    ? String(format: "DoG+RS · %@ (σ=%.1f)", channelTag, clampedSigma)
+                    : String(format: "DoG+RS · %@ · %@ (σ=%.1f)", channelTag, scopeLabel, clampedSigma)
                 let existingNames = Set(self.allSpotiflowRuns.map { self.spotLayerDisplayName($0) })
                 var uniqueName = baseName
                 if existingNames.contains(uniqueName) {
@@ -344,7 +394,7 @@ extension AppModel {
                     directory: b.sourceDirectory,
                     dataset: ds
                 )
-                self.recordUndo("Find Spots (RS-FISH)")
+                self.recordUndo("Find Spots (DoG+RS)")
                 self.withImplicitUndoSuppressed {
                     self.customSpotiflowRuns.append(run)
                     self.activeSpotiflowRunID = run.id
@@ -1622,6 +1672,7 @@ extension AppModel {
         spotCurationVersion &+= 1
         invalidateSpotCaches()
         scheduleReactiveSpotStatsSync()
+        bumpDisplayRevision()
         requestRedraw()
         flashStatus(totalAffected == 1
                     ? "Rejected 1 spot (⌘Z to undo)"
@@ -1649,6 +1700,7 @@ extension AppModel {
         spotCurationVersion &+= 1
         invalidateSpotCaches()
         scheduleReactiveSpotStatsSync()
+        bumpDisplayRevision()
         requestRedraw()
         flashStatus("Restored \(Fmt.grouped(toRestore.count)) spot\(toRestore.count == 1 ? "" : "s")")
     }
@@ -1666,6 +1718,7 @@ extension AppModel {
         spotCurationVersion &+= 1
         invalidateSpotCaches()
         scheduleReactiveSpotStatsSync()
+        bumpDisplayRevision()
         requestRedraw()
         flashStatus("Restored all \(Fmt.grouped(count)) rejected spot\(count == 1 ? "" : "s")")
     }
@@ -1797,6 +1850,7 @@ extension AppModel {
         spotCurationVersion &+= 1
         invalidateSpotCaches()
         scheduleReactiveSpotStatsSync()
+        bumpDisplayRevision()
         requestRedraw()
 
         flashStatus(String(
@@ -1841,7 +1895,7 @@ extension AppModel {
         intensityMethod: FijiRSFishParams.IntensityMethod,
         onError: (@MainActor (String) -> Void)? = nil
     ) {
-        guard let b = bundle,
+        guard let b = bundle, !b.isLabelMask,
               let firstURL = b.sourceURLs.first ?? b.channels.first?.plane.url else { return }
         let orderedChannels = channelIndices.filter { b.channels.indices.contains($0) }
         guard !orderedChannels.isEmpty else {

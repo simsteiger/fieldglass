@@ -47,22 +47,6 @@ struct ShortcutsOverlayView: View {
             }
         }
 
-        var symbol: String {
-            switch self {
-            case .global: return "macwindow.on.rectangle"
-            case .canvas: return "viewfinder"
-            case .windowSpecific: return "uiwindow.split.2x1"
-            }
-        }
-
-        var badgeColor: Color {
-            switch self {
-            case .global: return WorkbenchPalette.emerald
-            case .canvas: return Color(red: 0.36, green: 0.72, blue: 1.0)
-            case .windowSpecific: return Darkroom.amber
-            }
-        }
-
         func matches(_ filter: ShortcutScopeFilter) -> Bool {
             switch filter {
             case .all: return true
@@ -262,7 +246,7 @@ struct ShortcutsOverlayView: View {
             KeyBinding(key: "R", mod: .plain, caption: "Ruler", action: "Ruler & Line Profile", detail: "Measure calibrated distance & intensity strip (disabled in Export Studio, Folder Lightbox, Settings, Runner & Shortcuts)", category: "ROIs & Masks", accent: Darkroom.amber, scope: .windowSpecific("Canvas & Utility Tools")),
             KeyBinding(key: "T", mod: .plain, caption: "To ROI", action: "Promote to ROI", detail: "Add active crop box or ruler to ROI Manager", category: "ROIs & Masks", accent: Darkroom.amber, scope: .global),
             KeyBinding(key: "U", mod: .plain, caption: "Unflag", action: "Unflag FOV (Folder Lightbox)", detail: "Clear Pick / Reject flag on selected FOVs in Folder Lightbox", category: "Folder Lightbox", accent: navBlue, scope: .windowSpecific("Folder Lightbox")),
-            KeyBinding(key: "I", mod: .plain, caption: "Info", action: "Image Info", detail: "Inspect file path, calibration & metadata", category: "Navigation", accent: navBlue, scope: .global),
+            KeyBinding(key: "I", mod: .plain, caption: "Info", action: "Image Info & Copy Provenance", detail: "Inspect file path, calibration, QC checks, metadata & copy provenance", category: "Navigation", accent: navBlue, scope: .global),
             KeyBinding(key: "O", mod: .plain, caption: "Spots", action: "Toggle Spots", detail: "Show or hide detected spot markers", category: "Spots & AI", accent: aiViolet, scope: .global),
             KeyBinding(key: "P", mod: .plain, caption: "MIP", action: "Toggle Z-Projection", detail: "Switch Max (MIP), Mean, Sum, StdDev or Depth (marks Pick in Folder Lightbox)", category: "Hyperstack", accent: stackPink, scope: .global),
             KeyBinding(key: "[", mod: .plain, caption: "Prev Z", action: "Previous Z Slice", detail: "Step backward in Z on Canvas or 3D Z-Ortho (auto-exits projection)", category: "Hyperstack", accent: stackPink, scope: .global),
@@ -485,7 +469,7 @@ struct ShortcutsOverlayView: View {
                 ShortcutItem(["G"], "Split Grid", detail: "Multi-channel synchronized grid"),
                 ShortcutItem(["B"], "Scale Bar", detail: "Calibrated µm overlay"),
                 ShortcutItem(["⌥⌘L"], "Compact / Detailed Channels", detail: "Sidebar card density"),
-                ShortcutItem(["I"], "Image Info", detail: "Inspect file path, calibration & metadata"),
+                ShortcutItem(["I"], "Image Info & Copy Provenance", detail: "Inspect file path, calibration, QC checks, metadata & copy provenance"),
                 ShortcutItem(["⌘O"], "Open…", detail: "Open microscopy images, stacks, or folders"),
                 ShortcutItem(["⌘L"], "Load Sibling Channels", detail: "Stack same-shape wavelength files"),
                 ShortcutItem(["⌘N"], "New Window", detail: "Side-by-side comparison"),
@@ -918,18 +902,11 @@ struct ShortcutsOverlayView: View {
     }
 
     private func scopeBadge(_ scope: ShortcutScope, compact: Bool = false) -> some View {
-        HStack(spacing: 3.5) {
-            Image(systemName: scope.symbol)
-                .font(.system(size: 10, weight: .semibold))
-            Text(verbatim: scope.label)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .lineLimit(1)
-        }
-        .foregroundStyle(scope.badgeColor)
-        .padding(.horizontal, compact ? 5.5 : 7)
-        .padding(.vertical, compact ? 1.5 : 2.5)
-        .background(Capsule().fill(scope.badgeColor.opacity(0.13)))
-        .fixedSize()
+        Text(verbatim: compact ? "· \(scope.label)" : scope.label)
+            .font(.system(size: compact ? 10 : 10.5))
+            .foregroundStyle(Darkroom.secondary)
+            .lineLimit(1)
+            .fixedSize()
     }
 
     // MARK: - Keyboard Map Mode
@@ -1285,16 +1262,11 @@ struct ShortcutsOverlayView: View {
 
                                 Spacer(minLength: 8)
 
-                                HStack(spacing: 5) {
-                                    scopeBadge(item.scope)
-
-                                    Text(verbatim: item.category)
-                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(item.accent)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2.5)
-                                        .background(Capsule().fill(item.accent.opacity(0.14)))
-                                }
+                                Text(verbatim: "\(item.scope.label) · \(item.category)")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(Darkroom.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
                             }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 6)

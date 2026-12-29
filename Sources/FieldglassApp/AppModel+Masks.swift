@@ -1259,6 +1259,7 @@ extension AppModel {
         if rebindSpots {
             rebindSpotCellIDsToActiveMask()
         }
+        syncFlaggedCellHighlightIfActive()
         if !didBumpVersion {
             bumpMaskLayerVersion()
         }
@@ -1548,7 +1549,9 @@ extension AppModel {
             maskLayers[idx].isVisible = true
         }
         setSelectedCell(id32: nil)
-        if gatedCellHighlightIDs != nil {
+        if isHighlightingFlaggedCells {
+            syncFlaggedCellHighlightIfActive()
+        } else if gatedCellHighlightIDs != nil {
             setGatedCellHighlightIDs(nil)
         }
         commitMaskLayerMutation(
@@ -1626,13 +1629,7 @@ extension AppModel {
             )
             if let b = bundle {
                 let spotsForFP = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : []
-                lastMaskStatsFingerprint = DataStatsExporter.maskStatsFingerprint(
-                    for: maskLayers[idx],
-                    bundle: b,
-                    showRaw: showRaw,
-                    spots: spotsForFP,
-                    imagePixelGeneration: imagePixelGeneration
-                )
+                lastMaskStatsFingerprint = currentMaskStatsFingerprint(for: maskLayers[idx], bundle: b, spots: spotsForFP)
             }
         }
         commitMaskLayerMutation(layerID: activeID, invalidateEffectiveCache: false, clearStats: false, scheduleAutoSave: true)
@@ -1741,7 +1738,7 @@ extension AppModel {
             maskLayers[idx].flaggedCellIDs.remove(cellID)
             maskLayers[idx].cellClasses.removeValue(forKey: cellID)
             prunePhenotypePredictions(forLayerID: activeID, cellIDs: [cellID])
-            cellCounterMaskHistory.removeAll { $0.layerID == activeID && $0.cellID == cellID }
+            pruneCellCounterMaskHistory { $0.layerID == activeID && $0.cellID == cellID }
             maskLayers[idx].objectCount = updated32.uniqueCellCount
             if updated32.maxLabelID > UInt32(UInt16.max) {
                 maskPlanes32ByID[activeID] = updated32
@@ -1785,7 +1782,7 @@ extension AppModel {
         maskLayers[idx].flaggedCellIDs.remove(cellID)
         maskLayers[idx].cellClasses.removeValue(forKey: cellID)
         prunePhenotypePredictions(forLayerID: activeID, cellIDs: [cellID])
-        cellCounterMaskHistory.removeAll { $0.layerID == activeID && $0.cellID == cellID }
+        pruneCellCounterMaskHistory { $0.layerID == activeID && $0.cellID == cellID }
         maskLayers[idx].objectCount = DIPSInspector.countUniqueLabels(in: pixels)
         maskPlanes32ByID.removeValue(forKey: activeID)
         if selectedCellID32 == cellID || selectedCellID.map(UInt32.init) == cellID {
@@ -1835,7 +1832,7 @@ extension AppModel {
             maskLayers[idx].flaggedCellIDs.subtract(toErase)
             for cid in toErase { maskLayers[idx].cellClasses.removeValue(forKey: cid) }
             prunePhenotypePredictions(forLayerID: activeID, cellIDs: toErase)
-            cellCounterMaskHistory.removeAll { $0.layerID == activeID && toErase.contains($0.cellID) }
+            pruneCellCounterMaskHistory { $0.layerID == activeID && toErase.contains($0.cellID) }
             maskLayers[idx].objectCount = updated32.uniqueCellCount
             if updated32.maxLabelID > UInt32(UInt16.max) {
                 maskPlanes32ByID[activeID] = updated32
@@ -1866,7 +1863,7 @@ extension AppModel {
             maskLayers[idx].flaggedCellIDs.subtract(toErase)
             for cid in toErase { maskLayers[idx].cellClasses.removeValue(forKey: cid) }
             prunePhenotypePredictions(forLayerID: activeID, cellIDs: toErase)
-            cellCounterMaskHistory.removeAll { $0.layerID == activeID && toErase.contains($0.cellID) }
+            pruneCellCounterMaskHistory { $0.layerID == activeID && toErase.contains($0.cellID) }
             maskLayers[idx].objectCount = DIPSInspector.countUniqueLabels(in: pixels)
             maskPlanes32ByID.removeValue(forKey: activeID)
         }
@@ -2417,7 +2414,7 @@ extension AppModel {
             maskLayers[idx].cellClasses.removeValue(forKey: cid)
         }
         prunePhenotypePredictions(forLayerID: activeID, cellIDs: absorbedIDs)
-        cellCounterMaskHistory.removeAll { $0.layerID == activeID && absorbedIDs.contains($0.cellID) }
+        pruneCellCounterMaskHistory { $0.layerID == activeID && absorbedIDs.contains($0.cellID) }
         if anyWasFlagged {
             maskLayers[idx].flaggedCellIDs.insert(targetID)
         }
@@ -2965,13 +2962,7 @@ extension AppModel {
             )
             if let b = bundle {
                 let spotsForFP = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : []
-                lastMaskStatsFingerprint = DataStatsExporter.maskStatsFingerprint(
-                    for: maskLayers[idx],
-                    bundle: b,
-                    showRaw: showRaw,
-                    spots: spotsForFP,
-                    imagePixelGeneration: imagePixelGeneration
-                )
+                lastMaskStatsFingerprint = currentMaskStatsFingerprint(for: maskLayers[idx], bundle: b, spots: spotsForFP)
             }
         }
         commitMaskLayerMutation(layerID: id, invalidateEffectiveCache: false, clearStats: false, scheduleAutoSave: true)
@@ -3065,8 +3056,14 @@ extension AppModel {
         customColoredMaskLayerIDs.remove(id)
         dirtyMaskLayerIDs.remove(id)
         clearPhenotypeState(forLayerID: id)
+        pruneCellCounterMaskHistory { $0.layerID == id }
+        let switchedCounterToPoints = maskLayers.isEmpty && isCellCounterMode && cellCounterTarget == .masks
         if maskLayers.isEmpty {
             activeMaskLayerID = nil
+            if switchedCounterToPoints {
+                cellCounterTarget = .points
+                showManagedROIs = true
+            }
             clearMaskPlane()
             commitMaskLayerMutation(layerID: id, scheduleAutoSave: true)
         } else if wasActive, let next = maskLayers.first(where: \.isVisible) ?? maskLayers.first {
@@ -3088,7 +3085,8 @@ extension AppModel {
         if persistDismissedPaths {
             persistDismissedMaskPaths()
         }
-        flashStatus("Removed \"\(removedLayer.name)\" from view (⌘Z to undo)")
+        let counterSuffix = switchedCounterToPoints ? " · Cell Counter switched to Points" : ""
+        flashStatus("Removed \"\(removedLayer.name)\" from view\(counterSuffix) (⌘Z to undo)")
     }
 
     /// Removes a mask layer AND moves its underlying mask file on disk to the macOS Trash
@@ -3205,9 +3203,15 @@ extension AppModel {
             dirtyMaskLayerIDs.remove(id)
             clearPhenotypeState(forLayerID: id)
         }
+        pruneCellCounterMaskHistory { targetIDs.contains($0.layerID) }
 
+        let switchedCounterToPoints = maskLayers.isEmpty && isCellCounterMode && cellCounterTarget == .masks
         if maskLayers.isEmpty {
             activeMaskLayerID = nil
+            if switchedCounterToPoints {
+                cellCounterTarget = .points
+                showManagedROIs = true
+            }
             clearMaskPlane()
             commitMaskLayerMutation(scheduleAutoSave: true)
         } else if wasActiveRemoved, let next = maskLayers.first(where: \.isVisible) ?? maskLayers.first {
@@ -3246,10 +3250,11 @@ extension AppModel {
         }
         persistDismissedMaskPaths()
 
+        let counterSuffix = switchedCounterToPoints ? " · Cell Counter switched to Points" : ""
         let protectedKeptCount = protectedKeptPaths.count
         if trashGeneratedFiles && (trashedCount > 0 || failedTrashCount > 0 || protectedKeptCount > 0) {
             if trashedCount == targets.count && failedTrashCount == 0 && protectedKeptCount == 0 {
-                flashStatus("Moved \(trashedCount) mask file\(trashedCount == 1 ? "" : "s") to Trash (⌘Z to undo)")
+                flashStatus("Moved \(trashedCount) mask file\(trashedCount == 1 ? "" : "s") to Trash\(counterSuffix) (⌘Z to undo)")
             } else {
                 var details: [String] = []
                 if trashedCount > 0 {
@@ -3261,10 +3266,10 @@ extension AppModel {
                 if failedTrashCount > 0 {
                     details.append("\(failedTrashCount) could not be trashed")
                 }
-                flashStatus("Removed \(targets.count) masks (\(details.joined(separator: ", ")) · ⌘Z to undo)")
+                flashStatus("Removed \(targets.count) masks (\(details.joined(separator: ", "))\(counterSuffix) · ⌘Z to undo)")
             }
         } else {
-            flashStatus("Removed \(targets.count) mask layer\(targets.count == 1 ? "" : "s") from view (⌘Z to undo)")
+            flashStatus("Removed \(targets.count) mask layer\(targets.count == 1 ? "" : "s") from view\(counterSuffix) (⌘Z to undo)")
         }
     }
 
@@ -3294,7 +3299,13 @@ extension AppModel {
         customColoredMaskLayerIDs.removeAll()
         dirtyMaskLayerIDs.removeAll()
         clearAllPhenotypeState()
+        clearCellCounterMaskHistory()
         activeMaskLayerID = nil
+        let switchedCounterToPoints = isCellCounterMode && cellCounterTarget == .masks
+        if switchedCounterToPoints {
+            cellCounterTarget = .points
+            showManagedROIs = true
+        }
         if hadSpatialA {
             spatialMaskA = nil
             spatialMaskAId = nil
@@ -3306,7 +3317,8 @@ extension AppModel {
         persistDismissedMaskPaths()
         commitMaskLayerMutation(scheduleAutoSave: true)
         let removedCount = max(count, 1)
-        flashStatus("Cleared \(removedCount) mask layer\(removedCount == 1 ? "" : "s") from view (⌘Z to undo)")
+        let counterSuffix = switchedCounterToPoints ? " · Cell Counter switched to Points" : ""
+        flashStatus("Cleared \(removedCount) mask layer\(removedCount == 1 ? "" : "s") from view\(counterSuffix) (⌘Z to undo)")
     }
 
     func mergeMaskLayerIntoActive(_ layerID: UUID) {

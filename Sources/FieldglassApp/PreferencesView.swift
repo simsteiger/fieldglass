@@ -60,6 +60,7 @@ struct PreferencesView: View {
     var body: some View {
         VStack(spacing: 0) {
             tabHeader
+                .fixedSize(horizontal: false, vertical: true)
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
 
             ScrollView {
@@ -79,11 +80,14 @@ struct PreferencesView: View {
                 }
                 .padding(.horizontal, DarkroomMetrics.spaceLG)
                 .padding(.top, 10)
-                .padding(.bottom, 14)
+                .padding(.bottom, 18)
             }
+            .scrollIndicators(.automatic)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
             footerBar
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Darkroom.canvas)
@@ -209,20 +213,19 @@ struct PreferencesView: View {
             settingsCard {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text("Default Workspace Mode")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(Darkroom.text)
-                            shortcutBadge("⌥⌘E")
-                        }
-                        Text("Auto uses Simple for plain images and Advanced when masks, spots, ROIs, or DIPS data exist.")
-                            .font(.system(size: 10))
+                        Text("Default Workspace Mode")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Darkroom.text)
+                        Text("Auto uses Simple for plain images and Advanced when masks, spots, ROIs, or DIPS data exist · ⌥⌘E")
+                            .font(.system(size: 11))
                             .foregroundStyle(Darkroom.tertiary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
                     DarkroomSegmentedSwitch(
-                        options: WorkspaceModePreference.allCases.map { (value: $0, title: $0.rawValue) },
+                        options: WorkspaceModePreference.allCases.map { pref in
+                            (value: pref, title: pref == .auto ? "Auto" : pref.rawValue)
+                        },
                         selection: model.workspaceModePreference,
                         compact: true
                     ) { pref in
@@ -234,16 +237,19 @@ struct PreferencesView: View {
 
             settingsCard(title: "Channel cards & playback") {
                 HStack(spacing: 12) {
-                    HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("Channel Card Density")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        shortcutBadge("⌥⌘L")
+                        Text("Focus expands the selected channel and keeps others compact · ⌥⌘L")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
                     DarkroomSegmentedSwitch(
                         options: [
-                            (value: ChannelDensityChoice.auto, title: "Auto (Focus)"),
+                            (value: ChannelDensityChoice.auto, title: "Focus"),
                             (value: ChannelDensityChoice.detailed, title: "Detailed"),
                             (value: ChannelDensityChoice.compact, title: "Compact"),
                         ],
@@ -262,14 +268,14 @@ struct PreferencesView: View {
                 formRowDivider
 
                 HStack(spacing: 12) {
-                    HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("Cine Playback Speed")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
-                        Text("Z / T playback")
-                            .font(.system(size: 10))
+                        Text("Z / T playback · \\")
+                            .font(.system(size: 11))
                             .foregroundStyle(Darkroom.tertiary)
-                        shortcutBadge("\\")
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
                     HStack(spacing: 6) {
@@ -318,8 +324,8 @@ struct PreferencesView: View {
                 formRowDivider
 
                 PreferenceToggleRow(
-                    title: "Peak-Preserving Max MIP",
-                    subtitle: "Preserves bright puncta when zoomed out below 100%",
+                    title: "Keep bright puncta when zoomed out",
+                    subtitle: "Peak-preserving max-MIP downsampling below 100% zoom",
                     isOn: Binding(
                         get: { model.peakPreservingMip },
                         set: { _ in model.togglePeakPreservingMip() }
@@ -378,14 +384,14 @@ struct PreferencesView: View {
                 formRowDivider
 
                 HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 1.5) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("Window Positions & Sizes")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
                         Text("Clear saved panel frames and re-center utility windows on the active display.")
-                            .font(.system(size: 10))
+                            .font(.system(size: 11))
                             .foregroundStyle(Darkroom.tertiary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
                     Button {
@@ -400,13 +406,14 @@ struct PreferencesView: View {
                 formRowDivider
 
                 HStack(spacing: 10) {
-                    HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("QuickView Global Hotkey")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(Darkroom.text)
                         Text("Change anytime from the menu bar icon")
-                            .font(.system(size: 10))
+                            .font(.system(size: 11))
                             .foregroundStyle(Darkroom.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                     shortcutBadge(hotKeyPresetTitle)
@@ -1593,33 +1600,25 @@ private struct PreferenceToggleRow: View {
         let trackFill: Color = isOn
             ? Color(hex: 0x2FA878)
             : Color.white.opacity(isHovered ? 0.20 : 0.14)
+        let subtitleText: String = {
+            if let shortcut, !shortcut.isEmpty {
+                return "\(subtitle) · \(shortcut)"
+            }
+            return subtitle
+        }()
 
         Button {
             isOn.toggle()
         } label: {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(verbatim: title)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Darkroom.text)
-                        if let shortcut, !shortcut.isEmpty {
-                            Text(verbatim: shortcut)
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(Darkroom.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
-                                        .fill(Color.white.opacity(0.08))
-                                )
-                                .fixedSize()
-                        }
-                    }
-                    Text(verbatim: subtitle)
-                        .font(.system(size: 10))
+                    Text(verbatim: title)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Darkroom.text)
+                    Text(verbatim: subtitleText)
+                        .font(.system(size: 11))
                         .foregroundStyle(Darkroom.tertiary)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Spacer(minLength: 8)

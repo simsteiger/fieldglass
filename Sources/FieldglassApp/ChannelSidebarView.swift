@@ -573,17 +573,26 @@ private struct DatasetHeaderStrip: View {
             }
 
             // Quiet Simple | Advanced segmented switcher on recessed Darkroom.well track
-            DarkroomSegmentedSwitch(
-                richOptions: [
-                    (value: WorkspaceComplexityMode.simple, title: "Simple", systemImage: "eye", dotColor: nil),
-                    (value: WorkspaceComplexityMode.advanced, title: "Advanced", systemImage: "slider.horizontal.3", dotColor: nil),
-                ],
-                selection: model.workspaceMode,
-                compact: true,
-                fill: true,
-                helpText: "Simple or Advanced workspace mode (⌥⌘E)"
-            ) { mode in
-                model.setWorkspaceMode(mode, userInitiated: true)
+            VStack(alignment: .leading, spacing: 3) {
+                DarkroomSegmentedSwitch(
+                    richOptions: [
+                        (value: WorkspaceComplexityMode.simple, title: "Simple", systemImage: "eye", dotColor: nil),
+                        (value: WorkspaceComplexityMode.advanced, title: "Advanced", systemImage: "slider.horizontal.3", dotColor: nil),
+                    ],
+                    selection: model.workspaceMode,
+                    compact: true,
+                    fill: true,
+                    helpText: "Simple or Advanced workspace mode (⌥⌘E)"
+                ) { mode in
+                    model.setWorkspaceMode(mode, userInitiated: true)
+                }
+
+                Text(model.isSimpleMode ? "Viewing: channels, Z/T & export" : "Analysis: masks, spots, ROIs & tools")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 2)
             }
 
             if showScrubber && !hideDuplicateTitle {
@@ -698,7 +707,7 @@ private struct FolderImageScrubberStrip: View {
                         .font(.system(size: prominentHeader ? 12 : 11, weight: prominentHeader ? .semibold : .medium))
                         .foregroundStyle(prominentHeader ? Darkroom.text : Darkroom.secondary)
                         .lineLimit(1)
-                        .truncationMode(.middle)
+                        .truncationMode(.head)
                         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 10, weight: .semibold))
@@ -714,9 +723,7 @@ private struct FolderImageScrubberStrip: View {
             }
             .buttonStyle(.plain)
             .onHover { isPickerHovered = $0 }
-            .help(model.isCustomBrowseQueue
-                  ? "Jump to any dropped file (\(model.folderTIFFs.count) files)"
-                  : "Jump to any image in this folder (\(model.folderTIFFs.count) files)")
+            .help(activeFilename)
             .popover(isPresented: $showPicker, arrowEdge: .leading) {
                 folderPickerPopover
             }
@@ -1981,7 +1988,14 @@ private struct TimeSeriesSidebarModule: View {
                 }
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
-            .help("Compute multi-channel intensity / photobleaching trajectory across all T frames")
+            .disabled(model.isComputingTimeSeries || model.isDepthColorProjectionActive || bundle.isLabelMask || model.bundle?.isLabelMask == true)
+            .help(
+                (bundle.isLabelMask || model.bundle?.isLabelMask == true)
+                    ? "Time-series intensity curves require a fluorescence image"
+                    : (model.isDepthColorProjectionActive
+                       ? "Switch Z-projection out of Depth Color to compute time-series intensities"
+                       : "Compute multi-channel intensity / photobleaching trajectory across all T frames")
+            )
         } content: {
             if let prof = model.timeSeriesProfile {
                 HStack(spacing: 5) {
@@ -2849,8 +2863,9 @@ private struct ChannelsStickyHeader: View {
         let visCount = bundle.channels.filter(\.display.isVisible).count
         let densityOverride = model.compactChannelCardsOverride
         let isNarrow = model.sidebarWidth < 300
-        let compactEnhance = model.sidebarWidth < 354
-        let compactClip = model.sidebarWidth < 306
+        let smartActive = model.smartAutoLevelAll > 0
+        let compactEnhance = model.sidebarWidth < (smartActive ? 376 : 354)
+        let compactClip = model.sidebarWidth < (smartActive ? 330 : 306)
         VStack(spacing: 7) {
             HStack(spacing: 6) {
                 Text("Channels")
@@ -2958,8 +2973,8 @@ private struct ChannelsStickyHeader: View {
                         .buttonStyle(ContrastStripButtonStyle(active: model.isAutoWindowAll))
                         .help("Auto 1–99% across all channels (A)")
                     DarkroomTogglePill(
-                        "Smart",
-                        isOn: model.smartAutoLevelAll > 0,
+                        smartActive ? "Smart On" : "Smart",
+                        isOn: smartActive,
                         helpText: "Toggle Smart Brightness on/off (⇧A)"
                     ) {
                         model.smartBrightnessAll()
@@ -3020,6 +3035,18 @@ private struct ChannelsStickyHeader: View {
                     model: model,
                     onOpenPopover: { showEnhancePopover = true }
                 )
+            }
+
+            if bundle.channels.count > 7 && densityOverride != false && channelFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 10, weight: .medium))
+                    Text(verbatim: "Scroll for all \(bundle.channels.count)")
+                        .font(.system(size: 10, weight: .medium))
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(Darkroom.tertiary)
+                .padding(.top, 1)
             }
         }
         .padding(.horizontal, isNarrow ? 8 : 10)

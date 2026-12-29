@@ -644,7 +644,7 @@ struct InspectorBar: View {
             let barW = geo.size.width
             let isSimple = model.isSimpleMode
             let isCompact = !isSimple && barW < 860
-            let isTightActions = barW < (isSimple ? 620 : 720)
+            let isTightActions = barW < 560
             let isCompactToolsLabel = !isSimple && barW < 640
 
             HStack(spacing: isCompact || isTightActions ? 6 : 8) {
@@ -652,6 +652,7 @@ struct InspectorBar: View {
                     .frame(minWidth: barW < 700 ? 0 : 128, maxWidth: .infinity, alignment: .leading)
                     .clipped()
                     .layoutPriority(-1)
+                ScientificQualityPill(model: model)
                 OverlayToggleButtons(
                     model: model,
                     allowWorkbenchTools: !isSimple,
@@ -858,14 +859,19 @@ struct CursorReadoutView: View {
                     .fixedSize()
                 }
             } else {
-                let fullIdleText: String = model.bundle?.isLabelMask == true
+                let baseIdleText: String = model.bundle?.isLabelMask == true
                     ? "Hover for Object #ID"
-                    : (model.bundle?.isStandardRGB == true ? "Hover for RGB pixel values" : "Hover for raw uint16 values")
+                    : (model.bundle?.isStandardRGB == true ? "Hover for RGB values" : "Hover for raw values")
+                let fullIdleText = "\(baseIdleText) · Measure ⇧⌘R · Tools ⇧⌘P"
                 let shortIdleText: String = model.bundle?.isLabelMask == true
                     ? "Hover for #ID"
                     : "Hover for values"
                 ViewThatFits(in: .horizontal) {
                     Text(verbatim: fullIdleText)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .fixedSize()
+                    Text(verbatim: baseIdleText)
                         .font(.system(size: 11, weight: .regular))
                         .foregroundStyle(Darkroom.tertiary)
                         .fixedSize()

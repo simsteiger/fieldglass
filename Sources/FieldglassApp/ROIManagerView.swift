@@ -176,6 +176,27 @@ struct ROIManagerView: View {
                 model.measureManagedROIs()
             }
         }
+        .onChange(of: model.loadToken) { _, _ in
+            editingROIID = nil
+            renameDraft = ""
+            renameDidCancel = false
+            focusedRenameROIID = nil
+            isCounterClassFieldFocused = false
+            colorPickerROIID = nil
+            batchColorPopover = false
+            showShapeFilterPopover = false
+            showStatusFilterPopover = false
+            showHeaderOverflowPopover = false
+            showHeaderMorePopover = false
+            showBatchCoordinatesPopover = false
+            showBatchMasksPopover = false
+            showSelectedMorePopover = false
+            showMeasOverflowPopover = false
+            selectedTableRowID = nil
+            editingCounterClass = nil
+            counterClassNameDraft = ""
+            showCounterClearPopover = false
+        }
         .onChange(of: focusedRenameROIID) { oldID, newID in
             if let lostID = oldID, newID != lostID {
                 if editingROIID == lostID {
@@ -241,6 +262,7 @@ struct ROIManagerView: View {
             }
             .buttonStyle(DarkroomButtonStyle(compact: true))
             .fixedSize()
+            .disabled(model.bundle == nil)
             .help("Import Fiji / ImageJ .roi or RoiSet.zip")
 
             Button {
@@ -254,11 +276,11 @@ struct ROIManagerView: View {
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, active: showHeaderMorePopover))
             .fixedSize()
-            .help("Export RoiSet.zip, pixel coordinates, ROIs + Masks bundle, or open in Fiji")
+            .help("Save RoiSet.zip, export pixel coordinates, ROIs + Masks bundle, or open in Fiji")
             .popover(isPresented: $showHeaderMorePopover, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 3) {
                     roiPopoverMenuRow(
-                        title: "Export RoiSet.zip…",
+                        title: "Save RoiSet.zip…",
                         symbol: "archivebox",
                         enabled: !model.effectiveExportROIs().isEmpty
                     ) {
@@ -321,12 +343,12 @@ struct ROIManagerView: View {
             }
 
             Button { ExportDataBridge.presentDataBundleFolderExport(model: model) } label: {
-                Label(isCompactHeader ? "Export…" : "Export Measurements…", systemImage: "folder.badge.plus")
+                Label(isCompactHeader ? "Export…" : "Export Data Bundle…", systemImage: "folder.badge.plus")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
             .fixedSize()
             .disabled(model.bundle == nil)
-            .help("Export measurements folder (ROI CSV, mask stats, spots, RoiSet.zip & manifest)")
+            .help("Export data bundle folder (ROI CSV, mask stats, spots, RoiSet.zip & manifest)")
 
             WorkbenchWindowTrailingControls(model: model, kind: .roiManager)
         }
@@ -376,6 +398,7 @@ struct ROIManagerView: View {
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: isSelected, ghost: !isSelected))
                     .fixedSize()
+                    .disabled(model.bundle == nil)
                     .help(tool == .none
                           ? "Select, drag-to-move, drag corners/edges to resize, or Arrow-nudge ROIs"
                           : "Draw \(tool.rawValue) ROI directly on the canvas (hold ⇧ for square/circle)")
@@ -1400,7 +1423,7 @@ struct ROIManagerView: View {
         let visibleFiltered = base.filter(\.isVisible)
         if !visibleFiltered.isEmpty { return visibleFiltered }
         if !base.isEmpty { return base }
-        if !activeListFilterReasons.isEmpty || isMeasurementFilterActive {
+        if isROIListFilterActive || (effectiveChannelFilter != 0 && displayedMeasurements.isEmpty) {
             return []
         }
         return model.effectiveExportROIs()
@@ -1520,9 +1543,13 @@ struct ROIManagerView: View {
         hasPartnerMeasurements ? channelFilter : 0
     }
 
-    private var isMeasurementFilterActive: Bool {
+    private var isROIListFilterActive: Bool {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !q.isEmpty || shapeFilter != .all || curationFilter != .all || effectiveSelectedOnly || effectiveChannelFilter != 0
+        return !q.isEmpty || shapeFilter != .all || curationFilter != .all || effectiveSelectedOnly
+    }
+
+    private var isMeasurementFilterActive: Bool {
+        isROIListFilterActive || effectiveChannelFilter != 0
     }
 
     /// Exact measurements currently displayed in the table — respects search query, shape filter,
@@ -1561,7 +1588,7 @@ struct ROIManagerView: View {
                 )
             }
         }
-        guard !isMeasurementFilterActive else { return [] }
+        guard !isROIListFilterActive else { return [] }
         return model.roiMeasurements.compactMap { res in
             let chs = filteredChannels(for: res)
             guard !chs.isEmpty else { return nil }
@@ -1648,7 +1675,7 @@ struct ROIManagerView: View {
         var columns: [ScientificTableColumn] = [
             ScientificTableColumn(id: "roi", title: "ROI", width: .flexible(min: 108, ideal: 136, max: 196), alignment: .leading),
             ScientificTableColumn(id: "type", title: "Type", width: .fixed(38), alignment: .leading),
-            ScientificTableColumn(id: "channel", title: "Channel", width: .flexible(min: 76, ideal: 98, max: 152), alignment: .leading),
+            ScientificTableColumn(id: "channel", title: "Channel", width: .flexible(min: 116, ideal: 138, max: 184), alignment: .leading),
             ScientificTableColumn(
                 id: "area",
                 title: hasCalibratedArea ? "Area (µm²)" : "Area (px)",
@@ -1658,9 +1685,9 @@ struct ROIManagerView: View {
             ScientificTableColumn(id: "mean", title: "Mean", width: .fixed(74), alignment: .trailing),
             ScientificTableColumn(id: "median", title: "Median", width: .fixed(64), alignment: .trailing),
             ScientificTableColumn(id: "sd", title: "SD", width: .fixed(70), alignment: .trailing),
-            ScientificTableColumn(id: "min", title: "Min", width: .fixed(60), alignment: .trailing),
-            ScientificTableColumn(id: "max", title: "Max", width: .fixed(64), alignment: .trailing),
-            ScientificTableColumn(id: "intDen", title: "IntDen", width: .flexible(min: 84, ideal: 98, max: 136), alignment: .trailing),
+            ScientificTableColumn(id: "min", title: "Min", width: .fixed(84), alignment: .trailing),
+            ScientificTableColumn(id: "max", title: "Max", width: .fixed(84), alignment: .trailing),
+            ScientificTableColumn(id: "intDen", title: "IntDen", width: .flexible(min: 92, ideal: 108, max: 148), alignment: .trailing),
         ]
         if hasCTCF {
             columns.append(ScientificTableColumn(
@@ -2072,7 +2099,39 @@ struct ROIManagerView: View {
         }()
 
         let tableModel = buildMeasurementTableModel(from: rows)
-        let sortedTableRows = ScientificDataTableSorter.sort(tableModel.rows, by: tableSortSpec)
+        let rawSortedTableRows = ScientificDataTableSorter.sort(tableModel.rows, by: tableSortSpec)
+        let sortedTableRows: [ScientificTableRow] = {
+            var prevROIID: UUID? = nil
+            return rawSortedTableRows.map { row in
+                guard let entry = tableModel.entryByRowID[row.id] else {
+                    prevROIID = nil
+                    return row
+                }
+                let roiID = entry.result.roiID
+                let isContinuation = (prevROIID == roiID)
+                prevROIID = roiID
+                guard isContinuation else { return row }
+                var updatedCells = row.cells
+                let roiDisplayName = (roiID == AppModel.syntheticCropROIID)
+                    ? "Crop Box (unsaved)"
+                    : entry.result.roiName
+                updatedCells["roi"] = ScientificCellContent(
+                    "  ↳",
+                    textColor: Darkroom.tertiary,
+                    isMonospaced: false,
+                    isBold: false,
+                    sortText: roiDisplayName,
+                    help: roiDisplayName
+                )
+                return ScientificTableRow(
+                    id: row.id,
+                    cells: updatedCells,
+                    isFlagged: row.isFlagged,
+                    isDimmed: row.isDimmed,
+                    rowTint: row.rowTint
+                )
+            }
+        }()
         let sortedEntries = sortedTableRows.compactMap { tableModel.entryByRowID[$0.id] }
         let activeSelectedRowID: String? = {
             if let explicit = selectedTableRowID,
@@ -2399,13 +2458,23 @@ struct ROIManagerView: View {
                 .fixedSize()
 
             if let badgeText {
-                Text(verbatim: badgeText)
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .padding(.horizontal, 6.5).padding(.vertical, 2)
-                    .foregroundStyle(isFiltered ? Darkroom.amber : WorkbenchPalette.emerald)
-                    .background(Capsule().fill((isFiltered ? Darkroom.amber : WorkbenchPalette.emerald).opacity(0.14)))
-                    .lineLimit(1)
-                    .fixedSize()
+                if isFiltered {
+                    Text(verbatim: badgeText)
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .padding(.horizontal, 6.5).padding(.vertical, 2)
+                        .foregroundStyle(Darkroom.amber)
+                        .background(Capsule().fill(Darkroom.amber.opacity(0.14)))
+                        .lineLimit(1)
+                        .fixedSize()
+                } else {
+                    Text(verbatim: badgeText)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Darkroom.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
 
             if !overflowMenu {

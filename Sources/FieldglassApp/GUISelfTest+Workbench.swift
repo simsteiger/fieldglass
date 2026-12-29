@@ -228,13 +228,55 @@ extension GUISelfTest {
                               cleanLayerCount == origCount - 1 && delegate.model.maskLayers.count == layerCountAfterHide + 1,
                               "clean=\(cleanLayerCount), layers=\(delegate.model.maskLayers.count)")
 
-                    // Capture Retina snapshot of streamlined Masks Manager at standard & min size
+                    // Ensure mask stats are settled before capturing streamlined Masks Manager snapshot
+                    delegate.model.extractActiveMaskStats()
+                    for _ in 0..<30 where delegate.model.isExtractingMaskStats || delegate.model.lastMaskStats == nil {
+                        await pump(100)
+                    }
                     await renderSwiftUISheetSnapshot(
                         MaskManagerView(model: delegate.model),
                         size: CGSize(width: 1120, height: 680),
-                        waitMs: 180,
+                        waitMs: 220,
                         to: outDir.appendingPathComponent("34_masks_manager_redesigned.png")
                     )
+
+                    // Test 23d: Interactive Segmentation Sensitivity Comparison across primary & clean-baked layers
+                    if delegate.model.maskLayers.count >= 2, let cleanLayer = delegate.model.maskLayers.last {
+                        let layerA = primaryMask
+                        let layerB = cleanLayer
+                        let maskA = delegate.model.rawMask32Plane(for: layerA)
+                            ?? MaskPlane(url: layerA.url ?? layerA.plane.url, width: layerA.plane.width, height: layerA.plane.height, labels: layerA.plane.pixels.map(UInt32.init), sourceFormat: "tiff16")
+                        let maskB = delegate.model.rawMask32Plane(for: layerB)
+                            ?? MaskPlane(url: layerB.url ?? layerB.plane.url, width: layerB.plane.width, height: layerB.plane.height, labels: layerB.plane.pixels.map(UInt32.init), sourceFormat: "tiff16")
+                        let segReport = SegmentationSensitivityEngine.compare(
+                            maskA: maskA,
+                            maskB: maskB,
+                            layerAName: layerA.name,
+                            layerBName: layerB.name,
+                            excludedIDsA: layerA.excludedCellIDs,
+                            excludedIDsB: layerB.excludedCellIDs,
+                            spots: delegate.model.effectiveSpotiflow != nil ? delegate.model.filteredSpotiflowSpots(ignoringImageSync: true) : nil,
+                            classesA: layerA.cellClasses,
+                            classesB: layerB.cellClasses,
+                            physicalSizeXUm: sampleB.physicalSizeXUm,
+                            physicalSizeYUm: sampleB.effectivePhysicalSizeYUm
+                        )
+                        let compareURL = outDir.appendingPathComponent("34b_segmentation_compare.png")
+                        await renderSwiftUISheetSnapshot(
+                            SegmentationCompareView(model: delegate.model),
+                            size: CGSize(width: 960, height: 560),
+                            waitMs: 2800,
+                            to: compareURL
+                        )
+                        try check(
+                            "T23d-segmentation-sensitivity-compare-live",
+                            segReport.totalCellsA == origCount
+                                && segReport.matchedCount == origCount - 1
+                                && segReport.unmatchedACount == 1
+                                && fm.fileExists(atPath: compareURL.path),
+                            "cellsA=\(segReport.totalCellsA), matched=\(segReport.matchedCount), unmatchedA=\(segReport.unmatchedACount), spotsReassigned=\(segReport.reassignedSpotCount), ms=\(String(format: "%.0f", segReport.elapsedMs))"
+                        )
+                    }
                 }
 
                 // Test 23c: Open an ROI in a new cropped workspace window -> verify fresh stats, no full-frame ROI hijack, no phantom mask duplicate!
@@ -303,16 +345,46 @@ extension GUISelfTest {
                     try check("T24-spot-psf-analyzer-ensemble", false, "no active spot run on sample dataset")
                 }
 
+                // Verify Universal Measurement Provenance Inspector follows last-selected object WITHOUT clearing competing selections!
+                let prevSelectedCell32 = delegate.model.selectedCellID32
+                let prevSelectedROIID = delegate.model.selectedROIID
+                let prevSelectedSpotID = delegate.model.selectedSpotID
+                if let firstObjID = delegate.model.lastMaskStats?.objects.first?.id {
+                    delegate.model.setSelectedCell(id32: firstObjID)
+                }
+                let cellProv = delegate.model.currentSelectionProvenance()
+                // Select ROI while cell is still selected -> Provenance must switch immediately to ROI
+                delegate.model.selectedROIID = nil
+                delegate.model.selectedROIID = prevSelectedROIID
+                let roiProv = delegate.model.currentSelectionProvenance()
+                // Select Spot while cell & ROI are still selected -> Provenance must switch immediately to SPOT
+                delegate.model.selectedSpotID = nil
+                delegate.model.selectedSpotID = prevSelectedSpotID
+                let spotProv = delegate.model.currentSelectionProvenance()
+                // Switch back to Cell for the popover screenshot
+                if let firstObjID = delegate.model.lastMaskStats?.objects.first?.id {
+                    delegate.model.setSelectedCell(id32: firstObjID)
+                }
+                let warningsNow = delegate.model.currentScientificQualityWarnings()
+                try check(
+                    "T24b-measurement-provenance-and-quality-auditor",
+                    spotProv?.kindBadge == "SPOT" && !(spotProv?.formattedClipboardReport.isEmpty ?? true)
+                        && roiProv?.kindBadge == "ROI" && !(roiProv?.formattedClipboardReport.isEmpty ?? true)
+                        && cellProv?.kindBadge == "CELL" && !(cellProv?.formattedClipboardReport.isEmpty ?? true),
+                    "cell=\(cellProv?.kindBadge ?? "nil"), roi=\(roiProv?.kindBadge ?? "nil"), spot=\(spotProv?.kindBadge ?? "nil"), warnings=\(warningsNow.count)"
+                )
+
                 delegate.model.showProvenancePopover = true
                 let infoURL = outDir.appendingPathComponent("36_image_info_popover.png")
                 await renderSwiftUISheetSnapshot(
                     DIPSInfoPopoverView(model: delegate.model, bundle: sampleB, info: sampleB.dipsInfo),
-                    size: CGSize(width: 420, height: 300),
+                    size: CGSize(width: 420, height: 480),
                     waitMs: 140,
                     to: infoURL
                 )
                 let infoPopoverOK = delegate.model.showProvenancePopover && fm.fileExists(atPath: infoURL.path)
                 delegate.model.showProvenancePopover = false
+                delegate.model.setSelectedCell(id32: prevSelectedCell32)
                 try check("T24-image-info-popover-snapshot", infoPopoverOK)
             }
         }

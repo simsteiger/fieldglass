@@ -561,6 +561,75 @@ struct CommandPaletteView: View {
             addAction("mask-scatter-gate", "Cell Scatter & Quadrant Gating", subtitle: "2D FACS-style cell scatter plot, quadrant gating & live canvas highlighting", category: .analysis, icon: "chart.dots.scatter", keywords: "cell scatter plot facs quadrant gate gating flow cytometry mask intensity area analysis", priority: 89) {
                 m.openMaskScatterGate()
             }
+            addAction(
+                "mask-compare-segmentations",
+                "Compare Segmentation Masks",
+                subtitle: m.maskLayers.count >= 2
+                    ? "Compare \(m.maskLayers.count) mask layers for splits, merges, IoU & spot stability"
+                    : "Open Mask Manager to load or segment a second mask layer for comparison",
+                category: .analysis,
+                icon: "square.on.square.intersection.dashed",
+                keywords: "compare segmentation masks sensitivity iou dice split merge mask manager",
+                priority: 86
+            ) {
+                m.openMaskCompare()
+            }
+            addAction(
+                "mask-predict-phenotypes",
+                "Predict Cell Phenotypes (Random Forest)",
+                subtitle: m.canRunCellPhenotypePrediction
+                    ? "Train & predict remaining cells on active mask layer"
+                    : m.cellPhenotypeTrainingHint,
+                category: .analysis,
+                icon: "cpu",
+                keywords: "predict cell phenotypes random forest classify classifier active learning mask manager",
+                priority: 85
+            ) {
+                m.openMaskManager()
+                if m.canRunCellPhenotypePrediction && !m.isRunningPhenotypePrediction {
+                    m.predictCellPhenotypes()
+                } else {
+                    m.flashStatus(m.cellPhenotypeTrainingHint)
+                }
+            }
+            let activeBorderCount: Int = {
+                guard let layer = m.activeMaskLayer,
+                      let stats = m.lastMaskStats,
+                      stats.layerName == layer.name else { return 0 }
+                return stats.objects.reduce(0) { acc, obj in
+                    acc + ((obj.touchesBorder && !layer.excludedCellIDs.contains(obj.id)) ? 1 : 0)
+                }
+            }()
+            addAction(
+                "mask-exclude-border-cells",
+                "Exclude Border Cells",
+                subtitle: activeBorderCount > 0
+                    ? "Exclude \(Fmt.grouped(activeBorderCount)) edge-touching cell\(activeBorderCount == 1 ? "" : "s") from active mask (⌘Z to undo)"
+                    : "Open Mask Manager to exclude edge-touching cells from the active mask",
+                category: .analysis,
+                icon: "square.dashed",
+                keywords: "exclude border edge cells touch margin filter hide mask manager",
+                priority: 84
+            ) {
+                m.openMaskManager()
+                if let layer = m.activeMaskLayer,
+                   let stats = m.lastMaskStats,
+                   stats.layerName == layer.name {
+                    let borderIDs = Set(
+                        stats.objects
+                            .filter { $0.touchesBorder && !layer.excludedCellIDs.contains($0.id) }
+                            .map(\.id)
+                    )
+                    if !borderIDs.isEmpty {
+                        m.excludeMaskCells(borderIDs, label: "Border")
+                    } else {
+                        m.flashStatus("0 edge-touching cells on “\(layer.name)”")
+                    }
+                } else if m.activeMaskLayer != nil {
+                    m.extractActiveMaskStats()
+                    m.flashStatus("Computing mask edge cells — use Actions → Exclude edge cells once ready")
+                }
+            }
             if !isLabelMask {
                 addAction("win-spots", "Spots & PSF Manager", subtitle: "Layers, RS-FISH, DoG + Radial Symmetry & PSF table", category: .window, icon: "dot.scope", shortcut: "⇧⌘O", keywords: "spots spotiflow psf fwhm rs-fish puncta", priority: 85) {
                     m.openSpotManager()
