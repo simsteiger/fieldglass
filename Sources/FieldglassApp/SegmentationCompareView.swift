@@ -1059,6 +1059,9 @@ struct SegmentationCompareView: View {
                 model.clearCellHighlight()
             }
         } else {
+            if let a = resolvedLayerA, model.activeMaskLayerID != a.id {
+                model.selectMaskLayer(a.id)
+            }
             activeHighlightLabel = spec.label
             model.showMasks = true
             model.setGatedCellHighlightIDs(spec.ids, source: .compare(spec.label))

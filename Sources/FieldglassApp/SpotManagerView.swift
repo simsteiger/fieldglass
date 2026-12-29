@@ -3425,7 +3425,7 @@ struct SpotManagerView: View {
                         }
                     }
                     if hasPerChannelOverrides {
-                        spotActiveFilterToken("Per-ch prob") {
+                        spotActiveFilterToken(isActiveSpotRunNativeScore ? "Per-ch score" : "Per-ch prob") {
                             model.resetSpotChannelThresholds()
                         }
                     }

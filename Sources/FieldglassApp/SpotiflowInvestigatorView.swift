@@ -3023,8 +3023,13 @@ struct SpotiflowInvestigatorView: View {
                             }
                         }
 
-                        let isNativeScore = (ds.modelName ?? "").lowercased().contains("radialsymmetry")
-                            || (ds.modelName ?? "").lowercased().contains("dog")
+                        let isNativeScore: Bool = {
+                            let selectedRun = model.selectedSpotRunID.flatMap { runID in
+                                model.allSpotiflowRuns.first(where: { $0.id == runID })
+                            }
+                            let m = (selectedRun?.modelName ?? selectedRun?.dataset.modelName ?? ds.modelName ?? "").lowercased()
+                            return m.contains("radialsymmetry") || m.contains("dog")
+                        }()
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                             spotMetric(isNativeScore ? "SNR score" : "Probability", String(format: "%.4f", s.probability), color: probColor)
                             spotMetric("16-bit Peak", s.peakIntensity.map { Fmt.grouped(Int($0)) } ?? "—", color: Darkroom.text)
@@ -3605,7 +3610,10 @@ struct SpotiflowInvestigatorView: View {
         }
 
         let soloScoreLabel: String = {
-            let m = (dataset?.modelName ?? "").lowercased()
+            let selectedRun = model.selectedSpotRunID.flatMap { runID in
+                model.allSpotiflowRuns.first(where: { $0.id == runID })
+            }
+            let m = (selectedRun?.modelName ?? selectedRun?.dataset.modelName ?? dataset?.modelName ?? "").lowercased()
             return (m.contains("radialsymmetry") || m.contains("dog")) ? "SNR score" : "Probability"
         }()
 
