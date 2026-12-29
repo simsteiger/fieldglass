@@ -229,7 +229,7 @@ extension AppModel {
     }
 
     private func spotCutoffSummary(for run: SpotiflowRun?, channelLabel: String? = nil) -> String {
-        let metric = isNativeRadialSymmetryRun(run) ? "SNR" : "prob"
+        let metric = isNativeRadialSymmetryRun(run) ? "SNR score" : "prob"
         if let chLabel = channelLabel, !chLabel.isEmpty, let override = spotChannelThresholds[chLabel] {
             return String(format: "%@ ≥ %.2f (%@ override)", metric, override, chLabel)
         }
@@ -266,7 +266,16 @@ extension AppModel {
         let planeContext: String = {
             var parts: [String] = []
             if showRaw {
-                parts.append("Raw sibling pixels")
+                let missingRaw = b.channels.filter { $0.rawPlane == nil }.map(\.label)
+                if missingRaw.isEmpty {
+                    parts.append("Raw sibling pixels")
+                } else if missingRaw.count == b.channels.count {
+                    parts.append("Loaded pixels (no raw sibling)")
+                } else {
+                    let preview = missingRaw.prefix(3).joined(separator: ", ")
+                    let more = missingRaw.count > 3 ? " +\(missingRaw.count - 3)" : ""
+                    parts.append("Raw sibling pixels (loaded fallback: \(preview)\(more))")
+                }
             } else if let stageName = b.dipsStages.first(where: \.isCurrent)?.displayName {
                 parts.append(stageName)
             } else {
@@ -413,9 +422,23 @@ extension AppModel {
             return nil
         }
 
+        let roiPlaneContext: String = {
+            guard showRaw,
+                  let meas = roiMeasurements.first(where: { $0.roiID == roiID }),
+                  meas.channels.contains(where: \.isPartner),
+                  let pb = compareBundle else {
+                return planeContext
+            }
+            let missingPartner = pb.channels.filter { $0.rawPlane == nil }.map(\.label)
+            guard !missingPartner.isEmpty else { return planeContext }
+            let preview = missingPartner.prefix(2).joined(separator: ", ")
+            let more = missingPartner.count > 2 ? " +\(missingPartner.count - 2)" : ""
+            return "\(planeContext) · partner fallback: \(preview)\(more)"
+        }()
+
         var rows: [MeasurementProvenanceRow] = []
         rows.append(.init(label: "Source Image", value: b.title))
-        rows.append(.init(label: "Intensity Basis", value: planeContext))
+        rows.append(.init(label: "Intensity Basis", value: roiPlaneContext))
         rows.append(.init(label: "Calibration", value: calText))
         rows.append(.init(label: "ROI Definition", value: "\(roi.type.displayName)\(roi.isBackground ? " · Background reference" : "")\(roi.isFlagged ? " · Flagged" : "")"))
 

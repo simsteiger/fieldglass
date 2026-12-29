@@ -130,7 +130,7 @@ struct SegmentationCompareView: View {
         let exB = "\(b.excludedCellIDs.count):\(Self.setDigest(b.excludedCellIDs))"
         let clsA = "\(a.cellClasses.count):\(Self.classMapDigest(a.cellClasses))"
         let clsB = "\(b.cellClasses.count):\(Self.classMapDigest(b.cellClasses))"
-        return "\(model.loadToken)|\(a.id.uuidString)|\(b.id.uuidString)|\(a.plane.width)x\(a.plane.height)|\(b.plane.width)x\(b.plane.height)|\(a.objectCount)|\(b.objectCount)|\(exA)|\(exB)|\(clsA)|\(clsB)|\(spotFilterKey)|\(String(format: "%.2f", minIoU))|\(String(format: "%.5f:%.5f", calX, calY))"
+        return "\(model.loadToken)|\(a.id.uuidString):\(a.name):r\(a.planeRevision)|\(b.id.uuidString):\(b.name):r\(b.planeRevision)|\(a.plane.width)x\(a.plane.height)|\(b.plane.width)x\(b.plane.height)|\(a.objectCount)|\(b.objectCount)|\(exA)|\(exB)|\(clsA)|\(clsB)|\(spotFilterKey)|\(String(format: "%.2f", minIoU))|\(String(format: "%.5f:%.5f", calX, calY))"
     }
 
     var body: some View {
@@ -565,10 +565,13 @@ struct SegmentationCompareView: View {
                     )
                 }
                 if let spotPct = rep.reassignedSpotPercent {
+                    let bOnlyNote = (rep.gainedSpotCount > 0 && rep.spotAffectedCellIDsA.isEmpty)
+                        ? " · +\(Fmt.grouped(rep.gainedSpotCount)) in B only"
+                        : ""
                     metricCard(
                         title: "Spots Changed",
                         value: String(format: "%.1f%%", spotPct),
-                        subtitle: "\(Fmt.grouped(rep.reassignedSpotCount)) / \(Fmt.grouped(rep.assignedSpotCount)) spots",
+                        subtitle: "\(Fmt.grouped(rep.reassignedSpotCount)) / \(Fmt.grouped(rep.assignedSpotCount)) spots\(bOnlyNote)",
                         dotColor: Darkroom.secondary,
                         filter: .spotReassigned,
                         highlightIDs: rep.spotAffectedCellIDsA
@@ -864,7 +867,41 @@ struct SegmentationCompareView: View {
             return ScientificTableRow(id: rowID, cells: cells)
         }
 
-        return ScientificDataTable(
+        if activeFilter == .spotReassigned && tableRows.isEmpty && rep.gainedSpotCount > 0 {
+            return AnyView(
+                VStack(spacing: CGFloat(8)) {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: CGFloat(18)))
+                        .foregroundStyle(Darkroom.secondary)
+                    Text(verbatim: "+\(Fmt.grouped(rep.gainedSpotCount)) spot\(rep.gainedSpotCount == 1 ? "" : "s") gained inside B-only cells")
+                        .font(.system(size: CGFloat(12), weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                    Text("No Mask A cells lost or swapped spots; all reassigned spots fall in unmatched Mask B cells.")
+                        .font(.system(size: CGFloat(11)))
+                        .foregroundStyle(Darkroom.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: CGFloat(380))
+                    Button {
+                        if let a = resolvedLayerA, let b = resolvedLayerB {
+                            layerAID = b.id
+                            layerBID = a.id
+                            activeFilter = .spotReassigned
+                            selectedRowID = nil
+                            activeHighlightLabel = nil
+                            if case .compare = model.cellHighlightSource {
+                                model.clearCellHighlight()
+                            }
+                        }
+                    } label: {
+                        Label("Swap A ↔ B to Inspect", systemImage: "arrow.left.arrow.right")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            )
+        }
+
+        return AnyView(ScientificDataTable(
             columns: cols,
             rows: tableRows,
             sortSpec: $sortSpec,
@@ -896,7 +933,7 @@ struct SegmentationCompareView: View {
                     focusCellOnCanvas(row)
                 }
             }
-        }
+        })
     }
 
     private var emptyPairState: some View {

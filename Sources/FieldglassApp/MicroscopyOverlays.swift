@@ -1540,7 +1540,15 @@ private struct SplitGridTileHeaderPill: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Darkroom.secondary)
                 }
-                Text(verbatim: model.tileLabel(for: tile))
+                let displayTileLabel: String = {
+                    let raw = model.tileLabel(for: tile)
+                    if maxPillWidth < CGFloat(195), let sep = raw.range(of: " · ") {
+                        let tail = String(raw[sep.upperBound...])
+                        if !tail.isEmpty { return tail }
+                    }
+                    return raw
+                }()
+                Text(verbatim: displayTileLabel)
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Darkroom.text)
                     .lineLimit(1)
@@ -1927,7 +1935,7 @@ private struct ScaleBarOverlay: View {
                         .overlay(RoundedRectangle(cornerRadius: 1).strokeBorder(Color.black.opacity(0.55), lineWidth: 0.5))
                 }
                 .padding(.horizontal, 6).padding(.vertical, 3)
-                .background(RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.42)))
+                .background(RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.66)))
                 .fixedSize()
                 .padding(.trailing, 10)
                 .padding(.bottom, effectiveBottomPad)

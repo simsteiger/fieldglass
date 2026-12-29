@@ -1915,7 +1915,11 @@ struct SpotiflowInvestigatorView: View {
                 if let ds = dataset {
                     let passing = sum?.passingCount ?? 0
                     let inScope = sum?.totalInScope ?? ds.totalCount
-                    let pInfo = model.hasCustomPerChannelSpotThresholds ? "per-ch prob" : String(format: "prob ≥ %.2f", model.spotProbThreshold)
+                    let isNativeScore = (ds.modelName ?? "").lowercased().contains("radialsymmetry")
+                        || (ds.modelName ?? "").lowercased().contains("dog")
+                    let pInfo = model.hasCustomPerChannelSpotThresholds
+                        ? (isNativeScore ? "per-ch SNR score" : "per-ch prob")
+                        : String(format: isNativeScore ? "SNR score ≥ %.2f" : "prob ≥ %.2f", model.spotProbThreshold)
                     Text(verbatim: String(
                         format: "%@: %@ passing / %@ in scope (%@ total · %d ch) · %@%@",
                         honestScopeLabel(activeScope), Fmt.grouped(passing), Fmt.grouped(inScope),
@@ -2405,8 +2409,10 @@ struct SpotiflowInvestigatorView: View {
                 guard ds.channels.count > 1, case .channel(let lbl) = listTab else { return nil }
                 return lbl
             }()
+            let isNativeHistScore = (ds.modelName ?? "").lowercased().contains("radialsymmetry")
+                || (ds.modelName ?? "").lowercased().contains("dog")
             HStack(spacing: 4) {
-                Text(verbatim: "Probability (\(honestScopeLabel(activeScope)))")
+                Text(verbatim: "\(isNativeHistScore ? "SNR Score" : "Probability") (\(honestScopeLabel(activeScope)))")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Darkroom.secondary)
                     .lineLimit(1)
@@ -2414,8 +2420,8 @@ struct SpotiflowInvestigatorView: View {
                 Spacer(minLength: 4)
                 let focusThreshold: Double = perChannelSliderTarget.map { model.effectiveSpotThreshold(for: $0) } ?? model.spotProbThreshold
                 Text(verbatim: model.hasCustomPerChannelSpotThresholds && perChannelSliderTarget == nil && ds.channels.count > 1
-                     ? "per-ch prob"
-                     : String(format: "prob ≥ %.2f", focusThreshold))
+                     ? (isNativeHistScore ? "per-ch score" : "per-ch prob")
+                     : String(format: isNativeHistScore ? "SNR score ≥ %.2f" : "prob ≥ %.2f", focusThreshold))
                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(model.hasCustomPerChannelSpotThresholds && perChannelSliderTarget == nil && ds.channels.count > 1 ? Darkroom.amber : Darkroom.text)
             }
@@ -3017,8 +3023,10 @@ struct SpotiflowInvestigatorView: View {
                             }
                         }
 
+                        let isNativeScore = (ds.modelName ?? "").lowercased().contains("radialsymmetry")
+                            || (ds.modelName ?? "").lowercased().contains("dog")
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                            spotMetric("Probability", String(format: "%.4f", s.probability), color: probColor)
+                            spotMetric(isNativeScore ? "SNR score" : "Probability", String(format: "%.4f", s.probability), color: probColor)
                             spotMetric("16-bit Peak", s.peakIntensity.map { Fmt.grouped(Int($0)) } ?? "—", color: Darkroom.text)
                             spotMetric("Position", String(format: "(%.1f,%.1f) px", s.xPx, s.yPx), color: Darkroom.text)
                             let fwhmText: String = {

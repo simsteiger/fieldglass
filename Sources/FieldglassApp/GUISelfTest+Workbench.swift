@@ -337,7 +337,7 @@ extension GUISelfTest {
                     await renderSwiftUISheetSnapshot(
                         SpotiflowInvestigatorView(model: delegate.model, embedded: false, initialTab: .psfSize),
                         size: CGSize(width: 1120, height: 680),
-                        waitMs: 320,
+                        waitMs: 1400,
                         to: psfURL
                     )
                     try check("T24-spots-psf-size-visualizer-snapshot", fm.fileExists(atPath: psfURL.path))

@@ -2619,7 +2619,17 @@ struct ROIManagerView: View {
     }
 
     private func channelDotColor(for ch: ChannelROIMeasurement) -> Color {
-        if ch.isPartner { return Color(hex: 0x56B4D3) }
+        if ch.isPartner {
+            if let pb = model.compareBundle {
+                let rawLabel = ch.channelLabel.hasPrefix("Partner: ")
+                    ? String(ch.channelLabel.dropFirst("Partner: ".count))
+                    : ch.channelLabel
+                if let match = pb.channels.first(where: { $0.label == rawLabel || $0.label == ch.channelLabel }) {
+                    return match.display.tint.color
+                }
+            }
+            return Color(hex: 0x56B4D3)
+        }
         if let bundle = model.bundle,
            let match = bundle.channels.first(where: { $0.label == ch.channelLabel }) {
             return match.display.tint.color

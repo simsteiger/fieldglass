@@ -22,7 +22,11 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
     public var name: String
     public var source: MaskLayerSource
     public var url: URL?
-    public var plane: TIFFPlane
+    public var plane: TIFFPlane {
+        didSet { planeRevision &+= 1 }
+    }
+    /// Monotonic revision incremented automatically whenever `plane` pixels are mutated (unchanged by flagging/curation).
+    public var planeRevision: Int
     public var objectCount: Int
     public var isVisible: Bool
     /// Accent color for layer legend, multi-layer contours, and ROI promotion.
@@ -81,6 +85,7 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
         self.source = source
         self.url = url
         self.plane = plane
+        self.planeRevision = 0
         self.objectCount = objectCount ?? DIPSInspector.countUniqueLabels(in: plane.pixels)
         self.isVisible = isVisible
         self.colorARGB = colorARGB
