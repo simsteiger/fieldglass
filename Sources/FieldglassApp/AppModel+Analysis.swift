@@ -3750,6 +3750,8 @@ extension AppModel {
         let label = counterClassName(for: cls)
         let prev = maskLayers[idx].cellClasses[cid]
         let wasPredicted = (prev != nil) && maskLayers[idx].predictedCellIDs.contains(cid)
+        let prevConf = wasPredicted ? maskLayers[idx].predictedCellConfidences[cid] : nil
+        let prevPred = wasPredicted ? cellPredictionsByLayer[activeID]?[cid] : nil
         if wasPredicted {
             recordUndo(prev == cls ? "Confirm Cell #\(cid) as \(label)" : "Classify Cell #\(cid) as \(label)")
             maskLayers[idx].cellClasses[cid] = cls
@@ -3773,7 +3775,14 @@ extension AppModel {
             }
             prunePhenotypePredictions(forLayerID: activeID, cellIDs: [cid])
         }
-        cellCounterMaskHistory.append((layerID: activeID, cellID: cid, previousClass: prev))
+        cellCounterMaskHistory.append(CellCounterMaskHistoryEntry(
+            layerID: activeID,
+            cellID: cid,
+            previousClass: prev,
+            previousWasPredicted: wasPredicted,
+            previousConfidence: prevConf,
+            previousPrediction: prevPred
+        ))
         if cellCounterMaskHistory.count > 500 {
             cellCounterMaskHistory.removeFirst(cellCounterMaskHistory.count - 500)
         }
@@ -3824,10 +3833,23 @@ extension AppModel {
                 recordUndo("Undo Cell Classification")
                 if let prev = entry.previousClass {
                     maskLayers[idx].cellClasses[entry.cellID] = prev
+                    if entry.previousWasPredicted {
+                        maskLayers[idx].predictedCellIDs.insert(entry.cellID)
+                        if let conf = entry.previousConfidence, conf.isFinite {
+                            maskLayers[idx].predictedCellConfidences[entry.cellID] = conf
+                        }
+                        if let pred = entry.previousPrediction {
+                            var layerPreds = cellPredictionsByLayer[activeID] ?? [:]
+                            layerPreds[entry.cellID] = pred
+                            cellPredictionsByLayer[activeID] = layerPreds
+                        }
+                    } else {
+                        prunePhenotypePredictions(forLayerID: activeID, cellIDs: [entry.cellID])
+                    }
                 } else {
                     maskLayers[idx].cellClasses.removeValue(forKey: entry.cellID)
+                    prunePhenotypePredictions(forLayerID: activeID, cellIDs: [entry.cellID])
                 }
-                prunePhenotypePredictions(forLayerID: activeID, cellIDs: [entry.cellID])
                 syncLastMaskStatsPhenotypeAnnotationsIfMatching(layer: maskLayers[idx])
                 maskLayerEditGenerations[activeID, default: 0] &+= 1
                 bumpMaskLayerVersion()
@@ -4176,6 +4198,22 @@ extension AppModel {
             return
         }
 
+        if layer.hasUnverifiedLegacyCellClasses {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Verify Legacy Cell Labels Before Training"
+            alert.informativeText = "“\(layer.name)” was loaded from an older file saved before Fieldglass tracked manual vs. predicted cell provenance. If it contains previously predicted cells, training on them would reinforce earlier model outputs.\n\nConfirm only if these labels are genuine manual ground truth."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Trust as Manual & Train")
+            guard alert.runModal() == .alertSecondButtonReturn else {
+                flashStatus("Training cancelled — review legacy labels in “\(layer.name)” first")
+                return
+            }
+            if let lIdx = maskLayers.firstIndex(where: { $0.id == layer.id }) {
+                maskLayers[lIdx].hasUnverifiedLegacyCellClasses = false
+            }
+        }
+
         let snapToken = loadToken
         phenotypeRequestToken &+= 1
         let reqToken = phenotypeRequestToken
@@ -4196,19 +4234,7 @@ extension AppModel {
         let bgMeans: [Int: Double]? = hasBackgroundROI ? backgroundMeanByChannel : nil
         let maskPlane32: MaskPlane? = rawMask32Plane(for: layer) ?? (maskLayers.isEmpty ? activeMask32Plane(for: b) : nil)
         let maskPlane: TIFFPlane = layer.plane
-        let expectedChannelLabels = b.channels.map(\.label)
-        let cachedStats: MaskStatsSummary? = {
-            guard let stats = lastMaskStats,
-                  stats.layerName == layer.name,
-                  stats.scopeLabel == "Full Image",
-                  stats.objectCount == layer.activeObjectCount,
-                  stats.objects.count == layer.activeObjectCount,
-                  !stats.objects.isEmpty,
-                  stats.channelLabels == expectedChannelLabels else {
-                return nil
-            }
-            return stats
-        }()
+        let cachedStats = freshFullImageMaskStats(for: layer, bundle: b, spots: spots ?? [])
 
         isRunningPhenotypePrediction = true
 
@@ -4298,14 +4324,7 @@ extension AppModel {
                 self.maskStatsScope = .fullImage
                 self.lastMaskStats = self.syncingPhenotypeAnnotations(in: stats, for: self.maskLayers[idx])
                 if let currentBundle = self.bundle {
-                    let spotsForFP = self.effectiveSpotiflow != nil ? self.filteredSpotiflowSpots(ignoringImageSync: true) : []
-                    self.lastMaskStatsFingerprint = DataStatsExporter.maskStatsFingerprint(
-                        for: self.maskLayers[idx],
-                        bundle: currentBundle,
-                        showRaw: self.showRaw,
-                        spots: spotsForFP,
-                        imagePixelGeneration: self.imagePixelGeneration
-                    )
+                    self.lastMaskStatsFingerprint = self.currentMaskStatsFingerprint(for: self.maskLayers[idx], bundle: currentBundle)
                 }
 
                 self.commitMaskLayerMutation(
@@ -4575,12 +4594,49 @@ extension AppModel {
             return
         }
 
+        // Guard against silent biological mislabeling when existing custom class names differ from the classifier's classes.
+        let classConflicts = CellPhenotypeClassifier.detectClassNameConflicts(
+            model: trainedModel,
+            localClassNames: counterClassNames,
+            defaultClassNames: Self.defaultCounterClassNames
+        )
+        var adoptModelClassNamesForConflict = false
+        var conflictingManualClassIDs = Set<Int>()
+        if !classConflicts.isEmpty {
+            let conflictIDs = Set(classConflicts.map(\.classID))
+            let manualUsingConflicts = layer.manualCellClasses.values.filter { conflictIDs.contains($0) }
+            let lines = classConflicts.map { c in
+                "• Class \(c.classID): current “\(c.localName)” vs classifier “\(c.modelName)”"
+            }.joined(separator: "\n")
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Classifier Class Names Conflict With Current Project"
+            if manualUsingConflicts.isEmpty {
+                alert.informativeText = "\(lines)\n\nAdopting the classifier’s class names ensures predicted cells carry their trained biological labels."
+                alert.addButton(withTitle: "Cancel")
+                alert.addButton(withTitle: "Use Classifier Names & Apply")
+            } else {
+                alert.informativeText = "\(lines)\n\n\(Fmt.grouped(manualUsingConflicts.count)) manual cell label\(manualUsingConflicts.count == 1 ? "" : "s") on “\(layer.name)” currently use conflicting class IDs. Continuing will clear those conflicting manual labels and adopt the classifier’s class names (⌘Z to undo)."
+                alert.addButton(withTitle: "Cancel")
+                alert.addButton(withTitle: "Replace Conflicting Labels & Apply")
+                conflictingManualClassIDs = conflictIDs
+            }
+            guard alert.runModal() == .alertSecondButtonReturn else {
+                flashStatus("Cancelled applying classifier due to class-name conflict")
+                return
+            }
+            adoptModelClassNamesForConflict = true
+        }
+
         let snapToken = loadToken
         phenotypeRequestToken &+= 1
         let reqToken = phenotypeRequestToken
         let snapPixelGen = imagePixelGeneration
         let snapObjectCount = layer.objectCount
-        let snapManualLabels = layer.manualCellClasses
+        let snapManualLabels: [UInt32: Int] = conflictingManualClassIDs.isEmpty
+            ? layer.manualCellClasses
+            : layer.manualCellClasses.filter { !conflictingManualClassIDs.contains($0.value) }
+        let snapRawManualLabels = layer.manualCellClasses
         let snapLayerVersion = maskLayerVersionToken
         let layerID = layer.id
         let layerName = layer.name
@@ -4592,31 +4648,19 @@ extension AppModel {
         let bgMeans: [Int: Double]? = hasBackgroundROI ? backgroundMeanByChannel : nil
         let maskPlane32: MaskPlane? = rawMask32Plane(for: layer) ?? (maskLayers.isEmpty ? activeMask32Plane(for: b) : nil)
         let maskPlane: TIFFPlane = layer.plane
-        let expectedChannelLabels = b.channels.map(\.label)
-        let cachedStats: MaskStatsSummary? = {
-            guard let stats = lastMaskStats,
-                  stats.layerName == layer.name,
-                  stats.scopeLabel == "Full Image",
-                  stats.objectCount == layer.activeObjectCount,
-                  stats.objects.count == layer.activeObjectCount,
-                  !stats.objects.isEmpty,
-                  stats.channelLabels == expectedChannelLabels else {
-                return nil
-            }
-            return stats
-        }()
+        let cachedStats = freshFullImageMaskStats(for: layer, bundle: b, spots: spots ?? [])
 
         lastTrainedPhenotypeModel = trainedModel
         isRunningPhenotypePrediction = true
 
         Task(priority: .userInitiated) { [weak self] in
             do {
-                let (stats, res) = try await Task.detached(priority: .userInitiated) { () throws -> (MaskStatsSummary, CellPhenotypeClassificationResult) in
-                    let extractedStats: MaskStatsSummary
+                let (extractedStats, compatReport) = await Task.detached(priority: .userInitiated) { () -> (MaskStatsSummary, CellPhenotypeClassifier.ModelCompatibilityReport) in
+                    let stats: MaskStatsSummary
                     if let cachedStats {
-                        extractedStats = cachedStats
+                        stats = cachedStats
                     } else if let maskPlane32 {
-                        extractedStats = MaskStatsEngine.extract(
+                        stats = MaskStatsEngine.extract(
                             maskPlane32: maskPlane32,
                             layerName: layerName,
                             bundle: b,
@@ -4631,7 +4675,7 @@ extension AppModel {
                             counterClassNames: counterNamesSnap
                         )
                     } else {
-                        extractedStats = MaskStatsEngine.extract(
+                        stats = MaskStatsEngine.extract(
                             maskPlane: maskPlane,
                             layerName: layerName,
                             bundle: b,
@@ -4646,23 +4690,80 @@ extension AppModel {
                             counterClassNames: counterNamesSnap
                         )
                     }
-                    let predictionResult = try CellPhenotypeClassifier.predict(
+                    let report = CellPhenotypeClassifier.inspectCompatibility(
                         using: trainedModel,
-                        summary: extractedStats,
-                        manualLabels: snapManualLabels
+                        summary: stats,
+                        allowWavelengthFallback: true
                     )
-                    return (extractedStats, predictionResult)
+                    return (stats, report)
                 }.value
 
                 guard let self, self.loadToken == snapToken, self.phenotypeRequestToken == reqToken else { return }
+                guard self.imagePixelGeneration == snapPixelGen,
+                      self.maskLayerVersionToken == snapLayerVersion,
+                      let checkIdx = self.maskLayers.firstIndex(where: { $0.id == layerID }),
+                      self.maskLayers[checkIdx].objectCount == snapObjectCount,
+                      self.maskLayers[checkIdx].manualCellClasses == snapRawManualLabels else {
+                    self.isRunningPhenotypePrediction = false
+                    return
+                }
+
+                if !compatReport.isCompatible {
+                    self.isRunningPhenotypePrediction = false
+                    let err = CellPhenotypeClassifierError.incompatibleFeatures(missingFeatures: compatReport.missingRequiredFeatures)
+                    self.flashStatus(err.localizedDescription)
+                    return
+                }
+
+                // Require explicit channel-identity confirmation whenever wavelength-only fallback maps generic↔named channels.
+                var allowWavelengthFallback = false
+                if !compatReport.wavelengthFallbackChannels.isEmpty {
+                    let pairLines = compatReport.wavelengthFallbackChannels.map { pair in
+                        "• \(pair.modelChannel)  →  \(pair.targetChannel) (\(pair.wavelengthNm) nm)"
+                    }.joined(separator: "\n")
+                    let alert = NSAlert()
+                    alert.alertStyle = .informational
+                    alert.messageText = "Confirm Channel Mapping for Classifier"
+                    alert.informativeText = "Channel names differ between the trained classifier and this image. Confirm that these matched wavelengths represent the same biological channels before predicting:\n\n\(pairLines)"
+                    alert.addButton(withTitle: "Cancel")
+                    alert.addButton(withTitle: "Confirm & Predict")
+                    guard alert.runModal() == .alertSecondButtonReturn else {
+                        self.isRunningPhenotypePrediction = false
+                        self.flashStatus("Cancelled classifier prediction — channel mapping not confirmed")
+                        return
+                    }
+                    allowWavelengthFallback = true
+                }
+
+                let res = try await Task.detached(priority: .userInitiated) {
+                    try CellPhenotypeClassifier.predict(
+                        using: trainedModel,
+                        summary: extractedStats,
+                        manualLabels: snapManualLabels,
+                        allowWavelengthFallback: allowWavelengthFallback
+                    )
+                }.value
+                let stats = extractedStats
+
+                guard self.loadToken == snapToken, self.phenotypeRequestToken == reqToken else { return }
                 self.isRunningPhenotypePrediction = false
                 guard self.imagePixelGeneration == snapPixelGen,
                       self.maskLayerVersionToken == snapLayerVersion,
                       let idx = self.maskLayers.firstIndex(where: { $0.id == layerID }),
                       self.maskLayers[idx].objectCount == snapObjectCount,
-                      self.maskLayers[idx].manualCellClasses == snapManualLabels else { return }
+                      self.maskLayers[idx].manualCellClasses == snapRawManualLabels else { return }
 
                 self.recordUndo("Apply Cell Phenotype Model")
+
+                if !conflictingManualClassIDs.isEmpty {
+                    let existingPredicted = self.maskLayers[idx].predictedCellIDs
+                    let toClear = self.maskLayers[idx].cellClasses.compactMap { (cid, cls) -> UInt32? in
+                        (!existingPredicted.contains(cid) && conflictingManualClassIDs.contains(cls)) ? cid : nil
+                    }
+                    for cid in toClear {
+                        self.maskLayers[idx].cellClasses.removeValue(forKey: cid)
+                    }
+                }
 
                 for (cls, modelName) in trainedModel.classNames where (1...8).contains(cls) {
                     let trimmedModelName = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4671,7 +4772,7 @@ extension AppModel {
                     let isDefaultSlotName = current.isEmpty
                         || current == CellCounterClassSummary.defaultClassName(forClass: cls)
                         || current == Self.defaultCounterClassNames[cls]
-                    if isDefaultSlotName {
+                    if isDefaultSlotName || adoptModelClassNamesForConflict {
                         self.counterClassNames[cls] = trimmedModelName
                     }
                 }
@@ -4705,14 +4806,7 @@ extension AppModel {
                 self.maskStatsScope = .fullImage
                 self.lastMaskStats = self.syncingPhenotypeAnnotations(in: stats, for: self.maskLayers[idx])
                 if let currentBundle = self.bundle {
-                    let spotsForFP = self.effectiveSpotiflow != nil ? self.filteredSpotiflowSpots(ignoringImageSync: true) : []
-                    self.lastMaskStatsFingerprint = DataStatsExporter.maskStatsFingerprint(
-                        for: self.maskLayers[idx],
-                        bundle: currentBundle,
-                        showRaw: self.showRaw,
-                        spots: spotsForFP,
-                        imagePixelGeneration: self.imagePixelGeneration
-                    )
+                    self.lastMaskStatsFingerprint = self.currentMaskStatsFingerprint(for: self.maskLayers[idx], bundle: currentBundle)
                 }
 
                 self.commitMaskLayerMutation(
@@ -5640,17 +5734,17 @@ extension AppModel {
     ) {
         let token = expectedLoadToken ?? loadToken
         Task { [weak self] in
-            let loaded: Result<(TIFFPlane, Int, MaskPlane?, Set<UInt32>, Set<UInt32>, [UInt32: Int], Set<UInt32>, [UInt32: Double]), Error> = await Task.detached(priority: .userInitiated) {
+            let loaded: Result<(TIFFPlane, Int, MaskPlane?, Set<UInt32>, Set<UInt32>, [UInt32: Int], Set<UInt32>, [UInt32: Double], Bool), Error> = await Task.detached(priority: .userInitiated) {
                 let curation = AppModel.loadMaskCurationSidecar(forMaskURL: maskURL)
                 do {
                     // Decode raw integer label IDs via `readMaskUInt32` FIRST so 8-bit masks never undergo ×257 scaling!
                     let mask32 = try TIFFReader.readMaskUInt32(url: maskURL)
                     let plane = mask32.toUInt16TIFFPlane()
                     let preserved32: MaskPlane? = mask32.maxLabelID > UInt32(UInt16.max) ? mask32 : nil
-                    return .success((plane, mask32.uniqueCellCount, preserved32, curation.excluded, curation.flagged, curation.cellClasses, curation.predictedCellIDs, curation.predictedCellConfidences))
+                    return .success((plane, mask32.uniqueCellCount, preserved32, curation.excluded, curation.flagged, curation.cellClasses, curation.predictedCellIDs, curation.predictedCellConfidences, curation.hasUnverifiedLegacyCellClasses))
                 } catch let maskErr {
                     if let plane = try? TIFFReader.read(url: maskURL) {
-                        return .success((plane, DIPSInspector.countUniqueLabels(in: plane.pixels), nil, curation.excluded, curation.flagged, curation.cellClasses, curation.predictedCellIDs, curation.predictedCellConfidences))
+                        return .success((plane, DIPSInspector.countUniqueLabels(in: plane.pixels), nil, curation.excluded, curation.flagged, curation.cellClasses, curation.predictedCellIDs, curation.predictedCellConfidences, curation.hasUnverifiedLegacyCellClasses))
                     }
                     return .failure(maskErr)
                 }
@@ -5668,6 +5762,7 @@ extension AppModel {
                 let cellClasses: [UInt32: Int]
                 let predictedCellIDs: Set<UInt32>
                 let predictedCellConfidences: [UInt32: Double]
+                let hasUnverifiedLegacyCellClasses: Bool
                 switch loaded {
                 case .success(let payload):
                     plane = payload.0
@@ -5678,6 +5773,7 @@ extension AppModel {
                     cellClasses = payload.5
                     predictedCellIDs = payload.6
                     predictedCellConfidences = payload.7
+                    hasUnverifiedLegacyCellClasses = payload.8
                 case .failure(let err):
                     self.errorMessage = "Could not decode mask \(maskURL.lastPathComponent): \(err.localizedDescription)"
                     onResult?(false)
@@ -5709,7 +5805,8 @@ extension AppModel {
                     flaggedCellIDs: flaggedIDs,
                     cellClasses: cellClasses,
                     predictedCellIDs: predictedCellIDs,
-                    predictedCellConfidences: predictedCellConfidences
+                    predictedCellConfidences: predictedCellConfidences,
+                    hasUnverifiedLegacyCellClasses: hasUnverifiedLegacyCellClasses
                 )
                 onResult?(true)
             }
@@ -7421,7 +7518,8 @@ extension AppModel {
                                     flaggedCellIDs: Set(rec.flaggedCellIDs ?? []),
                                     cellClasses: rec.cellClasses ?? [:],
                                     predictedCellIDs: Set(rec.predictedCellIDs ?? []),
-                                    predictedCellConfidences: rec.predictedCellConfidences ?? [:]
+                                    predictedCellConfidences: rec.predictedCellConfidences ?? [:],
+                                    hasUnverifiedLegacyCellClasses: rec.hasUnverifiedLegacyCellClasses
                                 ))
                                 if mask32.maxLabelID > UInt32(UInt16.max) {
                                     restoredPlanes32ByID[layerID] = mask32
@@ -7442,7 +7540,8 @@ extension AppModel {
                                     flaggedCellIDs: Set(rec.flaggedCellIDs ?? []),
                                     cellClasses: rec.cellClasses ?? [:],
                                     predictedCellIDs: Set(rec.predictedCellIDs ?? []),
-                                    predictedCellConfidences: rec.predictedCellConfidences ?? [:]
+                                    predictedCellConfidences: rec.predictedCellConfidences ?? [:],
+                                    hasUnverifiedLegacyCellClasses: rec.hasUnverifiedLegacyCellClasses
                                 ))
                             } else {
                                 let msg = "Unreadable mask layer “\(rec.name)” (\(mURL.lastPathComponent))."

@@ -312,6 +312,7 @@ struct QuickViewHUD: View {
             ZStack(alignment: .top) {
                 Darkroom.canvas
                 MetalCompositorView(model: model)
+                    .id(model.canvasSessionID)
                     .overlay {
                         if model.bundle != nil {
                             CanvasOverlays(model: model, showWorkbench: false)

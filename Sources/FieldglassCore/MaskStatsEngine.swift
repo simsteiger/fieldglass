@@ -39,6 +39,8 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
     public var predictedCellIDs: Set<UInt32>
     /// Posterior probability confidence in `[0, 1]` for classifier-predicted cell IDs.
     public var predictedCellConfidences: [UInt32: Double]
+    /// True when `cellClasses` were loaded from a legacy project/sidecar lacking manual-vs-predicted provenance metadata.
+    public var hasUnverifiedLegacyCellClasses: Bool
     public let createdAt: Date
 
     public var activeObjectCount: Int {
@@ -71,6 +73,7 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
         cellClasses: [UInt32: Int] = [:],
         predictedCellIDs: Set<UInt32> = [],
         predictedCellConfidences: [UInt32: Double] = [:],
+        hasUnverifiedLegacyCellClasses: Bool = false,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -88,6 +91,7 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
         self.cellClasses = cellClasses
         self.predictedCellIDs = predictedCellIDs
         self.predictedCellConfidences = predictedCellConfidences
+        self.hasUnverifiedLegacyCellClasses = hasUnverifiedLegacyCellClasses
         self.createdAt = createdAt
     }
 
@@ -547,8 +551,9 @@ public enum MaskStatsEngine {
             roiIndexGrid = grid
         }
 
-        // Detect detached stitch 0-padding wedges (camera offset median > 32 with exact-zero padding strips,
-        // even when rotated stitch wedges exceed 1% of the frame) so cut-off stitched-edge cells flag cleanly.
+        // Detect exterior border-connected stitch 0-padding wedges (camera offset median > 32 with exact-zero
+        // padding strips along the outer frame). Restricting strictly to pixels 4-connected to the outer image
+        // edges ensures isolated interior dead/zero pixels never falsely flag healthy interior cells as border-touching.
         let stitchZeroPadMask: [UInt8]? = {
             guard !bundle.channels.isEmpty,
                   bundle.channels.contains(where: { $0.stats.hasDetachedZeroPadding || ($0.stats.minValue == 0 && $0.stats.median > 32) }) else {
@@ -559,10 +564,30 @@ public enum MaskStatsEngine {
                 return p.pixels.count == pxCount ? p.pixels : nil
             }
             guard !planes.isEmpty else { return nil }
-            var pad = [UInt8](repeating: 1, count: pxCount)
+
+            // Fast O(W + H) perimeter check: if no outer-edge pixel is zero across all channels, no exterior wedge exists.
+            var hasZeroPerimeter = false
+            @inline(__always)
+            func isAllZero(at idx: Int) -> Bool {
+                for pix in planes where pix[idx] != 0 { return false }
+                return true
+            }
+            for x in 0..<w where isAllZero(at: x) || isAllZero(at: (h - 1) * w + x) {
+                hasZeroPerimeter = true
+                break
+            }
+            if !hasZeroPerimeter {
+                for y in 1..<max(1, h - 1) where isAllZero(at: y * w) || isAllZero(at: y * w + (w - 1)) {
+                    hasZeroPerimeter = true
+                    break
+                }
+            }
+            guard hasZeroPerimeter else { return nil }
+
+            var allZero = [UInt8](repeating: 1, count: pxCount)
             for pix in planes {
                 pix.withUnsafeBufferPointer { sBuf in
-                    pad.withUnsafeMutableBufferPointer { dBuf in
+                    allZero.withUnsafeMutableBufferPointer { dBuf in
                         guard let s = sBuf.baseAddress, let d = dBuf.baseAddress else { return }
                         for i in 0..<pxCount where d[i] != 0 && s[i] != 0 {
                             d[i] = 0
@@ -570,7 +595,59 @@ public enum MaskStatsEngine {
                     }
                 }
             }
-            return pad.contains(1) ? pad : nil
+
+            // 4-connected BFS flood-fill from all-zero outer border pixels.
+            var exteriorPad = [UInt8](repeating: 0, count: pxCount)
+            var queue: [Int] = []
+            queue.reserveCapacity(min(pxCount, 4 * (w + h)))
+
+            func seedIfZero(_ idx: Int) {
+                if allZero[idx] != 0 && exteriorPad[idx] == 0 {
+                    exteriorPad[idx] = 1
+                    queue.append(idx)
+                }
+            }
+            for x in 0..<w {
+                seedIfZero(x)
+                seedIfZero((h - 1) * w + x)
+            }
+            if h > 2 {
+                for y in 1..<(h - 1) {
+                    seedIfZero(y * w)
+                    seedIfZero(y * w + (w - 1))
+                }
+            }
+            guard !queue.isEmpty else { return nil }
+
+            allZero.withUnsafeBufferPointer { zBuf in
+                exteriorPad.withUnsafeMutableBufferPointer { eBuf in
+                    guard let z = zBuf.baseAddress, let e = eBuf.baseAddress else { return }
+                    var head = 0
+                    while head < queue.count {
+                        let idx = queue[head]
+                        head += 1
+                        let x = idx % w
+                        let y = idx / w
+                        if x > 0 {
+                            let n = idx - 1
+                            if z[n] != 0 && e[n] == 0 { e[n] = 1; queue.append(n) }
+                        }
+                        if x + 1 < w {
+                            let n = idx + 1
+                            if z[n] != 0 && e[n] == 0 { e[n] = 1; queue.append(n) }
+                        }
+                        if y > 0 {
+                            let n = idx - w
+                            if z[n] != 0 && e[n] == 0 { e[n] = 1; queue.append(n) }
+                        }
+                        if y + 1 < h {
+                            let n = idx + w
+                            if z[n] != 0 && e[n] == 0 { e[n] = 1; queue.append(n) }
+                        }
+                    }
+                }
+            }
+            return exteriorPad
         }()
 
         // Pass 1: discover active labels & accumulate area, centroid, bbox, border touch, and majority-pixel ROI votes

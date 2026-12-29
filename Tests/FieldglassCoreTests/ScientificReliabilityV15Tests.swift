@@ -413,5 +413,21 @@ struct ScientificReliabilityV15Tests {
         #expect(zeroPartnerCols[14] == "") // Max
         #expect(zeroPartnerCols[15] == "") // IntDen
         #expect(zeroPartnerCols[16] == "") // RawIntDen
+
+        // Audit ed958f4 High #1: Long-format ROI CSV must match wide format bit-for-bit on partner pixels,
+        // proportional Area_um2, and omit fake 0.000 intensity rows when partner overlap is 0 px.
+        let partialLong = DataStatsExporter.formatROIMeasurementsLong(partialRes, delimiter: ",")
+        let partialLongLines = partialLong.split(separator: "\n").map(String.init)
+        #expect(partialLongLines.contains { $0.contains(",Partner,Pixels,40") })
+        #expect(partialLongLines.contains { $0.contains(",Partner,Area_um2,10.0000") })
+        #expect(!partialLongLines.contains { $0.contains(",Partner,Pixels,100") })
+
+        let zeroLong = DataStatsExporter.formatROIMeasurementsLong(zeroRes, delimiter: ",")
+        let zeroLongLines = zeroLong.split(separator: "\n").map(String.init)
+        #expect(zeroLongLines.contains { $0.contains(",Partner,Pixels,0") })
+        #expect(zeroLongLines.contains { $0.contains(",Partner,Area_um2,0.0000") })
+        #expect(!zeroLongLines.contains { $0.contains(",Partner,Mean,") })
+        #expect(!zeroLongLines.contains { $0.contains(",Partner,Min,") })
+        #expect(!zeroLongLines.contains { $0.contains(",Partner,Max,") })
     }
 }

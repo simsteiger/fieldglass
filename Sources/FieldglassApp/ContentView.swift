@@ -49,12 +49,13 @@ struct ContentView: View {
         ZStack(alignment: .top) {
             Darkroom.canvas.ignoresSafeArea()
 
-            // Keep MetalCompositorView permanently mounted across image opens (`bundle = nil`) so MTKView,
-            // MetalCompositor, compiled PSOs, and reusable GPU textures are NEVER torn down & recreated.
+            // Keep MetalCompositorView mounted across folder steps so stepping never flickers, while bumping
+            // `canvasSessionID` on window close / unrelated image open to mount a virgin `CAMetalLayer` swapchain.
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
                     // The MTKView only takes leftover space; it can never push the bars off-screen.
                     MetalCompositorView(model: model)
+                        .id(model.canvasSessionID)
                         .frame(minWidth: 320, maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
                         .overlay {
                             if model.bundle != nil {

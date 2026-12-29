@@ -1417,12 +1417,15 @@ public enum BatchQCEngine {
                         } else {
                             welch = welchTTest(groupA: gA.values, groupB: gB.values)
                             mwu = mannWhitneyUTest(groupA: gA.values, groupB: gB.values)
+                            var notes: [String] = []
                             let excludedUnassigned = unassignedA + unassignedB
                             if excludedUnassigned > 0 {
-                                warning = "Excluded \(excludedUnassigned) FOV\(excludedUnassigned == 1 ? "" : "s") without a replicate label from biological-replicate statistics (assign Rep/Exp/Well labels to include them)."
-                            } else {
-                                warning = nil
+                                notes.append("Excluded \(excludedUnassigned) FOV\(excludedUnassigned == 1 ? "" : "s") without a replicate label from biological-replicate statistics (assign Rep/Exp/Well labels to include them).")
                             }
+                            if let wellNote = Self.wellLevelIndependenceWarning(groupA: gA, groupB: gB) {
+                                notes.append(wellNote)
+                            }
+                            warning = notes.isEmpty ? nil : notes.joined(separator: " ")
                         }
                     } else {
                         welch = welchTTest(groupA: gA.values, groupB: gB.values)
@@ -1495,6 +1498,66 @@ public enum BatchQCEngine {
         }
 
         return (groups, tests)
+    }
+
+    /// Detects when biological-replicate statistics rely on well-level identifiers (`Well A01`, `A01`, or multiple
+    /// wells sharing a single plate/experiment such as `Plate1 · A01`, `Plate1 · B02`) where wells may be technical
+    /// rather than biologically independent replicates. Distinct biological replicates (`Rep1`–`Rep3`) or distinct
+    /// experiments (`Exp1 · A01`, `Exp2 · A01`, `Exp3 · A01`) return `nil`.
+    private static func wellLevelIndependenceWarning(
+        groupA: ConditionGroupSummary,
+        groupB: ConditionGroupSummary
+    ) -> String? {
+        func isWellCodeToken(_ token: String) -> Bool {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            let upper = trimmed.uppercased()
+            let code: Substring
+            if upper.hasPrefix("WELL ") {
+                code = upper.dropFirst(5).trimmingCharacters(in: .whitespaces)[...]
+            } else if upper.hasPrefix("WELL_") || upper.hasPrefix("WELL-") {
+                code = upper.dropFirst(5)
+            } else {
+                code = upper[...]
+            }
+            guard code.count >= 2, code.count <= 3,
+                  let row = code.first, ("A"..."H").contains(row) else {
+                return false
+            }
+            guard let col = Int(code.dropFirst()), (1...12).contains(col) else {
+                return false
+            }
+            return true
+        }
+
+        func groupUsesAmbiguousWellReplicates(_ group: ConditionGroupSummary) -> Bool {
+            let labels = group.replicateMeans.map(\.replicate)
+            guard labels.count >= 2 else { return false }
+            var sawWellLabel = false
+            var parentBuckets = Set<String>()
+            for label in labels {
+                let parts = label.components(separatedBy: "·")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if parts.count == 1, isWellCodeToken(parts[0]) {
+                    // Pure well-only replicate tag (e.g. "Well A01", "A01") without an experiment/replicate ID.
+                    return true
+                }
+                if parts.count >= 2, let last = parts.last, isWellCodeToken(last) {
+                    sawWellLabel = true
+                    let parent = parts.dropLast().joined(separator: " · ").lowercased()
+                    parentBuckets.insert(parent)
+                } else {
+                    parentBuckets.insert(label.lowercased())
+                }
+            }
+            // Multiple wells sharing fewer parent experiments/plates than replicate count (e.g. Plate1 · A01 & Plate1 · B02).
+            return sawWellLabel && parentBuckets.count < labels.count
+        }
+
+        if groupUsesAmbiguousWellReplicates(groupA) || groupUsesAmbiguousWellReplicates(groupB) {
+            return "Well-level replicates detected — verify wells represent independent biological replicates rather than technical replicates on one plate."
+        }
+        return nil
     }
 
     /// Holm-Bonferroni step-down adjustment across a family of raw p-values.

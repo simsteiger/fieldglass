@@ -2207,17 +2207,26 @@ public enum DataStatsExporter {
         for r in results {
             for ch in r.channels {
                 let src = ch.isPartner ? "Partner" : "Primary"
+                let effectiveAreaUm2: Double? = r.areaUm2.map { area in
+                    if ch.pixelCount == r.pixelCount { return area }
+                    return r.pixelCount > 0 ? area * (Double(ch.pixelCount) / Double(r.pixelCount)) : 0.0
+                }
+                let hasPixels = ch.pixelCount > 0
                 var metrics: [(String, String)] = [
-                    ("Pixels", String(r.pixelCount)),
-                    ("Area_um2", r.areaUm2.map { fmt($0, "%.4f") } ?? ""),
-                    ("Mean", fmt(ch.mean, "%.3f")),
-                    ("StdDev", fmt(ch.stdDev, "%.3f")),
-                    ("Median", fmt(ch.median, "%.1f")),
-                    ("Min", fmtPhysical(ch.minPhysical, raw: ch.minValue)),
-                    ("Max", fmtPhysical(ch.maxPhysical, raw: ch.maxValue)),
-                    ("IntDen", fmt(ch.intDen, "%.2f")),
-                    ("RawIntDen", fmt(ch.rawIntDen, "%.0f")),
+                    ("Pixels", String(ch.pixelCount)),
+                    ("Area_um2", effectiveAreaUm2.map { fmt($0, "%.4f") } ?? ""),
                 ]
+                if hasPixels {
+                    metrics.append(contentsOf: [
+                        ("Mean", fmt(ch.mean, "%.3f")),
+                        ("StdDev", fmt(ch.stdDev, "%.3f")),
+                        ("Median", fmt(ch.median, "%.1f")),
+                        ("Min", fmtPhysical(ch.minPhysical, raw: ch.minValue)),
+                        ("Max", fmtPhysical(ch.maxPhysical, raw: ch.maxValue)),
+                        ("IntDen", fmt(ch.intDen, "%.2f")),
+                        ("RawIntDen", fmt(ch.rawIntDen, "%.0f")),
+                    ])
+                }
                 if let corrMean = ch.correctedMean {
                     metrics.append(("CorrMean", fmt(corrMean, "%.3f")))
                 }

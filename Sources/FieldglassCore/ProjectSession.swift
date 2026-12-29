@@ -44,6 +44,8 @@ public struct SavedSpotLayerRecord: Codable, Sendable, Equatable {
 }
 
 public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
+    public static let currentLabelProvenanceVersion = 1
+
     public let layerID: UUID?
     public let name: String
     public let source: MaskLayerSource
@@ -63,12 +65,19 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
     public let predictedCellIDs: [UInt32]?
     /// Posterior probability confidence in `[0, 1]` for predicted cell IDs, serialized as string-keyed JSON object.
     public let predictedCellConfidences: [UInt32: Double]?
+    /// Schema provenance version (`1` when manual vs predicted labels were separated at save time; `nil` for legacy files).
+    public let labelProvenanceVersion: Int?
+
+    /// True when this record holds `cellClasses` saved by an older build before manual/predicted provenance tracking.
+    public var hasUnverifiedLegacyCellClasses: Bool {
+        !(cellClasses?.isEmpty ?? true) && labelProvenanceVersion == nil && predictedCellIDs == nil
+    }
 
     private enum CodingKeys: String, CodingKey {
         case layerID, name, source, relativePath, externalPath
         case objectCount, isVisible, colorARGB, roiScopeLabel, modelLabel
         case excludedCellIDs, flaggedCellIDs, cellClasses
-        case predictedCellIDs, predictedCellConfidences
+        case predictedCellIDs, predictedCellConfidences, labelProvenanceVersion
     }
 
     public init(
@@ -86,7 +95,8 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         layerID: UUID? = nil,
         cellClasses: [UInt32: Int]? = nil,
         predictedCellIDs: [UInt32]? = nil,
-        predictedCellConfidences: [UInt32: Double]? = nil
+        predictedCellConfidences: [UInt32: Double]? = nil,
+        labelProvenanceVersion: Int? = nil
     ) {
         self.layerID = layerID
         self.name = name
@@ -103,6 +113,7 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         self.cellClasses = cellClasses
         self.predictedCellIDs = predictedCellIDs
         self.predictedCellConfidences = predictedCellConfidences
+        self.labelProvenanceVersion = labelProvenanceVersion
     }
 
     public init(from decoder: Decoder) throws {
@@ -153,6 +164,7 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         } else {
             predictedCellConfidences = nil
         }
+        labelProvenanceVersion = try c.decodeIfPresent(Int.self, forKey: .labelProvenanceVersion)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -182,6 +194,7 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
             }
             try c.encode(stringKeyed, forKey: .predictedCellConfidences)
         }
+        try c.encodeIfPresent(labelProvenanceVersion, forKey: .labelProvenanceVersion)
     }
 }
 
@@ -675,7 +688,10 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                         layerID: layer.id,
                         cellClasses: layer.cellClasses.isEmpty ? nil : layer.cellClasses,
                         predictedCellIDs: layer.predictedCellIDs.isEmpty ? nil : layer.predictedCellIDs.sorted(),
-                        predictedCellConfidences: layer.predictedCellConfidences.isEmpty ? nil : layer.predictedCellConfidences
+                        predictedCellConfidences: layer.predictedCellConfidences.isEmpty ? nil : layer.predictedCellConfidences,
+                        labelProvenanceVersion: (layer.cellClasses.isEmpty || layer.hasUnverifiedLegacyCellClasses)
+                            ? nil
+                            : SavedMaskLayerRecord.currentLabelProvenanceVersion
                     ))
                 }
             }
@@ -832,6 +848,9 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                     maskPlanes.append((record: rec, plane: plane))
                     if let lid = rec.layerID {
                         maskPlanes32ByID[lid] = plane
+                    }
+                    if rec.hasUnverifiedLegacyCellClasses {
+                        warnings.append("Mask layer “\(rec.name)” contains legacy cell classes saved before manual/predicted provenance tracking — verify labels before retraining.")
                     }
                 } else {
                     warnings.append("Unreadable mask layer “\(rec.name)” (\(mURL.lastPathComponent)).")

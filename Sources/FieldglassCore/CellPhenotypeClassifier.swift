@@ -509,12 +509,141 @@ public enum CellPhenotypeClassifier {
         )
     }
 
-    /// Applies a trained portable `TrainedCellPhenotypeModel` to `summary`, mapping feature columns by
-    /// exact name or normalized channel/wavelength fallback and predicting every object not in `manualLabels`.
+    /// Describes a class-name mismatch between a portable classifier and the current project's custom class names.
+    public struct ClassNameConflict: Equatable, Sendable {
+        public let classID: Int
+        public let localName: String
+        public let modelName: String
+
+        public init(classID: Int, localName: String, modelName: String) {
+            self.classID = classID
+            self.localName = localName
+            self.modelName = modelName
+        }
+    }
+
+    /// Describes a split-node feature that matched via wavelength-only fallback rather than exact/normalized name.
+    public struct WavelengthChannelMatch: Equatable, Sendable {
+        public let modelChannel: String
+        public let targetChannel: String
+        public let wavelengthNm: Int
+
+        public init(modelChannel: String, targetChannel: String, wavelengthNm: Int) {
+            self.modelChannel = modelChannel
+            self.targetChannel = targetChannel
+            self.wavelengthNm = wavelengthNm
+        }
+    }
+
+    /// Pre-flight feature compatibility report for applying a `TrainedCellPhenotypeModel` to a target FOV.
+    public struct ModelCompatibilityReport: Equatable, Sendable {
+        public let requiredFeatures: [String]
+        public let missingRequiredFeatures: [String]
+        public let wavelengthFallbackChannels: [WavelengthChannelMatch]
+        public let markerMismatchDetails: [String]
+
+        public var isCompatible: Bool { missingRequiredFeatures.isEmpty }
+    }
+
+    /// Returns any class IDs predicted by `model` whose custom local name in `localClassNames` differs
+    /// biologically (case-insensitively) from `model.classNames`.
+    public static func detectClassNameConflicts(
+        model: TrainedCellPhenotypeModel,
+        localClassNames: [Int: String],
+        defaultClassNames: [Int: String] = [:]
+    ) -> [ClassNameConflict] {
+        var conflicts: [ClassNameConflict] = []
+        for cls in model.trainedClasses.sorted() {
+            guard let rawModel = model.classNames[cls]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawModel.isEmpty,
+                  let rawLocal = localClassNames[cls]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawLocal.isEmpty else {
+                continue
+            }
+            let isDefaultLocal = (rawLocal == defaultClassNames[cls])
+                || (rawLocal.lowercased() == "class \(cls)")
+            if isDefaultLocal { continue }
+            if rawLocal.caseInsensitiveCompare(rawModel) != .orderedSame {
+                conflicts.append(ClassNameConflict(classID: cls, localName: rawLocal, modelName: rawModel))
+            }
+        }
+        return conflicts
+    }
+
+    /// Inspects feature compatibility of `model` against `summary` before running inference.
+    /// Every feature actually referenced by any decision-tree split node must resolve — missing split features
+    /// are NEVER silently substituted with zero, and distinct biological markers at the same wavelength are never cross-matched.
+    public static func inspectCompatibility(
+        using model: TrainedCellPhenotypeModel,
+        summary: MaskStatsSummary,
+        allowWavelengthFallback: Bool = true
+    ) -> ModelCompatibilityReport {
+        let (targetFeatureNames, _) = extractFeatureMatrix(from: summary)
+        let usedIndices = referencedSplitFeatureIndices(in: model)
+        let importanceOrder = Dictionary(
+            uniqueKeysWithValues: model.topFeatures.enumerated().map { ($0.element.name, $0.offset) }
+        )
+        let orderedRequiredIndices = usedIndices.sorted { lhs, rhs in
+            let lName = model.featureNames[lhs]
+            let rName = model.featureNames[rhs]
+            let lRank = importanceOrder[lName] ?? Int.max
+            let rRank = importanceOrder[rName] ?? Int.max
+            if lRank != rRank { return lRank < rRank }
+            return lhs < rhs
+        }
+        let requiredFeatures = orderedRequiredIndices.map { model.featureNames[$0] }
+
+        if targetFeatureNames == model.featureNames {
+            return ModelCompatibilityReport(
+                requiredFeatures: requiredFeatures,
+                missingRequiredFeatures: [],
+                wavelengthFallbackChannels: [],
+                markerMismatchDetails: []
+            )
+        }
+
+        let mapping = mapModelFeaturesDetailed(
+            model.featureNames,
+            toTargetFeatures: targetFeatureNames,
+            allowWavelengthFallback: allowWavelengthFallback
+        )
+        var missing: [String] = []
+        var fallbackByPair = Set<String>()
+        var fallbackChannels: [WavelengthChannelMatch] = []
+        var mismatchSet = Set<String>()
+        var mismatchDetails: [String] = []
+
+        for mIdx in orderedRequiredIndices {
+            let mName = model.featureNames[mIdx]
+            if mapping.columnMap[mIdx] == nil {
+                missing.append(mName)
+                if let reason = mapping.markerConflictByModelIndex[mIdx], mismatchSet.insert(reason).inserted {
+                    mismatchDetails.append(reason)
+                }
+            } else if let wf = mapping.wavelengthFallbackByModelIndex[mIdx] {
+                let key = "\(wf.modelChannel)->\(wf.targetChannel)#\(wf.wavelengthNm)"
+                if fallbackByPair.insert(key).inserted {
+                    fallbackChannels.append(wf)
+                }
+            }
+        }
+
+        return ModelCompatibilityReport(
+            requiredFeatures: requiredFeatures,
+            missingRequiredFeatures: missing,
+            wavelengthFallbackChannels: fallbackChannels,
+            markerMismatchDetails: mismatchDetails
+        )
+    }
+
+    /// Applies a trained portable `TrainedCellPhenotypeModel` to `summary`, strictly requiring every feature
+    /// referenced by any decision-tree split node to resolve (zero silent substitution with zero) and blocking
+    /// cross-matching of distinct biological markers at the same wavelength.
     public static func predict(
         using model: TrainedCellPhenotypeModel,
         summary: MaskStatsSummary,
-        manualLabels: [UInt32: Int] = [:]
+        manualLabels: [UInt32: Int] = [:],
+        allowWavelengthFallback: Bool = true
     ) throws -> CellPhenotypeClassificationResult {
         let t0 = CFAbsoluteTimeGetCurrent()
         guard !model.trees.isEmpty, !model.trainedClasses.isEmpty, !model.featureNames.isEmpty else {
@@ -526,48 +655,35 @@ public enum CellPhenotypeClassifier {
 
         var columnMap: [Int?] = []
         if !isIdentityMapping {
-            columnMap = mapModelFeatures(model.featureNames, toTargetFeatures: targetFeatureNames)
+            let mapping = mapModelFeaturesDetailed(
+                model.featureNames,
+                toTargetFeatures: targetFeatureNames,
+                allowWavelengthFallback: allowWavelengthFallback
+            )
+            columnMap = mapping.columnMap
 
-            // Verify compatibility against the model's top driving features (falling back to used split features).
-            let keyFeatureNames: [String] = {
-                if !model.topFeatures.isEmpty {
-                    return model.topFeatures.map(\.name)
-                }
-                var usedIndices = Set<Int>()
-                for tree in model.trees {
-                    for node in tree where node.leafProbs == nil && node.featureIndex >= 0 && node.featureIndex < model.featureNames.count {
-                        usedIndices.insert(node.featureIndex)
-                    }
-                }
-                if !usedIndices.isEmpty {
-                    return usedIndices.sorted().map { model.featureNames[$0] }
-                }
-                return model.featureNames
-            }()
-
-            var modelIndexByName: [String: Int] = [:]
-            modelIndexByName.reserveCapacity(model.featureNames.count)
-            for (idx, name) in model.featureNames.enumerated() where modelIndexByName[name] == nil {
-                modelIndexByName[name] = idx
+            // Strictly require 100% of features referenced by any split node in any decision tree!
+            let usedIndices = referencedSplitFeatureIndices(in: model)
+            let importanceOrder = Dictionary(
+                uniqueKeysWithValues: model.topFeatures.enumerated().map { ($0.element.name, $0.offset) }
+            )
+            let orderedRequiredIndices = usedIndices.sorted { lhs, rhs in
+                let lRank = importanceOrder[model.featureNames[lhs]] ?? Int.max
+                let rRank = importanceOrder[model.featureNames[rhs]] ?? Int.max
+                if lRank != rRank { return lRank < rRank }
+                return lhs < rhs
             }
 
-            var matchedKeyCount = 0
-            var missingKeyFeatures: [String] = []
-            for keyName in keyFeatureNames {
-                let matched: Bool
-                if let mIdx = modelIndexByName[keyName] {
-                    matched = (columnMap[mIdx] != nil)
+            var missingRequired: [String] = []
+            for mIdx in orderedRequiredIndices where columnMap[mIdx] == nil {
+                if let conflict = mapping.markerConflictByModelIndex[mIdx] {
+                    missingRequired.append("\(model.featureNames[mIdx]) (\(conflict))")
                 } else {
-                    matched = (mapModelFeatures([keyName], toTargetFeatures: targetFeatureNames).first ?? nil) != nil
-                }
-                if matched {
-                    matchedKeyCount += 1
-                } else {
-                    missingKeyFeatures.append(keyName)
+                    missingRequired.append(model.featureNames[mIdx])
                 }
             }
-            if !keyFeatureNames.isEmpty && matchedKeyCount * 2 < keyFeatureNames.count {
-                throw CellPhenotypeClassifierError.incompatibleFeatures(missingFeatures: missingKeyFeatures)
+            if !missingRequired.isEmpty {
+                throw CellPhenotypeClassifierError.incompatibleFeatures(missingFeatures: missingRequired)
             }
         }
 
@@ -712,19 +828,6 @@ public enum CellPhenotypeClassifier {
         return out
     }
 
-    private static func wavelengthMetricKey(_ featureName: String) -> String? {
-        for suffix in channelMetricSuffixes {
-            if featureName.hasSuffix(suffix) {
-                let prefix = String(featureName.dropLast(suffix.count))
-                if let nm = extractWavelengthNm(from: prefix) {
-                    return "\(nm)|\(suffix.trimmingCharacters(in: .whitespaces).lowercased())"
-                }
-                return nil
-            }
-        }
-        return nil
-    }
-
     private static func extractWavelengthNm(from channelLabel: String) -> Int? {
         let chars = Array(channelLabel.lowercased())
         var idx = 0
@@ -754,17 +857,90 @@ public enum CellPhenotypeClassifier {
         return fallbackCandidate
     }
 
-    private static func mapModelFeatures(
+    private static func referencedSplitFeatureIndices(in model: TrainedCellPhenotypeModel) -> Set<Int> {
+        var usedIndices = Set<Int>()
+        for tree in model.trees {
+            for node in tree where node.leafProbs == nil && node.featureIndex >= 0 && node.featureIndex < model.featureNames.count {
+                usedIndices.insert(node.featureIndex)
+            }
+        }
+        if usedIndices.isEmpty {
+            return Set(model.featureNames.indices)
+        }
+        return usedIndices
+    }
+
+    private struct FeatureMappingDetails {
+        let columnMap: [Int?]
+        let wavelengthFallbackByModelIndex: [Int: WavelengthChannelMatch]
+        let markerConflictByModelIndex: [Int: String]
+    }
+
+    private static let genericChannelDescriptorTokens: Set<String> = [
+        "ch", "channel", "chan", "wl", "wavelength", "nm", "laser", "ex", "em",
+        "fluo", "fluorescence", "raw", "corr", "corrected", "dips", "denoised",
+        "cam", "camera", "img", "image", "primary", "partner", "band", "filter",
+    ]
+
+    /// Splits a channel-metric feature name (`"CD38 (488 nm) Mean"`) into its channel prefix and metric suffix.
+    private static func splitChannelMetric(_ featureName: String) -> (channelPrefix: String, metricSuffix: String)? {
+        for suffix in channelMetricSuffixes where featureName.hasSuffix(suffix) {
+            let prefix = String(featureName.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (prefix, suffix.trimmingCharacters(in: .whitespaces).lowercased())
+        }
+        return nil
+    }
+
+    /// Extracts specific biological marker/fluorophore tokens from a channel label, ignoring wavelength numbers
+    /// (`405`, `488nm`, `637 nm`) and generic channel index descriptors (`Ch 1`, `C2`, `Channel`, `Raw`, `DIPS`).
+    private static func biologicalMarkerTokens(from channelLabel: String) -> Set<String> {
+        var rawTokens: [String] = []
+        var current = ""
+        for ch in channelLabel.lowercased() {
+            if ch.isLetter || ch.isNumber {
+                current.append(ch)
+            } else if !current.isEmpty {
+                rawTokens.append(current)
+                current = ""
+            }
+        }
+        if !current.isEmpty { rawTokens.append(current) }
+
+        var markers = Set<String>()
+        for tok in rawTokens {
+            if genericChannelDescriptorTokens.contains(tok) { continue }
+            // Strip pure digits (channel numbers or wavelengths like "488")
+            if tok.allSatisfy(\.isNumber) { continue }
+            // Strip wavelength+nm tokens like "405nm", "637nm"
+            if tok.hasSuffix("nm") {
+                let head = tok.dropLast(2)
+                if !head.isEmpty && head.allSatisfy(\.isNumber) { continue }
+            }
+            // Strip generic channel index shorthands like "c1", "ch2", "ch03"
+            if tok.hasPrefix("ch") {
+                let tail = tok.dropFirst(2)
+                if !tail.isEmpty && tail.allSatisfy(\.isNumber) { continue }
+            }
+            if tok.hasPrefix("c") && tok.count <= 3 {
+                let tail = tok.dropFirst(1)
+                if !tail.isEmpty && tail.allSatisfy(\.isNumber) { continue }
+            }
+            markers.insert(tok)
+        }
+        return markers
+    }
+
+    private static func mapModelFeaturesDetailed(
         _ modelFeatures: [String],
-        toTargetFeatures targetFeatures: [String]
-    ) -> [Int?] {
+        toTargetFeatures targetFeatures: [String],
+        allowWavelengthFallback: Bool
+    ) -> FeatureMappingDetails {
         var exactMap: [String: Int] = [:]
         exactMap.reserveCapacity(targetFeatures.count)
         var normMap: [String: Int] = [:]
         normMap.reserveCapacity(targetFeatures.count)
         var normCounts: [String: Int] = [:]
-        var waveMap: [String: Int] = [:]
-        var waveCounts: [String: Int] = [:]
+        var waveCandidates: [String: [(index: Int, channelPrefix: String, wavelengthNm: Int, markers: Set<String>)]] = [:]
 
         for (idx, name) in targetFeatures.enumerated() {
             if exactMap[name] == nil {
@@ -775,27 +951,75 @@ public enum CellPhenotypeClassifier {
             if normMap[norm] == nil {
                 normMap[norm] = idx
             }
-            if let wk = wavelengthMetricKey(name) {
-                waveCounts[wk, default: 0] += 1
-                if waveMap[wk] == nil {
-                    waveMap[wk] = idx
-                }
+            if let split = splitChannelMetric(name),
+               let nm = extractWavelengthNm(from: split.channelPrefix) {
+                let wk = "\(nm)|\(split.metricSuffix)"
+                let markers = biologicalMarkerTokens(from: split.channelPrefix)
+                waveCandidates[wk, default: []].append((idx, split.channelPrefix, nm, markers))
             }
         }
 
-        return modelFeatures.map { mName in
+        var columnMap: [Int?] = []
+        columnMap.reserveCapacity(modelFeatures.count)
+        var wavelengthFallbacks: [Int: WavelengthChannelMatch] = [:]
+        var markerConflicts: [Int: String] = [:]
+
+        for (mIdx, mName) in modelFeatures.enumerated() {
             if let exact = exactMap[mName] {
-                return exact
+                columnMap.append(exact)
+                continue
             }
             let norm = normalizedFeatureKey(mName)
             if normCounts[norm] == 1, let mapped = normMap[norm] {
-                return mapped
+                columnMap.append(mapped)
+                continue
             }
-            if let wk = wavelengthMetricKey(mName), waveCounts[wk] == 1, let mapped = waveMap[wk] {
-                return mapped
+            if let mSplit = splitChannelMetric(mName),
+               let mNm = extractWavelengthNm(from: mSplit.channelPrefix) {
+                let wk = "\(mNm)|\(mSplit.metricSuffix)"
+                let candidates = waveCandidates[wk] ?? []
+                if candidates.count == 1, let cand = candidates.first {
+                    let modelMarkers = biologicalMarkerTokens(from: mSplit.channelPrefix)
+                    let targetMarkers = cand.markers
+                    // If both sides name specific biological markers and they do not match,
+                    // NEVER cross-match unrelated markers acquired at the same wavelength!
+                    if !modelMarkers.isEmpty && !targetMarkers.isEmpty && modelMarkers != targetMarkers {
+                        markerConflicts[mIdx] = "marker conflict: \(mSplit.channelPrefix) ≠ \(cand.channelPrefix)"
+                        columnMap.append(nil)
+                        continue
+                    }
+                    // Identical biological markers at the same wavelength (e.g. "CD38 488nm" vs "Ch1 CD38 (488 nm)")
+                    if !modelMarkers.isEmpty && modelMarkers == targetMarkers {
+                        columnMap.append(cand.index)
+                        continue
+                    }
+                    // Otherwise at least one side is a generic wavelength label (e.g. "405 nm" -> "DAPI 405nm"):
+                    // only allow when caller explicitly allows wavelength fallback, and always record it for UI confirmation!
+                    if allowWavelengthFallback {
+                        columnMap.append(cand.index)
+                        if modelMarkers != targetMarkers {
+                            wavelengthFallbacks[mIdx] = WavelengthChannelMatch(
+                                modelChannel: mSplit.channelPrefix,
+                                targetChannel: cand.channelPrefix,
+                                wavelengthNm: mNm
+                            )
+                        }
+                        continue
+                    } else {
+                        markerConflicts[mIdx] = "unconfirmed channel mapping: \(mSplit.channelPrefix) → \(cand.channelPrefix)"
+                        columnMap.append(nil)
+                        continue
+                    }
+                }
             }
-            return nil
+            columnMap.append(nil)
         }
+
+        return FeatureMappingDetails(
+            columnMap: columnMap,
+            wavelengthFallbackByModelIndex: wavelengthFallbacks,
+            markerConflictByModelIndex: markerConflicts
+        )
     }
 
     // MARK: - Flat CART Inference & Recursive Gini Builder

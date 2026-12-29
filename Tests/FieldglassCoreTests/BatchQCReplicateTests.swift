@@ -378,4 +378,56 @@ struct BatchQCReplicateTests {
         let warn = try #require(test.pseudoreplicationWarning)
         #expect(warn.contains("Excluded 2 FOVs without a replicate label"))
     }
+
+    @Test func wellOnlyAndSharedPlateReplicatesEmitIndependenceWarningWhileDistinctExperimentsDoNot() throws {
+        let dir = URL(fileURLWithPath: "/tmp/fieldglass_well_independence_test", isDirectory: true)
+        func makeRec(_ name: String, cond: String, rep: String, val: Double) -> BatchFOVRecord {
+            BatchFOVRecord(
+                url: dir.appendingPathComponent(name),
+                condition: cond,
+                replicate: rep,
+                widthPx: 64, heightPx: 64, physicalSizeXUm: 0.2,
+                channels: [makeChannel(mean: val)],
+                overallFocusSharpness: 100, maxSaturatedPercent: 0, qualityFlag: "OK"
+            )
+        }
+
+        // 1. Multiple wells on the SAME plate -> advisory warning about biological independence!
+        let samePlateRecords = [
+            makeRec("c1.tif", cond: "Control", rep: "Plate1 · A01", val: 100),
+            makeRec("c2.tif", cond: "Control", rep: "Plate1 · A02", val: 110),
+            makeRec("t1.tif", cond: "Treated", rep: "Plate1 · B01", val: 200),
+            makeRec("t2.tif", cond: "Treated", rep: "Plate1 · B02", val: 210),
+        ]
+        let (_, plateTests) = BatchQCEngine.summarizeByCondition(
+            records: samePlateRecords, channelIndex: 0, metric: .mean, statUnit: .biologicalReplicate
+        )
+        let plateWarn = try #require(plateTests.first?.pseudoreplicationWarning)
+        #expect(plateWarn.contains("Well-level replicates detected"))
+
+        // 2. Pure well-only tags (no Exp/Rep prefix) -> advisory warning!
+        let wellOnlyRecords = [
+            makeRec("c1.tif", cond: "Control", rep: "Well A01", val: 100),
+            makeRec("c2.tif", cond: "Control", rep: "Well A02", val: 110),
+            makeRec("t1.tif", cond: "Treated", rep: "Well B01", val: 200),
+            makeRec("t2.tif", cond: "Treated", rep: "Well B02", val: 210),
+        ]
+        let (_, wellTests) = BatchQCEngine.summarizeByCondition(
+            records: wellOnlyRecords, channelIndex: 0, metric: .mean, statUnit: .biologicalReplicate
+        )
+        let wellWarn = try #require(wellTests.first?.pseudoreplicationWarning)
+        #expect(wellWarn.contains("Well-level replicates detected"))
+
+        // 3. Distinct biological experiments ("Exp1 · A01", "Exp2 · A01") -> NO warning!
+        let distinctExpRecords = [
+            makeRec("c1.tif", cond: "Control", rep: "Exp1 · A01", val: 100),
+            makeRec("c2.tif", cond: "Control", rep: "Exp2 · A01", val: 110),
+            makeRec("t1.tif", cond: "Treated", rep: "Exp1 · B01", val: 200),
+            makeRec("t2.tif", cond: "Treated", rep: "Exp2 · B01", val: 210),
+        ]
+        let (_, expTests) = BatchQCEngine.summarizeByCondition(
+            records: distinctExpRecords, channelIndex: 0, metric: .mean, statUnit: .biologicalReplicate
+        )
+        #expect(expTests.first?.pseudoreplicationWarning == nil)
+    }
 }

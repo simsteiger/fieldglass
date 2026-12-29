@@ -420,6 +420,34 @@ enum GUISelfTest {
                       "sigA=\(sigA.hash) vs sigB=\(sigB.hash), litPx=\(sigB.nonBackground)")
             saveWindowSnapshot(win: win, model: delegate.model, to: outDir.appendingPathComponent("02_image_b_after_close.png"))
 
+            // T3b: Close window -> reopen -> Open Sample Dataset -> verify virgin CAMetalLayer session & zero stale buffer!
+            let sessionBeforeCloseSample = delegate.model.canvasSessionID
+            win.performClose(nil)
+            await pump(200)
+            delegate.showMainWindow()
+            delegate.model.openSampleDataset()
+            let immediateSampleCleared = (delegate.model.bundle == nil)
+            let loadedSampleAfterClose = await waitUntil(timeoutSec: 15.0) {
+                !delegate.model.isLoading && delegate.model.bundle != nil && delegate.model.bundle?.channels.count == 4
+            }
+            await pump(250)
+            delegate.model.canvas?.reportViewportNow()
+            await pump(150)
+            let metalSample = delegate.model.canvas?.snapshotOffscreenMetalCGImage()
+            let sigSample = metalSample.map(pixelSignature)
+            try check(
+                "T3b-close-then-sample-virgin-metal-buffer",
+                immediateSampleCleared
+                    && loadedSampleAfterClose
+                    && delegate.model.canvasSessionID > sessionBeforeCloseSample
+                    && delegate.model.canvas?.isHidden == false
+                    && delegate.model.canvas?.hasLiveTextures == true
+                    && (sigSample?.nonBackground ?? 0) > 5000
+                    && sigSample?.hash != sigA.hash
+                    && sigSample?.hash != sigB.hash,
+                "cleared=\(immediateSampleCleared), loaded=\(loadedSampleAfterClose), sess=\(sessionBeforeCloseSample)->\(delegate.model.canvasSessionID), hidden=\(delegate.model.canvas?.isHidden ?? true), live=\(delegate.model.canvas?.hasLiveTextures ?? false), lit=\(sigSample?.nonBackground ?? 0)"
+            )
+
             // ------------------------------------------------------------------
             // TEST 4: Optional .ims Z-scrub/MIP + Split Grid, Ruler + Line Profile, 1600% Pixel Grid
             // ------------------------------------------------------------------

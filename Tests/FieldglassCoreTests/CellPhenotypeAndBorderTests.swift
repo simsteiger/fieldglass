@@ -1013,5 +1013,168 @@ struct CellPhenotypeAndBorderTests {
                 Issue.record("Expected .incompatibleFeatures, got \(error)")
             }
         }
+
+        // 5. Audit ed958f4 High #2: Requiring 100% of decision-tree split features & blocking unrelated markers
+        //    at the same wavelength (e.g. CD38 488 nm must NEVER match Ki67 488 nm, and missing CD38 Mean must fail
+        //    even when morphology + DAPI match).
+        func makeNamedMarkerCell(
+            id: UInt32,
+            dapi: Double,
+            markerVal: Double,
+            markerLabel: String,
+            includeMarkerChannel: Bool = true
+        ) -> MaskObjectStat {
+            let areaPx = 220
+            let chDAPI = MaskObjectChannelStat(
+                channelIndex: 0, channelLabel: "DAPI (405 nm)",
+                mean: dapi, stdDev: 50, median: dapi,
+                minValue: 200, maxValue: UInt16(clamping: Int(dapi + 200)),
+                intDen: Double(areaPx) * dapi, rawIntDen: Double(areaPx) * dapi, spotCount: nil
+            )
+            var channels = [chDAPI]
+            if includeMarkerChannel {
+                channels.append(MaskObjectChannelStat(
+                    channelIndex: 1, channelLabel: markerLabel,
+                    mean: markerVal, stdDev: 60, median: markerVal,
+                    minValue: 100, maxValue: UInt16(clamping: Int(markerVal + 200)),
+                    intDen: Double(areaPx) * markerVal, rawIntDen: Double(areaPx) * markerVal, spotCount: nil
+                ))
+            }
+            return MaskObjectStat(
+                id: id, layerName: "Nuclei", roiName: nil, areaPx: areaPx, areaUm2: nil,
+                centroidX: Double(id) * 20, centroidY: 20,
+                bbox: CGRect(x: Double(id) * 20 - 7, y: 13, width: 15, height: 15),
+                perimeterPx: 54, circularity: 0.86, spotCount: nil, channels: channels
+            )
+        }
+
+        let cd38Cells: [MaskObjectStat] = (1...20).map { i in
+            makeNamedMarkerCell(
+                id: UInt32(i),
+                dapi: 1000,
+                markerVal: i <= 10 ? 250 : 4500,
+                markerLabel: "CD38 (488 nm)"
+            )
+        }
+        let cd38Summary = MaskStatsSummary(
+            layerName: "Nuclei", scopeLabel: "Train",
+            objectCount: cd38Cells.count, totalAreaPx: cd38Cells.count * 220, totalAreaUm2: nil,
+            objects: cd38Cells, channelLabels: ["DAPI (405 nm)", "CD38 (488 nm)"], elapsedMs: 1.0
+        )
+        let cd38Labels: [UInt32: Int] = [1: 1, 2: 1, 3: 1, 4: 1, 11: 2, 12: 2, 13: 2, 14: 2]
+        let cd38Model = try CellPhenotypeClassifier.train(
+            summary: cd38Summary,
+            manualLabels: cd38Labels,
+            classNames: [1: "CD38-", 2: "CD38+"]
+        )
+
+        // (a) Missing CD38 channel (DAPI + all morphology still match!) MUST fail with incompatibleFeatures.
+        let dapiOnlyCells = (1...6).map { i in
+            makeNamedMarkerCell(id: UInt32(i), dapi: 1000, markerVal: 0, markerLabel: "", includeMarkerChannel: false)
+        }
+        let dapiOnlySummary = MaskStatsSummary(
+            layerName: "Nuclei", scopeLabel: "DAPI-only",
+            objectCount: dapiOnlyCells.count, totalAreaPx: dapiOnlyCells.count * 220, totalAreaUm2: nil,
+            objects: dapiOnlyCells, channelLabels: ["DAPI (405 nm)"], elapsedMs: 0.5
+        )
+        let dapiOnlyReport = CellPhenotypeClassifier.inspectCompatibility(using: cd38Model, summary: dapiOnlySummary)
+        #expect(!dapiOnlyReport.isCompatible)
+        #expect(dapiOnlyReport.missingRequiredFeatures.contains { $0.contains("CD38") })
+        #expect(throws: CellPhenotypeClassifierError.self) {
+            _ = try CellPhenotypeClassifier.predict(using: cd38Model, summary: dapiOnlySummary)
+        }
+
+        // (b) Different biological marker at the SAME 488 nm wavelength (Ki67 vs CD38) MUST be rejected!
+        let ki67Cells = (1...6).map { i in
+            makeNamedMarkerCell(id: UInt32(i), dapi: 1000, markerVal: 3000, markerLabel: "Ki67 (488 nm)")
+        }
+        let ki67Summary = MaskStatsSummary(
+            layerName: "Nuclei", scopeLabel: "Ki67-488",
+            objectCount: ki67Cells.count, totalAreaPx: ki67Cells.count * 220, totalAreaUm2: nil,
+            objects: ki67Cells, channelLabels: ["DAPI (405 nm)", "Ki67 (488 nm)"], elapsedMs: 0.5
+        )
+        let ki67Report = CellPhenotypeClassifier.inspectCompatibility(using: cd38Model, summary: ki67Summary)
+        #expect(!ki67Report.isCompatible)
+        #expect(!ki67Report.markerMismatchDetails.isEmpty)
+        #expect(throws: CellPhenotypeClassifierError.self) {
+            _ = try CellPhenotypeClassifier.predict(using: cd38Model, summary: ki67Summary)
+        }
+
+        // (c) Generic wavelength ("405 nm") -> named ("DAPI 405nm") is flagged for UI confirmation & blocked when allowWavelengthFallback == false.
+        let genericReport = CellPhenotypeClassifier.inspectCompatibility(using: loaded, summary: unseenFOVSummary, allowWavelengthFallback: true)
+        #expect(genericReport.isCompatible)
+        #expect(!genericReport.wavelengthFallbackChannels.isEmpty)
+        #expect(throws: CellPhenotypeClassifierError.self) {
+            _ = try CellPhenotypeClassifier.predict(using: loaded, summary: unseenFOVSummary, allowWavelengthFallback: false)
+        }
+
+        // (d) Audit ed958f4 High #3: Class-name conflict detection catches biological mismatch while ignoring defaults.
+        let conflicts = CellPhenotypeClassifier.detectClassNameConflicts(
+            model: cd38Model,
+            localClassNames: [1: "Mitotic", 2: "Negative"],
+            defaultClassNames: [1: "Positive", 2: "Negative"]
+        )
+        #expect(conflicts.count == 1)
+        #expect(conflicts[0].classID == 1)
+        #expect(conflicts[0].localName == "Mitotic")
+        #expect(conflicts[0].modelName == "CD38-")
+    }
+
+    @Test("Audit ed958f4 Medium #5 & #6: Isolated interior zero dead pixels never flag border, and legacy project records flag unverified provenance")
+    func isolatedInteriorZeroPixelNotBorderAndLegacyRecordFlagsUnverifiedProvenance() throws {
+        // 1. 48x48 image with camera offset 250, an outer-edge 0-pad wedge at x=0..4, AND an isolated interior 0 dead pixel
+        //    touching healthy interior Cell #2 (24..30, 24..30). Cell #1 touches the exterior 0-pad wedge (x=5..10);
+        //    Cell #2 touches ONLY the interior isolated 0 pixel and MUST stay touchesBorder == false!
+        let w = 48, h = 48
+        var img = [UInt16](repeating: 250, count: w * h)
+        for y in 0..<h {
+            for x in 0..<5 { img[y * w + x] = 0 }
+        }
+        // Isolated interior dead pixel immediately adjacent to Cell #2!
+        img[26 * w + 23] = 0
+        img[26 * w + 26] = 0
+
+        var labels = [UInt16](repeating: 0, count: w * h)
+        for y in 18...24 {
+            for x in 5...10 { labels[y * w + x] = 1; img[y * w + x] = 1800 }
+        }
+        for y in 24...30 {
+            for x in 24...30 {
+                labels[y * w + x] = 2
+                if !(x == 26 && y == 26) { img[y * w + x] = 2000 }
+            }
+        }
+        let bundle = makeSingleChannelBundle(width: w, height: h, pixels: img)
+        let maskPlane = makeMaskPlane(width: w, height: h, labels: labels)
+        let summary = MaskStatsEngine.extract(maskPlane: maskPlane, layerName: "Nuclei", bundle: bundle)
+        let byID = Dictionary(uniqueKeysWithValues: summary.objects.map { ($0.id, $0) })
+        #expect(byID[1]?.touchesBorder == true)
+        #expect(byID[2]?.touchesBorder == false)
+
+        // 2. Legacy SavedMaskLayerRecord JSON (saved before labelProvenanceVersion/predictedCellIDs existed)
+        //    must flag hasUnverifiedLegacyCellClasses == true; provenance-stamped record must be false.
+        let legacyJSON = Data("""
+        {
+          "name": "Nuclei",
+          "source": "DIPS",
+          "objectCount": 10,
+          "isVisible": true,
+          "colorARGB": 4281652121,
+          "cellClasses": {"1": 1, "2": 2}
+        }
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(SavedMaskLayerRecord.self, from: legacyJSON)
+        #expect(decodedLegacy.hasUnverifiedLegacyCellClasses == true)
+
+        let stampedRecord = SavedMaskLayerRecord(
+            name: "Nuclei",
+            source: .dips,
+            objectCount: 10,
+            cellClasses: [1: 1, 2: 2],
+            labelProvenanceVersion: SavedMaskLayerRecord.currentLabelProvenanceVersion
+        )
+        let stampedData = try JSONEncoder().encode(stampedRecord)
+        let decodedStamped = try JSONDecoder().decode(SavedMaskLayerRecord.self, from: stampedData)
+        #expect(decodedStamped.hasUnverifiedLegacyCellClasses == false)
     }
 }

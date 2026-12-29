@@ -11,15 +11,22 @@ enum ROIRasterizeMode: Sendable {
 }
 
 struct MaskCurationSidecar: Codable, Sendable, Equatable {
+    static let currentLabelProvenanceVersion = 1
+
     let excludedCellIDs: [UInt32]
     let flaggedCellIDs: [UInt32]
     let cellClasses: [UInt32: Int]?
     let predictedCellIDs: [UInt32]?
     let predictedCellConfidences: [UInt32: Double]?
+    let labelProvenanceVersion: Int?
+
+    var hasUnverifiedLegacyCellClasses: Bool {
+        !(cellClasses?.isEmpty ?? true) && labelProvenanceVersion == nil && predictedCellIDs == nil
+    }
 
     private enum CodingKeys: String, CodingKey {
         case excludedCellIDs, flaggedCellIDs, cellClasses
-        case predictedCellIDs, predictedCellConfidences
+        case predictedCellIDs, predictedCellConfidences, labelProvenanceVersion
     }
 
     init(
@@ -27,13 +34,15 @@ struct MaskCurationSidecar: Codable, Sendable, Equatable {
         flaggedCellIDs: [UInt32],
         cellClasses: [UInt32: Int]? = nil,
         predictedCellIDs: [UInt32]? = nil,
-        predictedCellConfidences: [UInt32: Double]? = nil
+        predictedCellConfidences: [UInt32: Double]? = nil,
+        labelProvenanceVersion: Int? = nil
     ) {
         self.excludedCellIDs = excludedCellIDs
         self.flaggedCellIDs = flaggedCellIDs
         self.cellClasses = cellClasses
         self.predictedCellIDs = predictedCellIDs
         self.predictedCellConfidences = predictedCellConfidences
+        self.labelProvenanceVersion = labelProvenanceVersion
     }
 
     init(from decoder: Decoder) throws {
@@ -74,6 +83,7 @@ struct MaskCurationSidecar: Codable, Sendable, Equatable {
         } else {
             predictedCellConfidences = nil
         }
+        labelProvenanceVersion = try c.decodeIfPresent(Int.self, forKey: .labelProvenanceVersion)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -97,6 +107,7 @@ struct MaskCurationSidecar: Codable, Sendable, Equatable {
                 try c.encode(stringKeyed, forKey: .predictedCellConfidences)
             }
         }
+        try c.encodeIfPresent(labelProvenanceVersion, forKey: .labelProvenanceVersion)
     }
 }
 
@@ -382,19 +393,21 @@ extension AppModel {
         flagged: Set<UInt32>,
         cellClasses: [UInt32: Int],
         predictedCellIDs: Set<UInt32>,
-        predictedCellConfidences: [UInt32: Double]
+        predictedCellConfidences: [UInt32: Double],
+        hasUnverifiedLegacyCellClasses: Bool
     ) {
         let url = maskCurationSidecarURL(forMaskURL: maskURL)
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(MaskCurationSidecar.self, from: data) else {
-            return ([], [], [:], [], [:])
+            return ([], [], [:], [], [:], false)
         }
         return (
             Set(decoded.excludedCellIDs),
             Set(decoded.flaggedCellIDs),
             decoded.cellClasses ?? [:],
             Set(decoded.predictedCellIDs ?? []),
-            decoded.predictedCellConfidences ?? [:]
+            decoded.predictedCellConfidences ?? [:],
+            decoded.hasUnverifiedLegacyCellClasses
         )
     }
 
@@ -404,6 +417,7 @@ extension AppModel {
         cellClasses: [UInt32: Int] = [:],
         predictedCellIDs: Set<UInt32> = [],
         predictedCellConfidences: [UInt32: Double] = [:],
+        hasUnverifiedLegacyCellClasses: Bool = false,
         forMaskURL maskURL: URL
     ) {
         try? writeMaskCurationSidecarThrowing(
@@ -412,6 +426,7 @@ extension AppModel {
             cellClasses: cellClasses,
             predictedCellIDs: predictedCellIDs,
             predictedCellConfidences: predictedCellConfidences,
+            hasUnverifiedLegacyCellClasses: hasUnverifiedLegacyCellClasses,
             forMaskURL: maskURL
         )
     }
@@ -422,6 +437,7 @@ extension AppModel {
         cellClasses: [UInt32: Int] = [:],
         predictedCellIDs: Set<UInt32> = [],
         predictedCellConfidences: [UInt32: Double] = [:],
+        hasUnverifiedLegacyCellClasses: Bool = false,
         forMaskURL maskURL: URL
     ) throws {
         let fm = FileManager.default
@@ -438,7 +454,10 @@ extension AppModel {
             flaggedCellIDs: flaggedCellIDs.sorted(),
             cellClasses: cellClasses.isEmpty ? nil : cellClasses,
             predictedCellIDs: predictedCellIDs.isEmpty ? nil : predictedCellIDs.sorted(),
-            predictedCellConfidences: predictedCellConfidences.isEmpty ? nil : predictedCellConfidences
+            predictedCellConfidences: predictedCellConfidences.isEmpty ? nil : predictedCellConfidences,
+            labelProvenanceVersion: (cellClasses.isEmpty || hasUnverifiedLegacyCellClasses)
+                ? nil
+                : MaskCurationSidecar.currentLabelProvenanceVersion
         )
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(payload)
@@ -667,7 +686,7 @@ extension AppModel {
                     .replacingOccurrences(of: "_cp_masks", with: "")
                 let friendly = b.dipsOverview != nil ? "Nuclei / Cells (DIPS)" : (rawName.isEmpty ? "Primary Mask" : rawName)
                 let curation = b.isLabelMask
-                    ? (excluded: Set<UInt32>(), flagged: Set<UInt32>(), cellClasses: [UInt32: Int](), predictedCellIDs: Set<UInt32>(), predictedCellConfidences: [UInt32: Double]())
+                    ? (excluded: Set<UInt32>(), flagged: Set<UInt32>(), cellClasses: [UInt32: Int](), predictedCellIDs: Set<UInt32>(), predictedCellConfidences: [UInt32: Double](), hasUnverifiedLegacyCellClasses: false)
                     : Self.loadMaskCurationSidecar(forMaskURL: url)
                 let layer = SegmentationMaskLayer(
                     name: friendly,
@@ -682,7 +701,8 @@ extension AppModel {
                     flaggedCellIDs: curation.flagged,
                     cellClasses: curation.cellClasses,
                     predictedCellIDs: curation.predictedCellIDs,
-                    predictedCellConfidences: curation.predictedCellConfidences
+                    predictedCellConfidences: curation.predictedCellConfidences,
+                    hasUnverifiedLegacyCellClasses: curation.hasUnverifiedLegacyCellClasses
                 )
                 maskLayers.insert(layer, at: 0)
                 recordKnownFGMaskURL(url)
@@ -713,7 +733,8 @@ extension AppModel {
                     flaggedCellIDs: curation.flagged,
                     cellClasses: curation.cellClasses,
                     predictedCellIDs: curation.predictedCellIDs,
-                    predictedCellConfidences: curation.predictedCellConfidences
+                    predictedCellConfidences: curation.predictedCellConfidences,
+                    hasUnverifiedLegacyCellClasses: curation.hasUnverifiedLegacyCellClasses
                 )
                 maskLayers.insert(layer, at: 0)
                 recordKnownFGMaskURL(mA.url)
@@ -1070,7 +1091,8 @@ extension AppModel {
                         flaggedCellIDs: curation.flagged,
                         cellClasses: curation.cellClasses,
                         predictedCellIDs: curation.predictedCellIDs,
-                        predictedCellConfidences: curation.predictedCellConfidences
+                        predictedCellConfidences: curation.predictedCellConfidences,
+                        hasUnverifiedLegacyCellClasses: curation.hasUnverifiedLegacyCellClasses
                     )
                     found.append((layer, preserved32))
                 }
@@ -1397,7 +1419,8 @@ extension AppModel {
         flaggedCellIDs: Set<UInt32> = [],
         cellClasses: [UInt32: Int] = [:],
         predictedCellIDs: Set<UInt32> = [],
-        predictedCellConfidences: [UInt32: Double] = [:]
+        predictedCellConfidences: [UInt32: Double] = [:],
+        hasUnverifiedLegacyCellClasses: Bool = false
     ) {
         guard let b = bundle, plane.width == b.width, plane.height == b.height else {
             flashStatus("Mask dimensions don't match active image")
@@ -1456,7 +1479,8 @@ extension AppModel {
                 flaggedCellIDs: flaggedCellIDs,
                 cellClasses: cellClasses,
                 predictedCellIDs: predictedCellIDs,
-                predictedCellConfidences: predictedCellConfidences
+                predictedCellConfidences: predictedCellConfidences,
+                hasUnverifiedLegacyCellClasses: hasUnverifiedLegacyCellClasses
             )
             recordUndo("Add Mask Layer")
             maskLayers.append(layer)
@@ -1493,6 +1517,7 @@ extension AppModel {
                 maskLayers[idx].cellClasses = cellClasses
                 maskLayers[idx].predictedCellIDs = predictedCellIDs
                 maskLayers[idx].predictedCellConfidences = predictedCellConfidences
+                maskLayers[idx].hasUnverifiedLegacyCellClasses = hasUnverifiedLegacyCellClasses
                 if let preserved32 {
                     maskPlanes32ByID[activeID] = preserved32
                 } else {
@@ -1510,7 +1535,8 @@ extension AppModel {
                 addMaskLayer(plane: plane, name: name, source: source, url: url, objectCount: count,
                              roiScopeLabel: roiScopeLabel, modelLabel: modelLabel, mode: .addNewLayer, mask32: preserved32,
                              excludedCellIDs: excludedCellIDs, flaggedCellIDs: flaggedCellIDs, cellClasses: cellClasses,
-                             predictedCellIDs: predictedCellIDs, predictedCellConfidences: predictedCellConfidences)
+                             predictedCellIDs: predictedCellIDs, predictedCellConfidences: predictedCellConfidences,
+                             hasUnverifiedLegacyCellClasses: hasUnverifiedLegacyCellClasses)
             }
         }
     }
@@ -3629,13 +3655,7 @@ extension AppModel {
         let spots = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : nil
         let startPixelGen = imagePixelGeneration
         let statsFingerprint: String? = layer.map {
-            DataStatsExporter.maskStatsFingerprint(
-                for: $0,
-                bundle: b,
-                showRaw: rawFlag,
-                spots: spots ?? [],
-                imagePixelGeneration: startPixelGen
-            )
+            currentMaskStatsFingerprint(for: $0, bundle: b, spots: spots ?? [])
         }
         let token = loadToken
         maskStatsRequestToken += 1
@@ -4015,6 +4035,7 @@ extension AppModel {
                                 cellClasses: layer.cellClasses,
                                 predictedCellIDs: layer.predictedCellIDs,
                                 predictedCellConfidences: layer.predictedCellConfidences,
+                                hasUnverifiedLegacyCellClasses: layer.hasUnverifiedLegacyCellClasses,
                                 forMaskURL: existingURL
                             )
                         } catch {
@@ -4063,6 +4084,7 @@ extension AppModel {
                     cellClasses: layer.cellClasses,
                     predictedCellIDs: layer.predictedCellIDs,
                     predictedCellConfidences: layer.predictedCellConfidences,
+                    hasUnverifiedLegacyCellClasses: layer.hasUnverifiedLegacyCellClasses,
                     forMaskURL: dest
                 )
                 updatedMaskURLs.append((id: layer.id, url: dest, editGeneration: entry.editGeneration))

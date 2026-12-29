@@ -1278,14 +1278,7 @@ final class AppModel {
                 channelLabels: stats.channelLabels, elapsedMs: stats.elapsedMs
             )
             if let b = bundle {
-                let spotsForFP = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : []
-                lastMaskStatsFingerprint = DataStatsExporter.maskStatsFingerprint(
-                    for: maskLayers[idx],
-                    bundle: b,
-                    showRaw: showRaw,
-                    spots: spotsForFP,
-                    imagePixelGeneration: imagePixelGeneration
-                )
+                lastMaskStatsFingerprint = currentMaskStatsFingerprint(for: maskLayers[idx], bundle: b)
             }
         }
         commitMaskLayerMutation(layerID: activeID, invalidateEffectiveCache: false, clearStats: false, scheduleAutoSave: true)
@@ -1599,8 +1592,63 @@ final class AppModel {
     static let defaultCounterClassNames: [Int: String] = [1: "Positive", 2: "Negative", 3: "Mitotic", 4: "Other"]
     /// Editable labels for Multi-Class Cell Counter classes (`1...8`).
     var counterClassNames: [Int: String] = AppModel.defaultCounterClassNames
+    /// Ordered history entry for Cell Counter mask clicks (`⌫` / HUD Undo), preserving prediction provenance.
+    struct CellCounterMaskHistoryEntry {
+        let layerID: UUID
+        let cellID: UInt32
+        let previousClass: Int?
+        let previousWasPredicted: Bool
+        let previousConfidence: Double?
+        let previousPrediction: CellPhenotypePrediction?
+    }
+
     /// Ordered history of cell-mask classification clicks for `⌫` / HUD Undo.
-    @ObservationIgnored var cellCounterMaskHistory: [(layerID: UUID, cellID: UInt32, previousClass: Int?)] = []
+    @ObservationIgnored var cellCounterMaskHistory: [CellCounterMaskHistoryEntry] = []
+
+    /// Canonical full mask-stats freshness fingerprint matching `DataStatsExporter` across every scientific axis
+    /// (layer identity/exclusions/flags/classes/predictions, `showRaw`, Z/T/MIP pixel generation, calibration,
+    /// active spot list/curation/channel thresholds, and background ROIs).
+    func currentMaskStatsFingerprint(
+        for layer: SegmentationMaskLayer,
+        bundle b: ChannelBundle,
+        spots: [SpotiflowSpot]? = nil
+    ) -> String {
+        let resolvedSpots = spots ?? (effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : [])
+        return DataStatsExporter.maskStatsFingerprint(
+            for: layer,
+            bundle: b,
+            showRaw: showRaw,
+            spots: resolvedSpots,
+            imagePixelGeneration: imagePixelGeneration,
+            physicalSizeXUm: b.hasValidCalibration ? b.physicalSizeXUm : nil,
+            physicalSizeYUm: b.hasValidCalibration ? b.effectivePhysicalSizeYUm : nil,
+            spotCurationVersion: spotCurationVersion,
+            spotChannelThresholds: spotChannelThresholds,
+            partnerTransformSummary: nil,
+            managedROIs: managedROIs
+        )
+    }
+
+    /// Returns cached Full-Image `lastMaskStats` ONLY when its full scientific fingerprint strictly matches
+    /// the current image, layer, calibration, spot curation, and background ROI state.
+    func freshFullImageMaskStats(
+        for layer: SegmentationMaskLayer,
+        bundle b: ChannelBundle,
+        spots: [SpotiflowSpot]? = nil
+    ) -> MaskStatsSummary? {
+        guard let stats = lastMaskStats,
+              stats.layerName == layer.name,
+              stats.scopeLabel == "Full Image",
+              stats.objectCount == layer.activeObjectCount,
+              stats.objects.count == layer.activeObjectCount,
+              !stats.objects.isEmpty,
+              stats.channelLabels == b.channels.map(\.label),
+              let cachedFP = lastMaskStatsFingerprint,
+              cachedFP == currentMaskStatsFingerprint(for: layer, bundle: b, spots: spots) else {
+            return nil
+        }
+        return stats
+    }
     /// Interactive Cell Phenotyping (Random Forest active learning) session caches keyed by mask layer ID.
     /// Authoritative predicted cell IDs and confidences live directly on `SegmentationMaskLayer`.
     var cellPredictionsByLayer: [UUID: [UInt32: CellPhenotypePrediction]] = [:]
@@ -2810,6 +2858,9 @@ final class AppModel {
         resetWave3TransientState()
         resetWorkbenchState(preserveReactiveManagers: preserveFolderStep)
         canvas?.purgeGPUBuffers()
+        if !preserveFolderStep {
+            canvasSessionID &+= 1
+        }
         textureGeneration += 1
         imagePixelGeneration += 1
         smartAutoChannels.removeAll()
@@ -3086,6 +3137,9 @@ final class AppModel {
     /// Bumped whenever a new bundle arrives so the renderer re-uploads textures exactly once.
     /// Observed on purpose: MetalCompositorView.updateNSView re-reports its viewport when it changes.
     private(set) var textureGeneration = 0
+    /// Bumped when closing a window or switching to an unrelated dataset so SwiftUI mounts a virgin
+    /// `CompositorMTKView` / `CAMetalLayer` swapchain (making stale IOSurface drawables from a closed image impossible).
+    private(set) var canvasSessionID = 0
     /// Exact drawable size of the canvas in device pixels (reported by CompositorMTKView).
     private(set) var viewportPixelSize: CGSize = .zero
     /// Device pixels per point of the canvas' window.
@@ -3254,6 +3308,7 @@ final class AppModel {
         WindowSyncManager.shared.broadcastCursor(from: self, imageCoord: nil)
         canvas?.resetAllDragStates()
         canvas?.purgeGPUBuffers()
+        canvasSessionID &+= 1
         textureGeneration += 1
         imagePixelGeneration += 1
         window?.title = "Fieldglass"
@@ -3618,6 +3673,11 @@ final class AppModel {
             self.loadTask = nil
             self.cancelPrefetch()
             self.dismissError()
+            self.bundle = nil
+            self.canvas?.purgeGPUBuffers()
+            self.canvasSessionID &+= 1
+            self.textureGeneration += 1
+            self.imagePixelGeneration += 1
             self.isFolderStepLoading = false
             self.isLoading = true
             self.loadToken += 1
@@ -3829,6 +3889,7 @@ final class AppModel {
             resetWave3TransientState()
             resetWorkbenchState()
             canvas?.purgeGPUBuffers()
+            canvasSessionID &+= 1
             textureGeneration += 1
             imagePixelGeneration += 1
             smartAutoChannels.removeAll()
@@ -4305,7 +4366,7 @@ final class AppModel {
                     self.detectCompanionQC = detectQC
                 }
             }
-            requestRedraw()
+            canvas?.requestMetalRedraw(immediate: true)
             scheduleNextFolderNeighborPrefetch(for: loaded, loadToken: token)
             // Phase 2: asynchronously populate DIPS stepper, masks, seams, cell CSV, stages & Spotiflow
             // WITHOUT blocking the live GPU image!
@@ -4656,6 +4717,8 @@ final class AppModel {
         showMasks = state.showMasks
         if state.showScaleBar != showScaleBar { toggleScaleBarPreference() }
         cleanView = false
+        canvas?.purgeGPUBuffers()
+        canvasSessionID &+= 1
         finishLoad(.success(loaded), token: loadToken, preserveExistingDisplay: true)
         guard bundle != nil else { return }
         showRaw = state.showRaw && loaded.hasAnyRawSibling
@@ -4695,7 +4758,7 @@ final class AppModel {
             } else {
                 self.fit()
             }
-            self.requestRedraw()
+            self.canvas?.requestMetalRedraw(immediate: true)
         }
     }
 
@@ -5382,7 +5445,7 @@ final class AppModel {
     // MARK: Rendering hooks
 
     func requestRedraw() {
-        canvas?.needsDisplay = true
+        canvas?.requestMetalRedraw(immediate: false)
     }
 
     // MARK: Viewport

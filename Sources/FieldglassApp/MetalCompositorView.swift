@@ -15,9 +15,16 @@ struct MetalCompositorView: NSViewRepresentable {
         return view
     }
 
+    static func dismantleNSView(_ nsView: CompositorMTKView, coordinator: ()) {
+        nsView.purgeGPUBuffers(skipDraw: true)
+        nsView.detachFromModelIfOwned()
+    }
+
     func updateNSView(_ nsView: CompositorMTKView, context: Context) {
         if model.canvas !== nsView { model.canvas = nsView }
-        // Observe texture, pixel, and display revisions so every image/Z/T/display/enhance/gate change triggers redraw.
+        // Observe bundle identity, texture, pixel, and display revisions so every open/close/Z/T/display/gate
+        // change triggers a guaranteed fresh Metal redraw (never showing a stale CAMetalLayer drawable).
+        let _ = model.bundle?.title
         let _ = model.imagePixelGeneration
         let _ = model.displayRevision
         let _ = model.enhanceTextureGeneration
@@ -31,14 +38,16 @@ struct MetalCompositorView: NSViewRepresentable {
             nsView.isHidden = !hasBundle
         }
         // Reading textureGeneration registers observation: a new bundle (Finder double-click,
-        // QuickView promotion) re-reports the viewport so fit() uses this view's real bounds.
-        nsView.noteTextureGeneration(model.textureGeneration)
+        // QuickView promotion, Sample Dataset) re-reports the viewport so fit() uses this view's real bounds.
+        let generationChanged = nsView.noteTextureGeneration(model.textureGeneration)
         if hasBundle {
             nsView.pendingDrawableRetries = 0
-            nsView.needsDisplay = true
-            if wasHidden && !nsView.isHidden {
+            let needsImmediate = wasHidden || generationChanged || nsView.hasPendingDisplay
+            nsView.requestMetalRedraw(immediate: needsImmediate)
+            if wasHidden || generationChanged {
                 DispatchQueue.main.async { [weak nsView] in
-                    nsView?.needsDisplay = true
+                    guard let nsView, !nsView.isHidden, nsView.hasModelBundle else { return }
+                    nsView.requestMetalRedraw(immediate: true)
                 }
             }
         }
@@ -1606,8 +1615,10 @@ final class MetalCompositor {
         }
     }
 
-    /// Channels totaling > 4 MP upload off `@MainActor` on a serial queue in interactive mode.
-    private static let asyncChannelUploadPixelThreshold = 4_000_000
+    /// Channels totaling > 16 MP (32 MB, e.g. > 2048×2048×4) upload off `@MainActor` on a serial queue
+    /// in interactive mode; standard 1k–2k 4-channel FOVs and the 1024×1024×4 Sample Dataset upload synchronously
+    /// in a few milliseconds on frame 0 with zero blank/stale frame bounce.
+    private static let asyncChannelUploadPixelThreshold = 16_000_000
     private let channelUploadQueue = DispatchQueue(label: "com.fieldglass.metal.channelUpload", qos: .userInitiated)
     private let channelUploadGate = UploadTokenGate()
     private var inFlightChannelUploadKey: ChannelUploadKey?
@@ -1988,8 +1999,11 @@ final class MetalCompositor {
                     if let ready = CompositorPipelines.cachedIfReady(device: self.device, pixelFormat: self.pixelFormat) {
                         self.pipelines = ready
                     }
-                    if let view {
+                    if let cv = view as? CompositorMTKView {
+                        cv.requestMetalRedraw(immediate: true)
+                    } else if let view {
                         view.needsDisplay = true
+                        view.layer?.setNeedsDisplay()
                     }
                     model?.requestRedraw()
                 }
@@ -2179,6 +2193,14 @@ final class MetalCompositor {
                         Task { @MainActor [weak self, weak view, weak model] in
                             guard let self, gate.isCurrent(token) else { return }
                             self.inFlightChannelUploadKey = nil
+                            // Guard against stale async completion landing after a new bundle/generation arrived.
+                            if let model {
+                                guard let liveBundle = model.bundle,
+                                      model.textureGeneration == targetTextureGen,
+                                      Self.bundleSourceKey(for: liveBundle) == targetSourceKey else {
+                                    return
+                                }
+                            }
                             if result.allUploaded {
                                 self.correctedTextures = result.textures
                                 self.failedChannelUploadKey = nil
@@ -2202,8 +2224,11 @@ final class MetalCompositor {
                                     }
                                     self.mipModeIsMax = currentPeak
                                 }
-                                if let view {
+                                if let cv = view as? CompositorMTKView {
+                                    cv.requestMetalRedraw(immediate: true)
+                                } else if let view {
                                     view.needsDisplay = true
+                                    view.layer?.setNeedsDisplay()
                                 } else {
                                     model?.requestRedraw()
                                 }
@@ -2222,8 +2247,11 @@ final class MetalCompositor {
                                         self?.retryFailedChannelUpload(view: view, model: model)
                                     }
                                 }
-                                if let view {
+                                if let cv = view as? CompositorMTKView {
+                                    cv.requestMetalRedraw(immediate: true)
+                                } else if let view {
                                     view.needsDisplay = true
+                                    view.layer?.setNeedsDisplay()
                                 } else {
                                     model?.requestRedraw()
                                 }
@@ -3165,10 +3193,13 @@ final class MetalCompositor {
     func draw(in view: MTKView, model: AppModel) {
         guard let rpd = view.currentRenderPassDescriptor,
               let drawable = view.currentDrawable else {
-            if let cv = view as? CompositorMTKView, !cv.isHidden, cv.pendingDrawableRetries < 12 {
-                cv.pendingDrawableRetries += 1
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak cv] in
-                    cv?.needsDisplay = true
+            if let cv = view as? CompositorMTKView {
+                cv.hasPendingDisplay = true
+                if !cv.isHidden, cv.pendingDrawableRetries < 12 {
+                    cv.pendingDrawableRetries += 1
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak cv] in
+                        cv?.requestMetalRedraw(immediate: false)
+                    }
                 }
             }
             return
@@ -3183,10 +3214,13 @@ final class MetalCompositor {
         }
         guard let cmd = queue.makeCommandBuffer(),
               let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
-            if let cv = view as? CompositorMTKView, !cv.isHidden, cv.pendingDrawableRetries < 12 {
-                cv.pendingDrawableRetries += 1
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak cv] in
-                    cv?.needsDisplay = true
+            if let cv = view as? CompositorMTKView {
+                cv.hasPendingDisplay = true
+                if !cv.isHidden, cv.pendingDrawableRetries < 12 {
+                    cv.pendingDrawableRetries += 1
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak cv] in
+                        cv?.requestMetalRedraw(immediate: false)
+                    }
                 }
             }
             return
@@ -3195,6 +3229,8 @@ final class MetalCompositor {
             enc.endEncoding()
             if let cv = view as? CompositorMTKView {
                 cv.pendingDrawableRetries = 0
+                let texturesCurrent = (activeBundle == nil) || (uploadedGeneration == model.textureGeneration && activePipelines != nil)
+                cv.hasPendingDisplay = !texturesCurrent
             }
             cmd.present(drawable)
             cmd.commit()
@@ -3270,14 +3306,18 @@ final class MetalCompositor {
 
     private func encodeScene(into enc: MTLRenderCommandEncoder, model: AppModel, bundle: ChannelBundle, pipelines: CompositorPipelines, targetW: Int, targetH: Int) {
         let channels = Array(bundle.channels.prefix(AppModel.maxChannels))
+        // Never bind stale textures belonging to a different source image if an async upload is still in flight.
+        let texturesValidForBundle = (uploadedGeneration == model.textureGeneration)
+            || (uploadedSourceKey != nil && uploadedSourceKey == Self.bundleSourceKey(for: bundle))
         var params = [ChannelUniform](repeating: ChannelUniform(), count: AppModel.maxChannels)
         var textures: [MTLTexture?] = Array(repeating: placeholder, count: AppModel.maxChannels)
         var nextLUTSig = [String](repeating: "", count: AppModel.maxChannels * 2)
         var resolvedLUTs = [FijiLUT?](repeating: nil, count: AppModel.maxChannels * 2)
         for (i, ch) in channels.enumerated() {
             let d = ch.display
-            var tex = i < correctedTextures.count ? correctedTextures[i] : nil
-            if model.showRaw, i < rawTextures.count, let raw = rawTextures[i] { tex = raw }
+            var tex = (texturesValidForBundle && i < correctedTextures.count) ? correctedTextures[i] : nil
+            if texturesValidForBundle, model.showRaw, rawUploadedGeneration == model.textureGeneration,
+               i < rawTextures.count, let raw = rawTextures[i] { tex = raw }
             let visible = d.isVisible && tex != nil
             let customLUT = FijiLUTLibrary.lookup(name: d.customLUTName, path: d.customLUTPath)
             if let customLUT {
@@ -3549,6 +3589,9 @@ final class CompositorMTKView: MTKView {
     private var pendingClickDevice: CGPoint?
     /// Bounded retry counter so transient nil drawables after `isHidden` flip, Space switch, or resize never stick stale.
     var pendingDrawableRetries: Int = 0
+    /// Remains true until a live `cmd.present(drawable)` commits with up-to-date textures for the current bundle.
+    var hasPendingDisplay: Bool = false
+    private var isDrawingNow: Bool = false
     private nonisolated(unsafe) var windowObservers: [any NSObjectProtocol] = []
 
     deinit {
@@ -3592,20 +3635,53 @@ final class CompositorMTKView: MTKView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let model, let renderer else { return }
+        guard !isDrawingNow, let model, let renderer else { return }
+        isDrawingNow = true
+        defer { isDrawingNow = false }
         renderer.draw(in: self, model: model)
     }
 
-    /// Drops every GPU texture and schedules a clean clear-colour redraw without blocking `@MainActor`.
+    func detachFromModelIfOwned() {
+        if model?.canvas === self {
+            model?.canvas = nil
+        }
+    }
+
+    /// Reliably triggers a Metal redraw across `CAMetalLayer`, SwiftUI `NSHostingView`, `isHidden` flips,
+    /// and window reopen cycles (where bare `needsDisplay = true` on `MTKView` can be dropped by AppKit).
+    func requestMetalRedraw(immediate: Bool = false) {
+        hasPendingDisplay = true
+        pendingDrawableRetries = 0
+        if bounds.width > 0, bounds.height > 0 {
+            let s = backingScale
+            let expected = CGSize(width: (bounds.width * s).rounded(), height: (bounds.height * s).rounded())
+            if (drawableSize.width <= 0 || drawableSize.height <= 0) && expected.width > 0 && expected.height > 0 {
+                drawableSize = expected
+            }
+        }
+        needsDisplay = true
+        layer?.setNeedsDisplay()
+        if immediate, !isHidden, window != nil, bounds.width > 0, bounds.height > 0, !isDrawingNow {
+            self.draw()
+        }
+    }
+
+    /// Drops every GPU texture and immediately presents a clean clear-colour frame when visible so
+    /// the `CAMetalLayer` swapchain can never keep showing a closed/replaced image's pixels.
     /// NEVER assign `layer?.contents = nil` on a `CAMetalLayer` — CoreAnimation flags that as
     /// undefined behavior and can permanently detach the Metal drawable swapchain (black canvas).
-    func purgeGPUBuffers() {
+    func purgeGPUBuffers(skipDraw: Bool = false) {
         resetAllDragStates()
         renderer?.purge()
         lastSeenGeneration = -1
         pendingDrawableRetries = 0
-        if !isHidden && window != nil && bounds.width > 0 && bounds.height > 0 {
+        hasPendingDisplay = true
+        if !skipDraw && !isHidden && window != nil && bounds.width > 0 && bounds.height > 0 {
+            if !isDrawingNow && model?.bundle == nil {
+                self.draw()
+            }
             needsDisplay = true
+            layer?.setNeedsDisplay()
         }
     }
 
@@ -3642,11 +3718,12 @@ final class CompositorMTKView: MTKView {
     /// Force a viewport report (re-fits when the model is in Fit mode).
     func reportViewportNow() {
         reportViewport(force: true)
-        needsDisplay = true
+        requestMetalRedraw(immediate: false)
     }
 
-    func noteTextureGeneration(_ generation: Int) {
-        guard generation != lastSeenGeneration else { return }
+    @discardableResult
+    func noteTextureGeneration(_ generation: Int) -> Bool {
+        guard generation != lastSeenGeneration else { return false }
         lastSeenGeneration = generation
         if bounds.width > 0, bounds.height > 0 {
             DispatchQueue.main.async { [weak self] in
@@ -3654,13 +3731,18 @@ final class CompositorMTKView: MTKView {
                 self.reportViewport(force: true)
             }
         }
+        return true
     }
 
     override func layout() {
         super.layout()
         guard bounds.width > 0, bounds.height > 0 else { return }
         DispatchQueue.main.async { [weak self] in
-            self?.reportViewport()
+            guard let self else { return }
+            self.reportViewport()
+            if self.hasPendingDisplay && !self.isHidden && self.hasModelBundle {
+                self.requestMetalRedraw(immediate: true)
+            }
         }
     }
 
@@ -3668,14 +3750,22 @@ final class CompositorMTKView: MTKView {
         super.setFrameSize(newSize)
         guard newSize.width > 0, newSize.height > 0 else { return }
         DispatchQueue.main.async { [weak self] in
-            self?.reportViewport()
+            guard let self else { return }
+            self.reportViewport()
+            if self.hasPendingDisplay && !self.isHidden && self.hasModelBundle {
+                self.requestMetalRedraw(immediate: true)
+            }
         }
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         DispatchQueue.main.async { [weak self] in
-            self?.reportViewport()
+            guard let self else { return }
+            self.reportViewport()
+            if !self.isHidden && self.hasModelBundle {
+                self.requestMetalRedraw(immediate: true)
+            }
         }
     }
 
@@ -3701,8 +3791,17 @@ final class CompositorMTKView: MTKView {
                           currentWin.occlusionState.contains(.visible),
                           !self.isHidden,
                           self.hasModelBundle else { return }
-                    self.pendingDrawableRetries = 0
-                    self.needsDisplay = true
+                    self.requestMetalRedraw(immediate: true)
+                }
+            }
+            let keyObs = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isHidden, self.hasPendingDisplay, self.hasModelBundle else { return }
+                    self.requestMetalRedraw(immediate: true)
                 }
             }
             let deminObs = NotificationCenter.default.addObserver(
@@ -3714,8 +3813,7 @@ final class CompositorMTKView: MTKView {
                     guard let self,
                           !self.isHidden,
                           self.hasModelBundle else { return }
-                    self.pendingDrawableRetries = 0
-                    self.needsDisplay = true
+                    self.requestMetalRedraw(immediate: true)
                 }
             }
             let screenObs = NotificationCenter.default.addObserver(
@@ -3725,8 +3823,7 @@ final class CompositorMTKView: MTKView {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, !self.isHidden else { return }
-                    self.pendingDrawableRetries = 0
-                    self.needsDisplay = true
+                    self.requestMetalRedraw(immediate: self.hasModelBundle)
                 }
             }
             let exposeObs = NotificationCenter.default.addObserver(
@@ -3736,13 +3833,15 @@ final class CompositorMTKView: MTKView {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, !self.isHidden else { return }
-                    self.pendingDrawableRetries = 0
-                    self.needsDisplay = true
+                    self.requestMetalRedraw(immediate: self.hasModelBundle)
                 }
             }
-            windowObservers = [occObs, deminObs, screenObs, exposeObs]
+            windowObservers = [occObs, keyObs, deminObs, screenObs, exposeObs]
         }
         reportViewport()
+        if !isHidden && hasModelBundle {
+            requestMetalRedraw(immediate: true)
+        }
         window?.makeFirstResponder(self)
     }
 

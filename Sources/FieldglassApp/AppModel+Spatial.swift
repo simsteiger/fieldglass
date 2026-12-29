@@ -1031,7 +1031,11 @@ extension AppModel {
                             colorARGB: oldLayer.colorARGB,
                             roiScopeLabel: mask.maxLabelID > UInt32(UInt16.max) ? "32-bit Spatial" : "Full Image",
                             excludedCellIDs: curation.excluded,
-                            flaggedCellIDs: curation.flagged
+                            flaggedCellIDs: curation.flagged,
+                            cellClasses: curation.cellClasses,
+                            predictedCellIDs: curation.predictedCellIDs,
+                            predictedCellConfidences: curation.predictedCellConfidences,
+                            hasUnverifiedLegacyCellClasses: curation.hasUnverifiedLegacyCellClasses
                         )
                         if self.dirtyMaskLayerIDs.contains(oldID) {
                             let existingNames = Set(self.maskLayers.map(\.name))
