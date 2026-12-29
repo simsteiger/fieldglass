@@ -53,6 +53,7 @@ struct MaskManagerView: View {
     @ViewState private var showDisplayPopover = false
     @ViewState private var showSegmentPopover = false
     @ViewState private var showLayersOverflowPopover = false
+    @ViewState private var showObjectActionsPopover = false
     @ViewState private var objectFilterText = ""
     @FocusState private var isObjectSearchFocused: Bool
     @ViewState private var curationFilter: MaskCurationFilter = .active
@@ -546,7 +547,9 @@ struct MaskManagerView: View {
                             flaggedIDs: layer.flaggedCellIDs,
                             backgroundMeanByChannel: bgMeans,
                             cellClasses: layer.cellClasses,
-                            counterClassNames: classNamesSnap
+                            counterClassNames: classNamesSnap,
+                            predictedCellIDs: layer.predictedCellIDs,
+                            predictedCellConfidences: layer.predictedCellConfidences
                         )
                     } else {
                         extracted = MaskStatsEngine.extract(
@@ -561,7 +564,9 @@ struct MaskManagerView: View {
                             flaggedIDs: layer.flaggedCellIDs,
                             backgroundMeanByChannel: bgMeans,
                             cellClasses: layer.cellClasses,
-                            counterClassNames: classNamesSnap
+                            counterClassNames: classNamesSnap,
+                            predictedCellIDs: layer.predictedCellIDs,
+                            predictedCellConfidences: layer.predictedCellConfidences
                         )
                     }
                     let matchingObjects = Self.filterMaskObjects(
@@ -1567,9 +1572,23 @@ struct MaskManagerView: View {
             obj.channels.contains { $0.ctcf != nil || $0.correctedMean != nil }
         }
 
+        let hasPredictedStatus = model.predictedCellCountOnActiveLayer > 0 || objects.contains(where: \.isPredictedClass)
+        let activeCellClasses = model.activeMaskLayer?.cellClasses ?? [:]
+        let hasAnyStatusContent = hasPredictedStatus
+            || !activeCellClasses.isEmpty
+            || objects.contains(where: { $0.isFlagged || $0.touchesBorder })
         var columns: [ScientificTableColumn] = [
-            ScientificTableColumn(id: "id", title: "ID", width: .fixed(70), alignment: .leading),
+            ScientificTableColumn(id: "id", title: "ID", width: .fixed(64), alignment: .leading),
         ]
+        if hasAnyStatusContent {
+            columns.append(ScientificTableColumn(
+                id: "status",
+                title: "Status",
+                width: .fixed(hasPredictedStatus ? 124 : 92),
+                alignment: .center,
+                help: "Assigned / predicted phenotype class, flag status, or border-touching edge indicator"
+            ))
+        }
         if hasROI {
             columns.append(ScientificTableColumn(
                 id: "roi",
@@ -1646,15 +1665,6 @@ struct MaskManagerView: View {
                 ))
             }
         }
-        let hasPredictedStatus = model.predictedCellCountOnActiveLayer > 0 || objects.contains(where: \.isPredictedClass)
-        columns.append(ScientificTableColumn(
-            id: "status",
-            title: "Status",
-            width: .fixed(hasPredictedStatus ? 124 : 92),
-            alignment: .center
-        ))
-
-        let activeCellClasses = model.activeMaskLayer?.cellClasses ?? [:]
 
         var rows: [ScientificTableRow] = []
         rows.reserveCapacity(objects.count)
@@ -1721,7 +1731,17 @@ struct MaskManagerView: View {
                         "",
                         badge: ScientificCellBadge("Flagged", color: Darkroom.amber),
                         sortNumber: 9,
-                        sortText: "Flagged"
+                        sortText: "Flagged",
+                        help: obj.touchesBorder ? "Flagged (touches image/ROI border)" : "Flagged"
+                    )
+                }
+                if obj.touchesBorder {
+                    return ScientificCellContent(
+                        "",
+                        badge: ScientificCellBadge("Edge", color: Darkroom.secondary),
+                        sortNumber: 0.5,
+                        sortText: "Edge",
+                        help: "Touches image, stitch-pad, or ROI border"
                     )
                 }
                 return ScientificCellContent(
@@ -1973,14 +1993,14 @@ struct MaskManagerView: View {
                 }
             }
 
+            let isClassifyingMasks = model.isCellCounterMode && model.cellCounterTarget == .masks
+            let showPhenotypeStrip = !isHiddenTab
+                && !model.maskLayers.isEmpty
+                && model.activeMaskLayer != nil
+                && (isClassifyingMasks || model.predictedCellCountOnActiveLayer > 0)
+
             let curationAndExportButtons: (Bool) -> AnyView = { compact in
-                let isClassifyingMasks = model.isCellCounterMode && model.cellCounterTarget == .masks
-                let showPhenotypeControls = !isHiddenTab
-                    && !model.maskLayers.isEmpty
-                    && model.activeMaskLayer != nil
-                    && (model.manualCellLabelCountOnActiveLayer > 0
-                        || model.predictedCellCountOnActiveLayer > 0
-                        || isClassifyingMasks)
+                let hasActionBadge = (flaggedCount > 0 || !borderTouchingIDs.isEmpty || !allHiddenIDs.isEmpty || model.canRunCellPhenotypePrediction)
                 return AnyView(
                     HStack(spacing: compact ? 4 : 5) {
                         if !model.maskLayers.isEmpty {
@@ -2007,55 +2027,28 @@ struct MaskManagerView: View {
                             }
                             .fixedSize()
                             .disabled(model.activeMaskLayer == nil)
-                        }
 
-                        if showPhenotypeControls {
-                            phenotypeActionControls(compact: compact)
-                        }
-
-                        if activeFlaggedIDs.count >= 2, let mergeTargetID = activeFlaggedIDs.min() {
                             Button {
-                                model.mergeMaskCells(activeFlaggedIDs)
+                                showObjectActionsPopover.toggle()
                             } label: {
-                                Label {
-                                    Text(verbatim: compact ? "Merge (\(activeFlaggedIDs.count))" : "Merge Flagged (\(activeFlaggedIDs.count))")
-                                } icon: {
-                                    Image(systemName: "arrow.triangle.merge")
+                                HStack(spacing: 4) {
+                                    Text("Actions")
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                        .foregroundStyle(Darkroom.tertiary)
                                 }
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
+                            .buttonStyle(DarkroomButtonStyle(compact: true, active: showObjectActionsPopover))
                             .fixedSize()
-                            .help("Merge \(activeFlaggedIDs.count) flagged cells into Cell #\(mergeTargetID) (⌘Z to undo)")
-                        }
-
-                        if flaggedCount > 0 {
-                            Button {
-                                model.hideFlaggedMaskCells()
-                            } label: {
-                                Label {
-                                    Text(verbatim: "Exclude Flagged (\(flaggedCount))")
-                                } icon: {
-                                    Image(systemName: "eye.slash")
-                                }
+                            .disabled(model.activeMaskLayer == nil)
+                            .help(hasActionBadge ? "Border exclusion, flagged cell actions, highlight, and phenotype prediction" : "Mask curation actions")
+                            .popover(isPresented: $showObjectActionsPopover, arrowEdge: .bottom) {
+                                objectActionsPopover(
+                                    borderTouchingIDs: borderTouchingIDs,
+                                    activeFlaggedIDs: activeFlaggedIDs,
+                                    allHiddenIDs: allHiddenIDs
+                                )
                             }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .fixedSize()
-                            .help("Exclude all visible flagged objects from overlay, stats, and exports")
-                        }
-
-                        if !allHiddenIDs.isEmpty {
-                            Button {
-                                model.bakeCleanMaskLayer()
-                            } label: {
-                                Label {
-                                    Text(verbatim: compact ? "Bake Clean" : "Bake Clean Layer")
-                                } icon: {
-                                    Image(systemName: "square.stack.3d.up")
-                                }
-                            }
-                            .buttonStyle(DarkroomButtonStyle(compact: true))
-                            .fixedSize()
-                            .help("Create a new mask layer with hidden objects permanently removed")
                         }
 
                         Button {
@@ -2191,54 +2184,24 @@ struct MaskManagerView: View {
             .padding(.vertical, 6)
             .background(Darkroom.sidebar.opacity(0.6))
 
-            // Row 2: Compact Recessed Curation Switch + DarkroomPopUp Scope + Border Filter + 24 pt Search
-            let curationPills = HStack(spacing: 6) {
-                DarkroomSegmentedSwitch(
-                    options: [
-                        (value: MaskCurationFilter.active, title: "Active"),
-                        (value: MaskCurationFilter.flagged, title: flaggedCount > 0 ? "Flagged (\(flaggedCount))" : "Flagged"),
-                        (value: MaskCurationFilter.hidden, title: allHiddenIDs.isEmpty ? "Hidden" : "Hidden (\(allHiddenIDs.count))"),
-                    ],
-                    selection: Binding(
-                        get: { curationFilter },
-                        set: { next in
-                            curationFilter = next
-                            if next == .flagged && flaggedCount > 0 && (model.gatedCellHighlightIDs == nil || model.isHighlightingFlaggedCells) {
-                                model.setFlaggedCellHighlight(true)
-                            }
+            // Row 2: Compact Recessed Curation Switch + Scope + Single No Border Filter + 24 pt Search
+            let curationPills = DarkroomSegmentedSwitch(
+                options: [
+                    (value: MaskCurationFilter.active, title: "Active"),
+                    (value: MaskCurationFilter.flagged, title: flaggedCount > 0 ? "Flagged (\(flaggedCount))" : "Flagged"),
+                    (value: MaskCurationFilter.hidden, title: allHiddenIDs.isEmpty ? "Hidden" : "Hidden (\(allHiddenIDs.count))"),
+                ],
+                selection: Binding(
+                    get: { curationFilter },
+                    set: { next in
+                        curationFilter = next
+                        if next == .flagged && flaggedCount > 0 && (model.gatedCellHighlightIDs == nil || model.isHighlightingFlaggedCells) {
+                            model.setFlaggedCellHighlight(true)
                         }
-                    ),
-                    compact: true
-                )
-                .fixedSize()
-
-                if flaggedCount > 0 {
-                    DarkroomTogglePill(
-                        title: "Highlight Flagged",
-                        systemImage: "flag.fill",
-                        isOn: model.isHighlightingFlaggedCells,
-                        activeTint: Darkroom.amber,
-                        compact: true,
-                        helpText: "Spotlight all \(flaggedCount) flagged cells on the main canvas (stays visible even when Masks are off)"
-                    ) {
-                        model.toggleFlaggedCellHighlight()
                     }
-                    .fixedSize()
-                }
-
-                if model.gatedCellHighlightIDs != nil {
-                    DarkroomSegmentedSwitch(
-                        options: AppModel.CellHighlightEmphasis.allCases.map { (value: $0, title: $0.title) },
-                        selection: Binding(
-                            get: { model.cellHighlightEmphasis },
-                            set: { model.setCellHighlightEmphasis($0) }
-                        ),
-                        compact: true,
-                        helpText: "Canvas highlight intensity: Subtle, Vivid border, or Spotlight (dims background)"
-                    )
-                    .fixedSize()
-                }
-            }
+                ),
+                compact: true
+            )
             .fixedSize()
 
             let scopePicker = DarkroomPopUp(
@@ -2284,7 +2247,7 @@ struct MaskManagerView: View {
                     curationPills
                     if !isHiddenTab {
                         scopePicker
-                        if !borderTouchingIDs.isEmpty {
+                        if stats != nil {
                             borderFilterControls(borderTouchingIDs: borderTouchingIDs)
                         }
                         if let fallback = roiScopeFallbackText {
@@ -2302,9 +2265,9 @@ struct MaskManagerView: View {
                             scopePicker
                         }
                     }
-                    if !isHiddenTab && (!borderTouchingIDs.isEmpty || roiScopeFallbackText != nil) {
+                    if !isHiddenTab && (stats != nil || roiScopeFallbackText != nil) {
                         HStack(spacing: 6) {
-                            if !borderTouchingIDs.isEmpty {
+                            if stats != nil {
                                 borderFilterControls(borderTouchingIDs: borderTouchingIDs)
                             }
                             if let fallback = roiScopeFallbackText {
@@ -2351,6 +2314,12 @@ struct MaskManagerView: View {
                     chLabels: chLabels,
                     stem: stem
                 )
+            }
+
+            // Contextual Phenotyping Strip (only visible while actively classifying or reviewing Random Forest predictions)
+            if showPhenotypeStrip {
+                Divider().overlay(Darkroom.hairline)
+                contextualPhenotypeStrip
             }
 
             // 2-Way Synced Selected-Object Action Strip
@@ -2698,101 +2667,307 @@ struct MaskManagerView: View {
 
     private func borderFilterControls(borderTouchingIDs: Set<UInt32>) -> some View {
         let count = borderTouchingIDs.count
-        return HStack(spacing: 5) {
-            DarkroomTogglePill(
-                title: "No Border (\(count))",
-                systemImage: "square.dashed",
-                isOn: excludeBorderObjects,
-                activeTint: Darkroom.amber,
-                compact: true,
-                helpText: "Hide \(count) cell\(count == 1 ? "" : "s") touching the image border from table, summary, scatter & export"
-            ) {
+        return DarkroomTogglePill(
+            title: "No Border (\(count))",
+            systemImage: "square.dashed",
+            isOn: excludeBorderObjects && count > 0,
+            activeTint: Darkroom.amber,
+            compact: true,
+            helpText: count > 0
+                ? "Hide \(count) cell\(count == 1 ? "" : "s") touching the image, stitch-pad, or ROI border from table, summary, scatter & export (use Actions → Exclude Border to hide on canvas)"
+                : "0 cells currently touch the image, stitch-pad, or ROI border"
+        ) {
+            if count > 0 {
                 excludeBorderObjects.toggle()
             }
-            .fixedSize()
-
-            if excludeBorderObjects {
-                Button {
-                    model.excludeMaskCells(borderTouchingIDs, label: "Border")
-                    excludeBorderObjects = false
-                } label: {
-                    Label {
-                        Text(verbatim: "Exclude Border (\(count))")
-                    } icon: {
-                        Image(systemName: "eye.slash")
-                    }
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .fixedSize()
-                .help("Exclude \(count) border-touching cell\(count == 1 ? "" : "s") from overlay, stats, and exports (⌘Z to undo)")
-            }
         }
+        .disabled(count == 0)
+        .opacity(count == 0 ? 0.72 : 1.0)
         .fixedSize()
     }
 
-    @ViewBuilder
-    private func phenotypeActionControls(compact: Bool) -> some View {
+    private func objectActionsPopover(
+        borderTouchingIDs: Set<UInt32>,
+        activeFlaggedIDs: Set<UInt32>,
+        allHiddenIDs: [UInt32]
+    ) -> some View {
+        let borderCount = borderTouchingIDs.count
+        let flaggedCount = activeFlaggedIDs.count
+        let canPredict = model.canRunCellPhenotypePrediction
+        let predCount = model.predictedCellCountOnActiveLayer
+        let manualCount = model.manualCellLabelCountOnActiveLayer
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Group {
+                Text("Border & Edge Cells")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Darkroom.tertiary)
+
+                Button {
+                    showObjectActionsPopover = false
+                    model.excludeMaskCells(borderTouchingIDs, label: "Border")
+                    excludeBorderObjects = false
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.dashed")
+                        Text(verbatim: borderCount > 0 ? "Exclude Border Cells (\(borderCount))" : "Exclude Border Cells (0)")
+                        Spacer(minLength: 8)
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                .disabled(borderCount == 0)
+                .help(borderCount > 0
+                    ? "Non-destructively exclude \(borderCount) cells touching the image, stitch-pad, or ROI border (⌘Z to undo)"
+                    : "0 cells touch the image, stitch-pad, or ROI border")
+            }
+
+            Divider().overlay(Darkroom.hairline)
+
+            Group {
+                Text("Flagged Cells")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Darkroom.tertiary)
+
+                Button {
+                    model.toggleFlaggedCellHighlight()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: model.isHighlightingFlaggedCells ? "flag.fill" : "flag")
+                            .foregroundStyle(model.isHighlightingFlaggedCells ? Darkroom.amber : Darkroom.secondary)
+                        Text(verbatim: model.isHighlightingFlaggedCells
+                            ? "Stop Highlighting Flagged"
+                            : "Highlight Flagged on Canvas (\(flaggedCount))")
+                        Spacer(minLength: 8)
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: model.isHighlightingFlaggedCells, fill: true))
+                .disabled(flaggedCount == 0)
+
+                if model.gatedCellHighlightIDs != nil {
+                    HStack(spacing: 6) {
+                        Text("Emphasis")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Darkroom.secondary)
+                        Spacer(minLength: 4)
+                        DarkroomSegmentedSwitch(
+                            options: AppModel.CellHighlightEmphasis.allCases.map { (value: $0, title: $0.title) },
+                            selection: Binding(
+                                get: { model.cellHighlightEmphasis },
+                                set: { model.setCellHighlightEmphasis($0) }
+                            ),
+                            compact: true
+                        )
+                        .fixedSize()
+                    }
+                }
+
+                if activeFlaggedIDs.count >= 2, let mergeTarget = activeFlaggedIDs.min() {
+                    Button {
+                        showObjectActionsPopover = false
+                        model.mergeMaskCells(activeFlaggedIDs)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.triangle.merge")
+                            Text(verbatim: "Merge Flagged (\(activeFlaggedIDs.count)) → #\(mergeTarget)")
+                            Spacer(minLength: 8)
+                        }
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                }
+
+                if flaggedCount > 0 {
+                    Button {
+                        showObjectActionsPopover = false
+                        model.hideFlaggedMaskCells()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "eye.slash")
+                            Text(verbatim: "Exclude Flagged (\(flaggedCount))")
+                            Spacer(minLength: 8)
+                        }
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                }
+
+                if !allHiddenIDs.isEmpty {
+                    Divider().overlay(Darkroom.hairline)
+                    Button {
+                        showObjectActionsPopover = false
+                        model.bakeCleanMaskLayer()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.stack.3d.up")
+                            Text("Bake Clean Layer (Remove Hidden)")
+                            Spacer(minLength: 8)
+                        }
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                }
+            }
+
+            Divider().overlay(Darkroom.hairline)
+
+            Group {
+                Text("Interactive Phenotyping")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Darkroom.tertiary)
+
+                Button {
+                    showObjectActionsPopover = false
+                    model.predictCellPhenotypes()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "cpu")
+                        Text("Predict All Cells (Random Forest)")
+                        Spacer(minLength: 8)
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: canPredict, fill: true))
+                .disabled(!canPredict || model.isRunningPhenotypePrediction)
+                .help(model.cellPhenotypeTrainingHint)
+
+                if predCount > 0 {
+                    HStack(spacing: 6) {
+                        Button {
+                            showObjectActionsPopover = false
+                            model.jumpToNextUncertainCell()
+                        } label: {
+                            Label("Next Uncertain", systemImage: "scope")
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+
+                        Button("Clear Pred.") {
+                            showObjectActionsPopover = false
+                            model.clearPredictedCellClasses()
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true))
+                        .help("Keep \(manualCount) manual labels")
+                    }
+                } else if let savedModel = model.lastTrainedPhenotypeModel {
+                    Button {
+                        showObjectActionsPopover = false
+                        model.applyCellPhenotypeModel(savedModel)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "play.fill")
+                            Text(verbatim: "Apply Last Classifier (\(savedModel.trainingCount) cells)")
+                            Spacer(minLength: 8)
+                        }
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, active: true, fill: true))
+                    .disabled(model.activeMaskLayer == nil || model.isRunningPhenotypePrediction)
+                    .help("Apply active session classifier (\(savedModel.trainedClasses.count) classes, \(savedModel.trainingCount) training cells) to this mask layer")
+                } else {
+                    Text(verbatim: model.cellPhenotypeTrainingHint)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 6) {
+                    Button {
+                        showObjectActionsPopover = false
+                        model.saveCellPhenotypeModel()
+                    } label: {
+                        Label("Save Model…", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                    .disabled(model.lastActivePhenotypeResult?.trainedModel == nil && model.lastTrainedPhenotypeModel == nil)
+                    .help("Save trained Random Forest classifier as a portable .fgclassifier.json file")
+
+                    Button {
+                        showObjectActionsPopover = false
+                        model.loadAndApplyCellPhenotypeModel()
+                    } label: {
+                        Label("Load & Apply…", systemImage: "folder")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                    .disabled(model.activeMaskLayer == nil || model.isRunningPhenotypePrediction)
+                    .help("Load a .fgclassifier.json model and apply it to the active mask layer")
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 268)
+        .background(Darkroom.sidebar)
+        .preferredColorScheme(.dark)
+    }
+
+    private var contextualPhenotypeStrip: some View {
         let canPredict = model.canRunCellPhenotypePrediction
         let isPredicting = model.isRunningPhenotypePrediction
-        Button {
-            model.predictCellPhenotypes()
-        } label: {
-            if isPredicting {
-                HStack(spacing: 4) {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.72)
-                        .frame(width: 10, height: 10)
-                    Text(compact ? "Predict" : "Predict All")
+        let manualCount = model.manualCellLabelCountOnActiveLayer
+        let predCount = model.predictedCellCountOnActiveLayer
+        let oobText: String? = model.lastActivePhenotypeResult?.oobAccuracy.map {
+            "OOB \(Int(($0 * 100.0).rounded()))%"
+        }
+        let statusLine: String = {
+            if predCount > 0 {
+                let parts = ["\(manualCount) manual", "\(predCount) predicted", oobText].compactMap { $0 }
+                return parts.joined(separator: " · ")
+            }
+            return model.cellPhenotypeTrainingHint
+        }()
+        let topFeatHelp: String = {
+            guard let feats = model.lastActivePhenotypeResult?.topFeatures, !feats.isEmpty else {
+                return model.cellPhenotypeTrainingHint
+            }
+            let summary = feats.prefix(3).map { "\($0.name) (\(Int(($0.importance * 100).rounded()))%)" }.joined(separator: ", ")
+            return "Top features: \(summary)"
+        }()
+
+        return HStack(spacing: 8) {
+            Text(verbatim: statusLine)
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(Darkroom.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(topFeatHelp)
+
+            Spacer(minLength: 4)
+
+            Button {
+                model.predictCellPhenotypes()
+            } label: {
+                if isPredicting {
+                    HStack(spacing: 4) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.72)
+                            .frame(width: 10, height: 10)
+                        Text("Predict All")
+                    }
+                } else {
+                    Label("Predict All", systemImage: "cpu")
                 }
-            } else {
-                Label(compact ? "Predict" : "Predict All", systemImage: "cpu")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true, active: canPredict && !isPredicting))
+            .fixedSize()
+            .disabled(!canPredict || isPredicting)
+            .help(model.cellPhenotypeTrainingHint)
+
+            if predCount > 0 {
+                Button {
+                    model.jumpToNextUncertainCell()
+                } label: {
+                    Label("Next Uncertain", systemImage: "scope")
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+                .fixedSize()
+                .help("Jump to the most ambiguous predicted cell to verify or relabel it")
+
+                Button("Clear Pred.") {
+                    model.clearPredictedCellClasses()
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                .fixedSize()
+                .help("Clear predicted classes while keeping your \(manualCount) manual training label\(manualCount == 1 ? "" : "s")")
             }
         }
-        .buttonStyle(DarkroomButtonStyle(compact: true, prominent: canPredict && !isPredicting))
-        .fixedSize()
-        .disabled(!canPredict || isPredicting)
-        .help(model.cellPhenotypeTrainingHint)
-
-        if model.predictedCellCountOnActiveLayer > 0 {
-            Button {
-                model.jumpToNextUncertainCell()
-            } label: {
-                Label(compact ? "Uncertain" : "Next Uncertain", systemImage: "scope")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .fixedSize()
-            .help("Jump to the most ambiguous predicted cell to verify or relabel it")
-
-            let manualCount = model.manualCellLabelCountOnActiveLayer
-            Button {
-                model.clearPredictedCellClasses()
-            } label: {
-                Text(compact ? "Clear" : "Clear Pred.")
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
-            .fixedSize()
-            .help("Clear predicted classes while keeping your \(manualCount) manual training label\(manualCount == 1 ? "" : "s")")
-
-            if let res = model.lastActivePhenotypeResult, let oob = res.oobAccuracy {
-                let oobPct = Int((oob * 100.0).rounded())
-                let topFeatSummary = res.topFeatures.prefix(3).map { feat in
-                    "\(feat.name) (\(Int((feat.importance * 100.0).rounded()))%)"
-                }.joined(separator: ", ")
-                let oobHelp = topFeatSummary.isEmpty
-                    ? "Random Forest out-of-bag accuracy: \(oobPct)% (\(res.trainingCount) manual training cells)"
-                    : "Random Forest out-of-bag accuracy: \(oobPct)% (\(res.trainingCount) training cells) · Top features: \(topFeatSummary)"
-                Text(verbatim: "OOB \(oobPct)%")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(Darkroom.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.white.opacity(0.07)))
-                    .fixedSize()
-                    .help(oobHelp)
-            }
-        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Darkroom.sidebar.opacity(0.45))
     }
 
     private func scopeFallbackPill(_ text: String) -> some View {

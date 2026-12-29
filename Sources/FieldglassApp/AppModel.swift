@@ -1198,7 +1198,6 @@ final class AppModel {
     }
 
     func clearAllPhenotypeState() {
-        predictedCellIDsByLayer.removeAll()
         cellPredictionsByLayer.removeAll()
         lastPhenotypeResultByLayer.removeAll()
         phenotypeCursorByLayer.removeAll()
@@ -1245,14 +1244,15 @@ final class AppModel {
         maskLayers[idx].flaggedCellIDs.formUnion(newlyFlagged)
         let allFlagged = maskLayers[idx].flaggedCellIDs
         if let stats = lastMaskStats {
-            let predictedSet = predictedCellIDsByLayer[activeID] ?? []
+            let predictedSet = maskLayers[idx].predictedCellIDs
+            let predConfs = maskLayers[idx].predictedCellConfidences
             let predsByID = cellPredictionsByLayer[activeID] ?? [:]
             let activeClasses = maskLayers[idx].cellClasses
             let updated = stats.objects.map { obj -> MaskObjectStat in
                 let isFlag = allFlagged.contains(obj.id)
                 let resolvedClass = activeClasses[obj.id].map { counterClassName(for: $0) }
                 let isPred = (resolvedClass != nil) && predictedSet.contains(obj.id)
-                let conf: Double? = isPred ? predsByID[obj.id]?.confidence : nil
+                let conf: Double? = isPred ? (predsByID[obj.id]?.confidence ?? predConfs[obj.id]) : nil
                 guard isFlag != obj.isFlagged
                     || resolvedClass != obj.cellClass
                     || isPred != obj.isPredictedClass
@@ -1595,14 +1595,18 @@ final class AppModel {
     var cellCounterTarget: CellCounterTarget = .masks
     /// Active 1-based cell counter class (`1...8`).
     var activeCounterClass: Int = 1
+    /// Default labels for Multi-Class Cell Counter classes (`1...4`; classes `5...8` default to `"Class N"`).
+    static let defaultCounterClassNames: [Int: String] = [1: "Positive", 2: "Negative", 3: "Mitotic", 4: "Other"]
     /// Editable labels for Multi-Class Cell Counter classes (`1...8`).
-    var counterClassNames: [Int: String] = [1: "Positive", 2: "Negative", 3: "Mitotic", 4: "Other"]
+    var counterClassNames: [Int: String] = AppModel.defaultCounterClassNames
     /// Ordered history of cell-mask classification clicks for `⌫` / HUD Undo.
     @ObservationIgnored var cellCounterMaskHistory: [(layerID: UUID, cellID: UInt32, previousClass: Int?)] = []
-    /// Interactive Cell Phenotyping (Random Forest active learning) state keyed by mask layer ID.
-    var predictedCellIDsByLayer: [UUID: Set<UInt32>] = [:]
+    /// Interactive Cell Phenotyping (Random Forest active learning) session caches keyed by mask layer ID.
+    /// Authoritative predicted cell IDs and confidences live directly on `SegmentationMaskLayer`.
     var cellPredictionsByLayer: [UUID: [UInt32: CellPhenotypePrediction]] = [:]
     var lastPhenotypeResultByLayer: [UUID: CellPhenotypeClassificationResult] = [:]
+    /// Most recently trained or loaded portable classifier (persists across FOV switches in the same session).
+    var lastTrainedPhenotypeModel: TrainedCellPhenotypeModel? = nil
     var isRunningPhenotypePrediction: Bool = false
     @ObservationIgnored var phenotypeCursorByLayer: [UUID: Int] = [:]
     @ObservationIgnored var phenotypeRequestToken: Int = 0

@@ -6,7 +6,8 @@ import Foundation
 // `MaskObjectStat` features (morphology, per-channel fluorescence intensities, and spot counts).
 // Designed for interactive active learning: label 10–20 example cells across 2+ classes in
 // Cell Counter (Masks) mode, predict all remaining cells in < 30 ms, inspect out-of-bag accuracy
-// and top driving features, and jump straight to the most uncertain cells to refine the boundary.
+// and top driving features, jump straight to the most uncertain cells to refine the boundary,
+// and save portable `.fgclassifier.json` models to apply across FOV 2…80 by matching feature names.
 
 public struct CellPhenotypePrediction: Sendable, Equatable {
     public let cellID: UInt32
@@ -33,7 +34,7 @@ public struct CellPhenotypePrediction: Sendable, Equatable {
     }
 }
 
-public struct CellPhenotypeFeatureImportance: Sendable, Equatable {
+public struct CellPhenotypeFeatureImportance: Codable, Sendable, Equatable {
     public let name: String
     /// Normalized impurity-reduction importance summing to `1.0` across all features.
     public let importance: Double
@@ -41,6 +42,141 @@ public struct CellPhenotypeFeatureImportance: Sendable, Equatable {
     public init(name: String, importance: Double) {
         self.name = name
         self.importance = importance
+    }
+}
+
+/// Flat value-type CART decision tree node for stack-safe, portable JSON model serialization.
+public struct PhenotypeTreeNode: Codable, Sendable, Equatable {
+    public let featureIndex: Int        // -1 for leaf
+    public let threshold: Double
+    public let leftIndex: Int           // flat array index (-1 for leaf)
+    public let rightIndex: Int          // flat array index (-1 for leaf)
+    public let leafProbs: [Double]?     // length == trainedClasses.count
+
+    public init(
+        featureIndex: Int,
+        threshold: Double,
+        leftIndex: Int,
+        rightIndex: Int,
+        leafProbs: [Double]?
+    ) {
+        self.featureIndex = featureIndex
+        self.threshold = threshold
+        self.leftIndex = leftIndex
+        self.rightIndex = rightIndex
+        self.leafProbs = leafProbs
+    }
+
+    public static func leaf(_ probs: [Double]) -> PhenotypeTreeNode {
+        PhenotypeTreeNode(
+            featureIndex: -1,
+            threshold: 0,
+            leftIndex: -1,
+            rightIndex: -1,
+            leafProbs: probs
+        )
+    }
+}
+
+/// Portable, human-inspectable `.fgclassifier.json` Random Forest phenotype model.
+public struct TrainedCellPhenotypeModel: Codable, Sendable, Equatable {
+    public static let currentSchemaVersion = 1
+
+    public let schemaVersion: Int
+    public let createdAt: String
+    public let featureNames: [String]
+    public let trainedClasses: [Int]
+    public let classNames: [Int: String]
+    public let trainingCount: Int
+    public let oobAccuracy: Double?
+    public let topFeatures: [CellPhenotypeFeatureImportance]
+    public let trees: [[PhenotypeTreeNode]]
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, createdAt, featureNames, trainedClasses
+        case classNames, trainingCount, oobAccuracy, topFeatures, trees
+    }
+
+    public init(
+        schemaVersion: Int = TrainedCellPhenotypeModel.currentSchemaVersion,
+        createdAt: String = ISO8601DateFormatter().string(from: Date()),
+        featureNames: [String],
+        trainedClasses: [Int],
+        classNames: [Int: String] = [:],
+        trainingCount: Int,
+        oobAccuracy: Double?,
+        topFeatures: [CellPhenotypeFeatureImportance],
+        trees: [[PhenotypeTreeNode]]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.createdAt = createdAt
+        self.featureNames = featureNames
+        self.trainedClasses = trainedClasses
+        self.classNames = classNames
+        self.trainingCount = trainingCount
+        self.oobAccuracy = oobAccuracy
+        self.topFeatures = topFeatures
+        self.trees = trees
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        featureNames = try c.decode([String].self, forKey: .featureNames)
+        trainedClasses = try c.decode([Int].self, forKey: .trainedClasses)
+        if c.contains(.classNames), try !c.decodeNil(forKey: .classNames) {
+            if let rawMap = try? c.decode([String: String].self, forKey: .classNames) {
+                var parsed: [Int: String] = [:]
+                parsed.reserveCapacity(rawMap.count)
+                for (k, v) in rawMap {
+                    if let cls = Int(k) {
+                        parsed[cls] = v
+                    }
+                }
+                classNames = parsed
+            } else {
+                classNames = try c.decode([Int: String].self, forKey: .classNames)
+            }
+        } else {
+            classNames = [:]
+        }
+        trainingCount = try c.decode(Int.self, forKey: .trainingCount)
+        let rawOOB = try c.decodeIfPresent(Double.self, forKey: .oobAccuracy)
+        oobAccuracy = rawOOB.flatMap { $0.isFinite ? $0 : nil }
+        topFeatures = try c.decodeIfPresent([CellPhenotypeFeatureImportance].self, forKey: .topFeatures) ?? []
+        trees = try c.decode([[PhenotypeTreeNode]].self, forKey: .trees)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(featureNames, forKey: .featureNames)
+        try c.encode(trainedClasses, forKey: .trainedClasses)
+        let stringKeyedClassNames = Dictionary(uniqueKeysWithValues: classNames.map { (String($0.key), $0.value) })
+        try c.encode(stringKeyedClassNames, forKey: .classNames)
+        try c.encode(trainingCount, forKey: .trainingCount)
+        if let oob = oobAccuracy, oob.isFinite {
+            try c.encode(oob, forKey: .oobAccuracy)
+        }
+        try c.encode(topFeatures, forKey: .topFeatures)
+        try c.encode(trees, forKey: .trees)
+    }
+
+    /// Saves the model as pretty-printed, key-sorted portable `.fgclassifier.json`.
+    public func save(to url: URL) throws {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try enc.encode(self)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }
+
+    /// Loads a `.fgclassifier.json` model from disk.
+    public static func load(from url: URL) throws -> TrainedCellPhenotypeModel {
+        let data = try Data(contentsOf: url)
+        return try JSONDecoder().decode(TrainedCellPhenotypeModel.self, from: data)
     }
 }
 
@@ -58,6 +194,8 @@ public struct CellPhenotypeClassificationResult: Sendable, Equatable {
     /// Top driving features ranked by normalized Gini impurity decrease.
     public let topFeatures: [CellPhenotypeFeatureImportance]
     public let elapsedMs: Double
+    /// Portable trained Random Forest model that produced these predictions (can be saved as `.fgclassifier.json`).
+    public let trainedModel: TrainedCellPhenotypeModel?
 
     public init(
         predictionsByCellID: [UInt32: CellPhenotypePrediction],
@@ -66,7 +204,8 @@ public struct CellPhenotypeClassificationResult: Sendable, Equatable {
         trainedClasses: [Int],
         oobAccuracy: Double?,
         topFeatures: [CellPhenotypeFeatureImportance],
-        elapsedMs: Double
+        elapsedMs: Double,
+        trainedModel: TrainedCellPhenotypeModel? = nil
     ) {
         self.predictionsByCellID = predictionsByCellID
         self.uncertainCellOrder = uncertainCellOrder
@@ -75,6 +214,7 @@ public struct CellPhenotypeClassificationResult: Sendable, Equatable {
         self.oobAccuracy = oobAccuracy
         self.topFeatures = topFeatures
         self.elapsedMs = elapsedMs
+        self.trainedModel = trainedModel
     }
 }
 
@@ -82,6 +222,7 @@ public enum CellPhenotypeClassifierError: LocalizedError, Equatable, Sendable {
     case insufficientClasses(found: Int)
     case insufficientExamplesPerClass(classID: Int, count: Int)
     case noUnlabeledObjects
+    case incompatibleFeatures(missingFeatures: [String])
 
     public var errorDescription: String? {
         switch self {
@@ -93,6 +234,13 @@ public enum CellPhenotypeClassifierError: LocalizedError, Equatable, Sendable {
             return "Class \(classID) has only \(count) labeled cell — label at least 2 cells per class for reliable prediction."
         case .noUnlabeledObjects:
             return "All visible cells are already manually labeled."
+        case .incompatibleFeatures(let missingFeatures):
+            if missingFeatures.isEmpty {
+                return "This classifier model is incompatible with the current image's channels or features."
+            }
+            let preview = missingFeatures.prefix(3).joined(separator: ", ")
+            let more = missingFeatures.count > 3 ? " (+\(missingFeatures.count - 3) more)" : ""
+            return "Classifier is incompatible with this image — missing key features: \(preview)\(more)."
         }
     }
 }
@@ -118,43 +266,13 @@ public enum CellPhenotypeClassifier {
         }
     }
 
-    private final class TreeNode {
-        let featureIndex: Int
-        let threshold: Double
-        let left: TreeNode?
-        let right: TreeNode?
-        let leafProbs: [Double]? // length == numClasses
-
-        init(leafProbs: [Double]) {
-            self.featureIndex = -1
-            self.threshold = 0
-            self.left = nil
-            self.right = nil
-            self.leafProbs = leafProbs
-        }
-
-        init(featureIndex: Int, threshold: Double, left: TreeNode, right: TreeNode) {
-            self.featureIndex = featureIndex
-            self.threshold = threshold
-            self.left = left
-            self.right = right
-            self.leafProbs = nil
-        }
-
-        func predict(_ features: [Double]) -> [Double] {
-            var node = self
-            while let probs = node.leafProbs == nil ? Optional<Bool>.some(true) : nil {
-                _ = probs
-                let goLeft = features[node.featureIndex] <= node.threshold
-                if let next = goLeft ? node.left : node.right {
-                    node = next
-                } else {
-                    break
-                }
-            }
-            return node.leafProbs ?? []
-        }
-    }
+    private static let channelMetricSuffixes: [String] = [
+        " Mean",
+        " SD",
+        " Median",
+        " IntDen",
+        " Spots"
+    ]
 
     /// Extracts a consistent numeric feature table for all objects in `summary`.
     public static func extractFeatureMatrix(
@@ -226,23 +344,21 @@ public enum CellPhenotypeClassifier {
         return (names, vectors)
     }
 
-    /// Trains a deterministic Random Forest on `manualLabels` (`cellID -> class 1...8`) and predicts
-    /// class labels + confidence + uncertainty for every remaining unlabeled cell in `summary`.
-    public static func trainAndPredict(
+    /// Trains a deterministic, portable Random Forest model on `manualLabels` (`cellID -> class 1...8`).
+    public static func train(
         summary: MaskStatsSummary,
         manualLabels: [UInt32: Int],
+        classNames: [Int: String] = [:],
         treeCount: Int = 64,
         maxDepth: Int = 8,
         minSamplesLeaf: Int = 1,
         seed: UInt64 = 0xF1E1D61A55000001
-    ) throws -> CellPhenotypeClassificationResult {
-        let t0 = CFAbsoluteTimeGetCurrent()
+    ) throws -> TrainedCellPhenotypeModel {
         let (featureNames, vectors) = extractFeatureMatrix(from: summary)
         let numFeatures = featureNames.count
 
         var trainIndices: [Int] = []
         var trainRawClasses: [Int] = []
-        var unlabeledIndices: [Int] = []
         var countByClass: [Int: Int] = [:]
 
         for (idx, obj) in summary.objects.enumerated() {
@@ -250,8 +366,6 @@ public enum CellPhenotypeClassifier {
                 trainIndices.append(idx)
                 trainRawClasses.append(cls)
                 countByClass[cls, default: 0] += 1
-            } else {
-                unlabeledIndices.append(idx)
             }
         }
 
@@ -264,9 +378,6 @@ public enum CellPhenotypeClassifier {
             if cnt < 2 {
                 throw CellPhenotypeClassifierError.insufficientExamplesPerClass(classID: cls, count: cnt)
             }
-        }
-        guard !unlabeledIndices.isEmpty else {
-            throw CellPhenotypeClassifierError.noUnlabeledObjects
         }
 
         let numClasses = trainedClasses.count
@@ -295,7 +406,7 @@ public enum CellPhenotypeClassifier {
         var oobVoteSums = Array(repeating: [Double](repeating: 0.0, count: numClasses), count: nTrain)
         var oobVoteCounts = [Int](repeating: 0, count: nTrain)
 
-        var trees: [TreeNode] = []
+        var trees: [[PhenotypeTreeNode]] = []
         trees.reserveCapacity(safeTrees)
 
         for _ in 0..<safeTrees {
@@ -319,7 +430,9 @@ public enum CellPhenotypeClassifier {
                 inBag[picked] = true
             }
 
-            let root = buildTree(
+            var treeNodes: [PhenotypeTreeNode] = []
+            treeNodes.reserveCapacity(max(1, nTrain * 2))
+            _ = buildTree(
                 sampleIndices: sampleIndices,
                 trainX: trainX,
                 trainY: trainY,
@@ -331,12 +444,13 @@ public enum CellPhenotypeClassifier {
                 maxDepth: maxDepth,
                 minSamplesLeaf: max(1, minSamplesLeaf),
                 rng: &rng,
-                importances: &featureImportances
+                importances: &featureImportances,
+                nodes: &treeNodes
             )
-            trees.append(root)
+            trees.append(treeNodes)
 
             for i in 0..<nTrain where !inBag[i] {
-                let probs = root.predict(trainX[i])
+                let probs = predictTree(treeNodes, features: trainX[i])
                 if probs.count == numClasses {
                     for c in 0..<numClasses {
                         oobVoteSums[i][c] += probs[c]
@@ -363,42 +477,163 @@ public enum CellPhenotypeClassifier {
         }
         let oobAccuracy: Double? = oobTotal >= 2 ? Double(oobCorrect) / Double(oobTotal) : nil
 
-        // Predict every unlabeled object by averaging tree posterior distributions.
-        let invTrees = 1.0 / Double(trees.count)
+        // Normalize feature importances.
+        let impSum = featureImportances.reduce(0.0, +)
+        let rankedFeatures: [CellPhenotypeFeatureImportance] = (0..<numFeatures)
+            .map { i in
+                CellPhenotypeFeatureImportance(
+                    name: featureNames[i],
+                    importance: impSum > 1e-12 ? featureImportances[i] / impSum : 0.0
+                )
+            }
+            .filter { $0.importance > 1e-4 }
+            .sorted { $0.importance > $1.importance }
+
+        var storedClassNames: [Int: String] = [:]
+        for cls in trainedClasses {
+            if let name = classNames[cls]?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                storedClassNames[cls] = name
+            }
+        }
+
+        return TrainedCellPhenotypeModel(
+            schemaVersion: TrainedCellPhenotypeModel.currentSchemaVersion,
+            createdAt: ISO8601DateFormatter().string(from: Date()),
+            featureNames: featureNames,
+            trainedClasses: trainedClasses,
+            classNames: storedClassNames,
+            trainingCount: nTrain,
+            oobAccuracy: oobAccuracy,
+            topFeatures: Array(rankedFeatures.prefix(5)),
+            trees: trees
+        )
+    }
+
+    /// Applies a trained portable `TrainedCellPhenotypeModel` to `summary`, mapping feature columns by
+    /// exact name or normalized channel/wavelength fallback and predicting every object not in `manualLabels`.
+    public static func predict(
+        using model: TrainedCellPhenotypeModel,
+        summary: MaskStatsSummary,
+        manualLabels: [UInt32: Int] = [:]
+    ) throws -> CellPhenotypeClassificationResult {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        guard !model.trees.isEmpty, !model.trainedClasses.isEmpty, !model.featureNames.isEmpty else {
+            throw CellPhenotypeClassifierError.incompatibleFeatures(missingFeatures: ["Model contains no trained trees"])
+        }
+
+        let (targetFeatureNames, targetVectors) = extractFeatureMatrix(from: summary)
+        let isIdentityMapping = (targetFeatureNames == model.featureNames)
+
+        var columnMap: [Int?] = []
+        if !isIdentityMapping {
+            columnMap = mapModelFeatures(model.featureNames, toTargetFeatures: targetFeatureNames)
+
+            // Verify compatibility against the model's top driving features (falling back to used split features).
+            let keyFeatureNames: [String] = {
+                if !model.topFeatures.isEmpty {
+                    return model.topFeatures.map(\.name)
+                }
+                var usedIndices = Set<Int>()
+                for tree in model.trees {
+                    for node in tree where node.leafProbs == nil && node.featureIndex >= 0 && node.featureIndex < model.featureNames.count {
+                        usedIndices.insert(node.featureIndex)
+                    }
+                }
+                if !usedIndices.isEmpty {
+                    return usedIndices.sorted().map { model.featureNames[$0] }
+                }
+                return model.featureNames
+            }()
+
+            var modelIndexByName: [String: Int] = [:]
+            modelIndexByName.reserveCapacity(model.featureNames.count)
+            for (idx, name) in model.featureNames.enumerated() where modelIndexByName[name] == nil {
+                modelIndexByName[name] = idx
+            }
+
+            var matchedKeyCount = 0
+            var missingKeyFeatures: [String] = []
+            for keyName in keyFeatureNames {
+                let matched: Bool
+                if let mIdx = modelIndexByName[keyName] {
+                    matched = (columnMap[mIdx] != nil)
+                } else {
+                    matched = (mapModelFeatures([keyName], toTargetFeatures: targetFeatureNames).first ?? nil) != nil
+                }
+                if matched {
+                    matchedKeyCount += 1
+                } else {
+                    missingKeyFeatures.append(keyName)
+                }
+            }
+            if !keyFeatureNames.isEmpty && matchedKeyCount * 2 < keyFeatureNames.count {
+                throw CellPhenotypeClassifierError.incompatibleFeatures(missingFeatures: missingKeyFeatures)
+            }
+        }
+
+        var unlabeledIndices: [Int] = []
+        unlabeledIndices.reserveCapacity(summary.objects.count)
+        for (idx, obj) in summary.objects.enumerated() {
+            if let cls = manualLabels[obj.id], (1...8).contains(cls) {
+                continue
+            }
+            unlabeledIndices.append(idx)
+        }
+        guard !unlabeledIndices.isEmpty else {
+            throw CellPhenotypeClassifierError.noUnlabeledObjects
+        }
+
+        let numClasses = model.trainedClasses.count
+        let modelFeatureCount = model.featureNames.count
         var predictions: [UInt32: CellPhenotypePrediction] = [:]
         predictions.reserveCapacity(unlabeledIndices.count)
 
         var uncertaintyList: [(cellID: UInt32, uncertainty: Double)] = []
         uncertaintyList.reserveCapacity(unlabeledIndices.count)
 
+        var mappedFeat = isIdentityMapping ? [] : [Double](repeating: 0.0, count: modelFeatureCount)
+
         for objIdx in unlabeledIndices {
             let obj = summary.objects[objIdx]
-            let feat = vectors[objIdx]
-            var avg = [Double](repeating: 0.0, count: numClasses)
-            for tree in trees {
-                let p = tree.predict(feat)
-                if p.count == numClasses {
-                    for c in 0..<numClasses { avg[c] += p[c] }
+            let rawFeat = targetVectors[objIdx]
+            if !isIdentityMapping {
+                for mIdx in 0..<modelFeatureCount {
+                    if let tIdx = columnMap[mIdx], tIdx < rawFeat.count {
+                        mappedFeat[mIdx] = rawFeat[tIdx]
+                    } else {
+                        mappedFeat[mIdx] = 0.0
+                    }
                 }
             }
+
+            var avg = [Double](repeating: 0.0, count: numClasses)
+            var validTrees = 0
+            for tree in model.trees {
+                let p = predictTree(tree, features: isIdentityMapping ? rawFeat : mappedFeat)
+                if p.count == numClasses {
+                    for c in 0..<numClasses { avg[c] += p[c] }
+                    validTrees += 1
+                }
+            }
+            let invTrees = validTrees > 0 ? (1.0 / Double(validTrees)) : 0.0
+
             var bestSlot = 0
             var bestProb = -1.0
             var probMap: [Int: Double] = [:]
             probMap.reserveCapacity(numClasses)
             for c in 0..<numClasses {
                 let p = avg[c] * invTrees
-                probMap[trainedClasses[c]] = p
+                probMap[model.trainedClasses[c]] = p
                 if p > bestProb {
                     bestProb = p
                     bestSlot = c
                 }
             }
             let clampedConf = min(1.0, max(0.0, bestProb))
-            // Margin-aware uncertainty combining `1 - maxProb` so ties rank first for active learning.
             let uncertainty = max(0.0, min(1.0, 1.0 - clampedConf))
             predictions[obj.id] = CellPhenotypePrediction(
                 cellID: obj.id,
-                predictedClass: trainedClasses[bestSlot],
+                predictedClass: model.trainedClasses[bestSlot],
                 confidence: clampedConf,
                 uncertainty: uncertainty,
                 classProbabilities: probMap
@@ -413,31 +648,180 @@ public enum CellPhenotypeClassifier {
             return lhs.cellID < rhs.cellID
         }
 
-        // Normalize feature importances.
-        let impSum = featureImportances.reduce(0.0, +)
-        let rankedFeatures: [CellPhenotypeFeatureImportance] = (0..<numFeatures)
-            .map { i in
-                CellPhenotypeFeatureImportance(
-                    name: featureNames[i],
-                    importance: impSum > 1e-12 ? featureImportances[i] / impSum : 0.0
-                )
-            }
-            .filter { $0.importance > 1e-4 }
-            .sorted { $0.importance > $1.importance }
-
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         return CellPhenotypeClassificationResult(
             predictionsByCellID: predictions,
             uncertainCellOrder: uncertaintyList.map(\.cellID),
-            trainingCount: nTrain,
-            trainedClasses: trainedClasses,
-            oobAccuracy: oobAccuracy,
-            topFeatures: Array(rankedFeatures.prefix(5)),
-            elapsedMs: elapsedMs
+            trainingCount: model.trainingCount,
+            trainedClasses: model.trainedClasses,
+            oobAccuracy: model.oobAccuracy,
+            topFeatures: model.topFeatures,
+            elapsedMs: elapsedMs,
+            trainedModel: model
         )
     }
 
-    // MARK: - Recursive Gini CART Builder
+    /// Trains a deterministic Random Forest on `manualLabels` (`cellID -> class 1...8`) and predicts
+    /// class labels + confidence + uncertainty for every remaining unlabeled cell in `summary`.
+    public static func trainAndPredict(
+        summary: MaskStatsSummary,
+        manualLabels: [UInt32: Int],
+        classNames: [Int: String] = [:],
+        treeCount: Int = 64,
+        maxDepth: Int = 8,
+        minSamplesLeaf: Int = 1,
+        seed: UInt64 = 0xF1E1D61A55000001
+    ) throws -> CellPhenotypeClassificationResult {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let model = try train(
+            summary: summary,
+            manualLabels: manualLabels,
+            classNames: classNames,
+            treeCount: treeCount,
+            maxDepth: maxDepth,
+            minSamplesLeaf: minSamplesLeaf,
+            seed: seed
+        )
+        let predicted = try predict(
+            using: model,
+            summary: summary,
+            manualLabels: manualLabels
+        )
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        return CellPhenotypeClassificationResult(
+            predictionsByCellID: predicted.predictionsByCellID,
+            uncertainCellOrder: predicted.uncertainCellOrder,
+            trainingCount: predicted.trainingCount,
+            trainedClasses: predicted.trainedClasses,
+            oobAccuracy: predicted.oobAccuracy,
+            topFeatures: predicted.topFeatures,
+            elapsedMs: elapsedMs,
+            trainedModel: model
+        )
+    }
+
+    // MARK: - Feature Name Alignment Helpers
+
+    private static func normalizedFeatureKey(_ name: String) -> String {
+        var out = ""
+        out.reserveCapacity(name.count)
+        for ch in name.lowercased() {
+            if ch.isWhitespace || ch == "_" || ch == "-" { continue }
+            out.append(ch)
+        }
+        return out
+    }
+
+    private static func wavelengthMetricKey(_ featureName: String) -> String? {
+        for suffix in channelMetricSuffixes {
+            if featureName.hasSuffix(suffix) {
+                let prefix = String(featureName.dropLast(suffix.count))
+                if let nm = extractWavelengthNm(from: prefix) {
+                    return "\(nm)|\(suffix.trimmingCharacters(in: .whitespaces).lowercased())"
+                }
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private static func extractWavelengthNm(from channelLabel: String) -> Int? {
+        let chars = Array(channelLabel.lowercased())
+        var idx = 0
+        var fallbackCandidate: Int? = nil
+        while idx < chars.count {
+            if chars[idx].isNumber {
+                let start = idx
+                while idx < chars.count && chars[idx].isNumber {
+                    idx += 1
+                }
+                let digits = String(chars[start..<idx])
+                if digits.count == 3, let val = Int(digits), (300...999).contains(val) {
+                    // Check if immediately followed (after optional spaces) by "nm".
+                    var probe = idx
+                    while probe < chars.count && chars[probe].isWhitespace { probe += 1 }
+                    if probe + 1 < chars.count && chars[probe] == "n" && chars[probe + 1] == "m" {
+                        return val
+                    }
+                    if fallbackCandidate == nil {
+                        fallbackCandidate = val
+                    }
+                }
+            } else {
+                idx += 1
+            }
+        }
+        return fallbackCandidate
+    }
+
+    private static func mapModelFeatures(
+        _ modelFeatures: [String],
+        toTargetFeatures targetFeatures: [String]
+    ) -> [Int?] {
+        var exactMap: [String: Int] = [:]
+        exactMap.reserveCapacity(targetFeatures.count)
+        var normMap: [String: Int] = [:]
+        normMap.reserveCapacity(targetFeatures.count)
+        var normCounts: [String: Int] = [:]
+        var waveMap: [String: Int] = [:]
+        var waveCounts: [String: Int] = [:]
+
+        for (idx, name) in targetFeatures.enumerated() {
+            if exactMap[name] == nil {
+                exactMap[name] = idx
+            }
+            let norm = normalizedFeatureKey(name)
+            normCounts[norm, default: 0] += 1
+            if normMap[norm] == nil {
+                normMap[norm] = idx
+            }
+            if let wk = wavelengthMetricKey(name) {
+                waveCounts[wk, default: 0] += 1
+                if waveMap[wk] == nil {
+                    waveMap[wk] = idx
+                }
+            }
+        }
+
+        return modelFeatures.map { mName in
+            if let exact = exactMap[mName] {
+                return exact
+            }
+            let norm = normalizedFeatureKey(mName)
+            if normCounts[norm] == 1, let mapped = normMap[norm] {
+                return mapped
+            }
+            if let wk = wavelengthMetricKey(mName), waveCounts[wk] == 1, let mapped = waveMap[wk] {
+                return mapped
+            }
+            return nil
+        }
+    }
+
+    // MARK: - Flat CART Inference & Recursive Gini Builder
+
+    private static func predictTree(_ nodes: [PhenotypeTreeNode], features: [Double]) -> [Double] {
+        guard !nodes.isEmpty else { return [] }
+        var idx = 0
+        var steps = 0
+        let maxSteps = nodes.count
+        while idx >= 0 && idx < nodes.count && steps < maxSteps {
+            let node = nodes[idx]
+            if let probs = node.leafProbs {
+                return probs
+            }
+            guard node.featureIndex >= 0 && node.featureIndex < features.count else {
+                break
+            }
+            let nextIdx = features[node.featureIndex] <= node.threshold ? node.leftIndex : node.rightIndex
+            guard nextIdx >= 0 && nextIdx < nodes.count && nextIdx != idx else {
+                break
+            }
+            idx = nextIdx
+            steps += 1
+        }
+        return nodes[idx].leafProbs ?? []
+    }
 
     private static func weightedLeafProbs(
         sampleIndices: [Int],
@@ -466,6 +850,7 @@ public enum CellPhenotypeClassifier {
         return (probs, total, max(0.0, 1.0 - sumSq))
     }
 
+    @discardableResult
     private static func buildTree(
         sampleIndices: [Int],
         trainX: [[Double]],
@@ -478,8 +863,9 @@ public enum CellPhenotypeClassifier {
         maxDepth: Int,
         minSamplesLeaf: Int,
         rng: inout SplitMix64,
-        importances: inout [Double]
-    ) -> TreeNode {
+        importances: inout [Double],
+        nodes: inout [PhenotypeTreeNode]
+    ) -> Int {
         let leaf = weightedLeafProbs(
             sampleIndices: sampleIndices,
             trainY: trainY,
@@ -487,7 +873,9 @@ public enum CellPhenotypeClassifier {
             numClasses: numClasses
         )
         if depth >= maxDepth || sampleIndices.count < minSamplesLeaf * 2 || leaf.gini <= 1e-9 || numFeatures == 0 {
-            return TreeNode(leafProbs: leaf.probs)
+            let idx = nodes.count
+            nodes.append(.leaf(leaf.probs))
+            return idx
         }
 
         // Partial Fisher-Yates feature subsample of size `mTry`.
@@ -558,7 +946,9 @@ public enum CellPhenotypeClassifier {
         }
 
         guard bestFeature >= 0 else {
-            return TreeNode(leafProbs: leaf.probs)
+            let idx = nodes.count
+            nodes.append(.leaf(leaf.probs))
+            return idx
         }
 
         var leftIndices: [Int] = []
@@ -573,12 +963,22 @@ public enum CellPhenotypeClassifier {
             }
         }
         guard !leftIndices.isEmpty, !rightIndices.isEmpty else {
-            return TreeNode(leafProbs: leaf.probs)
+            let idx = nodes.count
+            nodes.append(.leaf(leaf.probs))
+            return idx
         }
 
         importances[bestFeature] += bestGain * leaf.totalWeight
 
-        let leftNode = buildTree(
+        let nodeIndex = nodes.count
+        nodes.append(PhenotypeTreeNode(
+            featureIndex: bestFeature,
+            threshold: bestThreshold,
+            leftIndex: -1,
+            rightIndex: -1,
+            leafProbs: nil
+        ))
+        let leftIndex = buildTree(
             sampleIndices: leftIndices,
             trainX: trainX,
             trainY: trainY,
@@ -590,9 +990,10 @@ public enum CellPhenotypeClassifier {
             maxDepth: maxDepth,
             minSamplesLeaf: minSamplesLeaf,
             rng: &rng,
-            importances: &importances
+            importances: &importances,
+            nodes: &nodes
         )
-        let rightNode = buildTree(
+        let rightIndex = buildTree(
             sampleIndices: rightIndices,
             trainX: trainX,
             trainY: trainY,
@@ -604,8 +1005,16 @@ public enum CellPhenotypeClassifier {
             maxDepth: maxDepth,
             minSamplesLeaf: minSamplesLeaf,
             rng: &rng,
-            importances: &importances
+            importances: &importances,
+            nodes: &nodes
         )
-        return TreeNode(featureIndex: bestFeature, threshold: bestThreshold, left: leftNode, right: rightNode)
+        nodes[nodeIndex] = PhenotypeTreeNode(
+            featureIndex: bestFeature,
+            threshold: bestThreshold,
+            leftIndex: leftIndex,
+            rightIndex: rightIndex,
+            leafProbs: nil
+        )
+        return nodeIndex
     }
 }

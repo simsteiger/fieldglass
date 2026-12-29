@@ -151,6 +151,8 @@ public struct ConditionGroupSummary: Identifiable, Equatable, Sendable {
     public let statisticalUnit: BatchStatUnit
     public let fovCount: Int
     public let replicateMeans: [ReplicateGroupMean]
+    /// Number of FOVs in this condition excluded from biological-replicate stats because they lacked a replicate label.
+    public let unassignedFOVCount: Int
 
     public init(
         condition: String,
@@ -166,7 +168,8 @@ public struct ConditionGroupSummary: Identifiable, Equatable, Sendable {
         maxVal: Double,
         statisticalUnit: BatchStatUnit = .fov,
         fovCount: Int? = nil,
-        replicateMeans: [ReplicateGroupMean] = []
+        replicateMeans: [ReplicateGroupMean] = [],
+        unassignedFOVCount: Int = 0
     ) {
         self.id = condition
         self.condition = condition
@@ -183,6 +186,7 @@ public struct ConditionGroupSummary: Identifiable, Equatable, Sendable {
         self.statisticalUnit = statisticalUnit
         self.fovCount = fovCount ?? n
         self.replicateMeans = replicateMeans
+        self.unassignedFOVCount = unassignedFOVCount
     }
 }
 
@@ -1279,37 +1283,58 @@ public enum BatchQCEngine {
             effectiveUnit = conditionsWithMultipleAssignedReps >= 2 ? .biologicalReplicate : .fov
         }
 
-        let unassignedReplicateLabel = "Rep ? (unassigned)"
-
         let groups: [ConditionGroupSummary] = orderedConditions.compactMap { cond in
             guard let entries = bucketed[cond], !entries.isEmpty else { return nil }
-            let totalFOVCount = entries.count
+            let unassignedCount = unassignedCountByCond[cond] ?? 0
 
             let vals: [Double]
             let repMeans: [ReplicateGroupMean]
+            let includedFOVCount: Int
             if effectiveUnit == .biologicalReplicate {
+                // Strictly include ONLY named biological replicates — NEVER fabricate a synthetic
+                // biological replicate from unassigned FOVs (which would inflate N and distort p-values).
                 var byRep: [String: [Double]] = [:]
                 for item in entries {
-                    let repKey = item.replicate ?? unassignedReplicateLabel
+                    guard let repKey = item.replicate else { continue }
                     byRep[repKey, default: []].append(item.value)
                 }
                 let sortedRepKeys = byRep.keys.sorted { lhs, rhs in
-                    if lhs == unassignedReplicateLabel { return false }
-                    if rhs == unassignedReplicateLabel { return true }
-                    return lhs.localizedStandardCompare(rhs) == .orderedAscending
+                    lhs.localizedStandardCompare(rhs) == .orderedAscending
                 }
                 repMeans = sortedRepKeys.compactMap { repKey in
                     guard let repVals = byRep[repKey], !repVals.isEmpty else { return nil }
                     let repMean = repVals.reduce(0.0, +) / Double(repVals.count)
                     return ReplicateGroupMean(replicate: repKey, fovCount: repVals.count, mean: repMean)
                 }
+                includedFOVCount = repMeans.reduce(0) { $0 + $1.fovCount }
                 vals = repMeans.map(\.mean)
             } else {
                 repMeans = []
+                includedFOVCount = entries.count
                 vals = entries.map(\.value)
             }
 
-            guard !vals.isEmpty else { return nil }
+            guard !vals.isEmpty else {
+                // Preserve group presence with n = 0 when requested biologicalReplicate mode has only unassigned FOVs.
+                guard effectiveUnit == .biologicalReplicate else { return nil }
+                return ConditionGroupSummary(
+                    condition: cond,
+                    n: 0,
+                    values: [],
+                    mean: 0,
+                    sd: 0,
+                    sem: 0,
+                    median: 0,
+                    q25: 0,
+                    q75: 0,
+                    minVal: 0,
+                    maxVal: 0,
+                    statisticalUnit: effectiveUnit,
+                    fovCount: 0,
+                    replicateMeans: [],
+                    unassignedFOVCount: unassignedCount
+                )
+            }
             let n = vals.count
             let sorted = vals.sorted()
             let mean = vals.reduce(0.0, +) / Double(n)
@@ -1341,8 +1366,9 @@ public enum BatchQCEngine {
                 minVal: sorted.first ?? 0.0,
                 maxVal: sorted.last ?? 0.0,
                 statisticalUnit: effectiveUnit,
-                fovCount: totalFOVCount,
-                replicateMeans: repMeans
+                fovCount: includedFOVCount,
+                replicateMeans: repMeans,
+                unassignedFOVCount: effectiveUnit == .biologicalReplicate ? unassignedCount : 0
             )
         }
 
@@ -1391,8 +1417,9 @@ public enum BatchQCEngine {
                         } else {
                             welch = welchTTest(groupA: gA.values, groupB: gB.values)
                             mwu = mannWhitneyUTest(groupA: gA.values, groupB: gB.values)
-                            if unassignedA > 0 || unassignedB > 0 {
-                                warning = "Some FOVs lack replicate labels and were pooled into '\(unassignedReplicateLabel)'; assign Rep/Exp/Well labels to all FOVs."
+                            let excludedUnassigned = unassignedA + unassignedB
+                            if excludedUnassigned > 0 {
+                                warning = "Excluded \(excludedUnassigned) FOV\(excludedUnassigned == 1 ? "" : "s") without a replicate label from biological-replicate statistics (assign Rep/Exp/Well labels to include them)."
                             } else {
                                 warning = nil
                             }

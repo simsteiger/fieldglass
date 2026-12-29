@@ -323,6 +323,8 @@ extension AppModel {
                     let curationChanged = (prev.excludedCellIDs != layer.excludedCellIDs)
                         || (prev.flaggedCellIDs != layer.flaggedCellIDs)
                         || (prev.cellClasses != layer.cellClasses)
+                        || (prev.predictedCellIDs != layer.predictedCellIDs)
+                        || (prev.predictedCellConfidences != layer.predictedCellConfidences)
                     if pixelsChanged || curationChanged {
                         dirtyMaskLayerIDs.insert(layer.id)
                         maskLayerEditGenerations[layer.id, default: 0] &+= 1

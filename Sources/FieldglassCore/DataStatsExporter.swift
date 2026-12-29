@@ -800,7 +800,15 @@ public enum DataStatsExporter {
         let classSig: String = layer.cellClasses.isEmpty
             ? ""
             : "|cc=" + layer.cellClasses.keys.sorted().map { "\($0):\(layer.cellClasses[$0]!)" }.joined(separator: ",")
-        return "\(layer.id.uuidString)|\(layer.name)|\(layer.objectCount)|ex=\(excludedSig)|fl=\(flaggedSig)|raw=\(showRaw ? 1 : 0)|gen=\(imagePixelGeneration)|st=\(stackSig)|pxX=\(pxXSig)|pxY=\(pxYSig)|cur=\(spotCurationVersion)|chThr=\(chThrSig)|pt=\(ptSig)|bg=\(bgSig)|ch=\(chLabels)|sp=\(spotSig)\(classSig)"
+        let predSig: String = layer.predictedCellIDs.isEmpty
+            ? ""
+            : "|pc=" + layer.predictedCellIDs.sorted().map { cid in
+                if let conf = layer.predictedCellConfidences[cid], conf.isFinite {
+                    return String(format: "%u:%.3f", cid, conf)
+                }
+                return "\(cid)"
+            }.joined(separator: ",")
+        return "\(layer.id.uuidString)|\(layer.name)|\(layer.objectCount)|ex=\(excludedSig)|fl=\(flaggedSig)|raw=\(showRaw ? 1 : 0)|gen=\(imagePixelGeneration)|st=\(stackSig)|pxX=\(pxXSig)|pxY=\(pxYSig)|cur=\(spotCurationVersion)|chThr=\(chThrSig)|pt=\(ptSig)|bg=\(bgSig)|ch=\(chLabels)|sp=\(spotSig)\(classSig)\(predSig)"
     }
 
     private static func isROIMeasurementsCacheFresh(
@@ -1100,7 +1108,9 @@ public enum DataStatsExporter {
                 flaggedIDs: layer.flaggedCellIDs,
                 backgroundMeanByChannel: bgMeansOpt,
                 cellClasses: layer.cellClasses,
-                counterClassNames: input.counterClassNames
+                counterClassNames: input.counterClassNames,
+                predictedCellIDs: layer.predictedCellIDs,
+                predictedCellConfidences: layer.predictedCellConfidences
             )
         }
         return MaskStatsEngine.extract(
@@ -1115,7 +1125,9 @@ public enum DataStatsExporter {
             flaggedIDs: layer.flaggedCellIDs,
             backgroundMeanByChannel: bgMeansOpt,
             cellClasses: layer.cellClasses,
-            counterClassNames: input.counterClassNames
+            counterClassNames: input.counterClassNames,
+            predictedCellIDs: layer.predictedCellIDs,
+            predictedCellConfidences: layer.predictedCellConfidences
         )
     }
 
@@ -1124,13 +1136,24 @@ public enum DataStatsExporter {
         layer: SegmentationMaskLayer,
         counterClassNames: [Int: String]
     ) -> MaskStatsSummary {
-        let hasExistingClass = summary.objects.contains { $0.cellClass != nil }
-        guard !layer.cellClasses.isEmpty || hasExistingClass else { return summary }
+        let hasExistingAnnotation = summary.objects.contains {
+            $0.cellClass != nil || $0.isPredictedClass || $0.cellClassConfidence != nil
+        }
+        guard !layer.cellClasses.isEmpty || !layer.predictedCellIDs.isEmpty || hasExistingAnnotation else {
+            return summary
+        }
         let updated = summary.objects.map { obj -> MaskObjectStat in
+            let hasClass = layer.cellClasses[obj.id] != nil
             let resolved: String? = layer.cellClasses[obj.id].map { cls in
                 CellCounterClassSummary.resolvedClassName(forClass: cls, customClassNames: counterClassNames)
             }
-            if resolved == obj.cellClass { return obj }
+            let isPredicted = hasClass && layer.predictedCellIDs.contains(obj.id)
+            let confidence: Double? = isPredicted ? layer.predictedCellConfidences[obj.id] : nil
+            if resolved == obj.cellClass
+                && isPredicted == obj.isPredictedClass
+                && confidence == obj.cellClassConfidence {
+                return obj
+            }
             return MaskObjectStat(
                 id: obj.id,
                 layerName: obj.layerName,
@@ -1146,7 +1169,10 @@ public enum DataStatsExporter {
                 channels: obj.channels,
                 isFlagged: obj.isFlagged,
                 perimeterUm: obj.perimeterUm,
-                cellClass: resolved
+                cellClass: resolved,
+                touchesBorder: obj.touchesBorder,
+                isPredictedClass: isPredicted,
+                cellClassConfidence: confidence
             )
         }
         return MaskStatsSummary(
@@ -1654,7 +1680,10 @@ public enum DataStatsExporter {
                 channels: newChs,
                 isFlagged: obj.isFlagged,
                 perimeterUm: obj.perimeterUm,
-                cellClass: obj.cellClass
+                cellClass: obj.cellClass,
+                touchesBorder: obj.touchesBorder,
+                isPredictedClass: obj.isPredictedClass,
+                cellClassConfidence: obj.cellClassConfidence
             )
         }
         return MaskStatsSummary(

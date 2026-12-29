@@ -14,15 +14,89 @@ struct MaskCurationSidecar: Codable, Sendable, Equatable {
     let excludedCellIDs: [UInt32]
     let flaggedCellIDs: [UInt32]
     let cellClasses: [UInt32: Int]?
+    let predictedCellIDs: [UInt32]?
+    let predictedCellConfidences: [UInt32: Double]?
+
+    private enum CodingKeys: String, CodingKey {
+        case excludedCellIDs, flaggedCellIDs, cellClasses
+        case predictedCellIDs, predictedCellConfidences
+    }
 
     init(
         excludedCellIDs: [UInt32],
         flaggedCellIDs: [UInt32],
-        cellClasses: [UInt32: Int]? = nil
+        cellClasses: [UInt32: Int]? = nil,
+        predictedCellIDs: [UInt32]? = nil,
+        predictedCellConfidences: [UInt32: Double]? = nil
     ) {
         self.excludedCellIDs = excludedCellIDs
         self.flaggedCellIDs = flaggedCellIDs
         self.cellClasses = cellClasses
+        self.predictedCellIDs = predictedCellIDs
+        self.predictedCellConfidences = predictedCellConfidences
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        excludedCellIDs = try c.decodeIfPresent([UInt32].self, forKey: .excludedCellIDs) ?? []
+        flaggedCellIDs = try c.decodeIfPresent([UInt32].self, forKey: .flaggedCellIDs) ?? []
+        if c.contains(.cellClasses), try !c.decodeNil(forKey: .cellClasses) {
+            if let rawMap = try? c.decode([String: Int].self, forKey: .cellClasses) {
+                var parsed: [UInt32: Int] = [:]
+                parsed.reserveCapacity(rawMap.count)
+                for (k, v) in rawMap {
+                    if let id = UInt32(k) {
+                        parsed[id] = v
+                    }
+                }
+                cellClasses = parsed
+            } else {
+                cellClasses = try c.decode([UInt32: Int].self, forKey: .cellClasses)
+            }
+        } else {
+            cellClasses = nil
+        }
+        predictedCellIDs = try c.decodeIfPresent([UInt32].self, forKey: .predictedCellIDs)
+        if c.contains(.predictedCellConfidences), try !c.decodeNil(forKey: .predictedCellConfidences) {
+            if let rawMap = try? c.decode([String: Double].self, forKey: .predictedCellConfidences) {
+                var parsed: [UInt32: Double] = [:]
+                parsed.reserveCapacity(rawMap.count)
+                for (k, v) in rawMap where v.isFinite {
+                    if let id = UInt32(k) {
+                        parsed[id] = v
+                    }
+                }
+                predictedCellConfidences = parsed
+            } else {
+                let direct = try c.decode([UInt32: Double].self, forKey: .predictedCellConfidences)
+                predictedCellConfidences = direct.filter { $0.value.isFinite }
+            }
+        } else {
+            predictedCellConfidences = nil
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(excludedCellIDs, forKey: .excludedCellIDs)
+        try c.encode(flaggedCellIDs, forKey: .flaggedCellIDs)
+        if let cellClasses, !cellClasses.isEmpty {
+            let stringKeyed = Dictionary(uniqueKeysWithValues: cellClasses.map { (String($0.key), $0.value) })
+            try c.encode(stringKeyed, forKey: .cellClasses)
+        }
+        if let predictedCellIDs, !predictedCellIDs.isEmpty {
+            try c.encode(predictedCellIDs, forKey: .predictedCellIDs)
+        }
+        if let predictedCellConfidences, !predictedCellConfidences.isEmpty {
+            var stringKeyed: [String: Double] = [:]
+            stringKeyed.reserveCapacity(predictedCellConfidences.count)
+            for (k, v) in predictedCellConfidences where v.isFinite {
+                stringKeyed[String(k)] = v
+            }
+            if !stringKeyed.isEmpty {
+                try c.encode(stringKeyed, forKey: .predictedCellConfidences)
+            }
+        }
     }
 }
 
@@ -303,25 +377,41 @@ extension AppModel {
         return maskURL.deletingLastPathComponent().appendingPathComponent("\(stem).curation.json")
     }
 
-    nonisolated static func loadMaskCurationSidecar(forMaskURL maskURL: URL) -> (excluded: Set<UInt32>, flagged: Set<UInt32>, cellClasses: [UInt32: Int]) {
+    nonisolated static func loadMaskCurationSidecar(forMaskURL maskURL: URL) -> (
+        excluded: Set<UInt32>,
+        flagged: Set<UInt32>,
+        cellClasses: [UInt32: Int],
+        predictedCellIDs: Set<UInt32>,
+        predictedCellConfidences: [UInt32: Double]
+    ) {
         let url = maskCurationSidecarURL(forMaskURL: maskURL)
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(MaskCurationSidecar.self, from: data) else {
-            return ([], [], [:])
+            return ([], [], [:], [], [:])
         }
-        return (Set(decoded.excludedCellIDs), Set(decoded.flaggedCellIDs), decoded.cellClasses ?? [:])
+        return (
+            Set(decoded.excludedCellIDs),
+            Set(decoded.flaggedCellIDs),
+            decoded.cellClasses ?? [:],
+            Set(decoded.predictedCellIDs ?? []),
+            decoded.predictedCellConfidences ?? [:]
+        )
     }
 
     nonisolated static func writeMaskCurationSidecar(
         excludedCellIDs: Set<UInt32>,
         flaggedCellIDs: Set<UInt32>,
         cellClasses: [UInt32: Int] = [:],
+        predictedCellIDs: Set<UInt32> = [],
+        predictedCellConfidences: [UInt32: Double] = [:],
         forMaskURL maskURL: URL
     ) {
         try? writeMaskCurationSidecarThrowing(
             excludedCellIDs: excludedCellIDs,
             flaggedCellIDs: flaggedCellIDs,
             cellClasses: cellClasses,
+            predictedCellIDs: predictedCellIDs,
+            predictedCellConfidences: predictedCellConfidences,
             forMaskURL: maskURL
         )
     }
@@ -330,11 +420,14 @@ extension AppModel {
         excludedCellIDs: Set<UInt32>,
         flaggedCellIDs: Set<UInt32>,
         cellClasses: [UInt32: Int] = [:],
+        predictedCellIDs: Set<UInt32> = [],
+        predictedCellConfidences: [UInt32: Double] = [:],
         forMaskURL maskURL: URL
     ) throws {
         let fm = FileManager.default
         let url = maskCurationSidecarURL(forMaskURL: maskURL)
-        if excludedCellIDs.isEmpty && flaggedCellIDs.isEmpty && cellClasses.isEmpty {
+        if excludedCellIDs.isEmpty && flaggedCellIDs.isEmpty && cellClasses.isEmpty
+            && predictedCellIDs.isEmpty && predictedCellConfidences.isEmpty {
             if fm.fileExists(atPath: url.path) {
                 try fm.removeItem(at: url)
             }
@@ -343,7 +436,9 @@ extension AppModel {
         let payload = MaskCurationSidecar(
             excludedCellIDs: excludedCellIDs.sorted(),
             flaggedCellIDs: flaggedCellIDs.sorted(),
-            cellClasses: cellClasses.isEmpty ? nil : cellClasses
+            cellClasses: cellClasses.isEmpty ? nil : cellClasses,
+            predictedCellIDs: predictedCellIDs.isEmpty ? nil : predictedCellIDs.sorted(),
+            predictedCellConfidences: predictedCellConfidences.isEmpty ? nil : predictedCellConfidences
         )
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(payload)
@@ -571,8 +666,8 @@ extension AppModel {
                     .replacingOccurrences(of: "_mask", with: "")
                     .replacingOccurrences(of: "_cp_masks", with: "")
                 let friendly = b.dipsOverview != nil ? "Nuclei / Cells (DIPS)" : (rawName.isEmpty ? "Primary Mask" : rawName)
-                let curation: (excluded: Set<UInt32>, flagged: Set<UInt32>, cellClasses: [UInt32: Int]) = b.isLabelMask
-                    ? ([], [], [:])
+                let curation = b.isLabelMask
+                    ? (excluded: Set<UInt32>(), flagged: Set<UInt32>(), cellClasses: [UInt32: Int](), predictedCellIDs: Set<UInt32>(), predictedCellConfidences: [UInt32: Double]())
                     : Self.loadMaskCurationSidecar(forMaskURL: url)
                 let layer = SegmentationMaskLayer(
                     name: friendly,
@@ -585,7 +680,9 @@ extension AppModel {
                     roiScopeLabel: "Full Image",
                     excludedCellIDs: curation.excluded,
                     flaggedCellIDs: curation.flagged,
-                    cellClasses: curation.cellClasses
+                    cellClasses: curation.cellClasses,
+                    predictedCellIDs: curation.predictedCellIDs,
+                    predictedCellConfidences: curation.predictedCellConfidences
                 )
                 maskLayers.insert(layer, at: 0)
                 recordKnownFGMaskURL(url)
@@ -614,7 +711,9 @@ extension AppModel {
                     roiScopeLabel: scopeLabel,
                     excludedCellIDs: curation.excluded,
                     flaggedCellIDs: curation.flagged,
-                    cellClasses: curation.cellClasses
+                    cellClasses: curation.cellClasses,
+                    predictedCellIDs: curation.predictedCellIDs,
+                    predictedCellConfidences: curation.predictedCellConfidences
                 )
                 maskLayers.insert(layer, at: 0)
                 recordKnownFGMaskURL(mA.url)
@@ -969,7 +1068,9 @@ extension AppModel {
                         modelLabel: item.isDetectLabels ? "chromasuite" : nil,
                         excludedCellIDs: curation.excluded,
                         flaggedCellIDs: curation.flagged,
-                        cellClasses: curation.cellClasses
+                        cellClasses: curation.cellClasses,
+                        predictedCellIDs: curation.predictedCellIDs,
+                        predictedCellConfidences: curation.predictedCellConfidences
                     )
                     found.append((layer, preserved32))
                 }
@@ -1215,12 +1316,16 @@ extension AppModel {
             merged32ToStore = nil
         }
 
-        let priorFlagged = maskLayers[idx].flaggedCellIDs.subtracting(maskLayers[idx].excludedCellIDs)
-        let survivingFlagged: Set<UInt32>
-        if priorFlagged.isEmpty {
-            survivingFlagged = []
+        let excludedBeforeMerge = maskLayers[idx].excludedCellIDs
+        let priorFlagged = maskLayers[idx].flaggedCellIDs.subtracting(excludedBeforeMerge)
+        let priorClasses = maskLayers[idx].cellClasses.filter { !excludedBeforeMerge.contains($0.key) }
+        let priorPredictedIDs = maskLayers[idx].predictedCellIDs.subtracting(excludedBeforeMerge)
+        let trackedIDs = priorFlagged.union(priorClasses.keys).union(priorPredictedIDs)
+        let survivingIDs: Set<UInt32>
+        if trackedIDs.isEmpty {
+            survivingIDs = []
         } else {
-            var remaining = priorFlagged
+            var remaining = trackedIDs
             var found = Set<UInt32>()
             if let m32 = merged32ToStore {
                 for label in m32.labels where label > 0 {
@@ -1238,8 +1343,13 @@ extension AppModel {
                     }
                 }
             }
-            survivingFlagged = found
+            survivingIDs = found
         }
+        let survivingFlagged = priorFlagged.intersection(survivingIDs)
+        let survivingClasses = priorClasses.filter { survivingIDs.contains($0.key) }
+        let survivingPredictedIDs = priorPredictedIDs.intersection(survivingIDs).filter { survivingClasses[$0] != nil }
+        let survivingPredictedConfs = maskLayers[idx].predictedCellConfidences.filter { survivingPredictedIDs.contains($0.key) }
+        let droppedPredictedIDs = maskLayers[idx].predictedCellIDs.subtracting(survivingPredictedIDs)
 
         recordUndo(undoActionName)
         recordKnownFGMaskURL(maskLayers[idx].url)
@@ -1247,6 +1357,12 @@ extension AppModel {
         maskLayers[idx].objectCount = totalCount
         maskLayers[idx].excludedCellIDs.removeAll()
         maskLayers[idx].flaggedCellIDs = survivingFlagged
+        maskLayers[idx].cellClasses = survivingClasses
+        maskLayers[idx].predictedCellIDs = survivingPredictedIDs
+        maskLayers[idx].predictedCellConfidences = survivingPredictedConfs
+        if !droppedPredictedIDs.isEmpty {
+            prunePhenotypePredictions(forLayerID: activeID, cellIDs: droppedPredictedIDs)
+        }
         maskLayers[idx].url = nil
         if let merged32ToStore {
             maskPlanes32ByID[activeID] = merged32ToStore
@@ -1279,7 +1395,9 @@ extension AppModel {
         mask32: MaskPlane? = nil,
         excludedCellIDs: Set<UInt32> = [],
         flaggedCellIDs: Set<UInt32> = [],
-        cellClasses: [UInt32: Int] = [:]
+        cellClasses: [UInt32: Int] = [:],
+        predictedCellIDs: Set<UInt32> = [],
+        predictedCellConfidences: [UInt32: Double] = [:]
     ) {
         guard let b = bundle, plane.width == b.width, plane.height == b.height else {
             flashStatus("Mask dimensions don't match active image")
@@ -1336,7 +1454,9 @@ extension AppModel {
                 modelLabel: modelLabel,
                 excludedCellIDs: excludedCellIDs,
                 flaggedCellIDs: flaggedCellIDs,
-                cellClasses: cellClasses
+                cellClasses: cellClasses,
+                predictedCellIDs: predictedCellIDs,
+                predictedCellConfidences: predictedCellConfidences
             )
             recordUndo("Add Mask Layer")
             maskLayers.append(layer)
@@ -1366,11 +1486,13 @@ extension AppModel {
                 if let url, unDismissMaskURL(url) {
                     persistDismissedMaskPaths()
                 }
+                clearPhenotypeState(forLayerID: activeID)
                 maskLayers[idx].source = source
                 maskLayers[idx].excludedCellIDs = excludedCellIDs
                 maskLayers[idx].flaggedCellIDs = flaggedCellIDs
                 maskLayers[idx].cellClasses = cellClasses
-                clearPhenotypeState(forLayerID: activeID)
+                maskLayers[idx].predictedCellIDs = predictedCellIDs
+                maskLayers[idx].predictedCellConfidences = predictedCellConfidences
                 if let preserved32 {
                     maskPlanes32ByID[activeID] = preserved32
                 } else {
@@ -1387,7 +1509,8 @@ extension AppModel {
             } else {
                 addMaskLayer(plane: plane, name: name, source: source, url: url, objectCount: count,
                              roiScopeLabel: roiScopeLabel, modelLabel: modelLabel, mode: .addNewLayer, mask32: preserved32,
-                             excludedCellIDs: excludedCellIDs, flaggedCellIDs: flaggedCellIDs, cellClasses: cellClasses)
+                             excludedCellIDs: excludedCellIDs, flaggedCellIDs: flaggedCellIDs, cellClasses: cellClasses,
+                             predictedCellIDs: predictedCellIDs, predictedCellConfidences: predictedCellConfidences)
             }
         }
     }
@@ -1442,14 +1565,15 @@ extension AppModel {
         }
         // Refresh in-memory stats flag immediately without full pixel rescan
         if let stats = lastMaskStats {
-            let predictedSet = predictedCellIDsByLayer[activeID] ?? []
+            let predictedSet = maskLayers[idx].predictedCellIDs
+            let predConfs = maskLayers[idx].predictedCellConfidences
             let predsByID = cellPredictionsByLayer[activeID] ?? [:]
             let activeClasses = maskLayers[idx].cellClasses
             let updated = stats.objects.map { obj -> MaskObjectStat in
                 let isFlag = (obj.id == cellID) ? nowFlagged : obj.isFlagged
                 let resolvedClass = activeClasses[obj.id].map { counterClassName(for: $0) }
                 let isPred = (resolvedClass != nil) && predictedSet.contains(obj.id)
-                let conf: Double? = isPred ? predsByID[obj.id]?.confidence : nil
+                let conf: Double? = isPred ? (predsByID[obj.id]?.confidence ?? predConfs[obj.id]) : nil
                 guard isFlag != obj.isFlagged
                     || resolvedClass != obj.cellClass
                     || isPred != obj.isPredictedClass
@@ -1745,6 +1869,8 @@ extension AppModel {
             return
         }
         let survivingClasses = active.cellClasses.filter { !active.excludedCellIDs.contains($0.key) }
+        let survivingPredictedIDs = active.predictedCellIDs.filter { survivingClasses[$0] != nil }
+        let survivingPredictedConfs = active.predictedCellConfidences.filter { survivingPredictedIDs.contains($0.key) }
         if let eff32 = effectiveMask32Plane(for: active), eff32.maxLabelID > UInt32(UInt16.max) {
             let cleaned16 = eff32.toUInt16TIFFPlane()
             let count = eff32.uniqueCellCount
@@ -1758,7 +1884,9 @@ extension AppModel {
                 modelLabel: active.modelLabel,
                 mode: .addNewLayer,
                 mask32: eff32,
-                cellClasses: survivingClasses
+                cellClasses: survivingClasses,
+                predictedCellIDs: survivingPredictedIDs,
+                predictedCellConfidences: survivingPredictedConfs
             )
             flashStatus("Created cleaned 32-bit mask layer “\(active.name) (Cleaned)” (\(Fmt.grouped(count)) objects)")
             return
@@ -1774,7 +1902,9 @@ extension AppModel {
             roiScopeLabel: active.roiScopeLabel,
             modelLabel: active.modelLabel,
             mode: .addNewLayer,
-            cellClasses: survivingClasses
+            cellClasses: survivingClasses,
+            predictedCellIDs: survivingPredictedIDs,
+            predictedCellConfidences: survivingPredictedConfs
         )
         flashStatus("Created cleaned mask layer “\(active.name) (Cleaned)” (\(Fmt.grouped(count)) objects)")
     }
@@ -1939,12 +2069,16 @@ extension AppModel {
             )
             let updated16 = updated32.toUInt16TIFFPlane()
 
-            let priorFlagged = maskLayers[idx].flaggedCellIDs.subtracting(maskLayers[idx].excludedCellIDs)
-            let survivingFlagged: Set<UInt32>
-            if priorFlagged.isEmpty {
-                survivingFlagged = []
+            let excludedBeforeMerge = maskLayers[idx].excludedCellIDs
+            let priorFlagged = maskLayers[idx].flaggedCellIDs.subtracting(excludedBeforeMerge)
+            let priorClasses = maskLayers[idx].cellClasses.filter { !excludedBeforeMerge.contains($0.key) }
+            let priorPredictedIDs = maskLayers[idx].predictedCellIDs.subtracting(excludedBeforeMerge)
+            let trackedIDs = priorFlagged.union(priorClasses.keys).union(priorPredictedIDs)
+            let survivingIDs: Set<UInt32>
+            if trackedIDs.isEmpty {
+                survivingIDs = []
             } else {
-                var remaining = priorFlagged
+                var remaining = trackedIDs
                 var found = Set<UInt32>()
                 for lbl in updated32.labels where lbl > 0 {
                     if remaining.remove(lbl) != nil {
@@ -1952,8 +2086,13 @@ extension AppModel {
                         if remaining.isEmpty { break }
                     }
                 }
-                survivingFlagged = found
+                survivingIDs = found
             }
+            let survivingFlagged = priorFlagged.intersection(survivingIDs)
+            let survivingClasses = priorClasses.filter { survivingIDs.contains($0.key) }
+            let survivingPredictedIDs = priorPredictedIDs.intersection(survivingIDs).filter { survivingClasses[$0] != nil }
+            let survivingPredictedConfs = maskLayers[idx].predictedCellConfidences.filter { survivingPredictedIDs.contains($0.key) }
+            let droppedPredictedIDs = maskLayers[idx].predictedCellIDs.subtracting(survivingPredictedIDs)
 
             let layerNameStr = maskLayers[idx].name
             recordUndo("Add ROI(s) to Mask")
@@ -1962,6 +2101,12 @@ extension AppModel {
             maskLayers[idx].objectCount = updated32.uniqueCellCount
             maskLayers[idx].excludedCellIDs.removeAll()
             maskLayers[idx].flaggedCellIDs = survivingFlagged
+            maskLayers[idx].cellClasses = survivingClasses
+            maskLayers[idx].predictedCellIDs = survivingPredictedIDs
+            maskLayers[idx].predictedCellConfidences = survivingPredictedConfs
+            if !droppedPredictedIDs.isEmpty {
+                prunePhenotypePredictions(forLayerID: activeID, cellIDs: droppedPredictedIDs)
+            }
             maskLayers[idx].url = nil
             if updated32.maxLabelID > UInt32(UInt16.max) {
                 maskPlanes32ByID[activeID] = updated32
@@ -2223,8 +2368,11 @@ extension AppModel {
             for cid in absorbedIDs.sorted() {
                 if let inherited = maskLayers[idx].cellClasses[cid] {
                     maskLayers[idx].cellClasses[targetID] = inherited
-                    if predictedCellIDsByLayer[activeID]?.contains(cid) == true {
-                        predictedCellIDsByLayer[activeID, default: []].insert(targetID)
+                    if maskLayers[idx].predictedCellIDs.contains(cid) {
+                        maskLayers[idx].predictedCellIDs.insert(targetID)
+                        if let conf = maskLayers[idx].predictedCellConfidences[cid] {
+                            maskLayers[idx].predictedCellConfidences[targetID] = conf
+                        }
                         if let pred = cellPredictionsByLayer[activeID]?[cid] {
                             cellPredictionsByLayer[activeID, default: [:]][targetID] = CellPhenotypePrediction(
                                 cellID: targetID,
@@ -2834,6 +2982,8 @@ extension AppModel {
         let count = eff32?.uniqueCellCount ?? layer.activeObjectCount
         let newName = layer.excludedCellIDs.isEmpty ? "\(layer.name) Copy" : "\(layer.name) (Cleaned)"
         let survivingClasses = layer.cellClasses.filter { !layer.excludedCellIDs.contains($0.key) }
+        let survivingPredictedIDs = layer.predictedCellIDs.filter { survivingClasses[$0] != nil }
+        let survivingPredictedConfs = layer.predictedCellConfidences.filter { survivingPredictedIDs.contains($0.key) }
         addMaskLayer(
             plane: eff16,
             name: newName,
@@ -2844,7 +2994,9 @@ extension AppModel {
             modelLabel: layer.modelLabel,
             mode: .addNewLayer,
             mask32: preserved32,
-            cellClasses: survivingClasses
+            cellClasses: survivingClasses,
+            predictedCellIDs: survivingPredictedIDs,
+            predictedCellConfidences: survivingPredictedConfs
         )
     }
 
@@ -3469,6 +3621,8 @@ extension AppModel {
         let excludedIDs = layer?.excludedCellIDs ?? []
         let flaggedIDs = layer?.flaggedCellIDs ?? []
         let activeCellClasses = layer?.cellClasses ?? [:]
+        let activePredictedIDs = layer?.predictedCellIDs ?? []
+        let activePredictedConfs = layer?.predictedCellConfidences ?? [:]
         let counterNamesSnap = counterClassNames
         let resolved = resolveROIsForScope(activeScope)
         let rawFlag = showRaw
@@ -3505,7 +3659,9 @@ extension AppModel {
                         flaggedIDs: flaggedIDs,
                         backgroundMeanByChannel: bgMeans,
                         cellClasses: activeCellClasses,
-                        counterClassNames: counterNamesSnap
+                        counterClassNames: counterNamesSnap,
+                        predictedCellIDs: activePredictedIDs,
+                        predictedCellConfidences: activePredictedConfs
                     )
                 }
                 return MaskStatsEngine.extract(
@@ -3520,7 +3676,9 @@ extension AppModel {
                     flaggedIDs: flaggedIDs,
                     backgroundMeanByChannel: bgMeans,
                     cellClasses: activeCellClasses,
-                    counterClassNames: counterNamesSnap
+                    counterClassNames: counterNamesSnap,
+                    predictedCellIDs: activePredictedIDs,
+                    predictedCellConfidences: activePredictedConfs
                 )
             }.value
             await MainActor.run {
@@ -3547,7 +3705,8 @@ extension AppModel {
         guard !rawList.isEmpty else { return nil }
         let activeLayer = activeMaskLayer
         let activeClasses = activeLayer?.cellClasses ?? [:]
-        let predictedSet = activeLayer.flatMap { predictedCellIDsByLayer[$0.id] } ?? []
+        let predictedSet = activeLayer?.predictedCellIDs ?? []
+        let predConfs = activeLayer?.predictedCellConfidences ?? [:]
         let predsByID = activeLayer.flatMap { cellPredictionsByLayer[$0.id] } ?? [:]
         let list: [MaskObjectStat] = {
             let needsClassSync = !activeClasses.isEmpty
@@ -3557,7 +3716,7 @@ extension AppModel {
             return rawList.map { obj in
                 let resolved = activeClasses[obj.id].map { counterClassName(for: $0) }
                 let isPred = (resolved != nil) && predictedSet.contains(obj.id)
-                let conf: Double? = isPred ? predsByID[obj.id]?.confidence : nil
+                let conf: Double? = isPred ? (predsByID[obj.id]?.confidence ?? predConfs[obj.id]) : nil
                 guard resolved != obj.cellClass
                     || isPred != obj.isPredictedClass
                     || conf != obj.cellClassConfidence else { return obj }
@@ -3848,12 +4007,14 @@ extension AppModel {
                 if let existingURL {
                     usedDestPaths.insert(existingURL.standardizedFileURL.path)
                     let curationURL = maskCurationSidecarURL(forMaskURL: existingURL)
-                    if !layer.excludedCellIDs.isEmpty || !layer.flaggedCellIDs.isEmpty || !layer.cellClasses.isEmpty || fm.fileExists(atPath: curationURL.path) {
+                    if !layer.excludedCellIDs.isEmpty || !layer.flaggedCellIDs.isEmpty || !layer.cellClasses.isEmpty || !layer.predictedCellIDs.isEmpty || fm.fileExists(atPath: curationURL.path) {
                         do {
                             try writeMaskCurationSidecarThrowing(
                                 excludedCellIDs: layer.excludedCellIDs,
                                 flaggedCellIDs: layer.flaggedCellIDs,
                                 cellClasses: layer.cellClasses,
+                                predictedCellIDs: layer.predictedCellIDs,
+                                predictedCellConfidences: layer.predictedCellConfidences,
                                 forMaskURL: existingURL
                             )
                         } catch {
@@ -3900,6 +4061,8 @@ extension AppModel {
                     excludedCellIDs: layer.excludedCellIDs,
                     flaggedCellIDs: layer.flaggedCellIDs,
                     cellClasses: layer.cellClasses,
+                    predictedCellIDs: layer.predictedCellIDs,
+                    predictedCellConfidences: layer.predictedCellConfidences,
                     forMaskURL: dest
                 )
                 updatedMaskURLs.append((id: layer.id, url: dest, editGeneration: entry.editGeneration))
@@ -4106,6 +4269,8 @@ extension AppModel {
                 || !existsOnDisk
                 || !layer.excludedCellIDs.isEmpty
                 || !layer.flaggedCellIDs.isEmpty
+                || !layer.cellClasses.isEmpty
+                || !layer.predictedCellIDs.isEmpty
             guard needsWrite else { continue }
             do {
                 try fm.createDirectory(at: masksDir, withIntermediateDirectories: true)
@@ -4134,6 +4299,8 @@ extension AppModel {
                     excludedCellIDs: layer.excludedCellIDs,
                     flaggedCellIDs: layer.flaggedCellIDs,
                     cellClasses: layer.cellClasses,
+                    predictedCellIDs: layer.predictedCellIDs,
+                    predictedCellConfidences: layer.predictedCellConfidences,
                     forMaskURL: candidate
                 )
                 updatedMaskURLs.append((id: layer.id, url: candidate, editGeneration: entry.editGeneration))

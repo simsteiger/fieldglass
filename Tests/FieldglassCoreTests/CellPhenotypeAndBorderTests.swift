@@ -530,4 +530,488 @@ struct CellPhenotypeAndBorderTests {
         #expect(row5[sourceCol] == "predicted")
         #expect(row5[confCol] == "0.920")
     }
+
+    @Test("MaskStatsEngine detects cells touching ROI boundaries and detached stitch 0-pad wedges")
+    func maskStatsDetectsROIAndStitchZeroPadBorders() {
+        let w = 40, h = 40
+        // Camera baseline 250 everywhere EXCEPT a 1-px stitch 0-pad strip on the left (40/1600 = 2.5% < 5%).
+        var imgPixels = [UInt16](repeating: 250, count: w * h)
+        for y in 0..<h {
+            imgPixels[y * w + 0] = 0
+        }
+        // Cell 1 sits at x=1..<6 (minX=1, NOT x=0, yet directly touches stitch 0-pad at x=0!)
+        // Cell 2 is cut by an interior ROI box (10..<30, 10..<30) at x=10
+        // Cell 3 sits cleanly inside both image and ROI at (18..<24, 18..<24)
+        var maskPixels = [UInt16](repeating: 0, count: w * h)
+        for y in 15..<21 {
+            for x in 1..<6 { maskPixels[y * w + x] = 1 }
+        }
+        for y in 15..<21 {
+            for x in 9..<14 { maskPixels[y * w + x] = 2 }
+        }
+        for y in 18..<24 {
+            for x in 18..<24 { maskPixels[y * w + x] = 3 }
+        }
+
+        let tmpURL = URL(fileURLWithPath: "/tmp/fieldglass_stitch_border_test.tif")
+        let imgMeta = TIFFMetadata(width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1, compression: 1, photometricInterpretation: 1, isBigEndian: false, ifdOffset: 0, imageDescription: nil)
+        let imgPlane = TIFFPlane(url: tmpURL, metadata: imgMeta, pixels: imgPixels)
+        let ch = LoadedChannel(
+            id: UUID(), index: 0, label: "488 nm", wavelengthNm: 488,
+            plane: imgPlane, stats: HistogramMath.computeStats(pixels: imgPixels),
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 1000, gamma: 1.0, tint: .green, lut: .tint, isVisible: true)
+        )
+        #expect(ch.stats.minValue == 0 && ch.stats.median > 32)
+        let bundle = ChannelBundle(title: "StitchPadTest", sourceDirectory: tmpURL.deletingLastPathComponent(), width: w, height: h, channels: [ch])
+        let maskPlane = TIFFPlane(url: tmpURL, metadata: imgMeta, pixels: maskPixels)
+
+        // 1. Full image: Cell 1 touches stitch 0-pad -> touchesBorder == true; Cells 2 & 3 -> false.
+        let fullSummary = MaskStatsEngine.extract(maskPlane: maskPlane, layerName: "Nuclei", bundle: bundle)
+        let fullByID = Dictionary(uniqueKeysWithValues: fullSummary.objects.map { ($0.id, $0) })
+        #expect(fullByID[1]?.touchesBorder == true)
+        #expect(fullByID[2]?.touchesBorder == false)
+        #expect(fullByID[3]?.touchesBorder == false)
+
+        // 2. Scoped to ROI (10..<30, 10..<30): Cell 2 touches ROI left border -> touchesBorder == true; Cell 3 -> false.
+        let roi = ImageJROI.rectangle(name: "ROI-1", rect: CGRect(x: 10, y: 10, width: 20, height: 20))
+        let roiSummary = MaskStatsEngine.extract(maskPlane: maskPlane, layerName: "Nuclei", bundle: bundle, scopeROIs: [roi], scopeLabel: "ROI-1")
+        let roiByID = Dictionary(uniqueKeysWithValues: roiSummary.objects.map { ($0.id, $0) })
+        #expect(roiByID[2]?.touchesBorder == true)
+        #expect(roiByID[3]?.touchesBorder == false)
+    }
+
+    @Test("Saved project records and DataStatsExporter preserve manual vs predicted label provenance and confidences")
+    func savedProjectAndDataStatsPreserveManualVsPredictedProvenance() throws {
+        let width = 40
+        let height = 20
+        var imagePixels = [UInt16](repeating: 250, count: width * height)
+        var maskLabels = [UInt16](repeating: 0, count: width * height)
+
+        // Paint 10 interior 3x3 objects (IDs 1...10) cleanly inside the 40x20 image.
+        for idx in 0..<10 {
+            let label = UInt16(idx + 1)
+            let col = idx % 5
+            let row = idx / 5
+            let x0 = 2 + col * 7
+            let y0 = 2 + row * 9
+            let intensity = UInt16(1000 + idx * 200)
+            for y in y0..<(y0 + 3) {
+                for x in x0..<(x0 + 3) {
+                    let p = y * width + x
+                    maskLabels[p] = label
+                    imagePixels[p] = intensity
+                }
+            }
+        }
+
+        let bundle = makeSingleChannelBundle(width: width, height: height, pixels: imagePixels)
+        let maskPlane = makeMaskPlane(width: width, height: height, labels: maskLabels)
+
+        let classNames: [Int: String] = [1: "Resting", 2: "Mitotic", 3: "Artifact"]
+        let cellClasses: [UInt32: Int] = [
+            1: 1, 2: 1, 3: 2, 4: 2,          // 4 manual labels
+            5: 1, 6: 2, 7: 3, 8: 1, 9: 2, 10: 3 // 6 predicted labels
+        ]
+        let predictedIDs: Set<UInt32> = [5, 6, 7, 8, 9, 10]
+        let predictedConfidences: [UInt32: Double] = [
+            5: 0.912,
+            6: 0.875,
+            7: 0.734,
+            8: 0.961,
+            9: 0.642,
+            10: 0.805
+        ]
+
+        let layer = SegmentationMaskLayer(
+            name: "Nuclei",
+            source: .cellposeSAM,
+            plane: maskPlane,
+            objectCount: 10,
+            cellClasses: cellClasses,
+            predictedCellIDs: predictedIDs,
+            predictedCellConfidences: predictedConfidences
+        )
+
+        // 1. Verify manualCellClasses contains strictly 1...4 and NEVER 5...10.
+        #expect(layer.manualCellClasses.count == 4)
+        #expect(Set(layer.manualCellClasses.keys) == Set<UInt32>([1, 2, 3, 4]))
+        #expect(layer.manualCellClasses == [1: 1, 2: 1, 3: 2, 4: 2])
+        for predID in UInt32(5)...UInt32(10) {
+            #expect(layer.manualCellClasses[predID] == nil)
+        }
+
+        // 2. Encode & decode SavedMaskLayerRecord (JSON round-trip matching .fgproject persistence).
+        let record = SavedMaskLayerRecord(
+            name: layer.name,
+            source: layer.source,
+            relativePath: "masks/01_nuclei_mask.tif",
+            objectCount: layer.objectCount,
+            isVisible: layer.isVisible,
+            colorARGB: layer.colorARGB,
+            layerID: layer.id,
+            cellClasses: layer.cellClasses,
+            predictedCellIDs: layer.predictedCellIDs.sorted(),
+            predictedCellConfidences: layer.predictedCellConfidences
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let encodedData = try encoder.encode(record)
+        let decoded = try JSONDecoder().decode(SavedMaskLayerRecord.self, from: encodedData)
+
+        #expect(decoded == record)
+        #expect(decoded.cellClasses == cellClasses)
+        #expect(decoded.predictedCellIDs == [5, 6, 7, 8, 9, 10])
+        #expect(decoded.predictedCellConfidences == predictedConfidences)
+
+        // Reconstruct reloaded layer after Save -> Quit -> Reopen and confirm 4 remain manual & 6 remain predicted.
+        let reloadedLayer = SegmentationMaskLayer(
+            id: decoded.layerID ?? UUID(),
+            name: decoded.name,
+            source: decoded.source,
+            plane: maskPlane,
+            objectCount: decoded.objectCount,
+            isVisible: decoded.isVisible,
+            colorARGB: decoded.colorARGB,
+            cellClasses: decoded.cellClasses ?? [:],
+            predictedCellIDs: Set(decoded.predictedCellIDs ?? []),
+            predictedCellConfidences: decoded.predictedCellConfidences ?? [:]
+        )
+        #expect(reloadedLayer.manualCellClasses.count == 4)
+        #expect(Set(reloadedLayer.manualCellClasses.keys) == Set<UInt32>([1, 2, 3, 4]))
+        #expect(reloadedLayer.predictedCellIDs == predictedIDs)
+        #expect(reloadedLayer.predictedCellConfidences == predictedConfidences)
+
+        // 3. Verify legacy SavedMaskLayerRecord JSON without predictedCellIDs decodes cleanly with nil.
+        let legacyJSON = #"""
+        {
+          "name": "LegacyNuclei",
+          "source": "DIPS",
+          "objectCount": 4,
+          "isVisible": true,
+          "colorARGB": 4281652121,
+          "cellClasses": { "1": 1, "2": 2 }
+        }
+        """#
+        let legacyDecoded = try JSONDecoder().decode(SavedMaskLayerRecord.self, from: Data(legacyJSON.utf8))
+        #expect(legacyDecoded.name == "LegacyNuclei")
+        #expect(legacyDecoded.cellClasses == [1: 1, 2: 2])
+        #expect(legacyDecoded.predictedCellIDs == nil)
+        #expect(legacyDecoded.predictedCellConfidences == nil)
+
+        // 4. Verify MaskStatsEngine.extract preserves provenance and exact stored confidences.
+        let summary = MaskStatsEngine.extract(
+            maskPlane: reloadedLayer.plane,
+            layerName: reloadedLayer.name,
+            bundle: bundle,
+            cellClasses: reloadedLayer.cellClasses,
+            counterClassNames: classNames,
+            predictedCellIDs: reloadedLayer.predictedCellIDs,
+            predictedCellConfidences: reloadedLayer.predictedCellConfidences
+        )
+        #expect(summary.objectCount == 10)
+        let byID = Dictionary(uniqueKeysWithValues: summary.objects.map { ($0.id, $0) })
+        for id in UInt32(1)...UInt32(4) {
+            let obj = try #require(byID[id])
+            #expect(obj.isPredictedClass == false)
+            #expect(obj.cellClassConfidence == nil)
+            #expect(obj.cellClass == classNames[cellClasses[id]!])
+        }
+        for id in UInt32(5)...UInt32(10) {
+            let obj = try #require(byID[id])
+            #expect(obj.isPredictedClass == true)
+            #expect(obj.cellClassConfidence == predictedConfidences[id])
+            #expect(obj.cellClass == classNames[cellClasses[id]!])
+        }
+
+        // 5. Verify DataStatsExporter.formatDataset(.maskObjectStats, ...) emits exact class_source & class_confidence.
+        let exportInput = DataExportInput(
+            bundle: bundle,
+            maskLayers: [reloadedLayer],
+            counterClassNames: classNames
+        )
+        let exportSelection = DataExportSelection(includedKinds: [.maskObjectStats])
+        let csv = try #require(DataStatsExporter.formatDataset(
+            kind: .maskObjectStats,
+            input: exportInput,
+            selection: exportSelection,
+            delimiter: ","
+        ))
+        let lines = csv.split(separator: "\n", omittingEmptySubsequences: true)
+        #expect(lines.count == 11)
+        let header = lines[0].split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        let idCol = try #require(header.firstIndex(of: "Object_ID"))
+        let classCol = try #require(header.firstIndex(of: "cell_class"))
+        let sourceCol = try #require(header.firstIndex(of: "class_source"))
+        let confCol = try #require(header.firstIndex(of: "class_confidence"))
+
+        var rowsByID: [UInt32: [String]] = [:]
+        for line in lines.dropFirst() {
+            let cols = line.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            #expect(cols.count == header.count)
+            let objID = try #require(UInt32(cols[idCol]))
+            rowsByID[objID] = cols
+        }
+        #expect(rowsByID.count == 10)
+
+        for id in UInt32(1)...UInt32(4) {
+            let cols = try #require(rowsByID[id])
+            #expect(cols[classCol] == classNames[cellClasses[id]!])
+            #expect(cols[sourceCol] == "manual")
+            #expect(cols[confCol] == "1.000")
+        }
+        for id in UInt32(5)...UInt32(10) {
+            let cols = try #require(rowsByID[id])
+            #expect(cols[classCol] == classNames[cellClasses[id]!])
+            #expect(cols[sourceCol] == "predicted")
+            #expect(cols[confCol] == String(format: "%.3f", predictedConfidences[id]!))
+        }
+    }
+
+    @Test("Trained cell phenotype model saves/loads .fgclassifier.json, generalizes to reordered-channel FOV, and guards incompatible features")
+    func trainedCellPhenotypeModelSavesLoadsAndAppliesToNewFOVWithIncompatibleGuard() throws {
+        // Helper to build cells with identical morphology across classes so the model relies primarily
+        // on fluorescence channels (405 nm, 637 nm) and spot counts — exercising channel-order remapping
+        // on unseen FOVs and strict incompatibleFeatures rejection when those channels are absent.
+        func makeFluorescenceCell(
+            id: UInt32,
+            rng: inout DeterministicRNG,
+            mean405: Double,
+            std405: Double,
+            mean637: Double,
+            std637: Double,
+            spots637: Int,
+            swapChannelOrder: Bool = false,
+            label405: String = "405 nm",
+            label637: String = "637 nm"
+        ) -> MaskObjectStat {
+            let areaPx = max(20, Int((220.0 + rng.nextSigned(25.0)).rounded()))
+            let areaD = Double(areaPx)
+            let circ = min(0.98, max(0.5, 0.85 + rng.nextSigned(0.04)))
+            let aspect = max(1.0, 1.12 + rng.nextSigned(0.08))
+            let perimeter = sqrt(4.0 * Double.pi * areaD / circ)
+            let bboxH = max(2.0, sqrt(areaD / aspect))
+            let bboxW = bboxH * aspect
+            let cx = Double(id % 20) * 32.0 + 16.0
+            let cy = Double(id / 20) * 32.0 + 16.0
+
+            let ch405 = MaskObjectChannelStat(
+                channelIndex: swapChannelOrder ? 1 : 0,
+                channelLabel: label405,
+                mean: mean405,
+                stdDev: std405,
+                median: mean405 * 0.98,
+                minValue: UInt16(clamping: Int(max(0.0, mean405 - 2.0 * std405))),
+                maxValue: UInt16(clamping: Int(mean405 + 2.0 * std405)),
+                intDen: areaD * mean405,
+                rawIntDen: areaD * mean405,
+                spotCount: 0
+            )
+            let ch637 = MaskObjectChannelStat(
+                channelIndex: swapChannelOrder ? 0 : 1,
+                channelLabel: label637,
+                mean: mean637,
+                stdDev: std637,
+                median: mean637 * 0.97,
+                minValue: UInt16(clamping: Int(max(0.0, mean637 - 2.0 * std637))),
+                maxValue: UInt16(clamping: Int(mean637 + 2.0 * std637)),
+                intDen: areaD * mean637,
+                rawIntDen: areaD * mean637,
+                spotCount: spots637
+            )
+            let channels = swapChannelOrder ? [ch637, ch405] : [ch405, ch637]
+
+            return MaskObjectStat(
+                id: id,
+                layerName: "Nuclei",
+                roiName: nil,
+                areaPx: areaPx,
+                areaUm2: nil,
+                centroidX: cx,
+                centroidY: cy,
+                bbox: CGRect(x: cx - bboxW * 0.5, y: cy - bboxH * 0.5, width: bboxW, height: bboxH),
+                perimeterPx: perimeter,
+                circularity: circ,
+                spotCount: spots637,
+                channels: channels
+            )
+        }
+
+        // 1. Build training FOV summary (60 cells, 20 per class) and train with 24 manual labels (8/class).
+        var trainRNG = DeterministicRNG(seed: 0x1A2B3C4D5E6F0001)
+        var trainObjects: [MaskObjectStat] = []
+        var manualLabels: [UInt32: Int] = [:]
+        for i in 1...20 {
+            let id = UInt32(i)
+            trainObjects.append(makeFluorescenceCell(
+                id: id, rng: &trainRNG,
+                mean405: 900.0 + trainRNG.nextSigned(80.0), std405: 100.0 + trainRNG.nextSigned(15.0),
+                mean637: 280.0 + trainRNG.nextSigned(35.0), std637: 40.0 + trainRNG.nextSigned(8.0),
+                spots637: 1 + trainRNG.nextInt(upperBound: 2)
+            ))
+            if i <= 8 { manualLabels[id] = 1 }
+        }
+        for i in 21...40 {
+            let id = UInt32(i)
+            trainObjects.append(makeFluorescenceCell(
+                id: id, rng: &trainRNG,
+                mean405: 4600.0 + trainRNG.nextSigned(250.0), std405: 520.0 + trainRNG.nextSigned(45.0),
+                mean637: 2900.0 + trainRNG.nextSigned(200.0), std637: 360.0 + trainRNG.nextSigned(35.0),
+                spots637: 12 + trainRNG.nextInt(upperBound: 6)
+            ))
+            if i <= 28 { manualLabels[id] = 2 }
+        }
+        for i in 41...60 {
+            let id = UInt32(i)
+            trainObjects.append(makeFluorescenceCell(
+                id: id, rng: &trainRNG,
+                mean405: 180.0 + trainRNG.nextSigned(25.0), std405: 25.0 + trainRNG.nextSigned(6.0),
+                mean637: 5800.0 + trainRNG.nextSigned(300.0), std637: 640.0 + trainRNG.nextSigned(50.0),
+                spots637: 0
+            ))
+            if i <= 48 { manualLabels[id] = 3 }
+        }
+
+        let trainSummary = MaskStatsSummary(
+            layerName: "Nuclei",
+            scopeLabel: "FOV-1",
+            objectCount: trainObjects.count,
+            totalAreaPx: trainObjects.reduce(0) { $0 + $1.areaPx },
+            totalAreaUm2: nil,
+            objects: trainObjects,
+            channelLabels: ["405 nm", "637 nm"],
+            elapsedMs: 1.0
+        )
+
+        let expectedClassNames: [Int: String] = [1: "Resting", 2: "Mitotic", 3: "Artifact"]
+        let model = try CellPhenotypeClassifier.train(
+            summary: trainSummary,
+            manualLabels: manualLabels,
+            classNames: expectedClassNames
+        )
+
+        // 2. Save to a temp .fgclassifier.json file and reload cleanly.
+        let modelURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fieldglass_phenotype_test_\(UUID().uuidString).fgclassifier.json")
+        defer { try? FileManager.default.removeItem(at: modelURL) }
+
+        try model.save(to: modelURL)
+        let loaded = try TrainedCellPhenotypeModel.load(from: modelURL)
+
+        #expect(loaded == model)
+        #expect(loaded.classNames == expectedClassNames)
+
+        // 3. Apply loaded model to a brand-new unseen FOV with swapped channel order, renamed labels, and new IDs.
+        var unseenRNG = DeterministicRNG(seed: 0x9F8E7D6C5B4A0002)
+        var unseenObjects: [MaskObjectStat] = []
+        var unseenTruth: [UInt32: Int] = [:]
+        for i in 0..<30 {
+            let id = UInt32(1001 + i)
+            unseenObjects.append(makeFluorescenceCell(
+                id: id, rng: &unseenRNG,
+                mean405: 900.0 + unseenRNG.nextSigned(90.0), std405: 100.0 + unseenRNG.nextSigned(18.0),
+                mean637: 280.0 + unseenRNG.nextSigned(40.0), std637: 40.0 + unseenRNG.nextSigned(10.0),
+                spots637: 1 + unseenRNG.nextInt(upperBound: 2),
+                swapChannelOrder: true, label405: "DAPI 405nm", label637: "Cy5 637nm"
+            ))
+            unseenTruth[id] = 1
+        }
+        for i in 0..<30 {
+            let id = UInt32(2001 + i)
+            unseenObjects.append(makeFluorescenceCell(
+                id: id, rng: &unseenRNG,
+                mean405: 4600.0 + unseenRNG.nextSigned(280.0), std405: 520.0 + unseenRNG.nextSigned(50.0),
+                mean637: 2900.0 + unseenRNG.nextSigned(220.0), std637: 360.0 + unseenRNG.nextSigned(40.0),
+                spots637: 12 + unseenRNG.nextInt(upperBound: 6),
+                swapChannelOrder: true, label405: "DAPI 405nm", label637: "Cy5 637nm"
+            ))
+            unseenTruth[id] = 2
+        }
+        for i in 0..<30 {
+            let id = UInt32(3001 + i)
+            unseenObjects.append(makeFluorescenceCell(
+                id: id, rng: &unseenRNG,
+                mean405: 180.0 + unseenRNG.nextSigned(30.0), std405: 25.0 + unseenRNG.nextSigned(8.0),
+                mean637: 5800.0 + unseenRNG.nextSigned(320.0), std637: 640.0 + unseenRNG.nextSigned(55.0),
+                spots637: 0,
+                swapChannelOrder: true, label405: "DAPI 405nm", label637: "Cy5 637nm"
+            ))
+            unseenTruth[id] = 3
+        }
+
+        let unseenFOVSummary = MaskStatsSummary(
+            layerName: "Nuclei",
+            scopeLabel: "FOV-2",
+            objectCount: unseenObjects.count,
+            totalAreaPx: unseenObjects.reduce(0) { $0 + $1.areaPx },
+            totalAreaUm2: nil,
+            objects: unseenObjects,
+            channelLabels: ["Cy5 637nm", "DAPI 405nm"],
+            elapsedMs: 1.0
+        )
+
+        let unseenResult = try CellPhenotypeClassifier.predict(using: loaded, summary: unseenFOVSummary)
+        #expect(unseenResult.predictionsByCellID.count == unseenObjects.count)
+        var correct = 0
+        for (id, truth) in unseenTruth {
+            let pred = try #require(unseenResult.predictionsByCellID[id])
+            if pred.predictedClass == truth {
+                correct += 1
+            }
+        }
+        let unseenAccuracy = Double(correct) / Double(unseenTruth.count)
+        #expect(unseenAccuracy >= 0.95)
+
+        // 4. Apply loaded model to an incompatible summary lacking the trained fluorescence channels & spots ->
+        //    must throw CellPhenotypeClassifierError.incompatibleFeatures cleanly.
+        let incompatibleObjects: [MaskObjectStat] = (1...6).map { idx in
+            let ch561 = MaskObjectChannelStat(
+                channelIndex: 0,
+                channelLabel: "561 nm",
+                mean: 1500.0,
+                stdDev: 120.0,
+                median: 1480.0,
+                minValue: 1200,
+                maxValue: 1800,
+                intDen: 220.0 * 1500.0,
+                rawIntDen: 220.0 * 1500.0,
+                spotCount: nil
+            )
+            return MaskObjectStat(
+                id: UInt32(idx),
+                layerName: "Nuclei",
+                roiName: nil,
+                areaPx: 220,
+                areaUm2: nil,
+                centroidX: Double(idx) * 20.0,
+                centroidY: 20.0,
+                bbox: CGRect(x: Double(idx) * 20.0 - 7.0, y: 13.0, width: 15.0, height: 15.0),
+                perimeterPx: 54.0,
+                circularity: 0.86,
+                spotCount: nil,
+                channels: [ch561]
+            )
+        }
+        let incompatibleSummary = MaskStatsSummary(
+            layerName: "Nuclei",
+            scopeLabel: "FOV-Incompatible",
+            objectCount: incompatibleObjects.count,
+            totalAreaPx: incompatibleObjects.reduce(0) { $0 + $1.areaPx },
+            totalAreaUm2: nil,
+            objects: incompatibleObjects,
+            channelLabels: ["561 nm"],
+            elapsedMs: 0.5
+        )
+
+        do {
+            _ = try CellPhenotypeClassifier.predict(using: loaded, summary: incompatibleSummary)
+            Issue.record("Expected CellPhenotypeClassifierError.incompatibleFeatures when trained channels are absent")
+        } catch let error as CellPhenotypeClassifierError {
+            if case .incompatibleFeatures(let missingFeatures) = error {
+                #expect(!missingFeatures.isEmpty)
+            } else {
+                Issue.record("Expected .incompatibleFeatures, got \(error)")
+            }
+        }
+    }
 }

@@ -35,10 +35,24 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
     public var flaggedCellIDs: Set<UInt32>
     /// Multi-Class Cell Counter assignments mapping object `cellID -> counterClass (1...8)`.
     public var cellClasses: [UInt32: Int]
+    /// Object IDs whose class in `cellClasses` was assigned by the interactive phenotype classifier rather than a manual click.
+    public var predictedCellIDs: Set<UInt32>
+    /// Posterior probability confidence in `[0, 1]` for classifier-predicted cell IDs.
+    public var predictedCellConfidences: [UInt32: Double]
     public let createdAt: Date
 
     public var activeObjectCount: Int {
         max(0, objectCount - excludedCellIDs.count)
+    }
+
+    /// Strictly manual (gold-standard) cell class assignments, excluding predicted and hidden cells.
+    public var manualCellClasses: [UInt32: Int] {
+        var out: [UInt32: Int] = [:]
+        out.reserveCapacity(cellClasses.count)
+        for (cid, cls) in cellClasses where !predictedCellIDs.contains(cid) && !excludedCellIDs.contains(cid) && (1...8).contains(cls) {
+            out[cid] = cls
+        }
+        return out
     }
 
     public init(
@@ -55,6 +69,8 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
         excludedCellIDs: Set<UInt32> = [],
         flaggedCellIDs: Set<UInt32> = [],
         cellClasses: [UInt32: Int] = [:],
+        predictedCellIDs: Set<UInt32> = [],
+        predictedCellConfidences: [UInt32: Double] = [:],
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -70,6 +86,8 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
         self.excludedCellIDs = excludedCellIDs
         self.flaggedCellIDs = flaggedCellIDs
         self.cellClasses = cellClasses
+        self.predictedCellIDs = predictedCellIDs
+        self.predictedCellConfidences = predictedCellConfidences
         self.createdAt = createdAt
     }
 
@@ -388,7 +406,9 @@ public enum MaskStatsEngine {
         flaggedIDs: Set<UInt32> = [],
         backgroundMeanByChannel: [Int: Double]? = nil,
         cellClasses: [UInt32: Int] = [:],
-        counterClassNames: [Int: String] = [:]
+        counterClassNames: [Int: String] = [:],
+        predictedCellIDs: Set<UInt32> = [],
+        predictedCellConfidences: [UInt32: Double] = [:]
     ) -> MaskStatsSummary {
         extractGeneric(
             labels: maskPlane.pixels,
@@ -404,7 +424,9 @@ public enum MaskStatsEngine {
             flaggedIDs: flaggedIDs,
             backgroundMeanByChannel: backgroundMeanByChannel,
             cellClasses: cellClasses,
-            counterClassNames: counterClassNames
+            counterClassNames: counterClassNames,
+            predictedCellIDs: predictedCellIDs,
+            predictedCellConfidences: predictedCellConfidences
         )
     }
 
@@ -422,7 +444,9 @@ public enum MaskStatsEngine {
         flaggedIDs: Set<UInt32> = [],
         backgroundMeanByChannel: [Int: Double]? = nil,
         cellClasses: [UInt32: Int] = [:],
-        counterClassNames: [Int: String] = [:]
+        counterClassNames: [Int: String] = [:],
+        predictedCellIDs: Set<UInt32> = [],
+        predictedCellConfidences: [UInt32: Double] = [:]
     ) -> MaskStatsSummary {
         extractGeneric(
             labels: maskPlane32.labels,
@@ -438,7 +462,9 @@ public enum MaskStatsEngine {
             flaggedIDs: flaggedIDs,
             backgroundMeanByChannel: backgroundMeanByChannel,
             cellClasses: cellClasses,
-            counterClassNames: counterClassNames
+            counterClassNames: counterClassNames,
+            predictedCellIDs: predictedCellIDs,
+            predictedCellConfidences: predictedCellConfidences
         )
     }
 
@@ -450,6 +476,7 @@ public enum MaskStatsEngine {
         var minY: Int = Int.max
         var maxX: Int = Int.min
         var maxY: Int = Int.min
+        var touchesSpecialBorder: Bool = false
         var primaryROICode: UInt16 = 0
         var primaryROICount: Int = 0
         var roiVotes: [UInt16: Int]? = nil
@@ -494,7 +521,9 @@ public enum MaskStatsEngine {
         flaggedIDs: Set<UInt32>,
         backgroundMeanByChannel: [Int: Double]?,
         cellClasses: [UInt32: Int],
-        counterClassNames: [Int: String]
+        counterClassNames: [Int: String],
+        predictedCellIDs: Set<UInt32>,
+        predictedCellConfidences: [UInt32: Double]
     ) -> MaskStatsSummary {
         let t0 = Date()
         let pxCount = w * h
@@ -518,7 +547,33 @@ public enum MaskStatsEngine {
             roiIndexGrid = grid
         }
 
-        // Pass 1: discover active labels & accumulate area, centroid, bbox, and majority-pixel ROI votes
+        // Detect detached stitch 0-padding wedges (camera offset median > 32 with exact-zero padding strips,
+        // even when rotated stitch wedges exceed 1% of the frame) so cut-off stitched-edge cells flag cleanly.
+        let stitchZeroPadMask: [UInt8]? = {
+            guard !bundle.channels.isEmpty,
+                  bundle.channels.contains(where: { $0.stats.hasDetachedZeroPadding || ($0.stats.minValue == 0 && $0.stats.median > 32) }) else {
+                return nil
+            }
+            let planes: [[UInt16]] = bundle.channels.compactMap { ch in
+                let p = (showRaw ? ch.rawPlane : nil) ?? ch.plane
+                return p.pixels.count == pxCount ? p.pixels : nil
+            }
+            guard !planes.isEmpty else { return nil }
+            var pad = [UInt8](repeating: 1, count: pxCount)
+            for pix in planes {
+                pix.withUnsafeBufferPointer { sBuf in
+                    pad.withUnsafeMutableBufferPointer { dBuf in
+                        guard let s = sBuf.baseAddress, let d = dBuf.baseAddress else { return }
+                        for i in 0..<pxCount where d[i] != 0 && s[i] != 0 {
+                            d[i] = 0
+                        }
+                    }
+                }
+            }
+            return pad.contains(1) ? pad : nil
+        }()
+
+        // Pass 1: discover active labels & accumulate area, centroid, bbox, border touch, and majority-pixel ROI votes
         var geomByLabel: [UInt32: GeomAccum] = [:]
         geomByLabel.reserveCapacity(256)
 
@@ -542,7 +597,47 @@ public enum MaskStatsEngine {
                             g.sumY += Double(y)
                             if x < g.minX { g.minX = x }; if x > g.maxX { g.maxX = x }
                             if y < g.minY { g.minY = y }; if y > g.maxY { g.maxY = y }
+                            if !g.touchesSpecialBorder {
+                                if x == 0 || y == 0 || x == w - 1 || y == h - 1
+                                    || r[idx - 1] == 0 || r[idx + 1] == 0
+                                    || r[idx - w] == 0 || r[idx + w] == 0 {
+                                    g.touchesSpecialBorder = true
+                                } else if let pad = stitchZeroPadMask,
+                                          pad[idx] != 0 || pad[idx - 1] != 0 || pad[idx + 1] != 0
+                                              || pad[idx - w] != 0 || pad[idx + w] != 0 {
+                                    g.touchesSpecialBorder = true
+                                }
+                            }
                             g.recordROI(rCode)
+                            geomByLabel[lbl] = g
+                        }
+                    }
+                }
+            } else if let pad = stitchZeroPadMask {
+                pad.withUnsafeBufferPointer { pbuf in
+                    guard let p = pbuf.baseAddress else { return }
+                    for y in 0..<h {
+                        let row = y * w
+                        for x in 0..<w {
+                            let idx = row + x
+                            let rawLbl = m[idx]
+                            guard rawLbl > 0 else { continue }
+                            let lbl = UInt32(rawLbl)
+                            var g = geomByLabel[lbl] ?? GeomAccum()
+                            g.count += 1
+                            g.sumX += Double(x)
+                            g.sumY += Double(y)
+                            if x < g.minX { g.minX = x }; if x > g.maxX { g.maxX = x }
+                            if y < g.minY { g.minY = y }; if y > g.maxY { g.maxY = y }
+                            if !g.touchesSpecialBorder {
+                                if p[idx] != 0
+                                    || (x > 0 && p[idx - 1] != 0)
+                                    || (x + 1 < w && p[idx + 1] != 0)
+                                    || (y > 0 && p[idx - w] != 0)
+                                    || (y + 1 < h && p[idx + w] != 0) {
+                                    g.touchesSpecialBorder = true
+                                }
+                            }
                             geomByLabel[lbl] = g
                         }
                     }
@@ -925,10 +1020,13 @@ public enum MaskStatsEngine {
                 width: max(1, g.maxX - g.minX + 1),
                 height: max(1, g.maxY - g.minY + 1)
             )
+            let hasAssignedClass = cellClasses[lbl] != nil
             let resolvedCellClass: String? = cellClasses[lbl].map { cls in
                 CellCounterClassSummary.resolvedClassName(forClass: cls, customClassNames: counterClassNames)
             }
-            let touchesBorder = (g.minX <= 0 || g.minY <= 0 || g.maxX >= w - 1 || g.maxY >= h - 1)
+            let isPredicted = hasAssignedClass && predictedCellIDs.contains(lbl)
+            let classConfidence: Double? = isPredicted ? predictedCellConfidences[lbl] : nil
+            let touchesBorder = g.touchesSpecialBorder || g.minX <= 0 || g.minY <= 0 || g.maxX >= w - 1 || g.maxY >= h - 1
             results.append(MaskObjectStat(
                 id: lbl,
                 layerName: layerName,
@@ -945,7 +1043,9 @@ public enum MaskStatsEngine {
                 isFlagged: flaggedIDs.contains(lbl),
                 perimeterUm: perimUm,
                 cellClass: resolvedCellClass,
-                touchesBorder: touchesBorder
+                touchesBorder: touchesBorder,
+                isPredictedClass: isPredicted,
+                cellClassConfidence: classConfidence
             ))
         }
 

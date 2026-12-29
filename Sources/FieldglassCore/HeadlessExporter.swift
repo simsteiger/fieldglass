@@ -535,16 +535,18 @@ public enum HeadlessExporter {
         @inline(__always)
         func sampleBilinear(x: Float, y: Float) -> UInt16? {
             if !x.isFinite || !y.isFinite || x < 0 || y < 0 || x >= Float(width) || y >= Float(height) { return nil }
-            let px = x - 0.5
-            let py = y - 0.5
+            // Clamp to pixel-center index domain `[0, W-1] × [0, H-1]` before floor so edge subpixels
+            // (e.g. `x = 0.25 -> px = -0.25`) clamp cleanly to edge pixel 0, matching Metal GPU & RegisteredPartnerSampler.
+            let px = min(max(x - 0.5, 0), Float(width - 1))
+            let py = min(max(y - 0.5, 0), Float(height - 1))
             let fx = floor(px)
             let fy = floor(py)
             let frX = px - fx
             let frY = py - fy
-            let x0 = max(0, min(width - 1, Int(fx)))
-            let y0 = max(0, min(height - 1, Int(fy)))
-            let x1 = max(0, min(width - 1, x0 + 1))
-            let y1 = max(0, min(height - 1, y0 + 1))
+            let x0 = Int(fx)
+            let y0 = Int(fy)
+            let x1 = min(width - 1, x0 + 1)
+            let y1 = min(height - 1, y0 + 1)
             let a = Float(pixels[y0 * width + x0])
             let b = Float(pixels[y0 * width + x1])
             let c = Float(pixels[y1 * width + x0])
@@ -677,16 +679,17 @@ public enum HeadlessExporter {
             if !parX.isFinite || !parY.isFinite || parX < 0 || parY < 0 || parX >= Float(parWidth) || parY >= Float(parHeight) {
                 return nil
             }
-            let px = parX - 0.5
-            let py = parY - 0.5
+            // Clamp to `[0, parW-1] × [0, parH-1]` before floor to match Metal GPU & RegisteredPartnerSampler at subpixel edges.
+            let px = min(max(parX - 0.5, 0), Float(parWidth - 1))
+            let py = min(max(parY - 0.5, 0), Float(parHeight - 1))
             let fx = floor(px)
             let fy = floor(py)
             let frX = Double(px - fx)
             let frY = Double(py - fy)
-            let x0 = max(0, min(parWidth - 1, Int(fx)))
-            let y0 = max(0, min(parHeight - 1, Int(fy)))
-            let x1 = max(0, min(parWidth - 1, x0 + 1))
-            let y1 = max(0, min(parHeight - 1, y0 + 1))
+            let x0 = Int(fx)
+            let y0 = Int(fy)
+            let x1 = min(parWidth - 1, x0 + 1)
+            let y1 = min(parHeight - 1, y0 + 1)
             if usePhysicalCalibration {
                 let cVal = curCal.physicalValue(forUInt16: cur[index])
                 let a = parCal.physicalValue(forUInt16: par[y0 * parWidth + x0])

@@ -1013,15 +1013,24 @@ public enum ROIMeasurementEngine {
         }
         var lines = [headerCols.joined(separator: delimiter)]
         for r in results {
-            let areaStr = r.areaUm2.map { fmt($0, "%.4f") } ?? ""
             let perimUmStr = r.perimeterUm.map { fmt($0, "%.4f") } ?? ""
             for ch in r.channels {
-                let minStr = abs(ch.minPhysical - Double(ch.minValue)) > 1e-6
-                    ? fmt(ch.minPhysical, "%.3f")
-                    : String(ch.minValue)
-                let maxStr = abs(ch.maxPhysical - Double(ch.maxValue)) > 1e-6
-                    ? fmt(ch.maxPhysical, "%.3f")
-                    : String(ch.maxValue)
+                let effectiveAreaUm2: Double? = r.areaUm2.map { area in
+                    if ch.pixelCount == r.pixelCount { return area }
+                    return r.pixelCount > 0 ? area * (Double(ch.pixelCount) / Double(r.pixelCount)) : 0.0
+                }
+                let areaStr = effectiveAreaUm2.map { fmt($0, "%.4f") } ?? ""
+                let hasPixels = ch.pixelCount > 0
+                let minStr = hasPixels
+                    ? (abs(ch.minPhysical - Double(ch.minValue)) > 1e-6
+                        ? fmt(ch.minPhysical, "%.3f")
+                        : String(ch.minValue))
+                    : ""
+                let maxStr = hasPixels
+                    ? (abs(ch.maxPhysical - Double(ch.maxValue)) > 1e-6
+                        ? fmt(ch.maxPhysical, "%.3f")
+                        : String(ch.maxValue))
+                    : ""
                 var cols = [
                     escape(r.roiName),
                     escape(r.roiType.displayName),
@@ -1033,13 +1042,13 @@ public enum ROIMeasurementEngine {
                     perimUmStr,
                     fmt(r.centroidX, "%.2f"),
                     fmt(r.centroidY, "%.2f"),
-                    fmt(ch.mean, "%.3f"),
-                    fmt(ch.stdDev, "%.3f"),
-                    fmt(ch.median, "%.1f"),
+                    hasPixels ? fmt(ch.mean, "%.3f") : "",
+                    hasPixels ? fmt(ch.stdDev, "%.3f") : "",
+                    hasPixels ? fmt(ch.median, "%.1f") : "",
                     minStr,
                     maxStr,
-                    fmt(ch.intDen, "%.2f"),
-                    fmt(ch.rawIntDen, "%.0f"),
+                    hasPixels ? fmt(ch.intDen, "%.2f") : "",
+                    hasPixels ? fmt(ch.rawIntDen, "%.0f") : "",
                 ]
                 if includeCTCF {
                     cols.append(ch.correctedMean.map { fmt($0, "%.3f") } ?? "")

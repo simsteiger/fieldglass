@@ -315,4 +315,67 @@ struct BatchQCReplicateTests {
         #expect(fovMeanPairRow.contains(",FOV (Exploratory),Control,Treated,30,30,30,30,"))
         #expect(fovMeanPairRow.contains("Pseudoreplication risk: testing across 60 FOVs from 6 replicates"))
     }
+
+    @Test func unassignedFOVNeverCreatesSyntheticBiologicalReplicate() throws {
+        // Exact audit Finding #2: 2 known biological replicates per group + 1 unassigned FOV
+        // with the exact group mean MUST keep n = 2 and the exact 2-replicate Welch p-value (~0.168),
+        // NEVER inflating n -> 3 and collapsing p -> 0.021!
+        let dir = URL(fileURLWithPath: "/tmp/fieldglass_unassigned_rep_test", isDirectory: true)
+        func makeRec(_ name: String, cond: String, rep: String?, val: Double) -> BatchFOVRecord {
+            BatchFOVRecord(
+                url: dir.appendingPathComponent(name),
+                condition: cond,
+                replicate: rep,
+                widthPx: 64,
+                heightPx: 64,
+                physicalSizeXUm: 0.2,
+                channels: [
+                    BatchFOVChannelMetrics(
+                        channelIndex: 0, channelLabel: "488 nm", wavelengthNm: 488,
+                        mean: val, median: val, p99: val, stdDev: 0,
+                        saturatedPercent: 0, backgroundMode: 0, estimatedSNR: 10,
+                        focusSharpness: 100, correctedMean: val
+                    )
+                ],
+                overallFocusSharpness: 100,
+                maxSaturatedPercent: 0,
+                qualityFlag: "OK"
+            )
+        }
+
+        let ctrlKnown = [100.0, 120.0] // mean 110
+        let trtKnown = [140.0, 160.0]  // mean 150
+        let refWelch = try #require(BatchQCEngine.welchTTest(groupA: ctrlKnown, groupB: trtKnown))
+
+        let records: [BatchFOVRecord] = [
+            makeRec("c1.tif", cond: "Control", rep: "Rep1", val: 100.0),
+            makeRec("c2.tif", cond: "Control", rep: "Rep2", val: 120.0),
+            makeRec("c_unassigned.tif", cond: "Control", rep: nil, val: 110.0),
+            makeRec("t1.tif", cond: "Treated", rep: "Rep1", val: 140.0),
+            makeRec("t2.tif", cond: "Treated", rep: "Rep2", val: 160.0),
+            makeRec("t_unassigned.tif", cond: "Treated", rep: nil, val: 150.0),
+        ]
+
+        let (groups, tests) = BatchQCEngine.summarizeByCondition(
+            records: records,
+            channelIndex: 0,
+            metric: .mean,
+            statUnit: .biologicalReplicate
+        )
+        #expect(groups.count == 2)
+        #expect(groups[0].n == 2)
+        #expect(groups[1].n == 2)
+        #expect(groups[0].unassignedFOVCount == 1)
+        #expect(groups[1].unassignedFOVCount == 1)
+        #expect(groups[0].fovCount == 2)
+        #expect(groups[1].fovCount == 2)
+
+        let test = try #require(tests.first)
+        #expect(test.nA == 2 && test.nB == 2)
+        let pVal = try #require(test.welchPValue)
+        #expect(abs(pVal - refWelch.pValue) < 1e-12)
+        #expect(pVal > 0.05) // Must stay ~0.168, never collapse to 0.021!
+        let warn = try #require(test.pseudoreplicationWarning)
+        #expect(warn.contains("Excluded 2 FOVs without a replicate label"))
+    }
 }

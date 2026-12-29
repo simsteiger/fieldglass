@@ -1712,19 +1712,28 @@ struct ROIManagerView: View {
             let isFlagged = managed?.isFlagged ?? false
             let isVisible = managed?.isVisible ?? true
             let isSelROI = !isSyntheticCrop && selectedROIIDs.contains(res.roiID)
-            let areaText: String = {
-                if hasCalibratedArea {
-                    if let a = res.areaUm2 { return Fmt.groupedDecimal(a, decimals: 2) }
-                    return "\(Fmt.grouped(res.pixelCount)) px"
-                }
-                return Fmt.grouped(res.pixelCount)
-            }()
-            let areaSort = res.areaUm2 ?? Double(res.pixelCount)
             let isSingleChannel = res.channels.count == 1
 
             for ch in res.channels {
                 let rowID = "\(res.roiID.uuidString)::\(ch.id)"
                 let dotColor = channelDotColor(for: ch)
+                let isPartialOrEmptyPartner = ch.pixelCount != res.pixelCount
+                let effAreaUm2: Double? = res.areaUm2.map { area in
+                    guard isPartialOrEmptyPartner else { return area }
+                    return res.pixelCount > 0 ? area * (Double(ch.pixelCount) / Double(res.pixelCount)) : 0.0
+                }
+                let areaText: String = {
+                    if hasCalibratedArea {
+                        if let a = effAreaUm2 { return Fmt.groupedDecimal(a, decimals: 2) }
+                        return "\(Fmt.grouped(ch.pixelCount)) px"
+                    }
+                    return Fmt.grouped(ch.pixelCount)
+                }()
+                let areaSort = effAreaUm2 ?? Double(ch.pixelCount)
+                let areaHelp: String? = isPartialOrEmptyPartner
+                    ? "Valid partner pixels inside ROI: \(Fmt.grouped(ch.pixelCount)) / \(Fmt.grouped(res.pixelCount)) px"
+                    : nil
+                let hasSampledPixels = ch.pixelCount > 0
 
                 // CRITICAL [P0 4.1]: Display strictly per-channel `ch.spotCount`, NEVER repeat ROI-total `res.spotCount` across channels!
                 let chSpotsCell: ScientificCellContent = {
@@ -1819,46 +1828,59 @@ struct ROIManagerView: View {
                     ),
                     "area": ScientificCellContent(
                         areaText,
-                        textColor: Darkroom.secondary,
+                        textColor: isPartialOrEmptyPartner ? Darkroom.amber : Darkroom.secondary,
                         isMonospaced: true,
-                        sortNumber: areaSort
+                        sortNumber: areaSort,
+                        help: areaHelp
                     ),
-                    "mean": ScientificCellContent(
-                        Fmt.groupedDecimal(ch.mean, decimals: 1),
-                        textColor: Darkroom.text,
-                        isMonospaced: true,
-                        sortNumber: ch.mean
-                    ),
-                    "median": ScientificCellContent(
-                        Fmt.groupedDecimal(ch.median, decimals: 0),
-                        textColor: Darkroom.secondary,
-                        isMonospaced: true,
-                        sortNumber: ch.median
-                    ),
-                    "sd": ScientificCellContent(
-                        Fmt.groupedDecimal(ch.stdDev, decimals: 1),
-                        textColor: Darkroom.secondary,
-                        isMonospaced: true,
-                        sortNumber: ch.stdDev
-                    ),
-                    "min": ScientificCellContent(
-                        formatCalibratedIntensity(ch.minPhysical, raw: ch.minValue),
-                        textColor: Darkroom.secondary,
-                        isMonospaced: true,
-                        sortNumber: ch.minPhysical
-                    ),
-                    "max": ScientificCellContent(
-                        formatCalibratedIntensity(ch.maxPhysical, raw: ch.maxValue),
-                        textColor: Darkroom.secondary,
-                        isMonospaced: true,
-                        sortNumber: ch.maxPhysical
-                    ),
-                    "intDen": ScientificCellContent(
-                        Fmt.grouped(Int(ch.intDen.rounded())),
-                        textColor: Darkroom.secondary,
-                        isMonospaced: true,
-                        sortNumber: ch.intDen
-                    ),
+                    "mean": hasSampledPixels
+                        ? ScientificCellContent(
+                            Fmt.groupedDecimal(ch.mean, decimals: 1),
+                            textColor: Darkroom.text,
+                            isMonospaced: true,
+                            sortNumber: ch.mean
+                        )
+                        : .dash,
+                    "median": hasSampledPixels
+                        ? ScientificCellContent(
+                            Fmt.groupedDecimal(ch.median, decimals: 0),
+                            textColor: Darkroom.secondary,
+                            isMonospaced: true,
+                            sortNumber: ch.median
+                        )
+                        : .dash,
+                    "sd": hasSampledPixels
+                        ? ScientificCellContent(
+                            Fmt.groupedDecimal(ch.stdDev, decimals: 1),
+                            textColor: Darkroom.secondary,
+                            isMonospaced: true,
+                            sortNumber: ch.stdDev
+                        )
+                        : .dash,
+                    "min": hasSampledPixels
+                        ? ScientificCellContent(
+                            formatCalibratedIntensity(ch.minPhysical, raw: ch.minValue),
+                            textColor: Darkroom.secondary,
+                            isMonospaced: true,
+                            sortNumber: ch.minPhysical
+                        )
+                        : .dash,
+                    "max": hasSampledPixels
+                        ? ScientificCellContent(
+                            formatCalibratedIntensity(ch.maxPhysical, raw: ch.maxValue),
+                            textColor: Darkroom.secondary,
+                            isMonospaced: true,
+                            sortNumber: ch.maxPhysical
+                        )
+                        : .dash,
+                    "intDen": hasSampledPixels
+                        ? ScientificCellContent(
+                            Fmt.grouped(Int(ch.intDen.rounded())),
+                            textColor: Darkroom.secondary,
+                            isMonospaced: true,
+                            sortNumber: ch.intDen
+                        )
+                        : .dash,
                     "chSpots": chSpotsCell,
                     "flag": flagCell,
                 ]
@@ -1981,25 +2003,30 @@ struct ROIManagerView: View {
         for entry in entries {
             let r = entry.result
             let ch = entry.channel
-            let areaStr = r.areaUm2.map { String(format: "%.4f", $0) } ?? ""
+            let effectiveAreaUm2: Double? = r.areaUm2.map { area in
+                if ch.pixelCount == r.pixelCount { return area }
+                return r.pixelCount > 0 ? area * (Double(ch.pixelCount) / Double(r.pixelCount)) : 0.0
+            }
+            let areaStr = effectiveAreaUm2.map { String(format: "%.4f", $0) } ?? ""
             let perimUmStr = r.perimeterUm.map { String(format: "%.4f", $0) } ?? ""
+            let hasPixels = ch.pixelCount > 0
             var cols = [
                 escape(r.roiName),
                 escape(r.roiType.displayName),
                 escape(ch.channelLabel),
-                String(r.pixelCount),
+                String(ch.pixelCount),
                 areaStr,
                 String(format: "%.2f", r.perimeterPx),
                 perimUmStr,
                 String(format: "%.2f", r.centroidX),
                 String(format: "%.2f", r.centroidY),
-                String(format: "%.3f", ch.mean),
-                String(format: "%.3f", ch.stdDev),
-                String(format: "%.1f", ch.median),
-                formatCalibratedIntensityCSV(ch.minPhysical, raw: ch.minValue),
-                formatCalibratedIntensityCSV(ch.maxPhysical, raw: ch.maxValue),
-                String(format: "%.2f", ch.intDen),
-                String(format: "%.0f", ch.rawIntDen),
+                hasPixels ? String(format: "%.3f", ch.mean) : "",
+                hasPixels ? String(format: "%.3f", ch.stdDev) : "",
+                hasPixels ? String(format: "%.1f", ch.median) : "",
+                hasPixels ? formatCalibratedIntensityCSV(ch.minPhysical, raw: ch.minValue) : "",
+                hasPixels ? formatCalibratedIntensityCSV(ch.maxPhysical, raw: ch.maxValue) : "",
+                hasPixels ? String(format: "%.2f", ch.intDen) : "",
+                hasPixels ? String(format: "%.0f", ch.rawIntDen) : "",
             ]
             if includeCTCF {
                 cols.append(ch.correctedMean.map { $0.isFinite ? String(format: "%.3f", $0) : "" } ?? "")
@@ -3008,10 +3035,12 @@ private enum ROICoordinatesExportActions {
             return
         }
         let b = model.bundle
+        let calX = b?.hasValidCalibration == true ? b?.physicalSizeXUm : nil
+        let calY = b?.hasValidCalibration == true ? b?.effectivePhysicalSizeYUm : nil
         let tsv = ROICoordinateExporter.formatTable(
             rois: rois,
-            physicalSizeXUm: b?.physicalSizeXUm,
-            physicalSizeYUm: b?.physicalSizeYUm,
+            physicalSizeXUm: calX,
+            physicalSizeYUm: calY,
             delimiter: "\t"
         )
         ClipboardAndSaveHelper.copyText(
@@ -3027,11 +3056,13 @@ private enum ROICoordinatesExportActions {
             return
         }
         let b = model.bundle
+        let calX = b?.hasValidCalibration == true ? b?.physicalSizeXUm : nil
+        let calY = b?.hasValidCalibration == true ? b?.effectivePhysicalSizeYUm : nil
         let stem = FilenameSlugifier.slug(from: slugOverride ?? b?.title ?? "fieldglass", fallback: "fieldglass")
         let csv = ROICoordinateExporter.formatTable(
             rois: rois,
-            physicalSizeXUm: b?.physicalSizeXUm,
-            physicalSizeYUm: b?.physicalSizeYUm,
+            physicalSizeXUm: calX,
+            physicalSizeYUm: calY,
             delimiter: ","
         )
         ClipboardAndSaveHelper.presentTextSavePanel(
@@ -3052,14 +3083,16 @@ private enum ROICoordinatesExportActions {
             return
         }
         let b = model.bundle
+        let calX = b?.hasValidCalibration == true ? b?.physicalSizeXUm : nil
+        let calY = b?.hasValidCalibration == true ? b?.effectivePhysicalSizeYUm : nil
         let stem = FilenameSlugifier.slug(from: slugOverride ?? b?.title ?? "fieldglass", fallback: "fieldglass")
         let geoJSONType = UTType(filenameExtension: "geojson") ?? .json
         let json = ROICoordinateExporter.formatGeoJSON(
             rois: rois,
             imageWidth: b?.width ?? 0,
             imageHeight: b?.height ?? 0,
-            physicalSizeXUm: b?.physicalSizeXUm,
-            physicalSizeYUm: b?.physicalSizeYUm,
+            physicalSizeXUm: calX,
+            physicalSizeYUm: calY,
             ovalSamples: 64
         )
         ClipboardAndSaveHelper.presentTextSavePanel(

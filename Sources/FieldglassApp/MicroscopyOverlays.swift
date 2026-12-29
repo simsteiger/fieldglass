@@ -3356,7 +3356,7 @@ private struct CellCounterCanvasHUD: View {
                         Label("Predict", systemImage: "cpu")
                     }
                 }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: canPredict && !isPredicting))
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: canPredict && !isPredicting))
                 .disabled(!canPredict || isPredicting)
                 .fixedSize()
                 .help(model.cellPhenotypeTrainingHint)

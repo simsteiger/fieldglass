@@ -59,11 +59,16 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
     public let flaggedCellIDs: [UInt32]?
     /// Multi-Class Cell Counter assignments (`cellID -> counterClass 1...8`), serialized as string-keyed JSON object.
     public let cellClasses: [UInt32: Int]?
+    /// Object IDs whose class in `cellClasses` was assigned by the interactive phenotype classifier.
+    public let predictedCellIDs: [UInt32]?
+    /// Posterior probability confidence in `[0, 1]` for predicted cell IDs, serialized as string-keyed JSON object.
+    public let predictedCellConfidences: [UInt32: Double]?
 
     private enum CodingKeys: String, CodingKey {
         case layerID, name, source, relativePath, externalPath
         case objectCount, isVisible, colorARGB, roiScopeLabel, modelLabel
         case excludedCellIDs, flaggedCellIDs, cellClasses
+        case predictedCellIDs, predictedCellConfidences
     }
 
     public init(
@@ -79,7 +84,9 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         excludedCellIDs: [UInt32]? = nil,
         flaggedCellIDs: [UInt32]? = nil,
         layerID: UUID? = nil,
-        cellClasses: [UInt32: Int]? = nil
+        cellClasses: [UInt32: Int]? = nil,
+        predictedCellIDs: [UInt32]? = nil,
+        predictedCellConfidences: [UInt32: Double]? = nil
     ) {
         self.layerID = layerID
         self.name = name
@@ -94,6 +101,8 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         self.excludedCellIDs = excludedCellIDs
         self.flaggedCellIDs = flaggedCellIDs
         self.cellClasses = cellClasses
+        self.predictedCellIDs = predictedCellIDs
+        self.predictedCellConfidences = predictedCellConfidences
     }
 
     public init(from decoder: Decoder) throws {
@@ -126,6 +135,24 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         } else {
             cellClasses = nil
         }
+        predictedCellIDs = try c.decodeIfPresent([UInt32].self, forKey: .predictedCellIDs)
+        if c.contains(.predictedCellConfidences), try !c.decodeNil(forKey: .predictedCellConfidences) {
+            if let rawMap = try? c.decode([String: Double].self, forKey: .predictedCellConfidences) {
+                var parsed: [UInt32: Double] = [:]
+                parsed.reserveCapacity(rawMap.count)
+                for (k, v) in rawMap where v.isFinite {
+                    if let id = UInt32(k) {
+                        parsed[id] = v
+                    }
+                }
+                predictedCellConfidences = parsed
+            } else {
+                let direct = try c.decode([UInt32: Double].self, forKey: .predictedCellConfidences)
+                predictedCellConfidences = direct.filter { $0.value.isFinite }
+            }
+        } else {
+            predictedCellConfidences = nil
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -145,6 +172,15 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         if let cellClasses {
             let stringKeyed = Dictionary(uniqueKeysWithValues: cellClasses.map { (String($0.key), $0.value) })
             try c.encode(stringKeyed, forKey: .cellClasses)
+        }
+        try c.encodeIfPresent(predictedCellIDs, forKey: .predictedCellIDs)
+        if let predictedCellConfidences {
+            var stringKeyed: [String: Double] = [:]
+            stringKeyed.reserveCapacity(predictedCellConfidences.count)
+            for (k, v) in predictedCellConfidences where v.isFinite {
+                stringKeyed[String(k)] = v
+            }
+            try c.encode(stringKeyed, forKey: .predictedCellConfidences)
         }
     }
 }
@@ -637,7 +673,9 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                         excludedCellIDs: layer.excludedCellIDs.isEmpty ? nil : layer.excludedCellIDs.sorted(),
                         flaggedCellIDs: layer.flaggedCellIDs.isEmpty ? nil : layer.flaggedCellIDs.sorted(),
                         layerID: layer.id,
-                        cellClasses: layer.cellClasses.isEmpty ? nil : layer.cellClasses
+                        cellClasses: layer.cellClasses.isEmpty ? nil : layer.cellClasses,
+                        predictedCellIDs: layer.predictedCellIDs.isEmpty ? nil : layer.predictedCellIDs.sorted(),
+                        predictedCellConfidences: layer.predictedCellConfidences.isEmpty ? nil : layer.predictedCellConfidences
                     ))
                 }
             }

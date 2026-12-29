@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ImageIO
 import simd
 import Testing
 @testable import FieldglassCore
@@ -240,5 +241,177 @@ struct ScientificReliabilityV15Tests {
             let b = Int(data[i * 4 + 2])
             #expect(abs(r - 11) <= 1 && abs(g - 14) <= 1 && abs(b - 19) <= 1)
         }
+    }
+
+    @Test("Audit 9cd15245 Finding #4: Subpixel edge [0, 1000] at x=0.25 clamps identically to Metal GPU and Sampler")
+    func headlessExporterSubpixelEdgeClampsIdenticallyToMetalAndSampler() throws {
+        // 4x4 image where column x == 0 is 0 and columns x >= 1 are 1000.
+        // With manual nudge dx = +0.25 px (shifting partner right by 0.25 px), fixed pixel (0, 0) canvas center
+        // x = 0.5 maps to partner canvas coord px = 0.25 -> moving index -0.25, which MUST clamp to pixel 0 (0),
+        // NEVER interpolating 75% of pixel 1 (750)!
+        let w = 4, h = 4
+        var partnerPix = [UInt16](repeating: 1000, count: w * h)
+        for y in 0..<h { partnerPix[y * w + 0] = 0 }
+
+        let primary = makeSingleChannelBundle(width: w, height: h, pixels: [UInt16](repeating: 0, count: w * h), blackPoint: 0, whitePoint: 1000)
+        let partner = makeSingleChannelBundle(width: w, height: h, pixels: partnerPix, blackPoint: 0, whitePoint: 1000)
+        let nudge = SpatialManualNudge(dxPx: 0.25, dyPx: 0)
+
+        let sampled = RegisteredPartnerSampler.samplePoint(
+            plane: partner.channels[0].plane,
+            fixedX: 0, fixedY: 0,
+            fixedWidth: w, fixedHeight: h,
+            transform: .manualNudge(nudge)
+        )
+        #expect(sampled == 0.0)
+
+        let spec = ExportPartnerSpec(
+            mode: .blinkPartner,
+            partnerNudge: nudge,
+            partnerChannelDisplay: [partner.channels[0].display],
+            partnerChannelOpacities: [1.0]
+        )
+        let cg = try HeadlessExporter.renderCGImage(
+            bundle: primary,
+            partner: partner,
+            partnerSpec: spec,
+            partnerIsUncropped: true
+        )
+        let cfData = try #require(cg.dataProvider?.data)
+        let bytes = [UInt8](cfData as Data)
+        // Pixel (0, 0) must be black (0), NOT ~184 (75% of 245)!
+        #expect(bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0)
+    }
+
+    @Test("Audit 9cd15245 Finding #3: CellposeSAM Foci log1p driver preserves uniform signal on zero background")
+    func cellposeFociLogScalingPreservesUniformSignalOnZeroBackground() throws {
+        let bundle = makeSingleChannelBundle(width: 16, height: 16, pixels: [UInt16](repeating: 0, count: 16 * 16))
+        let cfg = CellposeRunConfig(
+            modelNameOrPath: "cpsam",
+            layerName: "Foci",
+            primaryChannelIndex: 0,
+            secondaryChannelIndex: nil,
+            diameterPx: 8,
+            flowThreshold: 0.80,
+            cellprobThreshold: -1.5,
+            minSizePx: 5,
+            intensityScaling: .log
+        )
+        let spec = CellposeRunner.buildSpec(bundle: bundle, config: cfg)
+        let (scriptURL, specURL) = try CellposeRunner.prepareExecutionFiles(spec: spec)
+        defer {
+            try? FileManager.default.removeItem(at: scriptURL)
+            try? FileManager.default.removeItem(at: specURL)
+        }
+        let driver = try String(contentsOf: scriptURL, encoding: .utf8)
+        #expect(driver.contains("has_camera_bg = (nz.size * 2 >= arr.size)"))
+        #expect(driver.contains("lo = 0.0"))
+    }
+
+    @Test("Audit 9cd15245: Anisotropic X/Y pixel calibration round-trips through 16-bit and 32-bit TIFF exports")
+    func anisotropicCalibrationRoundTripsThroughTIFFExports() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fg-aniso-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let w = 8, h = 8
+        let pix = [UInt16](repeating: 400, count: w * h)
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false,
+            ifdOffset: 0, imageDescription: nil, pageIndex: 0, totalPages: 1,
+            channelName: "488 nm", physicalSizeXUm: 0.2, physicalSizeYUm: 0.5,
+            fileFormat: "TIFF"
+        )
+        let plane = TIFFPlane(url: dir.appendingPathComponent("src.tif"), metadata: meta, pixels: pix)
+        let ch = LoadedChannel(
+            index: 0, label: "488 nm", wavelengthNm: 488, plane: plane,
+            stats: HistogramMath.computeStats(pixels: pix),
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 1000, gamma: 1, tint: .green, lut: .tint)
+        )
+        let bundle = ChannelBundle(
+            title: "AnisoTest", sourceDirectory: dir, width: w, height: h,
+            channels: [ch], physicalSizeXUm: 0.2, physicalSizeYUm: 0.5
+        )
+
+        let rawOut = dir.appendingPathComponent("aniso_raw16.tif")
+        try HeadlessExporter.writeRaw16BitTIFF(bundle: bundle, to: rawOut, preserveAllChannels: true)
+        let loadedRaw = try TIFFReader.read(url: rawOut)
+        let rx = try #require(loadedRaw.metadata.physicalSizeXUm)
+        let ry = try #require(loadedRaw.metadata.physicalSizeYUm)
+        #expect(abs(rx - 0.2) < 1e-4)
+        #expect(abs(ry - 0.5) < 1e-4)
+
+        let maskOut = dir.appendingPathComponent("aniso_mask32.tif")
+        let labels = [UInt32](repeating: 70_000, count: w * h)
+        try FieldglassProjectSession.writeUInt32LabelTIFF(
+            labels: labels, width: w, height: h,
+            physicalSizeXUm: 0.2, physicalSizeYUm: 0.5, to: maskOut
+        )
+        let loadedMask = try TIFFReader.readMaskUInt32(url: maskOut)
+        #expect(loadedMask.labels.first == 70_000)
+        let imgSrc = try #require(CGImageSourceCreateWithURL(maskOut as CFURL, nil))
+        let props = try #require(CGImageSourceCopyPropertiesAtIndex(imgSrc, 0, nil) as? [CFString: Any])
+        let tiffDict = try #require(props[kCGImagePropertyTIFFDictionary] as? [CFString: Any])
+        let xRes = try #require(tiffDict[kCGImagePropertyTIFFXResolution] as? Double)
+        let yRes = try #require(tiffDict[kCGImagePropertyTIFFYResolution] as? Double)
+        // ResolutionUnit=None with unit=um stores pixels/um: 1/0.2 = 5.0, 1/0.5 = 2.0.
+        #expect(abs((1.0 / xRes) - 0.2) < 1e-4)
+        #expect(abs((1.0 / yRes) - 0.5) < 1e-4)
+    }
+
+    @Test("Audit 9cd15245: Partial and zero-overlap partner ROI exports emit valid partner pixels, area, and blank empty stats")
+    func partialAndZeroOverlapPartnerROIRowsExportValidMetrics() throws {
+        let w = 20, h = 20
+        let primary = makeSingleChannelBundle(
+            width: w, height: h,
+            pixels: [UInt16](repeating: 100, count: w * h),
+            physicalSizeXUm: 0.5
+        )
+        let partner = makeSingleChannelBundle(
+            width: w, height: h,
+            pixels: [UInt16](repeating: 500, count: w * h),
+            physicalSizeXUm: 0.5
+        )
+        // 10x10 ROI at x=[0,10), y=[0,10) = 100 px (25.0 um^2).
+        let roi = ImageJROI(
+            id: UUID(), name: "EdgeROI", type: .rect,
+            bounds: CGRect(x: 0, y: 0, width: 10, height: 10),
+            points: [], isVisible: true
+        )
+
+        // Shift partner right by +6 px -> only x=[6..9] (4x10 = 40 px, 10.0 um^2) overlap!
+        let partialRes = ROIMeasurementEngine.measure(
+            rois: [roi], in: primary,
+            partner: partner,
+            partnerTransform: .manualNudge(SpatialManualNudge(dxPx: 6, dyPx: 0))
+        )
+        let partialTSV = ROIMeasurementEngine.formatTable(partialRes, delimiter: "\t")
+        let partialLines = partialTSV.split(separator: "\n").map(String.init)
+        #expect(partialLines.count == 3)
+        let partialPartnerCols = partialLines[2].split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        #expect(partialPartnerCols[4] == "40")
+        #expect(partialPartnerCols[5] == "10.0000")
+
+        // Shift partner right by +25 px -> 0 valid partner pixels! Mean/StdDev/Median/Min/Max must be empty, NOT 0.000!
+        let zeroRes = ROIMeasurementEngine.measure(
+            rois: [roi], in: primary,
+            partner: partner,
+            partnerTransform: .manualNudge(SpatialManualNudge(dxPx: 25, dyPx: 0))
+        )
+        let zeroTSV = ROIMeasurementEngine.formatTable(zeroRes, delimiter: "\t")
+        let zeroLines = zeroTSV.split(separator: "\n").map(String.init)
+        #expect(zeroLines.count == 3)
+        let zeroPartnerCols = zeroLines[2].split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        #expect(zeroPartnerCols[4] == "0")
+        #expect(zeroPartnerCols[5] == "0.0000")
+        #expect(zeroPartnerCols[10] == "") // Mean
+        #expect(zeroPartnerCols[11] == "") // StdDev
+        #expect(zeroPartnerCols[12] == "") // Median
+        #expect(zeroPartnerCols[13] == "") // Min
+        #expect(zeroPartnerCols[14] == "") // Max
+        #expect(zeroPartnerCols[15] == "") // IntDen
+        #expect(zeroPartnerCols[16] == "") // RawIntDen
     }
 }

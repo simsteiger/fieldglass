@@ -609,7 +609,15 @@ def main():
     def scale_plane(arr, ch_info):
         if intensity_scaling == "log":
             nz = arr[arr > 0]
-            p1 = float(np.percentile(nz, 1)) if nz.size else 0.0
+            if not nz.size:
+                return np.zeros_like(arr, dtype=np.float32)
+            # Only subtract a 1st-percentile camera pedestal when the image actually has a non-zero
+            # background (>=50% positive pixels). On zero-background / background-subtracted images
+            # with sparse bright objects, subtracting p1(nz) would erase constant positive signal!
+            has_camera_bg = (nz.size * 2 >= arr.size)
+            p1 = float(np.percentile(nz, 1)) if has_camera_bg else 0.0
+            if has_camera_bg and float(np.max(nz)) <= p1 + 1e-6:
+                p1 = 0.0
             lg = np.where(arr > 0, np.log1p(np.maximum(0.0, arr - p1)), 0.0).astype(np.float32)
             lg_nz = lg[arr > 0]
             if not lg_nz.size:
@@ -617,6 +625,7 @@ def main():
             lo, hi = [float(v) for v in np.percentile(lg_nz, [5, 99.5])]
             if hi <= lo + 1e-6:
                 hi = float(np.max(lg))
+                lo = 0.0
             if hi <= lo + 1e-6:
                 return np.zeros_like(lg, dtype=np.float32)
             return np.clip((lg - lo) / (hi - lo), 0.0, 1.0).astype(np.float32)

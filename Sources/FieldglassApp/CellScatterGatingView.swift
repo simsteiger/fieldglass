@@ -1391,35 +1391,19 @@ struct CellScatterGatingView: View {
         ]
 
         let isAllQuadrants = (activeQuadrant == .all)
-        let liveToggle = HStack(spacing: 6) {
-            DarkroomSwitchToggle(
-                "Highlight on Canvas",
-                isOn: Binding(
-                    get: { liveCanvasHighlight && !isAllQuadrants },
-                    set: { liveCanvasHighlight = $0 }
-                ),
-                compact: true,
-                accent: isAllQuadrants ? Darkroom.tertiary : Color(hex: 0x2FA878),
-                helpText: isAllQuadrants
-                    ? "Select a quadrant (Q1–Q4) to spotlight gated cells live on the canvas"
-                    : "Spotlight gated cells live on the 60 fps Metal canvas (stays active even if Masks are off or Mask Manager closes)"
-            )
-            .disabled(isAllQuadrants)
-            .fixedSize()
-
-            if liveCanvasHighlight && !isAllQuadrants {
-                DarkroomSegmentedSwitch(
-                    options: AppModel.CellHighlightEmphasis.allCases.map { (value: $0, title: $0.title) },
-                    selection: Binding(
-                        get: { model.cellHighlightEmphasis },
-                        set: { model.setCellHighlightEmphasis($0) }
-                    ),
-                    compact: true,
-                    helpText: "Highlight visibility: Subtle outline, Vivid luminous border, or Spotlight (dims non-gated background)"
-                )
-                .fixedSize()
-            }
-        }
+        let liveToggle = DarkroomSwitchToggle(
+            "Highlight on Canvas",
+            isOn: Binding(
+                get: { liveCanvasHighlight && !isAllQuadrants },
+                set: { liveCanvasHighlight = $0 }
+            ),
+            compact: true,
+            accent: isAllQuadrants ? Darkroom.tertiary : Color(hex: 0x2FA878),
+            helpText: isAllQuadrants
+                ? "Select a quadrant (Q1–Q4) to spotlight gated cells live on the canvas"
+                : "Spotlight gated cells live on the 60 fps Metal canvas (adjust Subtle / Vivid / Spotlight on the canvas pill)"
+        )
+        .disabled(isAllQuadrants)
         .fixedSize()
 
         return ViewThatFits(in: .horizontal) {

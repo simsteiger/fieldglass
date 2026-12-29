@@ -2482,16 +2482,21 @@ extension AppModel {
             let newIdx = croppedMasks.count
             if layer.id == activeSourceID { activeCroppedMaskIdx = newIdx }
             if customColoredMaskLayerIDs.contains(layer.id) { customColorIndices.insert(newIdx) }
-            let croppedClasses: [UInt32: Int] = {
-                guard !layer.cellClasses.isEmpty else { return [:] }
+            let presentCropIDs: Set<UInt32> = {
+                guard !layer.cellClasses.isEmpty || !layer.predictedCellIDs.isEmpty || !layer.predictedCellConfidences.isEmpty else {
+                    return []
+                }
                 var present = Set<UInt32>()
                 if let cropped32 {
                     for v in cropped32.labels where v > 0 { present.insert(v) }
                 } else {
                     for v in subPlane.pixels where v > 0 { present.insert(UInt32(v)) }
                 }
-                return layer.cellClasses.filter { present.contains($0.key) && !layer.excludedCellIDs.contains($0.key) }
+                return present
             }()
+            let croppedClasses = layer.cellClasses.filter { presentCropIDs.contains($0.key) && !layer.excludedCellIDs.contains($0.key) }
+            let croppedPredictedIDs = layer.predictedCellIDs.filter { croppedClasses[$0] != nil }
+            let croppedPredictedConfidences = layer.predictedCellConfidences.filter { croppedPredictedIDs.contains($0.key) }
             let croppedLayer = SegmentationMaskLayer(
                 name: layer.name,
                 source: layer.source,
@@ -2502,7 +2507,9 @@ extension AppModel {
                 colorARGB: layer.colorARGB,
                 roiScopeLabel: title,
                 modelLabel: layer.modelLabel,
-                cellClasses: croppedClasses
+                cellClasses: croppedClasses,
+                predictedCellIDs: croppedPredictedIDs,
+                predictedCellConfidences: croppedPredictedConfidences
             )
             if let cropped32 {
                 croppedMaskPlanes32ByID[croppedLayer.id] = cropped32
@@ -2916,6 +2923,8 @@ extension AppModel {
                                         excludedCellIDs: layer.excludedCellIDs,
                                         flaggedCellIDs: layer.flaggedCellIDs,
                                         cellClasses: layer.cellClasses,
+                                        predictedCellIDs: layer.predictedCellIDs,
+                                        predictedCellConfidences: layer.predictedCellConfidences,
                                         forMaskURL: maskURL
                                     )
                                     savedMaskURLs[layer.id] = maskURL
@@ -3072,6 +3081,8 @@ extension AppModel {
                                         excludedCellIDs: layer.excludedCellIDs,
                                         flaggedCellIDs: layer.flaggedCellIDs,
                                         cellClasses: layer.cellClasses,
+                                        predictedCellIDs: layer.predictedCellIDs,
+                                        predictedCellConfidences: layer.predictedCellConfidences,
                                         forMaskURL: maskURL
                                     )
                                     savedMaskURLs[layer.id] = maskURL
@@ -3738,7 +3749,7 @@ extension AppModel {
         let cls = min(max(activeCounterClass, 1), 8)
         let label = counterClassName(for: cls)
         let prev = maskLayers[idx].cellClasses[cid]
-        let wasPredicted = (prev != nil) && (predictedCellIDsByLayer[activeID]?.contains(cid) == true)
+        let wasPredicted = (prev != nil) && maskLayers[idx].predictedCellIDs.contains(cid)
         if wasPredicted {
             recordUndo(prev == cls ? "Confirm Cell #\(cid) as \(label)" : "Classify Cell #\(cid) as \(label)")
             maskLayers[idx].cellClasses[cid] = cls
@@ -3946,15 +3957,7 @@ extension AppModel {
     // MARK: Interactive Cell Phenotyping (Random Forest Active Learning)
 
     func manualCellClasses(for layer: SegmentationMaskLayer) -> [UInt32: Int] {
-        let predicted = predictedCellIDsByLayer[layer.id] ?? []
-        let excluded = layer.excludedCellIDs
-        var manual: [UInt32: Int] = [:]
-        manual.reserveCapacity(layer.cellClasses.count)
-        for (cid, cls) in layer.cellClasses {
-            guard (1...8).contains(cls), !predicted.contains(cid), !excluded.contains(cid) else { continue }
-            manual[cid] = cls
-        }
-        return manual
+        layer.manualCellClasses
     }
 
     var manualCellLabelCountOnActiveLayer: Int {
@@ -3963,12 +3966,10 @@ extension AppModel {
     }
 
     var predictedCellCountOnActiveLayer: Int {
-        guard let layer = activeMaskLayer,
-              let predicted = predictedCellIDsByLayer[layer.id],
-              !predicted.isEmpty else { return 0 }
+        guard let layer = activeMaskLayer, !layer.predictedCellIDs.isEmpty else { return 0 }
         let excluded = layer.excludedCellIDs
         var count = 0
-        for cid in predicted where !excluded.contains(cid) && layer.cellClasses[cid] != nil {
+        for cid in layer.predictedCellIDs where !excluded.contains(cid) && layer.cellClasses[cid] != nil {
             count += 1
         }
         return count
@@ -4021,26 +4022,39 @@ extension AppModel {
     func cellPrediction(for cellID: UInt32) -> CellPhenotypePrediction? {
         guard let layer = activeMaskLayer,
               !layer.excludedCellIDs.contains(cellID),
-              layer.cellClasses[cellID] != nil,
-              predictedCellIDsByLayer[layer.id]?.contains(cellID) == true else { return nil }
-        return cellPredictionsByLayer[layer.id]?[cellID]
+              let cls = layer.cellClasses[cellID],
+              (1...8).contains(cls),
+              layer.predictedCellIDs.contains(cellID) else { return nil }
+        if let rich = cellPredictionsByLayer[layer.id]?[cellID], rich.predictedClass == cls {
+            return rich
+        }
+        if let rawConf = layer.predictedCellConfidences[cellID], rawConf.isFinite {
+            let conf = min(1.0, max(0.0, rawConf))
+            return CellPhenotypePrediction(
+                cellID: cellID,
+                predictedClass: cls,
+                confidence: conf,
+                uncertainty: max(0.0, min(1.0, 1.0 - conf)),
+                classProbabilities: [cls: conf]
+            )
+        }
+        return nil
     }
 
     func isPredictedCellClass(_ cellID: UInt32) -> Bool {
-        guard let layer = activeMaskLayer,
-              !layer.excludedCellIDs.contains(cellID),
-              layer.cellClasses[cellID] != nil else { return false }
-        return predictedCellIDsByLayer[layer.id]?.contains(cellID) == true
+        activeMaskLayer.map {
+            !$0.excludedCellIDs.contains(cellID)
+                && $0.cellClasses[cellID] != nil
+                && $0.predictedCellIDs.contains(cellID)
+        } == true
     }
 
     func prunePhenotypePredictions(forLayerID layerID: UUID, cellIDs: Set<UInt32>) {
         guard !cellIDs.isEmpty else { return }
-        if var predIDs = predictedCellIDsByLayer[layerID] {
-            predIDs.subtract(cellIDs)
-            if predIDs.isEmpty {
-                predictedCellIDsByLayer.removeValue(forKey: layerID)
-            } else {
-                predictedCellIDsByLayer[layerID] = predIDs
+        if let idx = maskLayers.firstIndex(where: { $0.id == layerID }) {
+            maskLayers[idx].predictedCellIDs.subtract(cellIDs)
+            for cid in cellIDs {
+                maskLayers[idx].predictedCellConfidences.removeValue(forKey: cid)
             }
         }
         if var preds = cellPredictionsByLayer[layerID] {
@@ -4056,7 +4070,10 @@ extension AppModel {
     }
 
     func clearPhenotypeState(forLayerID layerID: UUID) {
-        predictedCellIDsByLayer.removeValue(forKey: layerID)
+        if let idx = maskLayers.firstIndex(where: { $0.id == layerID }) {
+            maskLayers[idx].predictedCellIDs.removeAll()
+            maskLayers[idx].predictedCellConfidences.removeAll()
+        }
         cellPredictionsByLayer.removeValue(forKey: layerID)
         lastPhenotypeResultByLayer.removeValue(forKey: layerID)
         phenotypeCursorByLayer.removeValue(forKey: layerID)
@@ -4068,13 +4085,14 @@ extension AppModel {
     ) -> MaskStatsSummary {
         let classes = layer.cellClasses
         let flagged = layer.flaggedCellIDs
-        let predicted = predictedCellIDsByLayer[layer.id] ?? []
+        let predicted = layer.predictedCellIDs
+        let predConfs = layer.predictedCellConfidences
         let predsByID = cellPredictionsByLayer[layer.id] ?? [:]
         let updated = summary.objects.map { obj -> MaskObjectStat in
             let resolvedClass = classes[obj.id].map { counterClassName(for: $0) }
             let isFlag = flagged.contains(obj.id)
             let isPred = (resolvedClass != nil) && predicted.contains(obj.id)
-            let conf: Double? = isPred ? predsByID[obj.id]?.confidence : nil
+            let conf: Double? = isPred ? (predsByID[obj.id]?.confidence ?? predConfs[obj.id]) : nil
             if resolvedClass == obj.cellClass,
                isFlag == obj.isFlagged,
                isPred == obj.isPredictedClass,
@@ -4141,9 +4159,9 @@ extension AppModel {
             return
         }
 
-        let manualLabels = manualCellClasses(for: layer)
+        let snapManualLabels = layer.manualCellClasses
         var countsByClass: [Int: Int] = [:]
-        for cls in manualLabels.values {
+        for cls in snapManualLabels.values {
             countsByClass[cls, default: 0] += 1
         }
         if countsByClass.count < 2 {
@@ -4161,13 +4179,19 @@ extension AppModel {
         let snapToken = loadToken
         phenotypeRequestToken &+= 1
         let reqToken = phenotypeRequestToken
-        let startPixelGen = imagePixelGeneration
+        let snapPixelGen = imagePixelGeneration
+        let snapObjectCount = layer.objectCount
+        let snapLayerVersion = maskLayerVersionToken
         let layerID = layer.id
         let layerName = layer.name
         let rawFlag = showRaw
         let excludedIDs = layer.excludedCellIDs
         let flaggedIDs = layer.flaggedCellIDs
-        let counterNamesSnap = counterClassNames
+        var snapClassNames = counterClassNames
+        for cls in countsByClass.keys where snapClassNames[cls]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            snapClassNames[cls] = counterClassName(for: cls)
+        }
+        let classNamesForTrain = snapClassNames
         let spots = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : nil
         let bgMeans: [Int: Double]? = hasBackgroundROI ? backgroundMeanByChannel : nil
         let maskPlane32: MaskPlane? = rawMask32Plane(for: layer) ?? (maskLayers.isEmpty ? activeMask32Plane(for: b) : nil)
@@ -4206,8 +4230,8 @@ extension AppModel {
                             excludedIDs: excludedIDs,
                             flaggedIDs: flaggedIDs,
                             backgroundMeanByChannel: bgMeans,
-                            cellClasses: manualLabels,
-                            counterClassNames: counterNamesSnap
+                            cellClasses: snapManualLabels,
+                            counterClassNames: classNamesForTrain
                         )
                     } else {
                         extractedStats = MaskStatsEngine.extract(
@@ -4221,25 +4245,29 @@ extension AppModel {
                             excludedIDs: excludedIDs,
                             flaggedIDs: flaggedIDs,
                             backgroundMeanByChannel: bgMeans,
-                            cellClasses: manualLabels,
-                            counterClassNames: counterNamesSnap
+                            cellClasses: snapManualLabels,
+                            counterClassNames: classNamesForTrain
                         )
                     }
                     let predictionResult = try CellPhenotypeClassifier.trainAndPredict(
                         summary: extractedStats,
-                        manualLabels: manualLabels
+                        manualLabels: snapManualLabels,
+                        classNames: classNamesForTrain
                     )
                     return (extractedStats, predictionResult)
                 }.value
 
                 guard let self, self.loadToken == snapToken, self.phenotypeRequestToken == reqToken else { return }
                 self.isRunningPhenotypePrediction = false
-                guard self.imagePixelGeneration == startPixelGen,
-                      let idx = self.maskLayers.firstIndex(where: { $0.id == layerID }) else { return }
+                guard self.imagePixelGeneration == snapPixelGen,
+                      self.maskLayerVersionToken == snapLayerVersion,
+                      let idx = self.maskLayers.firstIndex(where: { $0.id == layerID }),
+                      self.maskLayers[idx].objectCount == snapObjectCount,
+                      self.maskLayers[idx].manualCellClasses == snapManualLabels else { return }
 
                 self.recordUndo("Predict Cell Phenotypes")
-                let protectedManual = Set(manualLabels.keys).union(self.manualCellClasses(for: self.maskLayers[idx]).keys)
-                let oldPredicted = self.predictedCellIDsByLayer[layerID] ?? []
+                let protectedManual = Set(snapManualLabels.keys).union(self.maskLayers[idx].manualCellClasses.keys)
+                let oldPredicted = self.maskLayers[idx].predictedCellIDs
                 for oldCID in oldPredicted where !protectedManual.contains(oldCID) {
                     self.maskLayers[idx].cellClasses.removeValue(forKey: oldCID)
                 }
@@ -4256,9 +4284,13 @@ extension AppModel {
                     filteredPredictions[cid] = pred
                 }
 
-                self.predictedCellIDsByLayer[layerID] = newPredictedIDs
+                self.maskLayers[idx].predictedCellIDs = newPredictedIDs
+                self.maskLayers[idx].predictedCellConfidences = filteredPredictions.mapValues(\.confidence)
                 self.cellPredictionsByLayer[layerID] = filteredPredictions
                 self.lastPhenotypeResultByLayer[layerID] = res
+                if let trainedModel = res.trainedModel {
+                    self.lastTrainedPhenotypeModel = trainedModel
+                }
                 self.phenotypeCursorByLayer[layerID] = 0
                 self.showMasks = true
                 self.maskLayers[idx].isVisible = true
@@ -4309,9 +4341,20 @@ extension AppModel {
             return
         }
         let layerID = layer.id
-        let predictedSet = predictedCellIDsByLayer[layerID] ?? []
+        let predictedSet = layer.predictedCellIDs
         let excluded = layer.excludedCellIDs
-        let remaining: [UInt32] = (lastPhenotypeResultByLayer[layerID]?.uncertainCellOrder ?? []).filter { cid in
+        let orderedCandidates: [UInt32] = {
+            if let cachedOrder = lastPhenotypeResultByLayer[layerID]?.uncertainCellOrder, !cachedOrder.isEmpty {
+                return cachedOrder
+            }
+            return predictedSet.sorted { lhs, rhs in
+                let cl = layer.predictedCellConfidences[lhs] ?? 1.0
+                let cr = layer.predictedCellConfidences[rhs] ?? 1.0
+                if abs(cl - cr) > 1e-9 { return cl < cr }
+                return lhs < rhs
+            }
+        }()
+        let remaining: [UInt32] = orderedCandidates.filter { cid in
             predictedSet.contains(cid) && !excluded.contains(cid) && layer.cellClasses[cid] != nil
         }
         guard !remaining.isEmpty else {
@@ -4407,7 +4450,7 @@ extension AppModel {
             requestRedraw()
         }
 
-        if let pred = cellPredictionsByLayer[layerID]?[cid] {
+        if let pred = cellPrediction(for: cid) {
             let className = counterClassName(for: pred.predictedClass)
             let pct = Int((pred.confidence * 100).rounded())
             flashStatus("Uncertain Cell #\(cid) · predicted \(className) (\(pct)%) — click 1–8 to confirm or relabel")
@@ -4421,9 +4464,10 @@ extension AppModel {
         syncMaskLayersFromBundle()
         guard let activeID = activeMaskLayer?.id,
               let idx = maskLayers.firstIndex(where: { $0.id == activeID }) else { return }
-        let predictedSet = predictedCellIDsByLayer[activeID] ?? []
+        let predictedSet = maskLayers[idx].predictedCellIDs
         let actualPredictedIDs = predictedSet.filter { maskLayers[idx].cellClasses[$0] != nil }
-        let hasMetadata = !predictedSet.isEmpty
+        let hasLayerProvenance = !predictedSet.isEmpty || !maskLayers[idx].predictedCellConfidences.isEmpty
+        let hasMetadata = hasLayerProvenance
             || cellPredictionsByLayer[activeID] != nil
             || lastPhenotypeResultByLayer[activeID] != nil
         guard !actualPredictedIDs.isEmpty || hasMetadata else { return }
@@ -4431,7 +4475,7 @@ extension AppModel {
         phenotypeRequestToken &+= 1
         isRunningPhenotypePrediction = false
 
-        if !actualPredictedIDs.isEmpty {
+        if !actualPredictedIDs.isEmpty || hasLayerProvenance {
             recordUndo("Clear Predicted Classes")
             for cid in actualPredictedIDs {
                 maskLayers[idx].cellClasses.removeValue(forKey: cid)
@@ -4448,6 +4492,244 @@ extension AppModel {
         )
         let clearedCount = actualPredictedIDs.count
         flashStatus("Cleared \(Fmt.grouped(clearedCount)) predicted class\(clearedCount == 1 ? "" : "es") (kept \(Fmt.grouped(remainingManual)) manual label\(remainingManual == 1 ? "" : "s"))")
+    }
+
+    // MARK: Portable Cell Phenotype Classifier (.fgclassifier.json) Save, Load & Apply
+
+    func saveCellPhenotypeModel() {
+        guard let model = lastActivePhenotypeResult?.trainedModel ?? lastTrainedPhenotypeModel else {
+            flashStatus("Train or load a cell phenotype classifier first")
+            return
+        }
+        let stem: String = {
+            if let b = bundle {
+                if let first = b.sourceURLs.first ?? b.channels.first?.plane.url {
+                    let s = DIPSInspector.tiffStem(of: first)
+                    if !s.isEmpty { return s }
+                }
+                let base = (b.title as NSString).deletingPathExtension
+                if !base.isEmpty { return base }
+            }
+            return "Fieldglass"
+        }()
+        let panel = NSSavePanel()
+        panel.title = "Save Cell Phenotype Classifier"
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "\(stem)_cell_classifier.fgclassifier.json"
+        if let dir = bundle?.sourceDirectory {
+            panel.directoryURL = dir
+        }
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        do {
+            try model.save(to: dest)
+            lastTrainedPhenotypeModel = model
+            flashStatus("Saved classifier (\(model.trainedClasses.count) classes, \(model.trainingCount) training cells) → \(dest.lastPathComponent)")
+        } catch {
+            errorMessage = "Could not save classifier: \(error.localizedDescription)"
+        }
+    }
+
+    func loadAndApplyCellPhenotypeModel() {
+        syncMaskLayersFromBundle()
+        guard bundle != nil, activeMaskLayer != nil else {
+            flashStatus("Load a segmentation mask layer first")
+            return
+        }
+        guard !isRunningPhenotypePrediction else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Load & Apply Cell Phenotype Classifier (.fgclassifier.json)"
+        panel.prompt = "Load & Apply"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.json]
+        if let dir = bundle?.sourceDirectory {
+            panel.directoryURL = dir
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let snapToken = loadToken
+        Task(priority: .userInitiated) { [weak self] in
+            do {
+                let loaded = try await Task.detached(priority: .userInitiated) {
+                    try TrainedCellPhenotypeModel.load(from: url)
+                }.value
+                guard let self, self.loadToken == snapToken else { return }
+                self.lastTrainedPhenotypeModel = loaded
+                self.applyCellPhenotypeModel(loaded, sourceLabel: url.lastPathComponent)
+            } catch {
+                guard let self, self.loadToken == snapToken else { return }
+                self.errorMessage = "Could not load classifier “\(url.lastPathComponent)”: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func applyCellPhenotypeModel(_ trainedModel: TrainedCellPhenotypeModel, sourceLabel: String? = nil) {
+        syncMaskLayersFromBundle()
+        guard let b = bundle, let layer = activeMaskLayer else {
+            flashStatus("Load a segmentation mask layer first")
+            return
+        }
+        guard !isRunningPhenotypePrediction else { return }
+        if isDepthColorProjectionActive {
+            warnDepthColorQuantificationBlocked()
+            return
+        }
+
+        let snapToken = loadToken
+        phenotypeRequestToken &+= 1
+        let reqToken = phenotypeRequestToken
+        let snapPixelGen = imagePixelGeneration
+        let snapObjectCount = layer.objectCount
+        let snapManualLabels = layer.manualCellClasses
+        let snapLayerVersion = maskLayerVersionToken
+        let layerID = layer.id
+        let layerName = layer.name
+        let rawFlag = showRaw
+        let excludedIDs = layer.excludedCellIDs
+        let flaggedIDs = layer.flaggedCellIDs
+        let counterNamesSnap = counterClassNames
+        let spots = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : nil
+        let bgMeans: [Int: Double]? = hasBackgroundROI ? backgroundMeanByChannel : nil
+        let maskPlane32: MaskPlane? = rawMask32Plane(for: layer) ?? (maskLayers.isEmpty ? activeMask32Plane(for: b) : nil)
+        let maskPlane: TIFFPlane = layer.plane
+        let expectedChannelLabels = b.channels.map(\.label)
+        let cachedStats: MaskStatsSummary? = {
+            guard let stats = lastMaskStats,
+                  stats.layerName == layer.name,
+                  stats.scopeLabel == "Full Image",
+                  stats.objectCount == layer.activeObjectCount,
+                  stats.objects.count == layer.activeObjectCount,
+                  !stats.objects.isEmpty,
+                  stats.channelLabels == expectedChannelLabels else {
+                return nil
+            }
+            return stats
+        }()
+
+        lastTrainedPhenotypeModel = trainedModel
+        isRunningPhenotypePrediction = true
+
+        Task(priority: .userInitiated) { [weak self] in
+            do {
+                let (stats, res) = try await Task.detached(priority: .userInitiated) { () throws -> (MaskStatsSummary, CellPhenotypeClassificationResult) in
+                    let extractedStats: MaskStatsSummary
+                    if let cachedStats {
+                        extractedStats = cachedStats
+                    } else if let maskPlane32 {
+                        extractedStats = MaskStatsEngine.extract(
+                            maskPlane32: maskPlane32,
+                            layerName: layerName,
+                            bundle: b,
+                            showRaw: rawFlag,
+                            scopeROIs: [],
+                            scopeLabel: "Full Image",
+                            spots: spots,
+                            excludedIDs: excludedIDs,
+                            flaggedIDs: flaggedIDs,
+                            backgroundMeanByChannel: bgMeans,
+                            cellClasses: snapManualLabels,
+                            counterClassNames: counterNamesSnap
+                        )
+                    } else {
+                        extractedStats = MaskStatsEngine.extract(
+                            maskPlane: maskPlane,
+                            layerName: layerName,
+                            bundle: b,
+                            showRaw: rawFlag,
+                            scopeROIs: [],
+                            scopeLabel: "Full Image",
+                            spots: spots,
+                            excludedIDs: excludedIDs,
+                            flaggedIDs: flaggedIDs,
+                            backgroundMeanByChannel: bgMeans,
+                            cellClasses: snapManualLabels,
+                            counterClassNames: counterNamesSnap
+                        )
+                    }
+                    let predictionResult = try CellPhenotypeClassifier.predict(
+                        using: trainedModel,
+                        summary: extractedStats,
+                        manualLabels: snapManualLabels
+                    )
+                    return (extractedStats, predictionResult)
+                }.value
+
+                guard let self, self.loadToken == snapToken, self.phenotypeRequestToken == reqToken else { return }
+                self.isRunningPhenotypePrediction = false
+                guard self.imagePixelGeneration == snapPixelGen,
+                      self.maskLayerVersionToken == snapLayerVersion,
+                      let idx = self.maskLayers.firstIndex(where: { $0.id == layerID }),
+                      self.maskLayers[idx].objectCount == snapObjectCount,
+                      self.maskLayers[idx].manualCellClasses == snapManualLabels else { return }
+
+                self.recordUndo("Apply Cell Phenotype Model")
+
+                for (cls, modelName) in trainedModel.classNames where (1...8).contains(cls) {
+                    let trimmedModelName = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmedModelName.isEmpty else { continue }
+                    let current = self.counterClassNames[cls]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let isDefaultSlotName = current.isEmpty
+                        || current == CellCounterClassSummary.defaultClassName(forClass: cls)
+                        || current == Self.defaultCounterClassNames[cls]
+                    if isDefaultSlotName {
+                        self.counterClassNames[cls] = trimmedModelName
+                    }
+                }
+
+                let protectedManual = Set(snapManualLabels.keys).union(self.maskLayers[idx].manualCellClasses.keys)
+                let oldPredicted = self.maskLayers[idx].predictedCellIDs
+                for oldCID in oldPredicted where !protectedManual.contains(oldCID) {
+                    self.maskLayers[idx].cellClasses.removeValue(forKey: oldCID)
+                }
+
+                var newPredictedIDs = Set<UInt32>()
+                newPredictedIDs.reserveCapacity(res.predictionsByCellID.count)
+                var filteredPredictions: [UInt32: CellPhenotypePrediction] = [:]
+                filteredPredictions.reserveCapacity(res.predictionsByCellID.count)
+                let currentExcluded = self.maskLayers[idx].excludedCellIDs
+                for (cid, pred) in res.predictionsByCellID {
+                    guard !protectedManual.contains(cid), !currentExcluded.contains(cid) else { continue }
+                    self.maskLayers[idx].cellClasses[cid] = pred.predictedClass
+                    newPredictedIDs.insert(cid)
+                    filteredPredictions[cid] = pred
+                }
+
+                self.maskLayers[idx].predictedCellIDs = newPredictedIDs
+                self.maskLayers[idx].predictedCellConfidences = filteredPredictions.mapValues(\.confidence)
+                self.cellPredictionsByLayer[layerID] = filteredPredictions
+                self.lastPhenotypeResultByLayer[layerID] = res
+                self.phenotypeCursorByLayer[layerID] = 0
+                self.showMasks = true
+                self.maskLayers[idx].isVisible = true
+
+                self.maskStatsScope = .fullImage
+                self.lastMaskStats = self.syncingPhenotypeAnnotations(in: stats, for: self.maskLayers[idx])
+                if let currentBundle = self.bundle {
+                    let spotsForFP = self.effectiveSpotiflow != nil ? self.filteredSpotiflowSpots(ignoringImageSync: true) : []
+                    self.lastMaskStatsFingerprint = DataStatsExporter.maskStatsFingerprint(
+                        for: self.maskLayers[idx],
+                        bundle: currentBundle,
+                        showRaw: self.showRaw,
+                        spots: spotsForFP,
+                        imagePixelGeneration: self.imagePixelGeneration
+                    )
+                }
+
+                self.commitMaskLayerMutation(
+                    layerID: layerID,
+                    invalidateEffectiveCache: false,
+                    clearStats: false,
+                    scheduleAutoSave: true
+                )
+
+                let label = sourceLabel ?? "classifier"
+                self.flashStatus("Applied \(label) → predicted \(Fmt.grouped(newPredictedIDs.count)) cell\(newPredictedIDs.count == 1 ? "" : "s")")
+            } catch {
+                guard let self, self.loadToken == snapToken, self.phenotypeRequestToken == reqToken else { return }
+                self.isRunningPhenotypePrediction = false
+                self.flashStatus(error.localizedDescription)
+            }
+        }
     }
 
     // MARK: Best-Focus Z-Slice (Tenengrad Sharpness Focus Curve)
@@ -5335,6 +5617,7 @@ extension AppModel {
                 try Self.writeUint16LabelTIFF(
                     plane: built.plane,
                     physicalSizeXUm: b.hasValidCalibration ? b.physicalSizeXUm : nil,
+                    physicalSizeYUm: b.hasValidCalibration ? b.effectivePhysicalSizeYUm : nil,
                     to: dest
                 )
             }
@@ -5357,17 +5640,17 @@ extension AppModel {
     ) {
         let token = expectedLoadToken ?? loadToken
         Task { [weak self] in
-            let loaded: Result<(TIFFPlane, Int, MaskPlane?, Set<UInt32>, Set<UInt32>, [UInt32: Int]), Error> = await Task.detached(priority: .userInitiated) {
+            let loaded: Result<(TIFFPlane, Int, MaskPlane?, Set<UInt32>, Set<UInt32>, [UInt32: Int], Set<UInt32>, [UInt32: Double]), Error> = await Task.detached(priority: .userInitiated) {
                 let curation = AppModel.loadMaskCurationSidecar(forMaskURL: maskURL)
                 do {
                     // Decode raw integer label IDs via `readMaskUInt32` FIRST so 8-bit masks never undergo ×257 scaling!
                     let mask32 = try TIFFReader.readMaskUInt32(url: maskURL)
                     let plane = mask32.toUInt16TIFFPlane()
                     let preserved32: MaskPlane? = mask32.maxLabelID > UInt32(UInt16.max) ? mask32 : nil
-                    return .success((plane, mask32.uniqueCellCount, preserved32, curation.excluded, curation.flagged, curation.cellClasses))
+                    return .success((plane, mask32.uniqueCellCount, preserved32, curation.excluded, curation.flagged, curation.cellClasses, curation.predictedCellIDs, curation.predictedCellConfidences))
                 } catch let maskErr {
                     if let plane = try? TIFFReader.read(url: maskURL) {
-                        return .success((plane, DIPSInspector.countUniqueLabels(in: plane.pixels), nil, curation.excluded, curation.flagged, curation.cellClasses))
+                        return .success((plane, DIPSInspector.countUniqueLabels(in: plane.pixels), nil, curation.excluded, curation.flagged, curation.cellClasses, curation.predictedCellIDs, curation.predictedCellConfidences))
                     }
                     return .failure(maskErr)
                 }
@@ -5383,6 +5666,8 @@ extension AppModel {
                 let excludedIDs: Set<UInt32>
                 let flaggedIDs: Set<UInt32>
                 let cellClasses: [UInt32: Int]
+                let predictedCellIDs: Set<UInt32>
+                let predictedCellConfidences: [UInt32: Double]
                 switch loaded {
                 case .success(let payload):
                     plane = payload.0
@@ -5391,6 +5676,8 @@ extension AppModel {
                     excludedIDs = payload.3
                     flaggedIDs = payload.4
                     cellClasses = payload.5
+                    predictedCellIDs = payload.6
+                    predictedCellConfidences = payload.7
                 case .failure(let err):
                     self.errorMessage = "Could not decode mask \(maskURL.lastPathComponent): \(err.localizedDescription)"
                     onResult?(false)
@@ -5420,7 +5707,9 @@ extension AppModel {
                     mask32: mask32,
                     excludedCellIDs: excludedIDs,
                     flaggedCellIDs: flaggedIDs,
-                    cellClasses: cellClasses
+                    cellClasses: cellClasses,
+                    predictedCellIDs: predictedCellIDs,
+                    predictedCellConfidences: predictedCellConfidences
                 )
                 onResult?(true)
             }
@@ -7086,7 +7375,9 @@ extension AppModel {
                                 modelLabel: rec.modelLabel,
                                 excludedCellIDs: Set(rec.excludedCellIDs ?? []),
                                 flaggedCellIDs: Set(rec.flaggedCellIDs ?? []),
-                                cellClasses: rec.cellClasses ?? [:]
+                                cellClasses: rec.cellClasses ?? [:],
+                                predictedCellIDs: Set(rec.predictedCellIDs ?? []),
+                                predictedCellConfidences: rec.predictedCellConfidences ?? [:]
                             ))
                             if mask32.maxLabelID > UInt32(UInt16.max) || loadedPkg.maskPlanes32ByID[layerID] != nil {
                                 restoredPlanes32ByID[layerID] = mask32
@@ -7128,7 +7419,9 @@ extension AppModel {
                                     modelLabel: rec.modelLabel,
                                     excludedCellIDs: Set(rec.excludedCellIDs ?? []),
                                     flaggedCellIDs: Set(rec.flaggedCellIDs ?? []),
-                                    cellClasses: rec.cellClasses ?? [:]
+                                    cellClasses: rec.cellClasses ?? [:],
+                                    predictedCellIDs: Set(rec.predictedCellIDs ?? []),
+                                    predictedCellConfidences: rec.predictedCellConfidences ?? [:]
                                 ))
                                 if mask32.maxLabelID > UInt32(UInt16.max) {
                                     restoredPlanes32ByID[layerID] = mask32
@@ -7147,7 +7440,9 @@ extension AppModel {
                                     modelLabel: rec.modelLabel,
                                     excludedCellIDs: Set(rec.excludedCellIDs ?? []),
                                     flaggedCellIDs: Set(rec.flaggedCellIDs ?? []),
-                                    cellClasses: rec.cellClasses ?? [:]
+                                    cellClasses: rec.cellClasses ?? [:],
+                                    predictedCellIDs: Set(rec.predictedCellIDs ?? []),
+                                    predictedCellConfidences: rec.predictedCellConfidences ?? [:]
                                 ))
                             } else {
                                 let msg = "Unreadable mask layer “\(rec.name)” (\(mURL.lastPathComponent))."
