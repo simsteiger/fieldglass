@@ -2876,17 +2876,29 @@ struct SpotManagerView: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var isActiveSpotRunNativeScore: Bool {
+        let name = (model.activeSpotiflowRun?.modelName ?? model.effectiveSpotiflow?.modelName ?? "").lowercased()
+        return name.contains("radialsymmetry") || name.contains("dog")
+    }
+
     private func spotTableColumns(
         hasMultiChannel: Bool,
         hasCalibration: Bool,
         compAnalysis: CompartmentAnalysisResult?
     ) -> [ScientificTableColumn] {
+        let isNativeScore = isActiveSpotRunNativeScore
         var cols: [ScientificTableColumn] = [
             ScientificTableColumn(id: "id", title: "#ID", width: .fixed(52), alignment: .leading),
             ScientificTableColumn(id: "channel", title: "Channel", width: .flexible(min: 72, ideal: 84, max: 112), alignment: .leading),
             ScientificTableColumn(id: "x", title: "X", width: .fixed(56), alignment: .trailing),
             ScientificTableColumn(id: "y", title: "Y", width: .fixed(56), alignment: .trailing),
-            ScientificTableColumn(id: "prob", title: "Prob", width: .fixed(50), alignment: .trailing),
+            ScientificTableColumn(
+                id: "prob",
+                title: isNativeScore ? "Score" : "Prob",
+                width: .fixed(54),
+                alignment: .trailing,
+                help: isNativeScore ? "SNR-derived detection score (0–1 sigmoid)" : "Spot detection probability"
+            ),
             ScientificTableColumn(id: "peak", title: "Peak", width: .fixed(58), alignment: .trailing),
             ScientificTableColumn(id: "cell", title: "Cell", width: .fixed(72), alignment: .trailing),
         ]
@@ -3787,7 +3799,10 @@ struct SpotManagerView: View {
                         parts.append("\(model.spotCellFilter.rawValue) cell filter")
                     }
                     if model.spotProbThreshold > 0.001 || model.hasCustomPerChannelSpotThresholds {
-                        parts.append(model.hasCustomPerChannelSpotThresholds ? "per-channel prob threshold" : String(format: "prob ≥ %.2f", model.spotProbThreshold))
+                        let isNativeScore = isActiveSpotRunNativeScore
+                        parts.append(model.hasCustomPerChannelSpotThresholds
+                            ? (isNativeScore ? "per-channel SNR score threshold" : "per-channel prob threshold")
+                            : String(format: isNativeScore ? "SNR score ≥ %.2f" : "prob ≥ %.2f", model.spotProbThreshold))
                     }
                     return parts
                 }()
@@ -3813,15 +3828,22 @@ struct SpotManagerView: View {
 
     private var probSliderControl: some View {
         let hasOverrides = !model.spotChannelThresholds.isEmpty
+        let isNativeScore = isActiveSpotRunNativeScore
         return HStack(spacing: 5) {
-            Text(verbatim: hasOverrides ? "prob*" : String(format: "prob ≥ %.2f", model.spotProbThreshold))
+            Text(verbatim: hasOverrides
+                 ? (isNativeScore ? "score*" : "prob*")
+                 : String(format: isNativeScore ? "SNR score ≥ %.2f" : "prob ≥ %.2f", model.spotProbThreshold))
                 .font(.system(size: 10, weight: hasOverrides ? .bold : .semibold, design: .monospaced))
                 .foregroundStyle(hasOverrides ? Darkroom.amber : Darkroom.secondary)
                 .monospacedDigit()
                 .fixedSize()
                 .help(hasOverrides
-                      ? "Per-channel probability overrides are active — drag slider to apply a uniform threshold or clear the Per-ch prob token"
-                      : "Global spot probability threshold")
+                      ? (isNativeScore
+                         ? "Per-channel SNR-derived score overrides are active — drag slider to apply a uniform threshold"
+                         : "Per-channel probability overrides are active — drag slider to apply a uniform threshold or clear the Per-ch prob token")
+                      : (isNativeScore
+                         ? "Global SNR-derived detection score threshold (0–1 sigmoid)"
+                         : "Global spot probability threshold"))
             Slider(
                 value: Binding(
                     get: { model.spotProbThreshold },

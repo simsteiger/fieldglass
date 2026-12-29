@@ -3604,6 +3604,11 @@ struct SpotiflowInvestigatorView: View {
             }
         }
 
+        let soloScoreLabel: String = {
+            let m = (dataset?.modelName ?? "").lowercased()
+            return (m.contains("radialsymmetry") || m.contains("dog")) ? "SNR score" : "Probability"
+        }()
+
         switch state {
         case .computing:
             HStack(spacing: 6) {
@@ -3615,7 +3620,7 @@ struct SpotiflowInvestigatorView: View {
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                 spotMetric("Overlap Radius", radiusText, color: Darkroom.text)
                 spotMetric("Position", String(format: "(%.1f,%.1f) px", s.xPx, s.yPx), color: Darkroom.text)
-                spotMetric("Probability", String(format: "%.4f", s.probability), color: probColor)
+                spotMetric(soloScoreLabel, String(format: "%.4f", s.probability), color: probColor)
             }
 
         case .excludedFromAnalysis(let reason, _, _):
@@ -3626,7 +3631,7 @@ struct SpotiflowInvestigatorView: View {
                 .fixedSize(horizontal: false, vertical: true)
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                 spotMetric("Position", String(format: "(%.1f,%.1f) px", s.xPx, s.yPx), color: Darkroom.text)
-                spotMetric("Probability", String(format: "%.4f", s.probability), color: probColor)
+                spotMetric(soloScoreLabel, String(format: "%.4f", s.probability), color: probColor)
             }
 
         case .inFilteredOutCluster(let cl):
@@ -3651,7 +3656,7 @@ struct SpotiflowInvestigatorView: View {
                 .lineLimit(2)
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                 spotMetric("Position", String(format: "(%.1f,%.1f) px", s.xPx, s.yPx), color: Darkroom.text)
-                spotMetric("Probability", String(format: "%.4f", s.probability), color: probColor)
+                spotMetric(soloScoreLabel, String(format: "%.4f", s.probability), color: probColor)
             }
 
         case .partnerPairedElsewhere(let nearest):
@@ -3667,7 +3672,7 @@ struct SpotiflowInvestigatorView: View {
                 spotMetric("Nearest Partner", nearestText, color: Darkroom.text)
                 spotMetric("Overlap Radius", radiusText, color: Darkroom.text)
                 spotMetric("Position", String(format: "(%.1f,%.1f) px", s.xPx, s.yPx), color: Darkroom.text)
-                spotMetric("Probability", String(format: "%.4f", s.probability), color: probColor)
+                spotMetric(soloScoreLabel, String(format: "%.4f", s.probability), color: probColor)
             }
 
         case .partnerOutsideScope(let nearest):
@@ -3683,7 +3688,7 @@ struct SpotiflowInvestigatorView: View {
                 spotMetric("Nearest Partner", nearestText, color: Darkroom.text)
                 spotMetric("Overlap Radius", radiusText, color: Darkroom.text)
                 spotMetric("Position", String(format: "(%.1f,%.1f) px", s.xPx, s.yPx), color: Darkroom.text)
-                spotMetric("Probability", String(format: "%.4f", s.probability), color: probColor)
+                spotMetric(soloScoreLabel, String(format: "%.4f", s.probability), color: probColor)
             }
 
         case .noOverlap(let nearest):
@@ -3699,7 +3704,7 @@ struct SpotiflowInvestigatorView: View {
                 spotMetric("Nearest Partner", nearestText, color: nearest != nil ? Darkroom.text : Darkroom.secondary)
                 spotMetric("Overlap Radius", radiusText, color: Darkroom.text)
                 spotMetric("Position", String(format: "(%.1f,%.1f) px", s.xPx, s.yPx), color: Darkroom.text)
-                spotMetric("Probability", String(format: "%.4f", s.probability), color: probColor)
+                spotMetric(soloScoreLabel, String(format: "%.4f", s.probability), color: probColor)
             }
         }
 

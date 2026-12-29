@@ -48,6 +48,7 @@ struct SegmentationCompareView: View {
     @ViewState private var showLayerBPopover = false
     @ViewState private var showIoUPopover = false
     @ViewState private var activeFilter: SegCompareFilterKind = .all
+    @ViewState private var pendingFilterAfterSwap: SegCompareFilterKind? = nil
     @ViewState private var activeHighlightLabel: String? = nil
     @ViewState private var report: SegmentationSensitivityReport? = nil
     @ViewState private var isComputing = false
@@ -209,6 +210,7 @@ struct SegmentationCompareView: View {
             lastReportedLayerAID = nil
             lastReportedLayerBID = nil
             activeFilter = .all
+            pendingFilterAfterSwap = nil
             activeHighlightLabel = nil
             selectedRowID = nil
             report = nil
@@ -883,6 +885,7 @@ struct SegmentationCompareView: View {
                         .frame(maxWidth: CGFloat(380))
                     Button {
                         if let a = resolvedLayerA, let b = resolvedLayerB {
+                            pendingFilterAfterSwap = .spotReassigned
                             layerAID = b.id
                             layerBID = a.id
                             activeFilter = .spotReassigned
@@ -1043,6 +1046,7 @@ struct SegmentationCompareView: View {
         guard activeFilter != .all else { return }
         guard let spec = highlightSpec(for: activeFilter, in: rep) else {
             activeFilter = .all
+            pendingFilterAfterSwap = nil
             activeHighlightLabel = nil
             if case .compare = model.cellHighlightSource {
                 model.clearCellHighlight()
@@ -1188,11 +1192,18 @@ struct SegmentationCompareView: View {
             lastReportedLayerAID = capturedLayerAID
             lastReportedLayerBID = capturedLayerBID
             if pairChanged {
-                activeFilter = .all
-                activeHighlightLabel = nil
-                selectedRowID = nil
-                if case .compare = model.cellHighlightSource {
-                    model.clearCellHighlight()
+                if let preserved = pendingFilterAfterSwap {
+                    pendingFilterAfterSwap = nil
+                    activeFilter = preserved
+                    selectedRowID = nil
+                    reapplyActiveFilterHighlight(for: result)
+                } else {
+                    activeFilter = .all
+                    activeHighlightLabel = nil
+                    selectedRowID = nil
+                    if case .compare = model.cellHighlightSource {
+                        model.clearCellHighlight()
+                    }
                 }
             } else if activeFilter != .all {
                 reapplyActiveFilterHighlight(for: result)
