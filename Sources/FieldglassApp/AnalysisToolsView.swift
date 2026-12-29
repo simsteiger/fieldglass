@@ -3374,6 +3374,7 @@ private struct BatchPlotFOVPoint: Identifiable, Equatable {
     let filename: String
     let displayName: String // disambiguated label when duplicate filenames exist
     let condition: String
+    let replicate: String?
     let value: Double
     let qualityFlag: String
 }
@@ -3397,6 +3398,8 @@ private struct BatchQCConditionsPane: View {
     @ViewState private var selectedChannelIndex: Int = 0
     @ViewState private var selectedMetric: BatchQCMetricKind = .mean
     @ViewState private var statMethod: BatchQCStatMethod = .welch
+    @ViewState private var statUnit: BatchStatUnit = .biologicalReplicate
+    @ViewState private var userSelectedStatUnit: Bool = false
 
     @ViewState private var scanResult: BatchQCResult? = nil
     @ViewState private var isScanning: Bool = false
@@ -3413,6 +3416,10 @@ private struct BatchQCConditionsPane: View {
     @ViewState private var conditionEditKey: String? = nil
     @ViewState private var conditionDraft: String = ""
     @FocusState private var isConditionDraftFocused: Bool
+    @ViewState private var showReplicatePopover: Bool = false
+    @ViewState private var replicateEditKey: String? = nil
+    @ViewState private var replicateDraft: String = ""
+    @FocusState private var isReplicateDraftFocused: Bool
 
     // MARK: Derived Folder & Live Triage State
 
@@ -3479,6 +3486,25 @@ private struct BatchQCConditionsPane: View {
             return explicit
         }
         return FolderTriageStore.inferCondition(for: url, relativeTo: activeFolderURL)
+    }
+
+    private func resolvedReplicate(for url: URL) -> String? {
+        let explicit = model.folderTriageManifest.entry(for: url, relativeTo: activeFolderURL).replicate?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let explicit, !explicit.isEmpty {
+            return explicit
+        }
+        return FolderTriageStore.inferReplicate(for: url, relativeTo: activeFolderURL)
+    }
+
+    private func effectiveStatUnit(for result: BatchQCResult?) -> BatchStatUnit {
+        if userSelectedStatUnit {
+            return statUnit
+        }
+        guard let result else { return statUnit }
+        return BatchQCEngine.hasSufficientBiologicalReplicates(in: result.records)
+            ? .biologicalReplicate
+            : .fov
     }
 
     private var scopedURLs: [URL] {
@@ -3560,6 +3586,12 @@ private struct BatchQCConditionsPane: View {
                 copy.condition = explicit
             } else {
                 copy.condition = FolderTriageStore.inferCondition(for: rec.url, relativeTo: folder)
+            }
+            let explicitRep = entry.replicate?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let explicitRep, !explicitRep.isEmpty {
+                copy.replicate = explicitRep
+            } else {
+                copy.replicate = FolderTriageStore.inferReplicate(for: rec.url, relativeTo: folder)
             }
             return copy
         }
@@ -3646,6 +3678,23 @@ private struct BatchQCConditionsPane: View {
         return ConditionAccentPalette.sortedConditions(names)
     }
 
+    private var allFolderReplicates: [String] {
+        var names = Set<String>()
+        for url in allFolderURLs {
+            if let rep = resolvedReplicate(for: url), !rep.isEmpty {
+                names.insert(rep)
+            }
+        }
+        if let res = liveResult {
+            for rec in res.records {
+                if let rep = rec.replicate?.trimmingCharacters(in: .whitespacesAndNewlines), !rep.isEmpty {
+                    names.insert(rep)
+                }
+            }
+        }
+        return names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
     // MARK: Body
 
     var body: some View {
@@ -3653,6 +3702,7 @@ private struct BatchQCConditionsPane: View {
         let chIdx = safeChannelIndex
         let descriptors = activeChannelDescriptors
         let chKey = activeChannelKey
+        let activeStatUnit = effectiveStatUnit(for: effectiveRes)
         let summary: (groups: [ConditionGroupSummary], tests: [PairwiseConditionStatTest]) = {
             guard let res = effectiveRes else { return ([], []) }
             return BatchQCEngine.summarizeByCondition(
@@ -3660,16 +3710,27 @@ private struct BatchQCConditionsPane: View {
                 channelIndex: chIdx,
                 metric: selectedMetric,
                 channelKey: chKey,
-                channelDescriptors: descriptors.isEmpty ? nil : descriptors
+                channelDescriptors: descriptors.isEmpty ? nil : descriptors,
+                statUnit: activeStatUnit
             )
         }()
 
         VStack(spacing: 0) {
-            topControlStrip(result: effectiveRes, groups: summary.groups, tests: summary.tests)
+            topControlStrip(
+                result: effectiveRes,
+                groups: summary.groups,
+                tests: summary.tests,
+                activeStatUnit: activeStatUnit
+            )
             Divider().overlay(Darkroom.hairline)
 
             if let res = effectiveRes {
-                resultsSplitContent(result: res, groups: summary.groups, tests: summary.tests)
+                resultsSplitContent(
+                    result: res,
+                    groups: summary.groups,
+                    tests: summary.tests,
+                    activeStatUnit: activeStatUnit
+                )
             } else {
                 preScanEmptyView
             }
@@ -3692,7 +3753,12 @@ private struct BatchQCConditionsPane: View {
             selectedFOVKey = nil
             hoveredFOVKey = nil
             conditionEditKey = nil
+            replicateEditKey = nil
+            showConditionPopover = false
+            showReplicatePopover = false
             userSelectedScope = false
+            userSelectedStatUnit = false
+            statUnit = .biologicalReplicate
             model.reloadFolderTriage()
             initializeSmartScopeIfNeeded()
         }
@@ -3708,7 +3774,8 @@ private struct BatchQCConditionsPane: View {
     private func topControlStrip(
         result: BatchQCResult?,
         groups: [ConditionGroupSummary],
-        tests: [PairwiseConditionStatTest]
+        tests: [PairwiseConditionStatTest],
+        activeStatUnit: BatchStatUnit
     ) -> some View {
         let chLabels = availableChannelLabels
         let channelOptions: [(value: Int, title: String)] = chLabels.enumerated().map { idx, lbl in
@@ -3717,6 +3784,10 @@ private struct BatchQCConditionsPane: View {
         let metricOptions: [(value: BatchQCMetricKind, title: String)] = BatchQCMetricKind.allCases.map {
             (value: $0, title: $0.rawValue)
         }
+        let statUnitOptions: [(value: BatchStatUnit, title: String)] = [
+            (value: .biologicalReplicate, title: "Replicates"),
+            (value: .fov, title: "FOV (Exploratory)")
+        ]
         let flaggedCount = result?.records.filter { $0.qualityFlag != "OK" }.count ?? 0
         let unscannedCount = unscannedFOVCountInScope
         let showWidenedNotice = needsRescanForWidenedScope
@@ -3789,7 +3860,12 @@ private struct BatchQCConditionsPane: View {
                 .disabled(result == nil || result?.records.isEmpty == true)
                 .popover(isPresented: $showExportPopover, arrowEdge: .bottom) {
                     if let res = result {
-                        exportPopoverContent(result: res, groups: groups, tests: tests)
+                        exportPopoverContent(
+                            result: res,
+                            groups: groups,
+                            tests: tests,
+                            activeStatUnit: activeStatUnit
+                        )
                     }
                 }
             }
@@ -3842,7 +3918,7 @@ private struct BatchQCConditionsPane: View {
                     compact: true,
                     helpText: "Select channel to plot and compare across conditions"
                 )
-                .frame(maxWidth: 190)
+                .frame(maxWidth: 168)
 
                 DarkroomPopUp(
                     options: metricOptions,
@@ -3851,13 +3927,27 @@ private struct BatchQCConditionsPane: View {
                     compact: true,
                     helpText: "Quantitative FOV metric to plot and compare"
                 )
-                .frame(maxWidth: 215)
+                .frame(maxWidth: 188)
 
                 DarkroomSegmentedSwitch(
                     options: BatchQCStatMethod.allCases.map { (value: $0, title: $0.rawValue) },
                     selection: $statMethod,
                     compact: true,
                     helpText: "Statistical test shown on significance brackets"
+                )
+                .fixedSize()
+
+                DarkroomSegmentedSwitch(
+                    options: statUnitOptions,
+                    selection: Binding(
+                        get: { activeStatUnit },
+                        set: { next in
+                            userSelectedStatUnit = true
+                            statUnit = next
+                        }
+                    ),
+                    compact: true,
+                    helpText: "Statistical unit: Biological Replicates (SuperPlot aggregation, avoids pseudoreplication) or FOV (Exploratory)"
                 )
                 .fixedSize()
 
@@ -3898,12 +3988,13 @@ private struct BatchQCConditionsPane: View {
     private func exportPopoverContent(
         result: BatchQCResult,
         groups: [ConditionGroupSummary],
-        tests: [PairwiseConditionStatTest]
+        tests: [PairwiseConditionStatTest],
+        activeStatUnit: BatchStatUnit
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             exportPopoverRow(title: "Copy TSV (Excel / Prism / R)", symbol: "doc.on.clipboard") {
                 showExportPopover = false
-                let tsv = BatchQCEngine.formatCSV(result: result, delimiter: "\t")
+                let tsv = BatchQCEngine.formatCSV(result: result, delimiter: "\t", statUnit: activeStatUnit)
                 ClipboardAndSaveHelper.copyText(
                     tsv,
                     status: "Copied Batch QC TSV (\(result.records.count) FOVs)",
@@ -3912,7 +4003,7 @@ private struct BatchQCConditionsPane: View {
             }
             exportPopoverRow(title: "Export CSV…", symbol: "tablecells") {
                 showExportPopover = false
-                let csv = BatchQCEngine.formatCSV(result: result, delimiter: ",")
+                let csv = BatchQCEngine.formatCSV(result: result, delimiter: ",", statUnit: activeStatUnit)
                 ClipboardAndSaveHelper.presentTextSavePanel(
                     title: "Export Batch QC & Condition Statistics CSV",
                     defaultFilename: "\(folderDisplayName)_batch_qc.csv",
@@ -3928,15 +4019,33 @@ private struct BatchQCConditionsPane: View {
 
             exportPopoverRow(title: "Export Plot PNG (Dark 2×)…", symbol: "photo") {
                 showExportPopover = false
-                exportPlotPNG(result: result, groups: groups, tests: tests, printTheme: false)
+                exportPlotPNG(
+                    result: result,
+                    groups: groups,
+                    tests: tests,
+                    activeStatUnit: activeStatUnit,
+                    printTheme: false
+                )
             }
             exportPopoverRow(title: "Export Plot PNG (White / Print 2×)…", symbol: "doc.richtext") {
                 showExportPopover = false
-                exportPlotPNG(result: result, groups: groups, tests: tests, printTheme: true)
+                exportPlotPNG(
+                    result: result,
+                    groups: groups,
+                    tests: tests,
+                    activeStatUnit: activeStatUnit,
+                    printTheme: true
+                )
             }
             exportPopoverRow(title: "Copy Plot PNG (Dark 2×)", symbol: "photo.on.rectangle") {
                 showExportPopover = false
-                copyPlotPNG(result: result, groups: groups, tests: tests, printTheme: false)
+                copyPlotPNG(
+                    result: result,
+                    groups: groups,
+                    tests: tests,
+                    activeStatUnit: activeStatUnit,
+                    printTheme: false
+                )
             }
         }
         .padding(8)
@@ -4030,7 +4139,8 @@ private struct BatchQCConditionsPane: View {
     private func resultsSplitContent(
         result: BatchQCResult,
         groups: [ConditionGroupSummary],
-        tests: [PairwiseConditionStatTest]
+        tests: [PairwiseConditionStatTest],
+        activeStatUnit: BatchStatUnit
     ) -> some View {
         let orderedConds = groups.map(\.condition)
         let chIdx = safeChannelIndex
@@ -4045,6 +4155,7 @@ private struct BatchQCConditionsPane: View {
                 filename: rec.filename,
                 displayName: displayLabels[rec.uniqueKey] ?? rec.filename,
                 condition: rec.condition,
+                replicate: rec.replicate,
                 value: val,
                 qualityFlag: rec.qualityFlag
             )
@@ -4059,7 +4170,8 @@ private struct BatchQCConditionsPane: View {
                         groups: groups,
                         tests: tests,
                         points: plotPoints,
-                        orderedConditions: orderedConds
+                        orderedConditions: orderedConds,
+                        activeStatUnit: activeStatUnit
                     )
                     .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
 
@@ -4067,7 +4179,8 @@ private struct BatchQCConditionsPane: View {
                         result: result,
                         groups: groups,
                         tests: tests,
-                        orderedConditions: orderedConds
+                        orderedConditions: orderedConds,
+                        activeStatUnit: activeStatUnit
                     )
                     .frame(width: min(344, max(276, geo.size.width * 0.34)))
                     .frame(maxHeight: .infinity)
@@ -4091,11 +4204,15 @@ private struct BatchQCConditionsPane: View {
         groups: [ConditionGroupSummary],
         tests: [PairwiseConditionStatTest],
         points: [BatchPlotFOVPoint],
-        orderedConditions: [String]
+        orderedConditions: [String],
+        activeStatUnit: BatchStatUnit
     ) -> some View {
         let hoveredPoint = hoveredFOVKey.flatMap { key in
             points.first(where: { $0.id == key })
         }
+        let isSuperPlotActive = activeStatUnit == .biologicalReplicate
+            && groups.contains(where: { $0.statisticalUnit == .biologicalReplicate && !$0.replicateMeans.isEmpty })
+        let replicateWarning = tests.compactMap(\.pseudoreplicationWarning).first
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -4103,6 +4220,23 @@ private struct BatchQCConditionsPane: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
                     .lineLimit(1)
+
+                if isSuperPlotActive && replicateWarning == nil {
+                    Text("n = biological replicates (SuperPlot)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(WorkbenchPalette.emerald)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                                .fill(WorkbenchPalette.emerald.opacity(0.14))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                                .strokeBorder(WorkbenchPalette.emerald.opacity(0.32), lineWidth: 0.75)
+                        )
+                        .fixedSize()
+                }
 
                 if needsRescanForWidenedScope {
                     Text(verbatim: "\(result.records.count)/\(scopedURLs.count) scanned · \(scannedScope.rawValue)")
@@ -4125,7 +4259,8 @@ private struct BatchQCConditionsPane: View {
                         Circle()
                             .fill(ConditionAccentPalette.color(forCondition: hp.condition, in: orderedConditions))
                             .frame(width: 6, height: 6)
-                        Text(verbatim: "\(hp.displayName) · \(BatchPlotFormatter.metricValue(hp.value, metric: selectedMetric))")
+                        let repTag = hp.replicate.map { " [\($0)]" } ?? ""
+                        Text(verbatim: "\(hp.displayName)\(repTag) · \(BatchPlotFormatter.metricValue(hp.value, metric: selectedMetric))")
                             .font(.system(size: 10.5, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(Darkroom.text)
@@ -4141,13 +4276,66 @@ private struct BatchQCConditionsPane: View {
                 }
 
                 Button {
-                    exportPlotPNG(result: result, groups: groups, tests: tests, printTheme: false)
+                    exportPlotPNG(
+                        result: result,
+                        groups: groups,
+                        tests: tests,
+                        activeStatUnit: activeStatUnit,
+                        printTheme: false
+                    )
                 } label: {
                     Label("PNG…", systemImage: "photo")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
                 .fixedSize()
                 .help("Export Box + Beeswarm plot as 2× Retina PNG")
+            }
+
+            if activeStatUnit == .fov {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Darkroom.amber)
+                    Text("FOV-level (exploratory) · assign replicates to avoid pseudoreplication")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Darkroom.amber)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                        .fill(Darkroom.amber.opacity(0.11))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                        .strokeBorder(Darkroom.amber.opacity(0.30), lineWidth: 0.75)
+                )
+                .help(replicateWarning ?? "FOV-level statistics treat each field of view as independent; assign biological replicate labels (Rep/Exp/Well) for publication inference.")
+            } else if let warning = replicateWarning {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Darkroom.amber)
+                    Text(verbatim: warning)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Darkroom.amber)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                        .fill(Darkroom.amber.opacity(0.11))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                        .strokeBorder(Darkroom.amber.opacity(0.30), lineWidth: 0.75)
+                )
             }
 
             if !result.channelWarnings.isEmpty {
@@ -4204,13 +4392,35 @@ private struct BatchQCConditionsPane: View {
         result: BatchQCResult,
         groups: [ConditionGroupSummary],
         tests: [PairwiseConditionStatTest],
-        orderedConditions: [String]
+        orderedConditions: [String],
+        activeStatUnit: BatchStatUnit
     ) -> some View {
-        ScrollView {
+        let uniqueWarnings: [String] = {
+            var seen = Set<String>()
+            var ordered: [String] = []
+            for w in tests.compactMap(\.pseudoreplicationWarning) where seen.insert(w).inserted {
+                ordered.append(w)
+            }
+            return ordered
+        }()
+
+        return ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Condition Summary")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Darkroom.text)
+                HStack(spacing: 6) {
+                    Text("Condition Summary")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                    Spacer(minLength: 4)
+                    Text(activeStatUnit == .biologicalReplicate ? "N = reps" : "n = FOVs")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(activeStatUnit == .biologicalReplicate ? WorkbenchPalette.emerald : Darkroom.amber)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                                .fill((activeStatUnit == .biologicalReplicate ? WorkbenchPalette.emerald : Darkroom.amber).opacity(0.14))
+                        )
+                }
 
                 if groups.isEmpty {
                     Text("No valid measurements for this channel.")
@@ -4221,7 +4431,7 @@ private struct BatchQCConditionsPane: View {
                         HStack(spacing: 6) {
                             Text("Condition")
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                            Text("N")
+                            Text(activeStatUnit == .biologicalReplicate ? "N" : "n")
                                 .frame(width: 24, alignment: .trailing)
                             Text("Mean ± SD")
                                 .frame(width: 96, alignment: .trailing)
@@ -4273,6 +4483,11 @@ private struct BatchQCConditionsPane: View {
                                 RoundedRectangle(cornerRadius: 5)
                                     .fill(Darkroom.well.opacity(0.65))
                             )
+                            .help(
+                                group.statisticalUnit == .biologicalReplicate
+                                    ? "\(group.condition): \(group.n) biological replicate\(group.n == 1 ? "" : "s") across \(group.fovCount) FOV\(group.fovCount == 1 ? "" : "s")"
+                                    : "\(group.condition): \(group.fovCount) FOV\(group.fovCount == 1 ? "" : "s") (exploratory FOV-level)"
+                            )
                         }
                     }
                 }
@@ -4296,6 +4511,32 @@ private struct BatchQCConditionsPane: View {
                             )
                             .help("Holm-Bonferroni step-down adjusted p-values across all \(tests.count) pairwise condition comparison\(tests.count == 1 ? "" : "s")")
                     }
+                }
+
+                if !uniqueWarnings.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(uniqueWarnings, id: \.self) { warning in
+                            HStack(alignment: .top, spacing: 5) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(Darkroom.amber)
+                                    .padding(.top, 1)
+                                Text(verbatim: warning)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(Darkroom.amber)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(Darkroom.amber.opacity(0.10))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5)
+                            .strokeBorder(Darkroom.amber.opacity(0.28), lineWidth: 0.75)
+                    )
                 }
 
                 if tests.isEmpty {
@@ -4350,6 +4591,14 @@ private struct BatchQCConditionsPane: View {
                                         .help("Mann-Whitney U · Holm-adj p = \(BatchPlotFormatter.pValueShort(test.mannWhitneyPValue)) (raw p = \(BatchPlotFormatter.pValueShort(test.mannWhitneyRawPValue)))")
                                 }
                                 .lineLimit(1)
+
+                                if test.statisticalUnit == .biologicalReplicate {
+                                    Text(verbatim: "N = \(test.nA) vs \(test.nB) reps (\(test.fovCountA) + \(test.fovCountB) FOVs)")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(Darkroom.tertiary)
+                                        .lineLimit(1)
+                                }
                             }
                             .padding(7)
                             .background(
@@ -4402,18 +4651,33 @@ private struct BatchQCConditionsPane: View {
             }
             return selectedRec
         }()
+        let targetReplicateRec: BatchFOVRecord? = {
+            if let key = replicateEditKey, let r = recordByKey[key] {
+                return r
+            }
+            return selectedRec
+        }()
+        let existingReplicates = allFolderReplicates
+        let replicateMenuChoices: [String] = {
+            var merged = existingReplicates
+            for preset in ["Rep1", "Rep2", "Rep3", "Exp1", "Exp2", "Exp3"] where !merged.contains(preset) {
+                merged.append(preset)
+            }
+            return merged
+        }()
 
         let columns: [ScientificTableColumn] = [
-            ScientificTableColumn(id: "fov", title: "FOV", width: .flexible(min: 148, ideal: 210), alignment: .leading),
-            ScientificTableColumn(id: "condition", title: "Condition", width: .fixed(112), alignment: .leading),
-            ScientificTableColumn(id: "mean", title: "Mean", width: .fixed(74), alignment: .trailing),
-            ScientificTableColumn(id: "bgSub", title: "BG-Sub", width: .fixed(74), alignment: .trailing),
-            ScientificTableColumn(id: "median", title: "Median", width: .fixed(74), alignment: .trailing),
-            ScientificTableColumn(id: "p99", title: "P99", width: .fixed(74), alignment: .trailing),
-            ScientificTableColumn(id: "snr", title: "SNR", width: .fixed(60), alignment: .trailing),
-            ScientificTableColumn(id: "focus", title: "Focus", width: .fixed(78), alignment: .trailing),
-            ScientificTableColumn(id: "sat", title: "Sat %", width: .fixed(62), alignment: .trailing),
-            ScientificTableColumn(id: "qc", title: "QC Status", width: .fixed(92), alignment: .center),
+            ScientificTableColumn(id: "fov", title: "FOV", width: .flexible(min: 144, ideal: 200), alignment: .leading),
+            ScientificTableColumn(id: "condition", title: "Condition", width: .fixed(106), alignment: .leading),
+            ScientificTableColumn(id: "replicate", title: "Replicate", width: .fixed(92), alignment: .leading),
+            ScientificTableColumn(id: "mean", title: "Mean", width: .fixed(72), alignment: .trailing),
+            ScientificTableColumn(id: "bgSub", title: "BG-Sub", width: .fixed(72), alignment: .trailing),
+            ScientificTableColumn(id: "median", title: "Median", width: .fixed(72), alignment: .trailing),
+            ScientificTableColumn(id: "p99", title: "P99", width: .fixed(72), alignment: .trailing),
+            ScientificTableColumn(id: "snr", title: "SNR", width: .fixed(58), alignment: .trailing),
+            ScientificTableColumn(id: "focus", title: "Focus", width: .fixed(76), alignment: .trailing),
+            ScientificTableColumn(id: "sat", title: "Sat %", width: .fixed(60), alignment: .trailing),
+            ScientificTableColumn(id: "qc", title: "QC Status", width: .fixed(90), alignment: .center),
         ]
 
         let rows: [ScientificTableRow] = result.records.map { rec in
@@ -4453,6 +4717,13 @@ private struct BatchQCConditionsPane: View {
                     dotColor: condColor,
                     textColor: Darkroom.text,
                     sortText: rec.condition
+                ),
+                "replicate": ScientificCellContent(
+                    rec.replicate ?? "—",
+                    textColor: rec.replicate != nil ? Darkroom.text : Darkroom.tertiary,
+                    isMonospaced: rec.replicate != nil,
+                    sortText: rec.replicate ?? "",
+                    help: rec.replicate.map { "Biological replicate: \($0)" } ?? "No biological replicate assigned (click Set Replicate…)"
                 ),
                 "qc": ScientificCellContent(
                     "",
@@ -4511,6 +4782,41 @@ private struct BatchQCConditionsPane: View {
                     }
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                     .fixedSize()
+                }
+
+                Button {
+                    if let rec = selectedRec ?? result.records.first {
+                        selectedFOVKey = rec.uniqueKey
+                        replicateEditKey = rec.uniqueKey
+                        replicateDraft = rec.replicate ?? ""
+                        showReplicatePopover = true
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "square.stack.3d.up")
+                            .font(.system(size: 10))
+                        if let rec = selectedRec {
+                            Text(verbatim: "Replicate: \(rec.replicate ?? "None")")
+                                .lineLimit(1)
+                        } else {
+                            Text("Set Replicate…")
+                        }
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: showReplicatePopover))
+                .fixedSize()
+                .disabled(result.records.isEmpty)
+                .help(selectedRec.map { "Assign biological replicate (e.g. Rep1, Exp1, Well A01) for \(displayLabels[$0.uniqueKey] ?? $0.filename)" } ?? "Select a row to assign its biological replicate")
+                .popover(isPresented: $showReplicatePopover, arrowEdge: .top) {
+                    if let editRec = targetReplicateRec {
+                        replicateEditPopover(
+                            record: editRec,
+                            displayName: displayLabels[editRec.uniqueKey] ?? editRec.filename,
+                            existingReplicates: existingReplicates
+                        )
+                    }
                 }
 
                 Button {
@@ -4600,6 +4906,23 @@ private struct BatchQCConditionsPane: View {
                         }
                         Button("Reset to Auto-Inferred") {
                             reassignCondition(nil, for: rec.url)
+                        }
+                    }
+                    Button("Set Replicate…") {
+                        selectedFOVKey = rec.uniqueKey
+                        replicateEditKey = rec.uniqueKey
+                        replicateDraft = rec.replicate ?? ""
+                        showReplicatePopover = true
+                    }
+                    Menu("Assign Replicate") {
+                        ForEach(replicateMenuChoices, id: \.self) { rep in
+                            Button(rep) {
+                                reassignReplicate(rep, for: rec.url)
+                            }
+                        }
+                        Divider()
+                        Button("Reset to Auto-Inferred") {
+                            reassignReplicate(nil, for: rec.url)
                         }
                     }
                     Divider()
@@ -4730,6 +5053,120 @@ private struct BatchQCConditionsPane: View {
         }
     }
 
+    private func replicateEditPopover(
+        record: BatchFOVRecord,
+        displayName: String,
+        existingReplicates: [String]
+    ) -> some View {
+        let quickTags: [String] = {
+            var tags = existingReplicates
+            for preset in ["Rep1", "Rep2", "Rep3", "Exp1"] where !tags.contains(preset) {
+                tags.append(preset)
+            }
+            return tags
+        }()
+
+        return VStack(alignment: .leading, spacing: 9) {
+            Text(verbatim: "Replicate for \(displayName)")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Darkroom.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            HStack(spacing: 6) {
+                TextField("e.g. Rep1, Exp1, Well A01…", text: $replicateDraft)
+                    .darkroomField(height: 26)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Darkroom.text)
+                    .focused($isReplicateDraftFocused)
+                    .onSubmit {
+                        let trimmed = replicateDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            reassignReplicate(trimmed, for: record.url)
+                            isReplicateDraftFocused = false
+                            showReplicatePopover = false
+                        }
+                    }
+                    .onExitCommand {
+                        isReplicateDraftFocused = false
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                        showReplicatePopover = false
+                    }
+                Button("Apply") {
+                    let trimmed = replicateDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        reassignReplicate(trimmed, for: record.url)
+                        isReplicateDraftFocused = false
+                        showReplicatePopover = false
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+                .fixedSize()
+                .disabled(replicateDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            if !quickTags.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Quick replicate labels")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Darkroom.tertiary)
+                    ForEach(quickTags.prefix(8), id: \.self) { rep in
+                        let isCurrent = (rep == record.replicate)
+                        Button {
+                            reassignReplicate(rep, for: record.url)
+                            isReplicateDraftFocused = false
+                            showReplicatePopover = false
+                        } label: {
+                            HStack(spacing: 7) {
+                                Text(verbatim: rep)
+                                    .font(.system(size: 11.5, weight: isCurrent ? .semibold : .regular, design: .monospaced))
+                                    .foregroundStyle(Darkroom.text)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if isCurrent {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(WorkbenchPalette.emerald)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(isCurrent ? 0.09 : 0.04)))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Divider().overlay(Darkroom.hairline)
+
+            HStack {
+                Button("Reset to Auto") {
+                    reassignReplicate(nil, for: record.url)
+                    isReplicateDraftFocused = false
+                    showReplicatePopover = false
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                Spacer()
+                Button("Cancel") {
+                    isReplicateDraftFocused = false
+                    showReplicatePopover = false
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+            }
+        }
+        .padding(12)
+        .frame(width: 268)
+        .background(Darkroom.card)
+        .preferredColorScheme(.dark)
+        .onExitCommand {
+            isReplicateDraftFocused = false
+            NSApp.keyWindow?.makeFirstResponder(nil)
+            showReplicatePopover = false
+        }
+    }
+
     // MARK: Actions
 
     private func initializeSmartScopeIfNeeded() {
@@ -4759,20 +5196,28 @@ private struct BatchQCConditionsPane: View {
         relay.currentFilename = urls.first?.lastPathComponent ?? ""
 
         var conditionsByPath: [String: String] = [:]
+        var replicatesByPath: [String: String] = [:]
         for url in urls {
-            let explicit = model.folderTriageManifest.entry(for: url, relativeTo: folderURL).condition?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let entry = model.folderTriageManifest.entry(for: url, relativeTo: folderURL)
+            let stdPath = FolderTriageStore.standardizedPath(for: url)
+            let explicit = entry.condition?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let explicit, !explicit.isEmpty {
-                conditionsByPath[FolderTriageStore.standardizedPath(for: url)] = explicit
+                conditionsByPath[stdPath] = explicit
+            }
+            let explicitRep = entry.replicate?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let explicitRep, !explicitRep.isEmpty {
+                replicatesByPath[stdPath] = explicitRep
             }
         }
         let frozenConditionsByPath = conditionsByPath
+        let frozenReplicatesByPath = replicatesByPath
 
         scanTask = Task {
             let result = await BatchQCEngine.scan(
                 urls: urls,
                 folderURL: folderURL,
                 conditionsByPath: frozenConditionsByPath,
+                replicatesByPath: frozenReplicatesByPath,
                 maxConcurrency: 4
             ) { completed, total, filename in
                 Task { @MainActor in
@@ -4787,6 +5232,11 @@ private struct BatchQCConditionsPane: View {
             isScanning = false
             scanResult = result
             scannedScope = scanScope
+            if !userSelectedStatUnit {
+                statUnit = BatchQCEngine.hasSufficientBiologicalReplicates(in: result.records)
+                    ? .biologicalReplicate
+                    : .fov
+            }
             if selectedChannelIndex >= max(1, result.channelLabels.count) {
                 selectedChannelIndex = 0
             }
@@ -4903,10 +5353,25 @@ private struct BatchQCConditionsPane: View {
         }
     }
 
+    private func reassignReplicate(_ newReplicate: String?, for url: URL) {
+        let cleaned = newReplicate?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stored = (cleaned?.isEmpty == false) ? cleaned : nil
+        let label = displayLabel(for: url, in: scanResult?.records)
+        updateBatchTriageEntry(for: url) { entry in
+            entry.replicate = stored
+        }
+        if let stored {
+            model.flashStatus("\(label) → replicate “\(stored)”")
+        } else {
+            model.flashStatus("\(label) → auto-inferred replicate")
+        }
+    }
+
     private func renderPlotPNGData(
         result: BatchQCResult,
         groups: [ConditionGroupSummary],
         tests: [PairwiseConditionStatTest],
+        activeStatUnit: BatchStatUnit,
         printTheme: Bool
     ) -> Data? {
         let chIdx = safeChannelIndex
@@ -4922,6 +5387,7 @@ private struct BatchQCConditionsPane: View {
                 filename: rec.filename,
                 displayName: displayLabels[rec.uniqueKey] ?? rec.filename,
                 condition: rec.condition,
+                replicate: rec.replicate,
                 value: val,
                 qualityFlag: rec.qualityFlag
             )
@@ -4930,9 +5396,12 @@ private struct BatchQCConditionsPane: View {
             ? "\(scannedScope.rawValue) subset (\(points.count)/\(scopedURLs.count) in \(scope.rawValue))"
             : scope.rawValue
         let statSuffix = tests.isEmpty ? statMethod.rawValue : "\(statMethod.rawValue) (Holm-adj p)"
+        let unitDescriptor: String = activeStatUnit == .biologicalReplicate
+            ? "N = biological replicates (SuperPlot, \(points.count) FOV\(points.count == 1 ? "" : "s"))"
+            : "FOV-level exploratory (n = \(points.count) FOV\(points.count == 1 ? "" : "s"))"
         let exportView = BatchPlotExportCard(
             title: "\(activeChannelLabel) — \(selectedMetric.rawValue)",
-            subtitle: "\(folderDisplayName) · \(effectiveScopeLabel) · N = \(points.count) FOV\(points.count == 1 ? "" : "s") · \(statSuffix)",
+            subtitle: "\(folderDisplayName) · \(effectiveScopeLabel) · \(unitDescriptor) · \(statSuffix)",
             groups: groups,
             tests: tests,
             points: points,
@@ -4951,9 +5420,16 @@ private struct BatchQCConditionsPane: View {
         result: BatchQCResult,
         groups: [ConditionGroupSummary],
         tests: [PairwiseConditionStatTest],
+        activeStatUnit: BatchStatUnit,
         printTheme: Bool
     ) {
-        guard let pngData = renderPlotPNGData(result: result, groups: groups, tests: tests, printTheme: printTheme) else {
+        guard let pngData = renderPlotPNGData(
+            result: result,
+            groups: groups,
+            tests: tests,
+            activeStatUnit: activeStatUnit,
+            printTheme: printTheme
+        ) else {
             model.flashStatus("Could not render plot PNG")
             return
         }
@@ -4981,9 +5457,16 @@ private struct BatchQCConditionsPane: View {
         result: BatchQCResult,
         groups: [ConditionGroupSummary],
         tests: [PairwiseConditionStatTest],
+        activeStatUnit: BatchStatUnit,
         printTheme: Bool
     ) {
-        guard let pngData = renderPlotPNGData(result: result, groups: groups, tests: tests, printTheme: printTheme) else {
+        guard let pngData = renderPlotPNGData(
+            result: result,
+            groups: groups,
+            tests: tests,
+            activeStatUnit: activeStatUnit,
+            printTheme: printTheme
+        ) else {
             model.flashStatus("Could not render plot PNG")
             return
         }
@@ -5074,6 +5557,16 @@ private struct PlacedBeeswarmDot: Identifiable {
     let accent: Color
 }
 
+private struct PlacedReplicateMarker: Identifiable {
+    let id: String
+    let condition: String
+    let replicate: String
+    let fovCount: Int
+    let mean: Double
+    let center: CGPoint
+    let accent: Color
+}
+
 private struct PlacedSignificanceBracket {
     let xA: CGFloat
     let xB: CGFloat
@@ -5092,6 +5585,7 @@ private struct BatchPlotGeometry {
     let groupCentersX: [CGFloat]
     let boxWidth: CGFloat
     let dots: [PlacedBeeswarmDot]
+    let replicateMarkers: [PlacedReplicateMarker]
     let brackets: [PlacedSignificanceBracket]
 
     func yPosition(for value: Double) -> CGFloat {
@@ -5118,7 +5612,12 @@ private enum BatchBeeswarmLayout {
         let plotH = max(40, size.height - topPad - bottomPad)
         let plotRect = CGRect(x: leftPad, y: topPad, width: plotW, height: plotH)
 
-        let values = points.map(\.value).filter(\.isFinite)
+        var values = points.map(\.value).filter(\.isFinite)
+        for group in groups {
+            for rm in group.replicateMeans where rm.mean.isFinite {
+                values.append(rm.mean)
+            }
+        }
         let rawMin = values.min() ?? 0.0
         let rawMax = values.max() ?? 1.0
         let dataMin: Double
@@ -5246,6 +5745,54 @@ private enum BatchBeeswarmLayout {
             }
         }
 
+        // SuperPlot biological replicate mean diamond placement per condition
+        var placedReplicates: [PlacedReplicateMarker] = []
+        let repSpacing: CGFloat = 11.5
+        let repMaxJitter = max(CGFloat(5.0), boxW * 0.34)
+        for (gIdx, group) in groups.enumerated() where group.statisticalUnit == .biologicalReplicate && !group.replicateMeans.isEmpty {
+            let cx = centersX[gIdx]
+            let accent = ConditionAccentPalette.color(forCondition: group.condition, in: orderedConditions)
+            let sortedReps = group.replicateMeans.sorted { lhs, rhs in
+                if lhs.mean != rhs.mean { return lhs.mean < rhs.mean }
+                return lhs.replicate < rhs.replicate
+            }
+            var occupiedReps: [CGPoint] = []
+            occupiedReps.reserveCapacity(sortedReps.count)
+            for rm in sortedReps where rm.mean.isFinite {
+                let py = yFor(rm.mean)
+                var bestX = cx
+                var foundClear = false
+                let steps = max(1, Int(ceil(repMaxJitter / 4.0)))
+                for k in 0...steps {
+                    let offsets: [CGFloat] = (k == 0) ? [CGFloat(0.0)] : [CGFloat(k) * 4.0, -CGFloat(k) * 4.0]
+                    for dx in offsets {
+                        if abs(dx) > repMaxJitter { continue }
+                        let candX = cx + dx
+                        let collides = occupiedReps.contains { existing in
+                            hypot(existing.x - candX, existing.y - py) < repSpacing
+                        }
+                        if !collides {
+                            bestX = candX
+                            foundClear = true
+                            break
+                        }
+                    }
+                    if foundClear { break }
+                }
+                let center = CGPoint(x: bestX, y: py)
+                occupiedReps.append(center)
+                placedReplicates.append(PlacedReplicateMarker(
+                    id: "\(group.condition)__\(rm.replicate)",
+                    condition: group.condition,
+                    replicate: rm.replicate,
+                    fovCount: rm.fovCount,
+                    mean: rm.mean,
+                    center: center,
+                    accent: accent
+                ))
+            }
+        }
+
         // Place significance brackets neatly above the highest data value
         let topDataY = yFor(rawMax)
         let useAdjustedLabel = tests.count > 1
@@ -5272,6 +5819,7 @@ private enum BatchBeeswarmLayout {
             groupCentersX: centersX,
             boxWidth: boxW,
             dots: placedDots,
+            replicateMarkers: placedReplicates,
             brackets: placedBrackets
         )
     }
@@ -5424,25 +5972,46 @@ private struct ConditionBoxBeeswarmPlotView: View {
                     medPath.addLine(to: CGPoint(x: boxRect.maxX - 1, y: yMed))
                     ctx.stroke(medPath, with: .color(medianColor), lineWidth: 2.2)
 
-                    // X-axis condition label + (n)
+                    // X-axis condition label + (N / n)
                     let condDisplay = group.condition.count > 16 ? String(group.condition.prefix(15)) + "…" : group.condition
+                    let countLabel = group.statisticalUnit == .biologicalReplicate
+                        ? "\(condDisplay) (N=\(group.n))"
+                        : "\(condDisplay) (n=\(group.n))"
                     let xLabel = ctx.resolve(
-                        Text(verbatim: "\(condDisplay) (\(group.n))")
+                        Text(verbatim: countLabel)
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(labelSecondary)
                     )
                     ctx.draw(xLabel, at: CGPoint(x: cx, y: rect.maxY + 14), anchor: .center)
                 }
 
-                // Beeswarm dots (normal dots first, hovered/selected on top)
+                // Beeswarm FOV dots (normal dots first; translucent cloud in SuperPlot mode so replicate diamonds stand out)
+                let isSuperPlot = !geom.replicateMarkers.isEmpty
                 for dot in geom.dots {
                     let isHighlighted = (dot.point.id == selectedPointID || dot.point.id == hoveredPointID)
                     if isHighlighted { continue }
-                    let r: CGFloat = 3.5
+                    let r: CGFloat = isSuperPlot ? 2.9 : 3.5
                     let oval = CGRect(x: dot.center.x - r, y: dot.center.y - r, width: r * 2, height: r * 2)
                     let p = Path(ellipseIn: oval)
-                    ctx.fill(p, with: .color(dot.accent))
-                    ctx.stroke(p, with: .color(dotHalo.opacity(0.85)), lineWidth: 1.0)
+                    let dotOpacity: Double = isSuperPlot ? (printTheme ? 0.45 : 0.52) : 1.0
+                    ctx.fill(p, with: .color(dot.accent.opacity(dotOpacity)))
+                    ctx.stroke(p, with: .color(dotHalo.opacity(isSuperPlot ? 0.65 : 0.85)), lineWidth: 0.9)
+                }
+
+                // SuperPlot biological replicate mean diamonds (Lord et al. JCB 2020)
+                for marker in geom.replicateMarkers {
+                    let d: CGFloat = 5.6
+                    let cx = marker.center.x
+                    let cy = marker.center.y
+                    var diamond = Path()
+                    diamond.move(to: CGPoint(x: cx, y: cy - d))
+                    diamond.addLine(to: CGPoint(x: cx + d, y: cy))
+                    diamond.addLine(to: CGPoint(x: cx, y: cy + d))
+                    diamond.addLine(to: CGPoint(x: cx - d, y: cy))
+                    diamond.closeSubpath()
+                    ctx.stroke(diamond, with: .color(dotHalo.opacity(0.92)), lineWidth: 2.8)
+                    ctx.fill(diamond, with: .color(marker.accent))
+                    ctx.stroke(diamond, with: .color(medianColor), lineWidth: 1.45)
                 }
 
                 for dot in geom.dots {
@@ -5565,11 +6134,14 @@ private struct BatchPlotExportCard: View {
             HStack(spacing: 14) {
                 ForEach(groups.prefix(6)) { group in
                     let accent = ConditionAccentPalette.color(forCondition: group.condition, in: orderedConditions)
+                    let nDescriptor = group.statisticalUnit == .biologicalReplicate
+                        ? "N=\(group.n) reps, \(group.fovCount) FOVs"
+                        : "n=\(group.n) FOVs"
                     HStack(spacing: 5) {
                         Circle()
                             .fill(accent)
                             .frame(width: 7, height: 7)
-                        Text(verbatim: "\(group.condition): \(BatchPlotFormatter.compact(group.mean)) ± \(BatchPlotFormatter.compact(group.sd)) (n=\(group.n))")
+                        Text(verbatim: "\(group.condition): \(BatchPlotFormatter.compact(group.mean)) ± \(BatchPlotFormatter.compact(group.sd)) (\(nDescriptor))")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(subColor)
                     }

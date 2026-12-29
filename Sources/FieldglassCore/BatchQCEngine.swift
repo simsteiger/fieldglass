@@ -54,6 +54,7 @@ public struct BatchFOVRecord: Identifiable, Equatable, Sendable {
     public let url: URL
     public let filename: String
     public var condition: String
+    public var replicate: String?       // biological replicate / experiment / well identifier (nil if unassigned)
     public let widthPx: Int
     public let heightPx: Int
     public let physicalSizeXUm: Double?
@@ -72,6 +73,7 @@ public struct BatchFOVRecord: Identifiable, Equatable, Sendable {
         url: URL,
         filename: String? = nil,
         condition: String,
+        replicate: String? = nil,
         widthPx: Int,
         heightPx: Int,
         physicalSizeXUm: Double?,
@@ -83,11 +85,13 @@ public struct BatchFOVRecord: Identifiable, Equatable, Sendable {
     ) {
         let resolvedFilename = filename ?? url.lastPathComponent
         let canonicalKey = FolderTriageStore.standardizedPath(for: url)
+        let trimmedReplicate = replicate?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.uniqueKey = canonicalKey
         self.id = id ?? canonicalKey
         self.url = url
         self.filename = resolvedFilename
         self.condition = condition
+        self.replicate = (trimmedReplicate?.isEmpty == false) ? trimmedReplicate : nil
         self.widthPx = widthPx
         self.heightPx = heightPx
         self.physicalSizeXUm = physicalSizeXUm
@@ -96,6 +100,26 @@ public struct BatchFOVRecord: Identifiable, Equatable, Sendable {
         self.overallFocusSharpness = overallFocusSharpness
         self.maxSaturatedPercent = maxSaturatedPercent
         self.qualityFlag = qualityFlag
+    }
+}
+
+public enum BatchStatUnit: String, CaseIterable, Identifiable, Sendable {
+    case biologicalReplicate = "Biological Replicate"
+    case fov = "FOV (Exploratory)"
+
+    public var id: String { rawValue }
+}
+
+public struct ReplicateGroupMean: Identifiable, Equatable, Sendable {
+    public var id: String { replicate }
+    public let replicate: String
+    public let fovCount: Int
+    public let mean: Double
+
+    public init(replicate: String, fovCount: Int, mean: Double) {
+        self.replicate = replicate
+        self.fovCount = fovCount
+        self.mean = mean
     }
 }
 
@@ -114,8 +138,8 @@ public enum BatchQCMetricKind: String, CaseIterable, Identifiable, Sendable {
 public struct ConditionGroupSummary: Identifiable, Equatable, Sendable {
     public let id: String               // condition name
     public let condition: String
-    public let n: Int
-    public let values: [Double]
+    public let n: Int                   // statistical sample size (biological replicates in SuperPlot mode, FOVs in FOV mode)
+    public let values: [Double]         // statistical unit values (per-replicate means in SuperPlot mode, FOV values in FOV mode)
     public let mean: Double
     public let sd: Double
     public let sem: Double
@@ -124,6 +148,9 @@ public struct ConditionGroupSummary: Identifiable, Equatable, Sendable {
     public let q75: Double
     public let minVal: Double
     public let maxVal: Double
+    public let statisticalUnit: BatchStatUnit
+    public let fovCount: Int
+    public let replicateMeans: [ReplicateGroupMean]
 
     public init(
         condition: String,
@@ -136,7 +163,10 @@ public struct ConditionGroupSummary: Identifiable, Equatable, Sendable {
         q25: Double,
         q75: Double,
         minVal: Double,
-        maxVal: Double
+        maxVal: Double,
+        statisticalUnit: BatchStatUnit = .fov,
+        fovCount: Int? = nil,
+        replicateMeans: [ReplicateGroupMean] = []
     ) {
         self.id = condition
         self.condition = condition
@@ -150,6 +180,9 @@ public struct ConditionGroupSummary: Identifiable, Equatable, Sendable {
         self.q75 = q75
         self.minVal = minVal
         self.maxVal = maxVal
+        self.statisticalUnit = statisticalUnit
+        self.fovCount = fovCount ?? n
+        self.replicateMeans = replicateMeans
     }
 }
 
@@ -169,6 +202,10 @@ public struct PairwiseConditionStatTest: Identifiable, Equatable, Sendable {
     public let mannWhitneyPValue: Double?    // Holm-Bonferroni step-down adjusted two-sided Mann-Whitney U p-value (p_adj)
     public let mannWhitneyRawPValue: Double? // Unadjusted two-sided Mann-Whitney U p-value
     public var significanceStars: String // Derived from Holm-adjusted welchPValue: "****" <1e-4, "***" <1e-3, "**" <1e-2, "*" <0.05, "ns" >=0.05, "—" unavailable
+    public let statisticalUnit: BatchStatUnit
+    public let fovCountA: Int
+    public let fovCountB: Int
+    public let pseudoreplicationWarning: String?
 
     public init(
         id: String? = nil,
@@ -185,7 +222,11 @@ public struct PairwiseConditionStatTest: Identifiable, Equatable, Sendable {
         mannWhitneyU: Double?,
         mannWhitneyPValue: Double?,
         mannWhitneyRawPValue: Double? = nil,
-        significanceStars: String? = nil
+        significanceStars: String? = nil,
+        statisticalUnit: BatchStatUnit = .fov,
+        fovCountA: Int? = nil,
+        fovCountB: Int? = nil,
+        pseudoreplicationWarning: String? = nil
     ) {
         self.id = id ?? "\(groupA)__vs__\(groupB)"
         self.groupA = groupA
@@ -202,6 +243,10 @@ public struct PairwiseConditionStatTest: Identifiable, Equatable, Sendable {
         self.mannWhitneyPValue = mannWhitneyPValue
         self.mannWhitneyRawPValue = mannWhitneyRawPValue ?? mannWhitneyPValue
         self.significanceStars = significanceStars ?? BatchQCEngine.significanceStars(for: welchPValue)
+        self.statisticalUnit = statisticalUnit
+        self.fovCountA = fovCountA ?? nA
+        self.fovCountB = fovCountB ?? nB
+        self.pseudoreplicationWarning = pseudoreplicationWarning
     }
 }
 
@@ -269,6 +314,7 @@ public enum BatchQCEngine {
         let url: URL
         let filename: String
         let condition: String
+        let replicate: String?
         let widthPx: Int
         let heightPx: Int
         let physicalSizeXUm: Double?
@@ -357,6 +403,7 @@ public enum BatchQCEngine {
         folderURL: URL,
         conditionsByFilename: [String: String] = [:],
         conditionsByPath: [String: String] = [:],
+        replicatesByPath: [String: String] = [:],
         maxConcurrency: Int = 4,
         onProgress: (@Sendable (Int, Int, String) -> Void)? = nil
     ) async -> BatchQCResult {
@@ -401,9 +448,24 @@ public enum BatchQCEngine {
                     ? explicitCond!
                     : FolderTriageStore.inferCondition(for: url, relativeTo: folderURL)
 
+                let explicitRepRaw: String? =
+                    replicatesByPath[stdPath]
+                    ?? replicatesByPath[rawStdPath]
+                    ?? relPath.flatMap { replicatesByPath[$0] }
+                let explicitRep = explicitRepRaw?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let replicate: String? = (explicitRep?.isEmpty == false)
+                    ? explicitRep
+                    : FolderTriageStore.inferReplicate(for: url, relativeTo: folderURL)
+
                 group.addTask(priority: .utility) {
                     if Task.isCancelled { return .cancelled }
-                    return Self.measureSingleFOV(index: idx, url: url, filename: filename, condition: condition)
+                    return Self.measureSingleFOV(
+                        index: idx,
+                        url: url,
+                        filename: filename,
+                        condition: condition,
+                        replicate: replicate
+                    )
                 }
             }
 
@@ -457,6 +519,7 @@ public enum BatchQCEngine {
                 url: raw.url,
                 filename: raw.filename,
                 condition: raw.condition,
+                replicate: raw.replicate,
                 widthPx: raw.widthPx,
                 heightPx: raw.heightPx,
                 physicalSizeXUm: raw.physicalSizeXUm,
@@ -506,6 +569,7 @@ public enum BatchQCEngine {
                 url: rec.url,
                 filename: rec.filename,
                 condition: rec.condition,
+                replicate: rec.replicate,
                 widthPx: rec.widthPx,
                 heightPx: rec.heightPx,
                 physicalSizeXUm: rec.physicalSizeXUm,
@@ -536,7 +600,8 @@ public enum BatchQCEngine {
         index: Int,
         url: URL,
         filename: String,
-        condition: String
+        condition: String,
+        replicate: String?
     ) -> ScanOutcome {
         do {
             if Task.isCancelled { return .cancelled }
@@ -612,6 +677,7 @@ public enum BatchQCEngine {
                 url: url,
                 filename: filename,
                 condition: condition,
+                replicate: replicate,
                 widthPx: reportedWidth,
                 heightPx: reportedHeight,
                 physicalSizeXUm: resolvedPhysX,
@@ -1040,6 +1106,23 @@ public enum BatchQCEngine {
         return map.isEmpty ? nil : map
     }
 
+    /// Returns `true` when at least two distinct experimental conditions each contain at least two
+    /// distinct non-empty biological replicate labels across `records`.
+    public static func hasSufficientBiologicalReplicates(in records: [BatchFOVRecord]) -> Bool {
+        var repsByCondition: [String: Set<String>] = [:]
+        for record in records {
+            guard let rep = record.replicate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rep.isEmpty else {
+                continue
+            }
+            let condKey = record.condition.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cond = condKey.isEmpty ? "Default" : condKey
+            repsByCondition[cond, default: []].insert(rep)
+        }
+        let qualifiedConditions = repsByCondition.values.filter { $0.count >= 2 }.count
+        return qualifiedConditions >= 2
+    }
+
     /// Aggregates FOV metrics by experimental condition for the canonical channel at `channelIndex`
     /// (resolved by wavelength or normalized label — NEVER pooling mismatched fluorophores by raw index)
     /// and runs all pairwise Welch's t-tests and tie-corrected Mann-Whitney U tests between conditions.
@@ -1048,12 +1131,17 @@ public enum BatchQCEngine {
     /// (excluding records lacking it and NEVER shifting to another wavelength). When `channelDescriptors`
     /// is supplied, resolves `channelIndex` against that unfiltered batch catalog rather than rebuilding
     /// descriptors from a filtered subset of `records`.
+    ///
+    /// When `statUnit` is `nil`, automatically aggregates at the biological replicate level (Lord et al.
+    /// *JCB* 2020 SuperPlot) whenever at least 2 conditions each have >= 2 distinct biological replicates,
+    /// falling back to FOV-level exploratory comparisons otherwise.
     public static func summarizeByCondition(
         records: [BatchFOVRecord],
         channelIndex: Int,
         metric: BatchQCMetricKind,
         channelKey: String? = nil,
-        channelDescriptors: [BatchQCChannelDescriptor]? = nil
+        channelDescriptors: [BatchQCChannelDescriptor]? = nil,
+        statUnit: BatchStatUnit? = nil
     ) -> (groups: [ConditionGroupSummary], tests: [PairwiseConditionStatTest]) {
         if let explicitKey = channelKey {
             let trimmed = explicitKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1061,7 +1149,8 @@ public enum BatchQCEngine {
             return summarizeByCondition(
                 records: records,
                 channelKey: trimmed,
-                metric: metric
+                metric: metric,
+                statUnit: statUnit
             )
         }
 
@@ -1074,7 +1163,8 @@ public enum BatchQCEngine {
             return summarizeByCondition(
                 records: records,
                 channelKey: desc.id,
-                metric: metric
+                metric: metric,
+                statUnit: statUnit
             )
         }
 
@@ -1089,7 +1179,8 @@ public enum BatchQCEngine {
                 return summarizeByCondition(
                     records: records,
                     channelKey: key,
-                    metric: metric
+                    metric: metric,
+                    statUnit: statUnit
                 )
             }
         }
@@ -1101,7 +1192,8 @@ public enum BatchQCEngine {
         return summarizeByCondition(
             records: records,
             channelKey: descriptors[channelIndex].id,
-            metric: metric
+            metric: metric,
+            statUnit: statUnit
         )
     }
 
@@ -1109,23 +1201,36 @@ public enum BatchQCEngine {
     public static func summarizeByCondition(
         records: [BatchFOVRecord],
         wavelengthNm: Int,
-        metric: BatchQCMetricKind
+        metric: BatchQCMetricKind,
+        statUnit: BatchStatUnit? = nil
     ) -> (groups: [ConditionGroupSummary], tests: [PairwiseConditionStatTest]) {
         summarizeByCondition(
             records: records,
             channelKey: "nm:\(wavelengthNm)",
-            metric: metric
+            metric: metric,
+            statUnit: statUnit
         )
     }
 
     /// Aggregates FOV metrics by experimental condition for a canonical channel key (`"nm:488"` or `"lbl:gfp"`),
     /// strictly excluding FOVs that do not contain that fluorophore channel.
+    ///
+    /// When `statUnit` is `.biologicalReplicate` (or `nil` and >= 2 conditions each have >= 2 distinct
+    /// assigned replicates), FOVs within each `(condition, replicate)` are collapsed into per-replicate
+    /// means prior to computing summary statistics and inferential tests (anti-pseudoreplication SuperPlot
+    /// hierarchy, Lord et al. *J. Cell Biol.* 2020).
     public static func summarizeByCondition(
         records: [BatchFOVRecord],
         channelKey: String,
-        metric: BatchQCMetricKind
+        metric: BatchQCMetricKind,
+        statUnit: BatchStatUnit? = nil
     ) -> (groups: [ConditionGroupSummary], tests: [PairwiseConditionStatTest]) {
-        var bucketed: [String: [Double]] = [:]
+        struct MeasurementEntry {
+            let replicate: String?
+            let value: Double
+        }
+
+        var bucketed: [String: [MeasurementEntry]] = [:]
         for record in records {
             guard let ch = matchingChannel(in: record, forCanonicalKey: channelKey) else {
                 continue
@@ -1134,7 +1239,9 @@ public enum BatchQCEngine {
             guard val.isFinite else { continue }
             let key = record.condition.trimmingCharacters(in: .whitespacesAndNewlines)
             let cond = key.isEmpty ? "Default" : key
-            bucketed[cond, default: []].append(val)
+            let trimmedRep = record.replicate?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedRep = (trimmedRep?.isEmpty == false) ? trimmedRep : nil
+            bucketed[cond, default: []].append(MeasurementEntry(replicate: normalizedRep, value: val))
         }
 
         let orderedConditions = bucketed.keys.sorted { lhs, rhs in
@@ -1144,8 +1251,65 @@ public enum BatchQCEngine {
             return lhs.localizedStandardCompare(rhs) == .orderedAscending
         }
 
+        var assignedRepCountByCond: [String: Int] = [:]
+        var unassignedCountByCond: [String: Int] = [:]
+        for cond in orderedConditions {
+            let entries = bucketed[cond] ?? []
+            var assigned = Set<String>()
+            var unassigned = 0
+            for item in entries {
+                if let rep = item.replicate {
+                    assigned.insert(rep)
+                } else {
+                    unassigned += 1
+                }
+            }
+            assignedRepCountByCond[cond] = assigned.count
+            unassignedCountByCond[cond] = unassigned
+        }
+
+        let conditionsWithMultipleAssignedReps = orderedConditions.reduce(0) { acc, cond in
+            acc + ((assignedRepCountByCond[cond] ?? 0) >= 2 ? 1 : 0)
+        }
+
+        let effectiveUnit: BatchStatUnit
+        if let requested = statUnit {
+            effectiveUnit = requested
+        } else {
+            effectiveUnit = conditionsWithMultipleAssignedReps >= 2 ? .biologicalReplicate : .fov
+        }
+
+        let unassignedReplicateLabel = "Rep ? (unassigned)"
+
         let groups: [ConditionGroupSummary] = orderedConditions.compactMap { cond in
-            guard let vals = bucketed[cond], !vals.isEmpty else { return nil }
+            guard let entries = bucketed[cond], !entries.isEmpty else { return nil }
+            let totalFOVCount = entries.count
+
+            let vals: [Double]
+            let repMeans: [ReplicateGroupMean]
+            if effectiveUnit == .biologicalReplicate {
+                var byRep: [String: [Double]] = [:]
+                for item in entries {
+                    let repKey = item.replicate ?? unassignedReplicateLabel
+                    byRep[repKey, default: []].append(item.value)
+                }
+                let sortedRepKeys = byRep.keys.sorted { lhs, rhs in
+                    if lhs == unassignedReplicateLabel { return false }
+                    if rhs == unassignedReplicateLabel { return true }
+                    return lhs.localizedStandardCompare(rhs) == .orderedAscending
+                }
+                repMeans = sortedRepKeys.compactMap { repKey in
+                    guard let repVals = byRep[repKey], !repVals.isEmpty else { return nil }
+                    let repMean = repVals.reduce(0.0, +) / Double(repVals.count)
+                    return ReplicateGroupMean(replicate: repKey, fovCount: repVals.count, mean: repMean)
+                }
+                vals = repMeans.map(\.mean)
+            } else {
+                repMeans = []
+                vals = entries.map(\.value)
+            }
+
+            guard !vals.isEmpty else { return nil }
             let n = vals.count
             let sorted = vals.sorted()
             let mean = vals.reduce(0.0, +) / Double(n)
@@ -1175,7 +1339,10 @@ public enum BatchQCEngine {
                 q25: q25,
                 q75: q75,
                 minVal: sorted.first ?? 0.0,
-                maxVal: sorted.last ?? 0.0
+                maxVal: sorted.last ?? 0.0,
+                statisticalUnit: effectiveUnit,
+                fovCount: totalFOVCount,
+                replicateMeans: repMeans
             )
         }
 
@@ -1186,6 +1353,8 @@ public enum BatchQCEngine {
                 let groupB: String
                 let nA: Int
                 let nB: Int
+                let fovCountA: Int
+                let fovCountB: Int
                 let foldChange: Double?
                 let diffMean: Double
                 let welchT: Double?
@@ -1193,6 +1362,7 @@ public enum BatchQCEngine {
                 let welchRawP: Double?
                 let mannWhitneyU: Double?
                 let mannWhitneyRawP: Double?
+                let warning: String?
             }
 
             var rawPairs: [RawPairComparison] = []
@@ -1203,20 +1373,64 @@ public enum BatchQCEngine {
                     let gB = groups[j]
                     let diffMean = gB.mean - gA.mean
                     let foldChange: Double? = abs(gA.mean) > 1e-12 ? (gB.mean / gA.mean) : nil
-                    let welch = welchTTest(groupA: gA.values, groupB: gB.values)
-                    let mwu = mannWhitneyUTest(groupA: gA.values, groupB: gB.values)
+
+                    let assignedA = assignedRepCountByCond[gA.condition] ?? 0
+                    let assignedB = assignedRepCountByCond[gB.condition] ?? 0
+                    let unassignedA = unassignedCountByCond[gA.condition] ?? 0
+                    let unassignedB = unassignedCountByCond[gB.condition] ?? 0
+
+                    let welch: (tStatistic: Double, degreesOfFreedom: Double, pValue: Double)?
+                    let mwu: (uStatistic: Double, pValue: Double)?
+                    let warning: String?
+
+                    if effectiveUnit == .biologicalReplicate {
+                        if conditionsWithMultipleAssignedReps < 2 || assignedA < 2 || assignedB < 2 {
+                            welch = nil
+                            mwu = nil
+                            warning = "Need ≥2 biological replicates per condition (assign Rep/Exp/Well labels or switch to FOV exploratory mode)."
+                        } else {
+                            welch = welchTTest(groupA: gA.values, groupB: gB.values)
+                            mwu = mannWhitneyUTest(groupA: gA.values, groupB: gB.values)
+                            if unassignedA > 0 || unassignedB > 0 {
+                                warning = "Some FOVs lack replicate labels and were pooled into '\(unassignedReplicateLabel)'; assign Rep/Exp/Well labels to all FOVs."
+                            } else {
+                                warning = nil
+                            }
+                        }
+                    } else {
+                        welch = welchTTest(groupA: gA.values, groupB: gB.values)
+                        mwu = mannWhitneyUTest(groupA: gA.values, groupB: gB.values)
+                        let hasNestedReplicates = (assignedA > 0 && gA.fovCount > assignedA)
+                            || (assignedB > 0 && gB.fovCount > assignedB)
+                        if hasNestedReplicates {
+                            let totalFOVs = gA.fovCount + gB.fovCount
+                            let totalReps = assignedA + assignedB
+                            let repWord = totalReps == 1 ? "replicate" : "replicates"
+                            warning = "Pseudoreplication risk: testing across \(totalFOVs) FOVs from \(totalReps) \(repWord) instead of biological replicate means."
+                        } else if statUnit == nil {
+                            warning = "FOV-level (exploratory): no biological replicates assigned."
+                        } else if gA.n > 1 || gB.n > 1 {
+                            warning = "FOV-level (exploratory): multiple FOVs per sample are not independent biological replicates."
+                        } else {
+                            warning = nil
+                        }
+                    }
+
                     rawPairs.append(RawPairComparison(
                         groupA: gA.condition,
                         groupB: gB.condition,
                         nA: gA.n,
                         nB: gB.n,
+                        fovCountA: gA.fovCount,
+                        fovCountB: gB.fovCount,
                         foldChange: foldChange,
                         diffMean: diffMean,
                         welchT: welch?.tStatistic,
                         welchDF: welch?.degreesOfFreedom,
                         welchRawP: welch?.pValue,
                         mannWhitneyU: mwu?.uStatistic,
-                        mannWhitneyRawP: mwu?.pValue
+                        mannWhitneyRawP: mwu?.pValue,
+                        warning: warning
                     ))
                 }
             }
@@ -1244,7 +1458,11 @@ public enum BatchQCEngine {
                     mannWhitneyU: raw.mannWhitneyU,
                     mannWhitneyPValue: adjMWUP,
                     mannWhitneyRawPValue: raw.mannWhitneyRawP,
-                    significanceStars: significanceStars(for: adjWelchP)
+                    significanceStars: significanceStars(for: adjWelchP),
+                    statisticalUnit: effectiveUnit,
+                    fovCountA: raw.fovCountA,
+                    fovCountB: raw.fovCountB,
+                    pseudoreplicationWarning: raw.warning
                 ))
             }
         }
@@ -1515,7 +1733,11 @@ public enum BatchQCEngine {
 
     /// Formats all per-FOV × per-channel QC measurements plus condition pairwise statistical comparisons
     /// into a clean RFC-4180 CSV (or TSV when `delimiter == "\t"`).
-    public static func formatCSV(result: BatchQCResult, delimiter: String = ",") -> String {
+    public static func formatCSV(
+        result: BatchQCResult,
+        delimiter: String = ",",
+        statUnit: BatchStatUnit? = nil
+    ) -> String {
         var lines: [String] = []
         lines.reserveCapacity(result.records.count * max(1, result.channelLabels.count) + 32)
 
@@ -1526,6 +1748,7 @@ public enum BatchQCEngine {
         lines.append(row([
             "Filename",
             "Condition",
+            "Replicate",
             "Width_px",
             "Height_px",
             "PixelSize_um",
@@ -1550,6 +1773,7 @@ public enum BatchQCEngine {
 
         for rec in result.records {
             let displayFilename = displayLabels[rec.uniqueKey] ?? rec.filename
+            let replicateLabel = rec.replicate ?? ""
             let pxSize = rec.physicalSizeXUm.map { formatNumber($0) } ?? ""
             let overallFocus = formatNumber(rec.overallFocusSharpness)
             let maxSat = formatNumber(rec.maxSaturatedPercent)
@@ -1558,6 +1782,7 @@ public enum BatchQCEngine {
                 lines.append(row([
                     displayFilename,
                     rec.condition,
+                    replicateLabel,
                     "\(rec.widthPx)",
                     "\(rec.heightPx)",
                     pxSize,
@@ -1571,6 +1796,7 @@ public enum BatchQCEngine {
                     lines.append(row([
                         displayFilename,
                         rec.condition,
+                        replicateLabel,
                         "\(rec.widthPx)",
                         "\(rec.heightPx)",
                         pxSize,
@@ -1608,10 +1834,13 @@ public enum BatchQCEngine {
                 "ChannelIndex",
                 "ChannelLabel",
                 "Metric",
+                "StatUnit",
                 "GroupA",
                 "GroupB",
                 "nA",
                 "nB",
+                "FOVs_A",
+                "FOVs_B",
                 "MeanA",
                 "SDA",
                 "MeanB",
@@ -1625,7 +1854,8 @@ public enum BatchQCEngine {
                 "MannWhitney_U",
                 "MannWhitney_p_raw",
                 "MannWhitney_p_holm_adj",
-                "Significance_Holm"
+                "Significance_Holm",
+                "PseudoreplicationWarning"
             ]))
 
             for desc in descriptors {
@@ -1635,7 +1865,8 @@ public enum BatchQCEngine {
                     let (groups, tests) = summarizeByCondition(
                         records: result.records,
                         channelKey: desc.id,
-                        metric: metric
+                        metric: metric,
+                        statUnit: statUnit
                     )
                     let groupByName = Dictionary(
                         groups.map { ($0.condition, $0) },
@@ -1648,10 +1879,13 @@ public enum BatchQCEngine {
                             "\(chIdx)",
                             chLabel,
                             metric.rawValue,
+                            test.statisticalUnit.rawValue,
                             test.groupA,
                             test.groupB,
                             "\(test.nA)",
                             "\(test.nB)",
+                            "\(test.fovCountA)",
+                            "\(test.fovCountB)",
                             gA.map { formatNumber($0.mean) } ?? "",
                             gA.map { formatNumber($0.sd) } ?? "",
                             gB.map { formatNumber($0.mean) } ?? "",
@@ -1665,7 +1899,8 @@ public enum BatchQCEngine {
                             test.mannWhitneyU.map(formatNumber) ?? "",
                             test.mannWhitneyRawPValue.map(formatPValue) ?? "",
                             test.mannWhitneyPValue.map(formatPValue) ?? "",
-                            test.welchPValue.flatMap { $0.isFinite ? significanceStars(for: $0) : nil } ?? ""
+                            test.welchPValue.flatMap { $0.isFinite ? significanceStars(for: $0) : nil } ?? "",
+                            test.pseudoreplicationWarning ?? ""
                         ]))
                     }
                 }

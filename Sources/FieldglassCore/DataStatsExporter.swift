@@ -175,6 +175,8 @@ public struct DataExportInput: Sendable {
     public var partnerTransform: PartnerSamplingTransform
     /// Optional explicit human-readable summary of the active partner registration transform.
     public var partnerTransformSummary: String?
+    /// Custom Multi-Class Cell Counter class labels (`1...8`) for formatting `cell_class` in mask exports.
+    public let counterClassNames: [Int: String]
 
     public init(
         bundle: ChannelBundle,
@@ -211,7 +213,8 @@ public struct DataExportInput: Sendable {
         spotCurationVersion: Int = 0,
         spotChannelThresholds: [String: Double] = [:],
         partnerTransform: PartnerSamplingTransform = .identity,
-        partnerTransformSummary: String? = nil
+        partnerTransformSummary: String? = nil,
+        counterClassNames: [Int: String] = [:]
     ) {
         self.bundle = bundle
         self.partner = partner
@@ -248,6 +251,7 @@ public struct DataExportInput: Sendable {
         self.spotChannelThresholds = spotChannelThresholds
         self.partnerTransform = partnerTransform
         self.partnerTransformSummary = partnerTransformSummary
+        self.counterClassNames = counterClassNames
     }
 }
 
@@ -793,7 +797,10 @@ public enum DataStatsExporter {
         let chThrSig = formatFingerprintChannelThresholds(spotChannelThresholds)
         let ptSig = formatFingerprintPartnerTransform(partnerTransformSummary)
         let bgSig = buildBackgroundROISignature(managedROIs)
-        return "\(layer.id.uuidString)|\(layer.name)|\(layer.objectCount)|ex=\(excludedSig)|fl=\(flaggedSig)|raw=\(showRaw ? 1 : 0)|gen=\(imagePixelGeneration)|st=\(stackSig)|pxX=\(pxXSig)|pxY=\(pxYSig)|cur=\(spotCurationVersion)|chThr=\(chThrSig)|pt=\(ptSig)|bg=\(bgSig)|ch=\(chLabels)|sp=\(spotSig)"
+        let classSig: String = layer.cellClasses.isEmpty
+            ? ""
+            : "|cc=" + layer.cellClasses.keys.sorted().map { "\($0):\(layer.cellClasses[$0]!)" }.joined(separator: ",")
+        return "\(layer.id.uuidString)|\(layer.name)|\(layer.objectCount)|ex=\(excludedSig)|fl=\(flaggedSig)|raw=\(showRaw ? 1 : 0)|gen=\(imagePixelGeneration)|st=\(stackSig)|pxX=\(pxXSig)|pxY=\(pxYSig)|cur=\(spotCurationVersion)|chThr=\(chThrSig)|pt=\(ptSig)|bg=\(bgSig)|ch=\(chLabels)|sp=\(spotSig)\(classSig)"
     }
 
     private static func isROIMeasurementsCacheFresh(
@@ -1075,7 +1082,7 @@ public enum DataStatsExporter {
             }()
 
             if flagsMatch && excludedClean && fingerprintAndSourceFresh {
-                return cached
+                return applyingCellClasses(cached, layer: layer, counterClassNames: input.counterClassNames)
             }
         }
         let spotsOpt: [SpotiflowSpot]? = spots.isEmpty ? nil : spots
@@ -1091,7 +1098,9 @@ public enum DataStatsExporter {
                 spots: spotsOpt,
                 excludedIDs: layer.excludedCellIDs,
                 flaggedIDs: layer.flaggedCellIDs,
-                backgroundMeanByChannel: bgMeansOpt
+                backgroundMeanByChannel: bgMeansOpt,
+                cellClasses: layer.cellClasses,
+                counterClassNames: input.counterClassNames
             )
         }
         return MaskStatsEngine.extract(
@@ -1104,7 +1113,51 @@ public enum DataStatsExporter {
             spots: spotsOpt,
             excludedIDs: layer.excludedCellIDs,
             flaggedIDs: layer.flaggedCellIDs,
-            backgroundMeanByChannel: bgMeansOpt
+            backgroundMeanByChannel: bgMeansOpt,
+            cellClasses: layer.cellClasses,
+            counterClassNames: input.counterClassNames
+        )
+    }
+
+    private static func applyingCellClasses(
+        _ summary: MaskStatsSummary,
+        layer: SegmentationMaskLayer,
+        counterClassNames: [Int: String]
+    ) -> MaskStatsSummary {
+        let hasExistingClass = summary.objects.contains { $0.cellClass != nil }
+        guard !layer.cellClasses.isEmpty || hasExistingClass else { return summary }
+        let updated = summary.objects.map { obj -> MaskObjectStat in
+            let resolved: String? = layer.cellClasses[obj.id].map { cls in
+                CellCounterClassSummary.resolvedClassName(forClass: cls, customClassNames: counterClassNames)
+            }
+            if resolved == obj.cellClass { return obj }
+            return MaskObjectStat(
+                id: obj.id,
+                layerName: obj.layerName,
+                roiName: obj.roiName,
+                areaPx: obj.areaPx,
+                areaUm2: obj.areaUm2,
+                centroidX: obj.centroidX,
+                centroidY: obj.centroidY,
+                bbox: obj.bbox,
+                perimeterPx: obj.perimeterPx,
+                circularity: obj.circularity,
+                spotCount: obj.spotCount,
+                channels: obj.channels,
+                isFlagged: obj.isFlagged,
+                perimeterUm: obj.perimeterUm,
+                cellClass: resolved
+            )
+        }
+        return MaskStatsSummary(
+            layerName: summary.layerName,
+            scopeLabel: summary.scopeLabel,
+            objectCount: summary.objectCount,
+            totalAreaPx: summary.totalAreaPx,
+            totalAreaUm2: summary.totalAreaUm2,
+            objects: updated,
+            channelLabels: summary.channelLabels,
+            elapsedMs: summary.elapsedMs
         )
     }
 
@@ -1600,7 +1653,8 @@ public enum DataStatsExporter {
                 spotCount: obj.spotCount,
                 channels: newChs,
                 isFlagged: obj.isFlagged,
-                perimeterUm: obj.perimeterUm
+                perimeterUm: obj.perimeterUm,
+                cellClass: obj.cellClass
             )
         }
         return MaskStatsSummary(

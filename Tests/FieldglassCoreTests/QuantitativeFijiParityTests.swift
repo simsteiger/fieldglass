@@ -246,11 +246,12 @@ struct QuantitativeFijiParityTests {
         let regPartnerCh = try #require(regPartnerChOpt)
         #expect(abs(regPartnerCh.mean - 1000.0) < 1e-6)
 
-        // Mismatched-dimension partner (80×80 vs 64×64): partner ROI row MUST NOT be silently dropped!
+        // Mismatched-dimension partner (80×80 vs 64×64): centered identically to the Metal viewer
+        // (offset = (80 - 64) / 2 = +8 px), so primary (26..<36, 26..<36) aligns with partner (34..<44, 34..<44).
         let p80W = 80, p80H = 80
         var partner80Px = [UInt16](repeating: 0, count: p80W * p80H)
-        for y in 26..<36 {
-            for x in 26..<36 { partner80Px[y * p80W + x] = 1500 }
+        for y in 34..<44 {
+            for x in 34..<44 { partner80Px[y * p80W + x] = 1500 }
         }
         let partner80Bundle = makeSingleChannelBundle(
             title: "partner_80.tif", width: p80W, height: p80H, pixels: partner80Px,

@@ -72,6 +72,12 @@ struct CanvasOverlays: View {
                     || !model.activeMultiPoints.isEmpty {
                     ManagedROIsCanvasOverlay(model: model)
                 }
+                if showWorkbench, model.showMasks,
+                   let activeMask = model.activeMaskLayer,
+                   activeMask.isVisible,
+                   !activeMask.cellClasses.isEmpty {
+                    ClassifiedMaskCellsBadgeOverlay(model: model, layer: activeMask)
+                }
                 // Live 9×9 Pixel Matrix highlight reticle & chosen center pixel box directly on the image!
                 if showWorkbench, model.showPixelMatrix {
                     PixelMatrixCanvasHighlightHost(model: model)
@@ -225,6 +231,39 @@ struct CanvasOverlays: View {
                         }
                         if !hasModalDrawBar, model.showSpotiflowOverlay, let ds = model.effectiveSpotiflow {
                             SpotiflowTopRibbon(model: model, dataset: ds, maxWidth: maxRibbonW)
+                        }
+                        if !hasModalDrawBar, let highlightedCells = model.gatedCellHighlightIDs {
+                            let hlSource = model.cellHighlightSource ?? .gate("Gated")
+                            let hlAccent: Color = (hlSource == .flagged) ? Darkroom.amber : WorkbenchPalette.emerald
+                            HStack(spacing: 7) {
+                                Circle()
+                                    .fill(hlAccent)
+                                    .frame(width: 7, height: 7)
+                                Text(verbatim: hlSource.badgeTitle(count: highlightedCells.count))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Darkroom.text)
+                                    .lineLimit(1)
+                                DarkroomSegmentedSwitch(
+                                    options: AppModel.CellHighlightEmphasis.allCases.map { (value: $0, title: $0.title) },
+                                    selection: Binding(
+                                        get: { model.cellHighlightEmphasis },
+                                        set: { model.setCellHighlightEmphasis($0) }
+                                    ),
+                                    compact: true,
+                                    helpText: "Switch highlight intensity: Subtle outline, Vivid luminous border, or Spotlight (dims background)"
+                                )
+                                .fixedSize()
+                                Button("Clear") {
+                                    model.clearCellHighlight()
+                                }
+                                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                                .fixedSize()
+                                .help("Clear cell highlight from canvas")
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .canvasHUDShell(cornerRadius: 10)
+                            .frame(maxWidth: maxRibbonW)
                         }
                         if !hasModalDrawBar, !model.spotCompartmentHighlightIDs.isEmpty {
                             HStack(spacing: 6) {
@@ -2957,7 +2996,253 @@ struct ManagedROIsCanvasOverlay: View {
     }
 }
 
-/// Bottom-center floating Multi-Class Cell Counter HUD with clickable class pills 1–4, live `%`, Undo, CSV, and Done.
+/// Fast cached centroid lookup for classified segmented mask cells (keyed by layer ID & mask version token).
+@MainActor
+private enum MaskClassCentroidCache {
+    struct Key: Equatable {
+        let layerID: UUID
+        let versionToken: Int
+        let width: Int
+        let height: Int
+        let classCount: Int
+        let statsObjectCount: Int
+    }
+
+    struct Entry {
+        let cellID: UInt32
+        let classIndex: Int
+        let centroid: CGPoint
+    }
+
+    private static var lastKey: Key?
+    private static var lastEntries: [Entry] = []
+
+    static func entries(for model: AppModel, layer: SegmentationMaskLayer) -> [Entry] {
+        let activeClasses = layer.cellClasses.filter {
+            !layer.excludedCellIDs.contains($0.key) && (1...8).contains($0.value)
+        }
+        guard !activeClasses.isEmpty else { return [] }
+        let w = layer.plane.width
+        let h = layer.plane.height
+        let matchingStats: MaskStatsSummary? = {
+            guard let stats = model.lastMaskStats,
+                  stats.layerName == layer.name,
+                  stats.scopeLabel == "Full Image" else { return nil }
+            return stats
+        }()
+        let key = Key(
+            layerID: layer.id,
+            versionToken: model.maskLayerVersionToken,
+            width: w,
+            height: h,
+            classCount: activeClasses.count,
+            statsObjectCount: matchingStats?.objects.count ?? -1
+        )
+        if lastKey == key {
+            return lastEntries
+        }
+
+        var result: [Entry] = []
+        result.reserveCapacity(activeClasses.count)
+
+        if let stats = matchingStats {
+            var remaining = activeClasses
+            for obj in stats.objects {
+                if let cls = remaining.removeValue(forKey: obj.id) {
+                    result.append(Entry(
+                        cellID: obj.id,
+                        classIndex: cls,
+                        centroid: CGPoint(x: obj.centroidX, y: obj.centroidY)
+                    ))
+                    if remaining.isEmpty { break }
+                }
+            }
+            if remaining.isEmpty {
+                lastKey = key
+                lastEntries = result
+                return result
+            }
+            result.removeAll(keepingCapacity: true)
+        }
+
+        var minX: [UInt32: Int] = [:]
+        var maxX: [UInt32: Int] = [:]
+        var minY: [UInt32: Int] = [:]
+        var maxY: [UInt32: Int] = [:]
+        minX.reserveCapacity(activeClasses.count)
+        maxX.reserveCapacity(activeClasses.count)
+        minY.reserveCapacity(activeClasses.count)
+        maxY.reserveCapacity(activeClasses.count)
+
+        let maxTargetID = activeClasses.keys.max() ?? 0
+        let useFlatLUT = maxTargetID <= 262_144
+        var targetMask = [UInt8](repeating: 0, count: useFlatLUT ? (Int(maxTargetID) + 1) : 1)
+        if useFlatLUT {
+            for cid in activeClasses.keys {
+                targetMask[Int(cid)] = 1
+            }
+        }
+
+        if let eff32 = model.effectiveMask32Plane(for: layer), eff32.labels.count >= w * h {
+            eff32.labels.withUnsafeBufferPointer { buf in
+                targetMask.withUnsafeBufferPointer { lutBuf in
+                    guard let ptr = buf.baseAddress, let lut = lutBuf.baseAddress else { return }
+                    for y in 0..<h {
+                        let row = y * w
+                        for x in 0..<w {
+                            let id = ptr[row + x]
+                            guard id > 0 else { continue }
+                            if useFlatLUT {
+                                guard id <= maxTargetID, lut[Int(id)] != 0 else { continue }
+                            } else if activeClasses[id] == nil {
+                                continue
+                            }
+                            if let curMinX = minX[id] {
+                                if x < curMinX { minX[id] = x }
+                                if x > (maxX[id] ?? x) { maxX[id] = x }
+                                if y < (minY[id] ?? y) { minY[id] = y }
+                                if y > (maxY[id] ?? y) { maxY[id] = y }
+                            } else {
+                                minX[id] = x; maxX[id] = x; minY[id] = y; maxY[id] = y
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let eff16 = model.cachedEffectiveMask16Plane(for: layer)
+            if eff16.pixels.count >= w * h {
+                eff16.pixels.withUnsafeBufferPointer { buf in
+                    targetMask.withUnsafeBufferPointer { lutBuf in
+                        guard let ptr = buf.baseAddress, let lut = lutBuf.baseAddress else { return }
+                        for y in 0..<h {
+                            let row = y * w
+                            for x in 0..<w {
+                                let raw = ptr[row + x]
+                                guard raw > 0 else { continue }
+                                let id = UInt32(raw)
+                                if useFlatLUT {
+                                    guard id <= maxTargetID, lut[Int(id)] != 0 else { continue }
+                                } else if activeClasses[id] == nil {
+                                    continue
+                                }
+                                if let curMinX = minX[id] {
+                                    if x < curMinX { minX[id] = x }
+                                    if x > (maxX[id] ?? x) { maxX[id] = x }
+                                    if y < (minY[id] ?? y) { minY[id] = y }
+                                    if y > (maxY[id] ?? y) { maxY[id] = y }
+                                } else {
+                                    minX[id] = x; maxX[id] = x; minY[id] = y; maxY[id] = y
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (cid, cls) in activeClasses.sorted(by: { $0.key < $1.key }) {
+            guard let x0 = minX[cid], let x1 = maxX[cid], let y0 = minY[cid], let y1 = maxY[cid] else { continue }
+            let cx = CGFloat(x0 + x1) * 0.5 + 0.5
+            let cy = CGFloat(y0 + y1) * 0.5 + 0.5
+            result.append(Entry(cellID: cid, classIndex: cls, centroid: CGPoint(x: cx, y: cy)))
+        }
+
+        lastKey = key
+        lastEntries = result
+        return result
+    }
+}
+
+/// Lightweight canvas badge overlay showing class numbers (`1`–`8`) at classified segmented cell centroids.
+private struct ClassifiedMaskCellsBadgeOverlay: View {
+    let model: AppModel
+    let layer: SegmentationMaskLayer
+
+    var body: some View {
+        let s = max(model.backingScale, 0.5)
+        let tiles = model.renderTiles
+        let entries = MaskClassCentroidCache.entries(for: model, layer: layer)
+        let predictedCount = model.predictedCellCountOnActiveLayer
+        let predictedIDs: Set<UInt32> = predictedCount > 0
+            ? Set(entries.compactMap { model.isPredictedCellClass($0.cellID) ? $0.cellID : nil })
+            : []
+        Canvas { ctx, _ in
+            guard !entries.isEmpty else { return }
+            let pxScale = CGFloat(model.scale / s)
+            let origin = model.viewOrigin
+            let radius: CGFloat = 7.5
+
+            var classColors: [Color] = Array(repeating: .clear, count: 9)
+            var resolvedDigits: [GraphicsContext.ResolvedText?] = Array(repeating: nil, count: 9)
+            var resolvedPredictedDigits: [GraphicsContext.ResolvedText?] = Array(repeating: nil, count: 9)
+            for cls in 1...8 {
+                let argb = CellCounterClassSummary.defaultColorARGB(forClass: cls)
+                let rComp = Double((argb >> 16) & 0xFF) / 255.0
+                let gComp = Double((argb >> 8) & 0xFF) / 255.0
+                let bComp = Double(argb & 0xFF) / 255.0
+                classColors[cls] = Color(red: rComp, green: gComp, blue: bComp)
+                let luminance = 0.299 * rComp + 0.587 * gComp + 0.114 * bComp
+                let fg: Color = luminance > 0.58 ? Color.black.opacity(0.92) : Color.white
+                resolvedDigits[cls] = ctx.resolve(
+                    Text(verbatim: "\(cls)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(fg)
+                )
+                resolvedPredictedDigits[cls] = ctx.resolve(
+                    Text(verbatim: "\(cls)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.90))
+                )
+            }
+
+            let predictedCenterFill = Color(red: 0.08, green: 0.08, blue: 0.10, opacity: 0.85)
+
+            for tile in tiles {
+                let tileRectPt = CGRect(
+                    x: tile.rect.minX / s, y: tile.rect.minY / s,
+                    width: tile.rect.width / s, height: tile.rect.height / s
+                )
+                let cullRect = tileRectPt.insetBy(dx: -14, dy: -14)
+                let ox = (tile.rect.minX + origin.x) / s
+                let oy = (tile.rect.minY + origin.y) / s
+                ctx.drawLayer { layerCtx in
+                    layerCtx.clip(to: Path(tileRectPt))
+                    for entry in entries {
+                        let px = ox + entry.centroid.x * pxScale
+                        let py = oy + entry.centroid.y * pxScale
+                        let pt = CGPoint(x: px, y: py)
+                        guard cullRect.contains(pt) else { continue }
+                        let badgeRect = CGRect(
+                            x: px - radius, y: py - radius,
+                            width: radius * 2.0, height: radius * 2.0
+                        )
+                        let badgePath = Path(ellipseIn: badgeRect)
+                        if predictedIDs.contains(entry.cellID) {
+                            layerCtx.stroke(badgePath, with: .color(.black.opacity(0.82)), lineWidth: 3.4)
+                            layerCtx.fill(badgePath, with: .color(predictedCenterFill))
+                            layerCtx.stroke(badgePath, with: .color(classColors[entry.classIndex].opacity(0.85)), lineWidth: 2.0)
+                            if let digit = resolvedPredictedDigits[entry.classIndex] {
+                                layerCtx.draw(digit, at: pt, anchor: .center)
+                            }
+                        } else {
+                            layerCtx.stroke(badgePath, with: .color(.black.opacity(0.86)), lineWidth: 2.4)
+                            layerCtx.fill(badgePath, with: .color(classColors[entry.classIndex]))
+                            layerCtx.stroke(badgePath, with: .color(.white.opacity(0.32)), lineWidth: 0.7)
+                            if let digit = resolvedDigits[entry.classIndex] {
+                                layerCtx.draw(digit, at: pt, anchor: .center)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Bottom-center floating Multi-Class Cell Counter HUD with Masks|Points switcher, class pills 1–8, live `%`, Undo, TSV, and Done.
 private struct CellCounterCanvasHUD: View {
     let model: AppModel
     var maxWidth: CGFloat = 760
@@ -2971,17 +3256,37 @@ private struct CellCounterCanvasHUD: View {
     }
 
     var body: some View {
-        let summaries = model.cellCounterSummaries
+        let summaries = model.activeCellCounterSummaries
         let byClass = Dictionary(uniqueKeysWithValues: summaries.map { ($0.classIndex, $0) })
         let total = summaries.reduce(0) { $0 + $1.count }
+        let activeMaskTotal = model.activeMaskLayer?.activeObjectCount ?? 0
         let extraClasses = Set(summaries.map(\.classIndex))
             .union(model.activeCounterClass > 4 ? [model.activeCounterClass] : [])
             .filter { $0 > 4 }
             .sorted()
         let displayedClasses = [1, 2, 3, 4] + extraClasses
         let activeCount = byClass[model.activeCounterClass]?.count ?? 0
+        let isMaskTarget = (model.cellCounterTarget == .masks)
+        let canUndo = isMaskTarget
+            ? (total > 0 || !model.cellCounterMaskHistory.isEmpty)
+            : (activeCount > 0)
+        let totalLabel = isMaskTarget ? "Σ \(total)/\(activeMaskTotal)" : "Σ \(total)"
 
         let row = HStack(spacing: 5) {
+            DarkroomSegmentedSwitch(
+                options: [(CellCounterTarget.masks, "Masks"), (CellCounterTarget.points, "Points")],
+                selection: model.cellCounterTarget,
+                compact: true,
+                helpText: model.canClassifyMaskCells
+                    ? "Classify segmented Cell Masks or place freehand Points"
+                    : "Load or generate a segmentation mask to classify Cell Masks"
+            ) { target in
+                model.setCellCounterTarget(target)
+            }
+            .fixedSize()
+
+            Divider().frame(height: 14).overlay(Darkroom.hairlineStrong)
+
             ForEach(displayedClasses, id: \.self) { cls in
                 let isActive = (model.activeCounterClass == cls)
                 let col = argbColor(CellCounterClassSummary.defaultColorARGB(forClass: cls))
@@ -3025,11 +3330,62 @@ private struct CellCounterCanvasHUD: View {
 
             Divider().frame(height: 14).overlay(Darkroom.hairlineStrong)
 
-            Text(verbatim: "Σ \(total)")
+            Text(verbatim: totalLabel)
                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                 .monospacedDigit()
                 .foregroundStyle(Darkroom.text)
                 .fixedSize()
+
+            if isMaskTarget && (model.manualCellLabelCountOnActiveLayer >= 2 || model.predictedCellCountOnActiveLayer > 0) {
+                let canPredict = model.canRunCellPhenotypePrediction
+                let isPredicting = model.isRunningPhenotypePrediction
+                Divider().frame(height: 14).overlay(Darkroom.hairlineStrong)
+
+                Button {
+                    model.predictCellPhenotypes()
+                } label: {
+                    if isPredicting {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.72)
+                                .frame(width: 10, height: 10)
+                            Text("Predict")
+                        }
+                    } else {
+                        Label("Predict", systemImage: "cpu")
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: canPredict && !isPredicting))
+                .disabled(!canPredict || isPredicting)
+                .fixedSize()
+                .help(model.cellPhenotypeTrainingHint)
+
+                if model.predictedCellCountOnActiveLayer > 0 {
+                    Button {
+                        model.jumpToNextUncertainCell()
+                    } label: {
+                        Label("Uncertain", systemImage: "scope")
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                    .fixedSize()
+                    .help("Jump to the most ambiguous predicted cell to verify or relabel it")
+
+                    let manualCount = model.manualCellLabelCountOnActiveLayer
+                    Button {
+                        model.clearPredictedCellClasses()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(Darkroom.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("Clear predicted classes (keeps your \(manualCount) manual training label\(manualCount == 1 ? "" : "s"))")
+                }
+            }
 
             Button {
                 model.removeLastCellCounterPoint()
@@ -3037,15 +3393,18 @@ private struct CellCounterCanvasHUD: View {
                 Label("Undo", systemImage: "arrow.uturn.backward")
             }
             .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
-            .disabled(activeCount == 0)
+            .disabled(!canUndo)
             .fixedSize()
-            .help("Remove last point from Class \(model.activeCounterClass)")
+            .help(isMaskTarget
+                ? "Undo last classified cell (⌫)"
+                : "Remove last point from Class \(model.activeCounterClass) (⌫)")
 
             Button {
-                let tsv = ImageJROI.formatCellCounterTSV(rois: model.managedROIs)
+                let tsv = ImageJROI.formatCellCounterTSV(summaries: summaries)
+                let unit = isMaskTarget ? "cells" : "marks"
                 ClipboardAndSaveHelper.copyText(
                     tsv,
-                    status: "Copied cell counter summary (\(total) marks, TSV)",
+                    status: "Copied cell counter summary (\(total) \(unit), TSV)",
                     model: model
                 )
             } label: {

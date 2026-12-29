@@ -186,8 +186,14 @@ public struct ImageJROI: Identifiable, Sendable, Equatable, Codable {
         )
     }
 
-    /// Aggregates all Multi-Class Cell Counter ROIs (`counterClass != nil`) into sorted per-class counts and fractions.
-    public static func summarizeCellCounter(rois: [ImageJROI]) -> [CellCounterClassSummary] {
+    /// Aggregates all Multi-Class Cell Counter ROIs (`counterClass != nil`) and optional classified mask cells
+    /// (`maskCellClasses`, skipping `excludedCellIDs`) into sorted per-class counts and fractions.
+    public static func summarizeCellCounter(
+        rois: [ImageJROI],
+        maskCellClasses: [UInt32: Int] = [:],
+        excludedCellIDs: Set<UInt32> = [],
+        customClassNames: [Int: String] = [:]
+    ) -> [CellCounterClassSummary] {
         struct ClassBucket {
             var count: Int = 0
             var roiCount: Int = 0
@@ -230,13 +236,28 @@ public struct ImageJROI: Identifiable, Sendable, Equatable, Codable {
             buckets[cls] = bucket
         }
 
+        for (cellID, rawCls) in maskCellClasses {
+            guard !excludedCellIDs.contains(cellID) else { continue }
+            let cls = max(1, min(8, rawCls))
+            var bucket = buckets[cls] ?? ClassBucket()
+            bucket.count += 1
+            buckets[cls] = bucket
+        }
+
         let sortedClasses = buckets.keys.sorted()
         let totalCount = buckets.values.reduce(0) { $0 + $1.count }
 
         return sortedClasses.map { cls in
             let bucket = buckets[cls]!
+            let customOverride: String? = {
+                guard let raw = customClassNames[cls]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !raw.isEmpty else { return nil }
+                return raw
+            }()
             let resolvedName: String
-            if let explicit = bucket.explicitName {
+            if let customOverride {
+                resolvedName = customOverride
+            } else if let explicit = bucket.explicitName {
                 resolvedName = explicit
             } else if bucket.roiNamesMatch, let uniform = bucket.uniformROIName {
                 resolvedName = uniform
@@ -257,10 +278,19 @@ public struct ImageJROI: Identifiable, Sendable, Equatable, Codable {
         }
     }
 
+    /// Formats precomputed Multi-Class Cell Counter summaries as tidy TSV (default) or CSV (pass `delimiter: ","`).
+    public static func formatCellCounterTSV(summaries: [CellCounterClassSummary], delimiter: String = "\t") -> String {
+        CellCounterClassSummary.formatTable(summaries, delimiter: delimiter)
+    }
+
     /// Formats Multi-Class Cell Counter summaries as tidy TSV (default) or CSV (pass `delimiter: ","`).
     public static func formatCellCounterTSV(rois: [ImageJROI], delimiter: String = "\t") -> String {
-        let summaries = summarizeCellCounter(rois: rois)
-        return CellCounterClassSummary.formatTable(summaries, delimiter: delimiter)
+        formatCellCounterTSV(summaries: summarizeCellCounter(rois: rois), delimiter: delimiter)
+    }
+
+    /// Formats precomputed Multi-Class Cell Counter summaries as tidy CSV.
+    public static func formatCellCounterCSV(summaries: [CellCounterClassSummary]) -> String {
+        formatCellCounterTSV(summaries: summaries, delimiter: ",")
     }
 
     /// Formats Multi-Class Cell Counter summaries as tidy CSV.
@@ -350,8 +380,27 @@ public struct CellCounterClassSummary: Identifiable, Equatable, Sendable {
         "Class \(classIndex)"
     }
 
-    public static func summarize(rois: [ImageJROI]) -> [CellCounterClassSummary] {
-        ImageJROI.summarizeCellCounter(rois: rois)
+    public static func resolvedClassName(forClass classIndex: Int, customClassNames: [Int: String] = [:]) -> String {
+        let clamped = max(1, min(8, classIndex))
+        if let custom = customClassNames[clamped]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !custom.isEmpty {
+            return custom
+        }
+        return defaultClassName(forClass: clamped)
+    }
+
+    public static func summarize(
+        rois: [ImageJROI],
+        maskCellClasses: [UInt32: Int] = [:],
+        excludedCellIDs: Set<UInt32> = [],
+        customClassNames: [Int: String] = [:]
+    ) -> [CellCounterClassSummary] {
+        ImageJROI.summarizeCellCounter(
+            rois: rois,
+            maskCellClasses: maskCellClasses,
+            excludedCellIDs: excludedCellIDs,
+            customClassNames: customClassNames
+        )
     }
 
     public static func formatTable(_ summaries: [CellCounterClassSummary], delimiter: String = "\t") -> String {

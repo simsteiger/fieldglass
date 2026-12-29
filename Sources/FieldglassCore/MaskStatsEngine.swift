@@ -33,6 +33,8 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
     public var excludedCellIDs: Set<UInt32>
     /// Flagged object IDs marked for review or downstream QC.
     public var flaggedCellIDs: Set<UInt32>
+    /// Multi-Class Cell Counter assignments mapping object `cellID -> counterClass (1...8)`.
+    public var cellClasses: [UInt32: Int]
     public let createdAt: Date
 
     public var activeObjectCount: Int {
@@ -52,6 +54,7 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
         modelLabel: String? = nil,
         excludedCellIDs: Set<UInt32> = [],
         flaggedCellIDs: Set<UInt32> = [],
+        cellClasses: [UInt32: Int] = [:],
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -66,6 +69,7 @@ public struct SegmentationMaskLayer: Identifiable, Sendable, Equatable {
         self.modelLabel = modelLabel
         self.excludedCellIDs = excludedCellIDs
         self.flaggedCellIDs = flaggedCellIDs
+        self.cellClasses = cellClasses
         self.createdAt = createdAt
     }
 
@@ -286,6 +290,14 @@ public struct MaskObjectStat: Identifiable, Sendable, Equatable {
     public let spotCount: Int?
     public let channels: [MaskObjectChannelStat]
     public let isFlagged: Bool
+    /// Optional resolved Multi-Class Cell Counter label (e.g. `"Positive"`, `"Negative"`, `"Mitotic"`).
+    public let cellClass: String?
+    /// `true` when the object's bounding box touches the outer image boundary (`x == 0`, `y == 0`, `x == W - 1`, or `y == H - 1`).
+    public let touchesBorder: Bool
+    /// `true` when `cellClass` came from the interactive Random Forest phenotype classifier rather than a manual click.
+    public let isPredictedClass: Bool
+    /// Posterior probability confidence in `[0, 1]` for predicted classes (`nil` for manual or unclassified cells).
+    public let cellClassConfidence: Double?
 
     public init(
         id: UInt32,
@@ -301,7 +313,11 @@ public struct MaskObjectStat: Identifiable, Sendable, Equatable {
         spotCount: Int?,
         channels: [MaskObjectChannelStat],
         isFlagged: Bool = false,
-        perimeterUm: Double? = nil
+        perimeterUm: Double? = nil,
+        cellClass: String? = nil,
+        touchesBorder: Bool = false,
+        isPredictedClass: Bool = false,
+        cellClassConfidence: Double? = nil
     ) {
         self.id = id
         self.layerName = layerName
@@ -317,6 +333,10 @@ public struct MaskObjectStat: Identifiable, Sendable, Equatable {
         self.spotCount = spotCount
         self.channels = channels
         self.isFlagged = isFlagged
+        self.cellClass = cellClass
+        self.touchesBorder = touchesBorder
+        self.isPredictedClass = isPredictedClass
+        self.cellClassConfidence = cellClassConfidence
     }
 }
 
@@ -366,7 +386,9 @@ public enum MaskStatsEngine {
         spots: [SpotiflowSpot]? = nil,
         excludedIDs: Set<UInt32> = [],
         flaggedIDs: Set<UInt32> = [],
-        backgroundMeanByChannel: [Int: Double]? = nil
+        backgroundMeanByChannel: [Int: Double]? = nil,
+        cellClasses: [UInt32: Int] = [:],
+        counterClassNames: [Int: String] = [:]
     ) -> MaskStatsSummary {
         extractGeneric(
             labels: maskPlane.pixels,
@@ -380,7 +402,9 @@ public enum MaskStatsEngine {
             spots: spots,
             excludedIDs: excludedIDs,
             flaggedIDs: flaggedIDs,
-            backgroundMeanByChannel: backgroundMeanByChannel
+            backgroundMeanByChannel: backgroundMeanByChannel,
+            cellClasses: cellClasses,
+            counterClassNames: counterClassNames
         )
     }
 
@@ -396,7 +420,9 @@ public enum MaskStatsEngine {
         spots: [SpotiflowSpot]? = nil,
         excludedIDs: Set<UInt32> = [],
         flaggedIDs: Set<UInt32> = [],
-        backgroundMeanByChannel: [Int: Double]? = nil
+        backgroundMeanByChannel: [Int: Double]? = nil,
+        cellClasses: [UInt32: Int] = [:],
+        counterClassNames: [Int: String] = [:]
     ) -> MaskStatsSummary {
         extractGeneric(
             labels: maskPlane32.labels,
@@ -410,7 +436,9 @@ public enum MaskStatsEngine {
             spots: spots,
             excludedIDs: excludedIDs,
             flaggedIDs: flaggedIDs,
-            backgroundMeanByChannel: backgroundMeanByChannel
+            backgroundMeanByChannel: backgroundMeanByChannel,
+            cellClasses: cellClasses,
+            counterClassNames: counterClassNames
         )
     }
 
@@ -464,7 +492,9 @@ public enum MaskStatsEngine {
         spots: [SpotiflowSpot]?,
         excludedIDs: Set<UInt32>,
         flaggedIDs: Set<UInt32>,
-        backgroundMeanByChannel: [Int: Double]?
+        backgroundMeanByChannel: [Int: Double]?,
+        cellClasses: [UInt32: Int],
+        counterClassNames: [Int: String]
     ) -> MaskStatsSummary {
         let t0 = Date()
         let pxCount = w * h
@@ -895,6 +925,10 @@ public enum MaskStatsEngine {
                 width: max(1, g.maxX - g.minX + 1),
                 height: max(1, g.maxY - g.minY + 1)
             )
+            let resolvedCellClass: String? = cellClasses[lbl].map { cls in
+                CellCounterClassSummary.resolvedClassName(forClass: cls, customClassNames: counterClassNames)
+            }
+            let touchesBorder = (g.minX <= 0 || g.minY <= 0 || g.maxX >= w - 1 || g.maxY >= h - 1)
             results.append(MaskObjectStat(
                 id: lbl,
                 layerName: layerName,
@@ -909,7 +943,9 @@ public enum MaskStatsEngine {
                 spotCount: spotCounts?[slot],
                 channels: chStatsByObj[slot],
                 isFlagged: flaggedIDs.contains(lbl),
-                perimeterUm: perimUm
+                perimeterUm: perimUm,
+                cellClass: resolvedCellClass,
+                touchesBorder: touchesBorder
             ))
         }
 
@@ -946,11 +982,18 @@ public enum MaskStatsEngine {
         let hasROI = summary.objects.contains { $0.roiName != nil }
         let hasSpots = summary.objects.contains { $0.spotCount != nil || $0.channels.contains { $0.spotCount != nil } }
         let hasFlagged = summary.objects.contains { $0.isFlagged }
+        let hasCellClass = summary.objects.contains { $0.cellClass != nil }
+        let hasPredictions = summary.objects.contains { $0.isPredictedClass || $0.cellClassConfidence != nil }
         let hasCTCF = summary.objects.contains { $0.channels.contains { $0.ctcf != nil } }
 
         var header = ["Object_ID", "Mask_Layer"]
         if hasROI { header.append("ROI") }
         if hasFlagged { header.append("Flagged") }
+        if hasCellClass { header.append("cell_class") }
+        if hasPredictions {
+            header.append("class_source")
+            header.append("class_confidence")
+        }
         header += ["Area_px", "Area_um2", "Centroid_X", "Centroid_Y", "Circularity"]
         if hasSpots { header.append("Spot_Count") }
         for lbl in summary.channelLabels {
@@ -970,6 +1013,16 @@ public enum MaskStatsEngine {
             var cols: [String] = ["\(obj.id)", obj.layerName]
             if hasROI { cols.append(obj.roiName ?? "") }
             if hasFlagged { cols.append(obj.isFlagged ? "1" : "0") }
+            if hasCellClass { cols.append(obj.cellClass ?? "") }
+            if hasPredictions {
+                let srcStr: String = {
+                    guard obj.cellClass != nil else { return "" }
+                    return obj.isPredictedClass ? "predicted" : "manual"
+                }()
+                let confStr = obj.cellClassConfidence.map { fmt($0, "%.3f") } ?? (obj.cellClass != nil && !obj.isPredictedClass ? "1.000" : "")
+                cols.append(srcStr)
+                cols.append(confStr)
+            }
             cols += [
                 "\(obj.areaPx)",
                 obj.areaUm2.map { fmt($0, "%.3f") } ?? "",

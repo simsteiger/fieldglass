@@ -70,6 +70,12 @@ extension GUISelfTest {
             // ------------------------------------------------------------------
             if let sampleB = delegate.model.bundle {
                 // 22a: Adding a new ROI-cropped mask layer MUST preserve the primary mask layer (even if maskLayers was not pre-synced!).
+                // Ensure the shared sample-dataset cache has no stale auto-saved sidecars from prior runs before probing.
+                let sampleSidecarDir = sampleB.sourceDirectory.appendingPathComponent("_fieldglass_masks", isDirectory: true)
+                try? FileManager.default.removeItem(at: sampleSidecarDir)
+                defer {
+                    try? FileManager.default.removeItem(at: sampleSidecarDir)
+                }
                 delegate.model.maskLayers = []
                 delegate.model.activeMaskLayerID = nil
                 var roiMaskPx = [UInt16](repeating: 0, count: sampleB.width * sampleB.height)

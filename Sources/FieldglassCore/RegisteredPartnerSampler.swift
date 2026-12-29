@@ -109,8 +109,10 @@ public enum RegisteredPartnerSampler {
 
         switch transform {
         case .identity:
-            mx = fx
-            my = fy
+            // Center mismatched-dimension partners identically to GPU `SpatialManualNudge.identity.inverseMatrixRows`
+            // (`mx = fx + (pW - fW) * 0.5`, reducing to exact `(fx, fy)` when dimensions match).
+            mx = fx + Double(partnerWidth - fixedWidth) * 0.5
+            my = fy + Double(partnerHeight - fixedHeight) * 0.5
 
         case .manualNudge(let nudge):
             let (r0, r1, r2) = nudge.inverseMatrixRows(
@@ -410,6 +412,9 @@ public enum RegisteredPartnerSampler {
             )
         }
 
+        let identityOffsetX = Double(pW - fixedWidth) * 0.5
+        let identityOffsetY = Double(pH - fixedHeight) * 0.5
+
         plane.pixels.withUnsafeBufferPointer { srcBuf in
             outPixels.withUnsafeMutableBufferPointer { dstPixBuf in
                 outPhys.withUnsafeMutableBufferPointer { dstPhysBuf in
@@ -429,8 +434,8 @@ public enum RegisteredPartnerSampler {
 
                                 switch transform {
                                 case .identity:
-                                    mx = fx
-                                    my = fy
+                                    mx = fx + identityOffsetX
+                                    my = fy + identityOffsetY
 
                                 case .manualNudge:
                                     let (r0, r1, r2) = nudgeRows!

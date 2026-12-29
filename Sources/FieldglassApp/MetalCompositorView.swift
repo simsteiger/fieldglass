@@ -361,6 +361,19 @@ enum CompositorShader {
         return best;
     }
 
+    // Per-channel physical calibration & wavelength pairing uniform (buffer 6, 32-byte aligned) so external-partner
+    // GPU residual matches `HeadlessExporter.DifferencePair` bit-for-bit regardless of partner display B/W/gamma.
+    struct ResidualChannelUniform {
+        int partnerIndex;
+        float curScale;
+        float curOffset;
+        float parScale;
+        float parOffset;
+        float invRange;
+        uint pad0;
+        uint pad1;
+    };
+
     // Cool cyan-blue (removed) <- obsidian #0B0E13 -> vivid amber-red (amplified).
     float3 fg_diverge(float d) {
         const float3 obsidian = float3(0.0431, 0.0549, 0.0745);
@@ -396,6 +409,10 @@ enum CompositorShader {
         uint partnerHeight;         // independent partner height in px (0 => primary H)
         uint partnerWarpFieldOn;    // 1 = sample partnerWarpFieldTex (rg32Float), 0 = 3x3 affine/nudge matrix
         uint filterBitCount;        // number of addressable cell-ID bits in matchBits[] (dynamic for 32-bit masks)
+        uint cellHighlightEmphasis; // 0 = Subtle, 1 = Vivid (default), 2 = Spotlight (dims background)
+        uint cellHighlightAccent;   // 0 = Gate emerald-mint, 1 = Flagged warm amber-gold
+        uint cellHighlightPad0;
+        uint cellHighlightPad1;
     };
 
     // Live GPU Interactive Thresholding uniform (buffer 5): 60 fps zero-copy mask preview over fluorescence.
@@ -650,6 +667,70 @@ enum CompositorShader {
         return t < 0.5 ? mix(red, amber, t * 2.0) : mix(amber, green, (t - 0.5) * 2.0);
     }
 
+    // Signed physical residual for external partner images matching `HeadlessExporter.DifferencePair` bit-for-bit:
+    // subtracts wavelength-matched channels in physical intensity space (completely invariant to partner display B/W/gamma).
+    float fg_signedResidualExternal(thread const array<texture2d<uint, access::read>, 12> &cur,
+                                    thread const array<texture2d<uint, access::read>, 12> &par,
+                                    constant ChannelUniform *ch,
+                                    constant ResidualChannelUniform *rc,
+                                    int n, int only, float2 img, uint2 px, uint lod,
+                                    float2 pImg, uint pLod, uint pW, uint pH, bool isWarpField,
+                                    uint availMask, float gain,
+                                    thread bool &anyMatched) {
+        anyMatched = false;
+        bool pInBounds = isWarpField
+            ? (pImg.x >= -0.5 && pImg.y >= -0.5 && pImg.x <= float(pW) - 0.5 && pImg.y <= float(pH) - 0.5)
+            : (pImg.x >= 0.0 && pImg.y >= 0.0 && pImg.x < float(pW) && pImg.y < float(pH));
+        float best = 0.0;
+        for (int i = 0; i < 12; ++i) {
+            if (i >= n) { break; }
+            ChannelUniform c = ch[i];
+            if (only >= 0) {
+                if (i != only) { continue; }
+            } else if (c.visible == 0u) {
+                continue;
+            }
+            int pIdx = rc[i].partnerIndex;
+            if (pIdx < 0 || pIdx >= 12) { continue; }
+            if (((availMask >> uint(pIdx)) & 1u) == 0u) { continue; }
+            anyMatched = true;
+            if (!pInBounds) { continue; }
+            float a = fg_sample(cur[i], img, px, lod) * rc[i].curScale + rc[i].curOffset;
+            float b = fg_sample_partner(par[pIdx], pImg, pLod, pW, pH, isWarpField) * rc[i].parScale + rc[i].parOffset;
+            float d = (a - b) * rc[i].invRange * gain;
+            if (abs(d) > abs(best)) { best = d; }
+        }
+        return best;
+    }
+
+    // Thick screen-constant border highlight for gated / flagged cells, legible at every zoom level.
+    float3 fg_applyCellHighlightAccent(float3 color,
+                                       texture2d<uint, access::read> maskTex,
+                                       uint2 px, uint id, bool match,
+                                       float scale, uint W, uint H,
+                                       uint emphasis, uint accentKind) {
+        if (emphasis == 2u && !match) {
+            color *= 0.32;
+        }
+        if (!match || id == 0u) {
+            return color;
+        }
+        float3 accent = (accentKind == 1u)
+            ? float3(1.0, 0.76, 0.14)   // vivid warm amber-gold for Flagged cells
+            : float3(0.22, 0.96, 0.62); // vivid emerald-mint for Gated cells
+        float borderPx = (emphasis == 2u) ? 3.0 : ((emphasis == 1u) ? 2.2 : 1.4);
+        uint thickStep = max(1u, uint(round(borderPx / max(scale, 0.04))));
+        bool isThickBorder = fg_isBorderStep(maskTex, px, id, W, H, thickStep);
+        if (isThickBorder) {
+            float borderMix = (emphasis == 2u) ? 0.98 : ((emphasis == 1u) ? 0.94 : 0.86);
+            color = mix(color, accent, borderMix);
+        } else {
+            float fillMix = (emphasis == 2u) ? 0.22 : ((emphasis == 1u) ? 0.24 : 0.12);
+            color = mix(color, accent, fillMix);
+        }
+        return color;
+    }
+
     // Uniform block (buffer 0):
     // u[4] = (compareMode 0 off / 1 wipe / 2 difference / 3 anaglyph / 4 partnerOverlay, wipeFragX, diffGain, selectedCellID)
     // u[5] = (signalFilterOn, maskTextureLive, partnerChannelMask, maskRenderStyle)
@@ -670,6 +751,7 @@ enum CompositorShader {
                                 constant SpatialOverlayUniform &sp [[buffer(3)]],
                                 constant ChannelUniform *pch [[buffer(4)]],
                                 constant ThresholdOverlayUniform &th [[buffer(5)]],
+                                constant ResidualChannelUniform *resCh [[buffer(6)]],
                                 array<texture2d<uint, access::read>, 12> tex [[texture(0)]],
                                 texture2d<uint, access::read> maskTex [[texture(12)]],
                                 array<texture2d<uint, access::read>, 12> ptex [[texture(13)]],
@@ -777,12 +859,11 @@ enum CompositorShader {
             color = fg_blendPartnerOverlay(curRGB, parRGB, sp.partnerOverlayAlpha, primaryInverted);
         } else if (compareMode == 2u) {
             if (usePartnerOwn) {
-                uint ignoredClip = 0u;
-                float3 curRGB = fg_composite(tex, ch, n, only, img, px, lod, fullMask, false, ignoredClip, lutAtlas, 0u);
-                float3 parRGB = fg_composite_partner(ptex, parCh, partnerN, -1, pImg, pLod, partnerMask, pW, pH, true, lutAtlas, 12u, isPartnerWarp);
-                float lumCur = clamp(max(max(curRGB.r, curRGB.g), curRGB.b), 0.0, 1.0);
-                float lumPar = clamp(max(max(parRGB.r, parRGB.g), parRGB.b), 0.0, 1.0);
-                color = fg_diverge((lumCur - lumPar) * diffGain);
+                bool anyMatched = false;
+                float d = fg_signedResidualExternal(tex, ptex, ch, resCh, n, only, img, px, lod, pImg, pLod, pW, pH, isPartnerWarp, partnerMask, diffGain, anyMatched);
+                // Strictly match HeadlessExporter: disjoint wavelengths yield exact neutral obsidian (0.0 residual),
+                // never subtracting mismatched fluorophores via display RGB luminance.
+                color = fg_diverge(anyMatched ? d : 0.0);
             } else {
                 float d = fg_signedResidual(tex, ptex, ch, n, only, img, px, lod, partnerMask, diffGain);
                 color = fg_diverge(d);
@@ -867,19 +948,23 @@ enum CompositorShader {
                 uint2 mpx = uint2(min(floor(img * float2(float(mw), float(mh)) / float2(max(1.0, W), max(1.0, H))),
                                       float2(float(mw - 1u), float(mh - 1u))));
                 float k = clamp(maskOpacity, 0.0, 1.0);
+                uint hlID = 0u;
+                bool hlMatch = false;
                 if (filterOn && hasMask) {
-                    uint id = maskTex.read(px).r;
-                    bool match = (id > 0u && id < sp.filterBitCount) && (((matchBits[id >> 5u] >> (id & 31u)) & 1u) != 0u);
-                    if (!match) { k *= 0.18; }
+                    hlID = maskTex.read(px).r;
+                    hlMatch = (hlID > 0u && hlID < sp.filterBitCount) && (((matchBits[hlID >> 5u] >> (hlID & 31u)) & 1u) != 0u);
+                    if (!hlMatch) { k *= (sp.cellHighlightEmphasis == 2u ? 0.12 : 0.18); }
                 }
                 float4 ov = multiMaskTex.read(mpx) * k;
                 color = clamp(ov.rgb + color * (1.0 - ov.a), 0.0, 1.0);
+                if (filterOn && hasMask) {
+                    color = fg_applyCellHighlightAccent(color, maskTex, px, hlID, hlMatch, scale, iW, iH, sp.cellHighlightEmphasis, sp.cellHighlightAccent);
+                }
             }
         } else {
             // Single-mask Cellpose / UInt32 overlay on fluorescence:
             // maskStyle: 0 = Outline + Fill (default), 1 = Outlines Only, 2 = Solid Fill.
-            uint effMode = (filterOn && hasMask && maskMode == 0u) ? 1u : maskMode;
-            if (effMode == 1u && hasMask) {
+            if (maskMode == 1u && hasMask) {
                 uint id = maskTex.read(px).r;
                 if (id > 0u) {
                     float3 col = labelColor(id);
@@ -887,12 +972,9 @@ enum CompositorShader {
                     float k = baseOp;
                     if (filterOn) {
                         bool match = (id < sp.filterBitCount) && (((matchBits[id >> 5u] >> (id & 31u)) & 1u) != 0u);
-                        if (match) {
-                            k = (maskMode == 0u) ? 1.0 : k;
-                            baseOp = (maskMode == 0u) ? 1.0 : baseOp;
-                        } else {
-                            k = (maskMode == 0u) ? 0.0 : k * 0.2;
-                            baseOp = (maskMode == 0u) ? 0.0 : baseOp * 0.2;
+                        if (!match) {
+                            k *= 0.2;
+                            baseOp *= 0.2;
                         }
                     }
                     bool isEdge = (maskStyle == 1u)
@@ -916,6 +998,11 @@ enum CompositorShader {
                         }
                     }
                 }
+            }
+            if (filterOn && hasMask) {
+                uint hlID = maskTex.read(px).r;
+                bool hlMatch = (hlID > 0u && hlID < sp.filterBitCount) && (((matchBits[hlID >> 5u] >> (hlID & 31u)) & 1u) != 0u);
+                color = fg_applyCellHighlightAccent(color, maskTex, px, hlID, hlMatch, scale, iW, iH, sp.cellHighlightEmphasis, sp.cellHighlightAccent);
             }
         }
 
@@ -1088,7 +1175,7 @@ struct ChannelUniform {
     var pad2: UInt32 = 0
 }
 
-/// Swift mirror of the MSL `SpatialOverlayUniform` (exact 96-byte stride, 16-byte aligned).
+/// Swift mirror of the MSL `SpatialOverlayUniform` (exact 112-byte stride, 16-byte aligned).
 struct SpatialOverlayUniform {
     var dualMaskMode: UInt32 = 0
     var showErrorHeatmap: UInt32 = 0
@@ -1105,6 +1192,22 @@ struct SpatialOverlayUniform {
     var partnerHeight: UInt32 = 0
     var partnerWarpFieldOn: UInt32 = 0
     var filterBitCount: UInt32 = 65536
+    var cellHighlightEmphasis: UInt32 = 1
+    var cellHighlightAccent: UInt32 = 0
+    var cellHighlightPad0: UInt32 = 0
+    var cellHighlightPad1: UInt32 = 0
+}
+
+/// Swift mirror of MSL `ResidualChannelUniform` (32-byte stride, buffer 6).
+struct ResidualChannelUniform {
+    var partnerIndex: Int32 = -1
+    var curScale: Float = 1
+    var curOffset: Float = 0
+    var parScale: Float = 1
+    var parOffset: Float = 0
+    var invRange: Float = 1
+    var pad0: UInt32 = 0
+    var pad1: UInt32 = 0
 }
 
 /// Swift mirror of the MSL `ThresholdOverlayUniform` (48-byte stride, 16-byte aligned).
@@ -1463,6 +1566,7 @@ final class MetalCompositor {
         let excludedCount: Int
         let colorARGB: UInt32
         let urlPath: String?
+        let classSignature: Int
     }
 
     private struct MultiMaskKey: Equatable {
@@ -2424,6 +2528,22 @@ final class MetalCompositor {
         cmd.commit()
     }
 
+    private static func maskClassSignature(_ cellClasses: [UInt32: Int]) -> Int {
+        guard !cellClasses.isEmpty else { return 0 }
+        var xorAcc: UInt64 = 0
+        var sumAcc: UInt64 = 0
+        for (cid, cls) in cellClasses {
+            let mixed = (UInt64(cid) &* 0x9E3779B97F4A7C15) ^ (UInt64(bitPattern: Int64(cls)) &* 0xBF58476D1CE4E5B9)
+            xorAcc ^= mixed
+            sumAcc &+= mixed
+        }
+        var h = UInt64(cellClasses.count) &* 0x94D049BB133111EB
+        h ^= xorAcc
+        h &*= 0x9E3779B97F4A7C15
+        h ^= sumAcc
+        return Int(truncatingIfNeeded: h)
+    }
+
     /// Bakes a cached premultiplied RGBA8 texture compositing every visible mask layer in its chosen `colorARGB`
     /// at reference opacity (`k = 1.0`) and `maskRenderStyle`; live `maskOpacity` multiplies in `fg_fragment`
     /// so scrubbing mask opacity runs at 120 FPS with zero CPU rebuilds.
@@ -2447,7 +2567,8 @@ final class MetalCompositor {
                     objectCount: $0.objectCount,
                     excludedCount: $0.excludedCellIDs.count,
                     colorARGB: $0.colorARGB,
-                    urlPath: $0.url?.path
+                    urlPath: $0.url?.path,
+                    classSignature: Self.maskClassSignature($0.cellClasses)
                 )
             }
         )
@@ -2466,8 +2587,13 @@ final class MetalCompositor {
 
         var rgba = [UInt8](repeating: 0, count: dstCount * 4)
 
+        let clsEdgeA: Float = 0.96
+        let clsFillA: Float = outlinesOnly ? 0.18 : (style == 2 ? 0.52 : 0.24)
+        let clsEdgeInvA: Float = 1.0 - clsEdgeA
+        let clsFillInvA: Float = 1.0 - clsFillA
+
         if layers.count == 1 {
-            // Fast direct-to-RGBA8 path for a single custom-tinted layer (skips 131 MB Float scratch allocation).
+            // Fast direct-to-RGBA8 path for a single custom-tinted or class-tagged layer (skips 131 MB Float scratch allocation).
             let layer = layers[0]
             let eff32 = model.effectiveMask32Plane(for: layer)
             let tr = Float((layer.colorARGB >> 16) & 0xFF) / 255.0
@@ -2488,29 +2614,87 @@ final class MetalCompositor {
             let fB8 = UInt8(min(255, max(0, Int(tb * fillA * 255.0 + 0.5))))
             let fA8 = UInt8(min(255, max(0, Int(fillA * 255.0 + 0.5))))
 
+            let cellClasses = layer.cellClasses
+            let hasClasses = !cellClasses.isEmpty
+            var clsEdgeRGBA8 = [UInt8](repeating: 0, count: 9 * 4)
+            var clsFillRGBA8 = [UInt8](repeating: 0, count: 9 * 4)
+            let maxClassID: UInt32 = hasClasses ? (cellClasses.keys.max() ?? 0) : 0
+            let useClassLUT = hasClasses && maxClassID <= 262_144
+            var classLUT = [UInt8](repeating: 0, count: useClassLUT ? (Int(maxClassID) + 1) : 1)
+            if hasClasses {
+                for c in 1...8 {
+                    let argb = CellCounterClassSummary.defaultColorARGB(forClass: c)
+                    let cr = Float((argb >> 16) & 0xFF) / 255.0
+                    let cg = Float((argb >> 8) & 0xFF) / 255.0
+                    let cb = Float(argb & 0xFF) / 255.0
+                    let ceR: Float = (style == 2) ? (cr * 0.75 + 0.25) : cr
+                    let ceG: Float = (style == 2) ? (cg * 0.75 + 0.25) : cg
+                    let ceB: Float = (style == 2) ? (cb * 0.75 + 0.25) : cb
+                    let co = c * 4
+                    clsEdgeRGBA8[co + 0] = UInt8(min(255, max(0, Int(ceR * clsEdgeA * 255.0 + 0.5))))
+                    clsEdgeRGBA8[co + 1] = UInt8(min(255, max(0, Int(ceG * clsEdgeA * 255.0 + 0.5))))
+                    clsEdgeRGBA8[co + 2] = UInt8(min(255, max(0, Int(ceB * clsEdgeA * 255.0 + 0.5))))
+                    clsEdgeRGBA8[co + 3] = UInt8(min(255, max(0, Int(clsEdgeA * 255.0 + 0.5))))
+                    clsFillRGBA8[co + 0] = UInt8(min(255, max(0, Int(cr * clsFillA * 255.0 + 0.5))))
+                    clsFillRGBA8[co + 1] = UInt8(min(255, max(0, Int(cg * clsFillA * 255.0 + 0.5))))
+                    clsFillRGBA8[co + 2] = UInt8(min(255, max(0, Int(cb * clsFillA * 255.0 + 0.5))))
+                    clsFillRGBA8[co + 3] = UInt8(min(255, max(0, Int(clsFillA * 255.0 + 0.5))))
+                }
+                if useClassLUT {
+                    for (cid, cls) in cellClasses where (1...8).contains(cls) {
+                        classLUT[Int(cid)] = UInt8(cls)
+                    }
+                }
+            }
+
             if let eff32, eff32.labels.count >= srcW * srcH {
                 eff32.labels.withUnsafeBufferPointer { srcBuf in
                     rgba.withUnsafeMutableBufferPointer { dstBuf in
-                        guard let labels = srcBuf.baseAddress, let out = dstBuf.baseAddress else { return }
-                        for dy in 0..<dstH {
-                            let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
-                            let srcRow = sy * srcW
-                            let dstRow = dy * dstW
-                            for dx in 0..<dstW {
-                                let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
-                                let idx = srcRow + sx
-                                let id = labels[idx]
-                                guard id > 0 else { continue }
-                                let isEdge = (sx == 0 || labels[idx - 1] != id)
-                                    || (sx + 1 >= srcW || labels[idx + 1] != id)
-                                    || (sy == 0 || labels[idx - srcW] != id)
-                                    || (sy + 1 >= srcH || labels[idx + srcW] != id)
-                                if outlinesOnly && !isEdge { continue }
-                                let o = (dstRow + dx) * 4
-                                if isEdge {
-                                    out[o + 0] = eR8; out[o + 1] = eG8; out[o + 2] = eB8; out[o + 3] = eA8
-                                } else {
-                                    out[o + 0] = fR8; out[o + 1] = fG8; out[o + 2] = fB8; out[o + 3] = fA8
+                        classLUT.withUnsafeBufferPointer { lutBuf in
+                            clsEdgeRGBA8.withUnsafeBufferPointer { ceBuf in
+                                clsFillRGBA8.withUnsafeBufferPointer { cfBuf in
+                                    guard let labels = srcBuf.baseAddress,
+                                          let out = dstBuf.baseAddress,
+                                          let lutPtr = lutBuf.baseAddress,
+                                          let cePtr = ceBuf.baseAddress,
+                                          let cfPtr = cfBuf.baseAddress else { return }
+                                    for dy in 0..<dstH {
+                                        let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
+                                        let srcRow = sy * srcW
+                                        let dstRow = dy * dstW
+                                        for dx in 0..<dstW {
+                                            let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
+                                            let idx = srcRow + sx
+                                            let id = labels[idx]
+                                            guard id > 0 else { continue }
+                                            let cls: Int = {
+                                                guard hasClasses else { return 0 }
+                                                if useClassLUT {
+                                                    return id <= maxClassID ? Int(lutPtr[Int(id)]) : 0
+                                                }
+                                                let v = cellClasses[id] ?? 0
+                                                return (1...8).contains(v) ? v : 0
+                                            }()
+                                            let isEdge = (sx == 0 || labels[idx - 1] != id)
+                                                || (sx + 1 >= srcW || labels[idx + 1] != id)
+                                                || (sy == 0 || labels[idx - srcW] != id)
+                                                || (sy + 1 >= srcH || labels[idx + srcW] != id)
+                                            if cls == 0 && outlinesOnly && !isEdge { continue }
+                                            let o = (dstRow + dx) * 4
+                                            if cls > 0 {
+                                                let co = cls * 4
+                                                if isEdge {
+                                                    out[o + 0] = cePtr[co + 0]; out[o + 1] = cePtr[co + 1]; out[o + 2] = cePtr[co + 2]; out[o + 3] = cePtr[co + 3]
+                                                } else {
+                                                    out[o + 0] = cfPtr[co + 0]; out[o + 1] = cfPtr[co + 1]; out[o + 2] = cfPtr[co + 2]; out[o + 3] = cfPtr[co + 3]
+                                                }
+                                            } else if isEdge {
+                                                out[o + 0] = eR8; out[o + 1] = eG8; out[o + 2] = eB8; out[o + 3] = eA8
+                                            } else {
+                                                out[o + 0] = fR8; out[o + 1] = fG8; out[o + 2] = fB8; out[o + 3] = fA8
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2521,26 +2705,52 @@ final class MetalCompositor {
                 if pixels.count >= srcW * srcH {
                     pixels.withUnsafeBufferPointer { srcBuf in
                         rgba.withUnsafeMutableBufferPointer { dstBuf in
-                            guard let px = srcBuf.baseAddress, let out = dstBuf.baseAddress else { return }
-                            for dy in 0..<dstH {
-                                let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
-                                let srcRow = sy * srcW
-                                let dstRow = dy * dstW
-                                for dx in 0..<dstW {
-                                    let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
-                                    let idx = srcRow + sx
-                                    let id = px[idx]
-                                    guard id > 0 else { continue }
-                                    let isEdge = (sx == 0 || px[idx - 1] != id)
-                                        || (sx + 1 >= srcW || px[idx + 1] != id)
-                                        || (sy == 0 || px[idx - srcW] != id)
-                                        || (sy + 1 >= srcH || px[idx + srcW] != id)
-                                    if outlinesOnly && !isEdge { continue }
-                                    let o = (dstRow + dx) * 4
-                                    if isEdge {
-                                        out[o + 0] = eR8; out[o + 1] = eG8; out[o + 2] = eB8; out[o + 3] = eA8
-                                    } else {
-                                        out[o + 0] = fR8; out[o + 1] = fG8; out[o + 2] = fB8; out[o + 3] = fA8
+                            classLUT.withUnsafeBufferPointer { lutBuf in
+                                clsEdgeRGBA8.withUnsafeBufferPointer { ceBuf in
+                                    clsFillRGBA8.withUnsafeBufferPointer { cfBuf in
+                                        guard let px = srcBuf.baseAddress,
+                                              let out = dstBuf.baseAddress,
+                                              let lutPtr = lutBuf.baseAddress,
+                                              let cePtr = ceBuf.baseAddress,
+                                              let cfPtr = cfBuf.baseAddress else { return }
+                                        for dy in 0..<dstH {
+                                            let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
+                                            let srcRow = sy * srcW
+                                            let dstRow = dy * dstW
+                                            for dx in 0..<dstW {
+                                                let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
+                                                let idx = srcRow + sx
+                                                let id = px[idx]
+                                                guard id > 0 else { continue }
+                                                let id32 = UInt32(id)
+                                                let cls: Int = {
+                                                    guard hasClasses else { return 0 }
+                                                    if useClassLUT {
+                                                        return id32 <= maxClassID ? Int(lutPtr[Int(id32)]) : 0
+                                                    }
+                                                    let v = cellClasses[id32] ?? 0
+                                                    return (1...8).contains(v) ? v : 0
+                                                }()
+                                                let isEdge = (sx == 0 || px[idx - 1] != id)
+                                                    || (sx + 1 >= srcW || px[idx + 1] != id)
+                                                    || (sy == 0 || px[idx - srcW] != id)
+                                                    || (sy + 1 >= srcH || px[idx + srcW] != id)
+                                                if cls == 0 && outlinesOnly && !isEdge { continue }
+                                                let o = (dstRow + dx) * 4
+                                                if cls > 0 {
+                                                    let co = cls * 4
+                                                    if isEdge {
+                                                        out[o + 0] = cePtr[co + 0]; out[o + 1] = cePtr[co + 1]; out[o + 2] = cePtr[co + 2]; out[o + 3] = cePtr[co + 3]
+                                                    } else {
+                                                        out[o + 0] = cfPtr[co + 0]; out[o + 1] = cfPtr[co + 1]; out[o + 2] = cfPtr[co + 2]; out[o + 3] = cfPtr[co + 3]
+                                                    }
+                                                } else if isEdge {
+                                                    out[o + 0] = eR8; out[o + 1] = eG8; out[o + 2] = eB8; out[o + 3] = eA8
+                                                } else {
+                                                    out[o + 0] = fR8; out[o + 1] = fG8; out[o + 2] = fB8; out[o + 3] = fA8
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2553,6 +2763,28 @@ final class MetalCompositor {
             var premulG = [Float](repeating: 0, count: dstCount)
             var premulB = [Float](repeating: 0, count: dstCount)
             var alphaBuf = [Float](repeating: 0, count: dstCount)
+
+            var clsEdgePR = [Float](repeating: 0, count: 9)
+            var clsEdgePG = [Float](repeating: 0, count: 9)
+            var clsEdgePB = [Float](repeating: 0, count: 9)
+            var clsFillPR = [Float](repeating: 0, count: 9)
+            var clsFillPG = [Float](repeating: 0, count: 9)
+            var clsFillPB = [Float](repeating: 0, count: 9)
+            for c in 1...8 {
+                let argb = CellCounterClassSummary.defaultColorARGB(forClass: c)
+                let cr = Float((argb >> 16) & 0xFF) / 255.0
+                let cg = Float((argb >> 8) & 0xFF) / 255.0
+                let cb = Float(argb & 0xFF) / 255.0
+                let ceR: Float = (style == 2) ? (cr * 0.75 + 0.25) : cr
+                let ceG: Float = (style == 2) ? (cg * 0.75 + 0.25) : cg
+                let ceB: Float = (style == 2) ? (cb * 0.75 + 0.25) : cb
+                clsEdgePR[c] = ceR * clsEdgeA
+                clsEdgePG[c] = ceG * clsEdgeA
+                clsEdgePB[c] = ceB * clsEdgeA
+                clsFillPR[c] = cr * clsFillA
+                clsFillPG[c] = cg * clsFillA
+                clsFillPB[c] = cb * clsFillA
+            }
 
             premulR.withUnsafeMutableBufferPointer { rBuf in
                 premulG.withUnsafeMutableBufferPointer { gBuf in
@@ -2580,34 +2812,68 @@ final class MetalCompositor {
                                 let fillPB = tb * fillA
                                 let fillInvA = 1.0 - fillA
 
+                                let cellClasses = layer.cellClasses
+                                let hasClasses = !cellClasses.isEmpty
+                                let maxClassID: UInt32 = hasClasses ? (cellClasses.keys.max() ?? 0) : 0
+                                let useClassLUT = hasClasses && maxClassID <= 262_144
+                                var classLUT = [UInt8](repeating: 0, count: useClassLUT ? (Int(maxClassID) + 1) : 1)
+                                if useClassLUT {
+                                    for (cid, cls) in cellClasses where (1...8).contains(cls) {
+                                        classLUT[Int(cid)] = UInt8(cls)
+                                    }
+                                }
+
                                 if let eff32, eff32.labels.count >= srcW * srcH {
                                     eff32.labels.withUnsafeBufferPointer { srcBuf in
-                                        guard let labels = srcBuf.baseAddress else { return }
-                                        for dy in 0..<dstH {
-                                            let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
-                                            let srcRow = sy * srcW
-                                            let dstRow = dy * dstW
-                                            for dx in 0..<dstW {
-                                                let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
-                                                let idx = srcRow + sx
-                                                let id = labels[idx]
-                                                guard id > 0 else { continue }
-                                                let isEdge = (sx == 0 || labels[idx - 1] != id)
-                                                    || (sx + 1 >= srcW || labels[idx + 1] != id)
-                                                    || (sy == 0 || labels[idx - srcW] != id)
-                                                    || (sy + 1 >= srcH || labels[idx + srcW] != id)
-                                                if outlinesOnly && !isEdge { continue }
-                                                let di = dstRow + dx
-                                                if isEdge {
-                                                    pR[di] = edgePR + pR[di] * edgeInvA
-                                                    pG[di] = edgePG + pG[di] * edgeInvA
-                                                    pB[di] = edgePB + pB[di] * edgeInvA
-                                                    pA[di] = edgeA + pA[di] * edgeInvA
-                                                } else {
-                                                    pR[di] = fillPR + pR[di] * fillInvA
-                                                    pG[di] = fillPG + pG[di] * fillInvA
-                                                    pB[di] = fillPB + pB[di] * fillInvA
-                                                    pA[di] = fillA + pA[di] * fillInvA
+                                        classLUT.withUnsafeBufferPointer { lutBuf in
+                                            guard let labels = srcBuf.baseAddress,
+                                                  let lutPtr = lutBuf.baseAddress else { return }
+                                            for dy in 0..<dstH {
+                                                let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
+                                                let srcRow = sy * srcW
+                                                let dstRow = dy * dstW
+                                                for dx in 0..<dstW {
+                                                    let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
+                                                    let idx = srcRow + sx
+                                                    let id = labels[idx]
+                                                    guard id > 0 else { continue }
+                                                    let cls: Int = {
+                                                        guard hasClasses else { return 0 }
+                                                        if useClassLUT {
+                                                            return id <= maxClassID ? Int(lutPtr[Int(id)]) : 0
+                                                        }
+                                                        let v = cellClasses[id] ?? 0
+                                                        return (1...8).contains(v) ? v : 0
+                                                    }()
+                                                    let isEdge = (sx == 0 || labels[idx - 1] != id)
+                                                        || (sx + 1 >= srcW || labels[idx + 1] != id)
+                                                        || (sy == 0 || labels[idx - srcW] != id)
+                                                        || (sy + 1 >= srcH || labels[idx + srcW] != id)
+                                                    if cls == 0 && outlinesOnly && !isEdge { continue }
+                                                    let di = dstRow + dx
+                                                    if cls > 0 {
+                                                        if isEdge {
+                                                            pR[di] = clsEdgePR[cls] + pR[di] * clsEdgeInvA
+                                                            pG[di] = clsEdgePG[cls] + pG[di] * clsEdgeInvA
+                                                            pB[di] = clsEdgePB[cls] + pB[di] * clsEdgeInvA
+                                                            pA[di] = clsEdgeA + pA[di] * clsEdgeInvA
+                                                        } else {
+                                                            pR[di] = clsFillPR[cls] + pR[di] * clsFillInvA
+                                                            pG[di] = clsFillPG[cls] + pG[di] * clsFillInvA
+                                                            pB[di] = clsFillPB[cls] + pB[di] * clsFillInvA
+                                                            pA[di] = clsFillA + pA[di] * clsFillInvA
+                                                        }
+                                                    } else if isEdge {
+                                                        pR[di] = edgePR + pR[di] * edgeInvA
+                                                        pG[di] = edgePG + pG[di] * edgeInvA
+                                                        pB[di] = edgePB + pB[di] * edgeInvA
+                                                        pA[di] = edgeA + pA[di] * edgeInvA
+                                                    } else {
+                                                        pR[di] = fillPR + pR[di] * fillInvA
+                                                        pG[di] = fillPG + pG[di] * fillInvA
+                                                        pB[di] = fillPB + pB[di] * fillInvA
+                                                        pA[di] = fillA + pA[di] * fillInvA
+                                                    }
                                                 }
                                             }
                                         }
@@ -2616,32 +2882,56 @@ final class MetalCompositor {
                                     let pixels = layer.excludedCellIDs.isEmpty ? layer.plane.pixels : layer.effectivePlane().pixels
                                     guard pixels.count >= srcW * srcH else { continue }
                                     pixels.withUnsafeBufferPointer { srcBuf in
-                                        guard let px = srcBuf.baseAddress else { return }
-                                        for dy in 0..<dstH {
-                                            let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
-                                            let srcRow = sy * srcW
-                                            let dstRow = dy * dstW
-                                            for dx in 0..<dstW {
-                                                let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
-                                                let idx = srcRow + sx
-                                                let id = px[idx]
-                                                guard id > 0 else { continue }
-                                                let isEdge = (sx == 0 || px[idx - 1] != id)
-                                                    || (sx + 1 >= srcW || px[idx + 1] != id)
-                                                    || (sy == 0 || px[idx - srcW] != id)
-                                                    || (sy + 1 >= srcH || px[idx + srcW] != id)
-                                                if outlinesOnly && !isEdge { continue }
-                                                let di = dstRow + dx
-                                                if isEdge {
-                                                    pR[di] = edgePR + pR[di] * edgeInvA
-                                                    pG[di] = edgePG + pG[di] * edgeInvA
-                                                    pB[di] = edgePB + pB[di] * edgeInvA
-                                                    pA[di] = edgeA + pA[di] * edgeInvA
-                                                } else {
-                                                    pR[di] = fillPR + pR[di] * fillInvA
-                                                    pG[di] = fillPG + pG[di] * fillInvA
-                                                    pB[di] = fillPB + pB[di] * fillInvA
-                                                    pA[di] = fillA + pA[di] * fillInvA
+                                        classLUT.withUnsafeBufferPointer { lutBuf in
+                                            guard let px = srcBuf.baseAddress,
+                                                  let lutPtr = lutBuf.baseAddress else { return }
+                                            for dy in 0..<dstH {
+                                                let sy = is1to1 ? dy : min(srcH - 1, (dy * srcH) / dstH)
+                                                let srcRow = sy * srcW
+                                                let dstRow = dy * dstW
+                                                for dx in 0..<dstW {
+                                                    let sx = is1to1 ? dx : min(srcW - 1, (dx * srcW) / dstW)
+                                                    let idx = srcRow + sx
+                                                    let id = px[idx]
+                                                    guard id > 0 else { continue }
+                                                    let id32 = UInt32(id)
+                                                    let cls: Int = {
+                                                        guard hasClasses else { return 0 }
+                                                        if useClassLUT {
+                                                            return id32 <= maxClassID ? Int(lutPtr[Int(id32)]) : 0
+                                                        }
+                                                        let v = cellClasses[id32] ?? 0
+                                                        return (1...8).contains(v) ? v : 0
+                                                    }()
+                                                    let isEdge = (sx == 0 || px[idx - 1] != id)
+                                                        || (sx + 1 >= srcW || px[idx + 1] != id)
+                                                        || (sy == 0 || px[idx - srcW] != id)
+                                                        || (sy + 1 >= srcH || px[idx + srcW] != id)
+                                                    if cls == 0 && outlinesOnly && !isEdge { continue }
+                                                    let di = dstRow + dx
+                                                    if cls > 0 {
+                                                        if isEdge {
+                                                            pR[di] = clsEdgePR[cls] + pR[di] * clsEdgeInvA
+                                                            pG[di] = clsEdgePG[cls] + pG[di] * clsEdgeInvA
+                                                            pB[di] = clsEdgePB[cls] + pB[di] * clsEdgeInvA
+                                                            pA[di] = clsEdgeA + pA[di] * clsEdgeInvA
+                                                        } else {
+                                                            pR[di] = clsFillPR[cls] + pR[di] * clsFillInvA
+                                                            pG[di] = clsFillPG[cls] + pG[di] * clsFillInvA
+                                                            pB[di] = clsFillPB[cls] + pB[di] * clsFillInvA
+                                                            pA[di] = clsFillA + pA[di] * clsFillInvA
+                                                        }
+                                                    } else if isEdge {
+                                                        pR[di] = edgePR + pR[di] * edgeInvA
+                                                        pG[di] = edgePG + pG[di] * edgeInvA
+                                                        pB[di] = edgePB + pB[di] * edgeInvA
+                                                        pA[di] = edgeA + pA[di] * edgeInvA
+                                                    } else {
+                                                        pR[di] = fillPR + pR[di] * fillInvA
+                                                        pG[di] = fillPG + pG[di] * fillInvA
+                                                        pB[di] = fillPB + pB[di] * fillInvA
+                                                        pA[di] = fillA + pA[di] * fillInvA
+                                                    }
                                                 }
                                             }
                                         }
@@ -3107,12 +3397,50 @@ final class MetalCompositor {
         let selected: Float = allowCellHalo ? Float(model.selectedCellID ?? 0) : 0
         let activeMaskLayerVisible = bundle.isLabelMask || model.maskLayers.isEmpty || (model.activeMaskLayer?.isVisible == true)
         let filterVisible = (model.showMasks || bundle.isLabelMask) && activeMaskLayerVisible
-        let filterOn: Float = (filterVisible && (model.gatedCellHighlightIDs != nil || model.activeSignalProfileFilter != nil) && maskTexture != nil && filterKey != nil) ? 1 : 0
+        // Explicit Gate / Flagged cell highlights stay visible even when general masks are hidden!
+        let explicitCellHighlightOn = (model.gatedCellHighlightIDs != nil) && maskTexture != nil && filterKey != nil
+        let profileFilterOn = filterVisible && (model.activeSignalProfileFilter != nil) && maskTexture != nil && filterKey != nil
+        let filterOn: Float = (explicitCellHighlightOn || profileFilterOn) ? 1 : 0
         let errHeatmapOn: UInt32 = (model.showRegistrationErrorHeatmap && errorMapTexture != nil) ? 1 : 0
         let nudgeRows = model.partnerNudgeMatrix3x3()
         let partnerW: UInt32 = UInt32(max(0, usePartnerOwnUniforms ? (model.compareBundle?.width ?? bundle.width) : bundle.width))
         let partnerH: UInt32 = UInt32(max(0, usePartnerOwnUniforms ? (model.compareBundle?.height ?? bundle.height) : bundle.height))
         let warpFieldOn: UInt32 = (usePartnerOwnUniforms && model.isPartnerWarpFieldActive && partnerWarpFieldTexture != nil) ? 1 : 0
+
+        // Shared physical residual channel map (buffer 6) matching `HeadlessExporter.DifferencePair` bit-for-bit.
+        var residualParams = [ResidualChannelUniform](repeating: ResidualChannelUniform(), count: AppModel.maxChannels)
+        if usePartnerOwnUniforms, let pBundle = model.compareBundle {
+            for (i, ch) in channels.enumerated() {
+                guard let pIdx = HeadlessExporter.matchingDifferencePartnerChannelIndex(for: ch, at: i, in: pBundle),
+                      pIdx >= 0, pIdx < AppModel.maxChannels,
+                      pBundle.channels.indices.contains(pIdx) else { continue }
+                let curPlane = (model.showRaw ? ch.rawPlane : nil) ?? ch.plane
+                let parCh = pBundle.channels[pIdx]
+                let parDisp: ChannelDisplaySettings = {
+                    if partnerStates.indices.contains(pIdx) {
+                        let st = partnerStates[pIdx]
+                        return ChannelDisplaySettings(
+                            blackPoint: st.blackPoint, whitePoint: st.whitePoint,
+                            gamma: st.gamma, tint: st.tint, lut: st.lut, isVisible: st.isVisible
+                        )
+                    }
+                    return parCh.display
+                }()
+                let cal = HeadlessExporter.residualCalibrationParams(
+                    curPlane: curPlane, curDisplay: ch.display,
+                    parPlane: parCh.plane, parDisplay: parDisp
+                )
+                residualParams[i] = ResidualChannelUniform(
+                    partnerIndex: Int32(pIdx),
+                    curScale: Float(cal.curScale),
+                    curOffset: Float(cal.curOffset),
+                    parScale: Float(cal.parScale),
+                    parOffset: Float(cal.parOffset),
+                    invRange: Float(cal.invRange)
+                )
+            }
+        }
+        residualParams.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 6) }
 
         var spatialU = SpatialOverlayUniform(
             dualMaskMode: dualMaskOn,
@@ -3129,7 +3457,9 @@ final class MetalCompositor {
             partnerWidth: partnerW,
             partnerHeight: partnerH,
             partnerWarpFieldOn: warpFieldOn,
-            filterBitCount: filterBitCount
+            filterBitCount: filterBitCount,
+            cellHighlightEmphasis: UInt32(model.cellHighlightEmphasis.rawValue),
+            cellHighlightAccent: model.cellHighlightSource?.accentKind ?? 0
         )
         withUnsafeBytes(of: &spatialU) { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 3) }
 

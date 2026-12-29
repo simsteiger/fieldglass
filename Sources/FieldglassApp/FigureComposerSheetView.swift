@@ -1,8 +1,73 @@
 import AppKit
 import CoreGraphics
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 import FieldglassCore
+
+// MARK: - Lightweight Panel FOV Metadata & Sidecar ROI Probing
+
+private struct PanelFOVMetadata: Equatable, Sendable {
+    let width: Int
+    let height: Int
+    let physicalSizeXUm: Double?
+}
+
+private struct SelectedCellCropInfo: Equatable, Sendable {
+    let cellID: UInt32
+    let crop: ExportCropRect
+}
+
+private struct PanelCropMatchReference: Equatable, Sendable {
+    let letter: String
+    let crop: ExportCropRect
+}
+
+private enum PanelFOVProbe {
+    static func probeImageMetadata(at url: URL) -> PanelFOVMetadata? {
+        let ext = url.pathExtension.lowercased()
+        if ext == "tif" || ext == "tiff" || ext == "btf" || ext == "tf8" || ext == "qptiff" || ext == "svs" {
+            if let stack = try? TIFFReader.inspectStack(url: url), stack.width > 0, stack.height > 0 {
+                return PanelFOVMetadata(
+                    width: stack.width,
+                    height: stack.height,
+                    physicalSizeXUm: stack.physicalSizeXUm
+                )
+            }
+        }
+        if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let w = props[kCGImagePropertyPixelWidth] as? Int,
+           let h = props[kCGImagePropertyPixelHeight] as? Int,
+           w > 0, h > 0 {
+            return PanelFOVMetadata(width: w, height: h, physicalSizeXUm: nil)
+        }
+        return nil
+    }
+
+    static func loadSidecarAreaROIs(for url: URL) -> [ImageJROI] {
+        let dir = url.deletingLastPathComponent()
+        let stem = DIPSInspector.tiffStem(of: url)
+        let candidates = [
+            dir.appendingPathComponent("\(stem).fieldglass_rois.zip"),
+            dir.appendingPathComponent("\(stem)_RoiSet.zip"),
+            dir.appendingPathComponent("RoiSet.zip")
+        ]
+        let fm = FileManager.default
+        for candidate in candidates where fm.fileExists(atPath: candidate.path) {
+            if let loaded = try? ImageJROICodec.load(from: candidate) {
+                let area = loaded.filter {
+                    $0.type != .noRoi && $0.type != .point && $0.type != .line
+                        && $0.bounds.width >= 4 && $0.bounds.height >= 4
+                }
+                if !area.isEmpty {
+                    return area
+                }
+            }
+        }
+        return []
+    }
+}
 
 // MARK: - Multi-FOV Publication Figure Composer Sheet
 
@@ -35,12 +100,55 @@ struct FigureComposerSheetView: View {
     @ViewState private var previewToken: Int = 0
     @ViewState private var exportToken: Int = 0
     @ViewState private var didBootstrap: Bool = false
+    @ViewState private var panelMetadataByPath: [String: PanelFOVMetadata] = [:]
+    @ViewState private var sidecarROIsByPath: [String: [ImageJROI]] = [:]
+    @ViewState private var cachedSelectedCellInfo: SelectedCellCropInfo? = nil
+    @ViewState private var metadataProbeTask: Task<Void, Never>? = nil
 
     private static let panelLetters = ["A", "B", "C", "D", "E", "F", "G", "H"]
     private static let previewTileEdgePx = 320
 
     private var activeRecipe: DisplayRecipe? {
         model.lockedRecipe ?? model.currentDisplayRecipe()
+    }
+
+    private var activeAreaROIs: [ImageJROI] {
+        guard model.bundle != nil else { return [] }
+        return model.managedROIs.filter {
+            $0.type != .noRoi && $0.type != .point && $0.type != .line
+                && $0.bounds.width >= 4 && $0.bounds.height >= 4
+        }
+    }
+
+    private var activeSpotCropRect: ExportCropRect? {
+        guard let bundle = model.bundle, let r = model.spotROIRect else { return nil }
+        return Self.exportCropRect(from: r, maxWidth: bundle.width, maxHeight: bundle.height)
+    }
+
+    private var hasActiveROIOrCropSources: Bool {
+        guard model.bundle != nil else { return false }
+        return !activeAreaROIs.isEmpty || activeSpotCropRect != nil || cachedSelectedCellInfo != nil
+    }
+
+    private var hasCroppedPanels: Bool {
+        panels.contains(where: { $0.cropRect != nil })
+    }
+
+    private var panelPathsKey: String {
+        panels.map { $0.url.standardizedFileURL.resolvingSymlinksInPath().path }.joined(separator: "|")
+    }
+
+    private var headerPanelCountLabel: String {
+        guard !panels.isEmpty else { return "0 FOVs" }
+        let uniqueSources = Set(panels.map { canonicalSourceKey(for: $0) })
+        let croppedCount = panels.filter { $0.cropRect != nil }.count
+        if uniqueSources.count == 1 && croppedCount == panels.count {
+            return "\(panels.count) ROI\(panels.count == 1 ? "" : "s")"
+        }
+        if uniqueSources.count < panels.count {
+            return "\(panels.count) panel\(panels.count == 1 ? "" : "s")"
+        }
+        return "\(panels.count) FOV\(panels.count == 1 ? "" : "s")"
     }
 
     private var availableFolderFOVs: [URL] {
@@ -63,9 +171,11 @@ struct FigureComposerSheetView: View {
                 : panel.sourceURLs.map(\.path).joined(separator: ",")
             let rangeSig = panel.zProjectionRange.map { "\($0.lowerBound)-\($0.upperBound)" } ?? "-"
             let zSig = "\(panel.sliceZ.map(String.init) ?? "-")|\(panel.sliceT.map(String.init) ?? "-")|\(panel.zProjectionMode?.rawValue ?? "-")|\(rangeSig)"
-            return "\(panel.id.uuidString)|\(urlsSig)|\(zSig)|\(panel.panelLetter)|\(panel.title)"
+            let cropSig = panel.cropRect.map { "\($0.x),\($0.y),\($0.width),\($0.height)" } ?? "full"
+            let cropLabelSig = panel.cropLabel ?? ""
+            return "\(panel.id.uuidString)|\(urlsSig)|\(zSig)|\(cropSig)|\(cropLabelSig)|\(panel.panelLetter)|\(panel.title)"
         }.joined(separator: ";")
-        let cSig = "\(config.layout.rawValue)|\(config.theme.rawValue)|\(config.lockContrast)|\(config.showPanelLetters)|\(config.showTitles)|\(config.showChannelLegend)|\(config.showScaleBar)|\(config.scaleBarOnAllPanels)|\(config.gapPx)"
+        let cSig = "\(config.layout.rawValue)|\(config.theme.rawValue)|\(config.lockContrast)|\(config.showPanelLetters)|\(config.showTitles)|\(config.showChannelLegend)|\(config.showScaleBar)|\(config.scaleBarOnAllPanels)|\(config.showCropCalloutBoxes)|\(config.gapPx)"
         let contrastSig = config.lockContrast
             ? "\(model.displayRevision)|\(LightboxThumbnailEngine.cacheKey(for: activeRecipe))"
             : "auto"
@@ -106,20 +216,34 @@ struct FigureComposerSheetView: View {
         .preferredColorScheme(.dark)
         .interactiveDismissDisabled(isExporting)
         .onAppear {
+            refreshCachedSelectedCell()
             if !didBootstrap {
                 didBootstrap = true
                 bootstrapPanels()
             }
+            loadMetadataAndSidecarROIsIfNeeded(for: panels)
             schedulePreview(debounceMs: 0)
         }
         .onDisappear {
             previewTask?.cancel()
             previewTask = nil
+            metadataProbeTask?.cancel()
+            metadataProbeTask = nil
             exportToken &+= 1
             exportTask?.cancel()
             exportTask = nil
             isExporting = false
             MultiFOVFigureEngine.clearDecodedFOVCache()
+        }
+        .onChange(of: panelPathsKey) { _, _ in
+            guard didBootstrap else { return }
+            loadMetadataAndSidecarROIsIfNeeded(for: panels)
+        }
+        .onChange(of: model.selectedCellID32) { _, _ in
+            refreshCachedSelectedCell()
+        }
+        .onChange(of: model.selectedCellID) { _, _ in
+            refreshCachedSelectedCell()
         }
         .onChange(of: previewTrigger) { _, _ in
             guard didBootstrap else { return }
@@ -139,7 +263,7 @@ struct FigureComposerSheetView: View {
                 Text("Multi-FOV Figure Composer")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Darkroom.text)
-                Text(verbatim: "\(panels.count) FOV\(panels.count == 1 ? "" : "s") · \(config.layout.rawValue) · \(config.lockContrast ? "Locked B/W/γ" : "Per-FOV Auto")")
+                Text(verbatim: "\(headerPanelCountLabel) · \(config.layout.rawValue) · \(config.lockContrast ? "Locked B/W/γ" : "Per-FOV Auto")")
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Darkroom.tertiary)
                     .lineLimit(1)
@@ -480,6 +604,13 @@ struct FigureComposerSheetView: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Darkroom.tertiary)
                 Spacer(minLength: 4)
+                if panels.count >= 2 && hasCroppedPanels {
+                    Button("Match Crop Size") {
+                        matchAllPanelsToFirstCropSize()
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                    .help("Center every panel's crop to match the first cropped panel's exact W × H for identical magnification")
+                }
                 if panels.count > 1 {
                     Button("Clear") {
                         panels.removeAll()
@@ -515,6 +646,22 @@ struct FigureComposerSheetView: View {
                 .help("Browse for microscopy files to add as panels (up to 8 FOVs)")
             }
 
+            if let bundle = model.bundle, hasActiveROIOrCropSources {
+                let roiAddOptions = buildActiveROIAddOptions(for: bundle)
+                let canReplaceWithOverviewAndROIs = (1...(MultiFOVFigureEngine.maxPanels - 1)).contains(activeAreaROIs.count)
+                DarkroomPopUp(
+                    options: roiAddOptions,
+                    selection: "",
+                    compact: true,
+                    fill: true,
+                    helpText: "Add cropped ROI panels, active crop box, or selected cell from the current image"
+                ) { actionID in
+                    guard !actionID.isEmpty else { return }
+                    handleActiveROIAddAction(actionID, bundle: bundle)
+                }
+                .disabled(!canAddMore && !canReplaceWithOverviewAndROIs)
+            }
+
             if panels.isEmpty {
                 Text("No FOVs added yet. Pick from this folder or browse disk.")
                     .font(.system(size: 11))
@@ -531,7 +678,12 @@ struct FigureComposerSheetView: View {
     }
 
     private func panelRowCard(index idx: Int, panel: MultiFOVPanelItem) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let canonicalPath = panel.url.standardizedFileURL.resolvingSymlinksInPath().path
+        let isActivePanel = isActiveImagePanel(panel)
+        let meta = panelMetadata(for: panel)
+        let matchRef = matchCropReference(excluding: panel.id)
+
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Text(verbatim: panel.panelLetter)
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -615,6 +767,64 @@ struct FigureComposerSheetView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .padding(.leading, 26)
+
+            HStack(spacing: 4) {
+                PanelCropPopoverButton(
+                    badgeText: cropBadgeText(for: panel, meta: meta),
+                    isCropped: panel.cropRect != nil,
+                    helpText: cropBadgeHelpText(for: panel, meta: meta),
+                    activeAreaROIs: isActivePanel ? activeAreaROIs : [],
+                    sidecarAreaROIs: isActivePanel ? [] : (sidecarROIsByPath[canonicalPath] ?? []),
+                    activeSpotCrop: isActivePanel ? activeSpotCropRect : nil,
+                    selectedCell: isActivePanel ? cachedSelectedCellInfo : nil,
+                    matchReference: matchRef,
+                    metadata: meta,
+                    resolveMetadata: { resolvePanelMetadataSync(for: panel) },
+                    onSelectFull: {
+                        setPanelCrop(at: idx, cropRect: nil, cropLabel: nil)
+                    },
+                    onSelectCenterFraction: { fraction, label in
+                        applyCenterSquareCrop(at: idx, fraction: fraction, label: label)
+                    },
+                    onSelectCrop: { crop, label in
+                        setPanelCrop(at: idx, cropRect: crop, cropLabel: label)
+                    },
+                    onMatchReference: { ref in
+                        applyMatchedSizeCrop(at: idx, width: ref.crop.width, height: ref.crop.height, refLetter: ref.letter)
+                    }
+                )
+
+                PanelCustomCropPopoverButton(
+                    panelLetter: panel.panelLetter,
+                    currentCrop: panel.cropRect,
+                    currentLabel: panel.cropLabel,
+                    metadata: meta,
+                    matchReference: matchRef,
+                    resolveMetadata: { resolvePanelMetadataSync(for: panel) },
+                    onApply: { crop, label in
+                        setPanelCrop(at: idx, cropRect: crop, cropLabel: label)
+                    }
+                )
+
+                if panel.cropRect != nil {
+                    Button {
+                        setPanelCrop(at: idx, cropRect: nil, cropLabel: nil)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Darkroom.tertiary)
+                            .frame(width: 20, height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                                    .fill(Color.white.opacity(0.05))
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear crop and restore Full Image")
+                }
+            }
+            .padding(.leading, 26)
         }
         .padding(7)
         .background(
@@ -750,6 +960,15 @@ struct FigureComposerSheetView: View {
             )
             .padding(.leading, 12)
             .disabled(!config.showScaleBar)
+
+            DarkroomSwitchToggle(
+                "Overview Crop Callout Boxes",
+                isOn: $config.showCropCalloutBoxes,
+                compact: true,
+                helpText: "Draw labeled crop callout boxes on uncropped overview panels when cropped ROIs from the same FOV are included",
+                fill: true
+            )
+            .disabled(!hasCroppedPanels)
         }
     }
 
@@ -872,9 +1091,16 @@ struct FigureComposerSheetView: View {
         return [url]
     }
 
-    private func makePanelItem(url: URL, sourceURLs: [URL], panelLetter: String) -> MultiFOVPanelItem {
+    private func makePanelItem(
+        url: URL,
+        sourceURLs: [URL],
+        panelLetter: String,
+        titleOverride: String? = nil,
+        cropRect: ExportCropRect? = nil,
+        cropLabel: String? = nil
+    ) -> MultiFOVPanelItem {
         let primaryURL = sourceURLs.first ?? url
-        let title = resolvedInitialTitle(for: url, fallbackURL: primaryURL)
+        let title = titleOverride ?? resolvedInitialTitle(for: url, fallbackURL: primaryURL)
         return MultiFOVPanelItem(
             url: primaryURL,
             title: title,
@@ -883,11 +1109,86 @@ struct FigureComposerSheetView: View {
             sliceZ: activeSliceZ,
             sliceT: activeSliceT,
             zProjectionMode: activeZProjectionKind,
-            zProjectionRange: activeZProjectionRange
+            zProjectionRange: activeZProjectionRange,
+            cropRect: cropRect,
+            cropLabel: cropLabel
         )
     }
 
     private func bootstrapPanels() {
+        let hasExplicitSeeds = !seedURLs.isEmpty || !model.figureComposerSeedURLs.isEmpty
+        let otherFolderFOVs = model.folderTIFFs.filter {
+            !activeBundleSourcePathSet.contains($0.standardizedFileURL.resolvingSymlinksInPath().path)
+        }
+        if !hasExplicitSeeds,
+           (model.folderTIFFs.count <= 1 || otherFolderFOVs.isEmpty),
+           let bundle = model.bundle,
+           let primaryURL = currentOpenFOVURL {
+            let sources = activeBundleSourceURLs.isEmpty ? [primaryURL] : activeBundleSourceURLs
+            let areaROIs = activeAreaROIs
+            if !areaROIs.isEmpty {
+                var built: [MultiFOVPanelItem] = [
+                    makePanelItem(
+                        url: primaryURL,
+                        sourceURLs: sources,
+                        panelLetter: Self.panelLetters[0],
+                        titleOverride: "Overview",
+                        cropRect: nil,
+                        cropLabel: nil
+                    )
+                ]
+                for roi in areaROIs {
+                    guard built.count < MultiFOVFigureEngine.maxPanels else { break }
+                    guard let crop = Self.exportCropRect(from: roi.bounds, maxWidth: bundle.width, maxHeight: bundle.height) else {
+                        continue
+                    }
+                    let letter = Self.panelLetters[built.count % Self.panelLetters.count]
+                    let cleanName = roi.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = cleanName.isEmpty ? "ROI \(built.count)" : cleanName
+                    built.append(makePanelItem(
+                        url: primaryURL,
+                        sourceURLs: sources,
+                        panelLetter: letter,
+                        titleOverride: label,
+                        cropRect: crop,
+                        cropLabel: label
+                    ))
+                }
+                if built.count >= 2 {
+                    panels = built
+                    config.showCropCalloutBoxes = true
+                    if config.tileEdgePx != 512 && config.tileEdgePx != 768 && config.tileEdgePx != 1024 {
+                        config.tileEdgePx = 768
+                    }
+                    return
+                }
+            } else if let spotCrop = activeSpotCropRect {
+                panels = [
+                    makePanelItem(
+                        url: primaryURL,
+                        sourceURLs: sources,
+                        panelLetter: Self.panelLetters[0],
+                        titleOverride: "Overview",
+                        cropRect: nil,
+                        cropLabel: nil
+                    ),
+                    makePanelItem(
+                        url: primaryURL,
+                        sourceURLs: sources,
+                        panelLetter: Self.panelLetters[1],
+                        titleOverride: "Crop",
+                        cropRect: spotCrop,
+                        cropLabel: "Crop Box"
+                    )
+                ]
+                config.showCropCalloutBoxes = true
+                if config.tileEdgePx != 512 && config.tileEdgePx != 768 && config.tileEdgePx != 1024 {
+                    config.tileEdgePx = 768
+                }
+                return
+            }
+        }
+
         let initialURLs: [URL] = {
             if !seedURLs.isEmpty {
                 return seedURLs
@@ -994,6 +1295,389 @@ struct FigureComposerSheetView: View {
         reassignPanelLetters()
     }
 
+    private func addCroppedPanel(
+        url: URL,
+        sourceURLs: [URL],
+        title: String,
+        cropRect: ExportCropRect?,
+        cropLabel: String?
+    ) {
+        guard panels.count < MultiFOVFigureEngine.maxPanels else { return }
+        let resolved = sourceURLs.isEmpty ? resolvedSourceURLs(for: url) : sourceURLs
+        let letter = Self.panelLetters[panels.count % Self.panelLetters.count]
+        panels.append(makePanelItem(
+            url: url,
+            sourceURLs: resolved,
+            panelLetter: letter,
+            titleOverride: title,
+            cropRect: cropRect,
+            cropLabel: cropLabel
+        ))
+        reassignPanelLetters()
+    }
+
+    // MARK: Crop, ROI & Metadata Helpers
+
+    private static func exportCropRect(from rect: CGRect, maxWidth: Int, maxHeight: Int) -> ExportCropRect? {
+        let std = rect.standardized
+        guard std.width >= 4, std.height >= 4, maxWidth > 0, maxHeight > 0 else { return nil }
+        let crop = ExportCropRect(
+            x: Int(std.minX.rounded(.down)),
+            y: Int(std.minY.rounded(.down)),
+            width: max(1, Int(std.width.rounded(.up))),
+            height: max(1, Int(std.height.rounded(.up)))
+        ).clamped(toWidth: maxWidth, height: maxHeight)
+        guard !crop.coversFullImage(width: maxWidth, height: maxHeight) else { return nil }
+        return crop
+    }
+
+    private func canonicalSourceKey(for panel: MultiFOVPanelItem) -> String {
+        let effectiveURLs = panel.sourceURLs.isEmpty ? [panel.url] : panel.sourceURLs
+        return effectiveURLs
+            .map { $0.standardizedFileURL.resolvingSymlinksInPath().path }
+            .joined(separator: "|")
+    }
+
+    private func isActiveImagePanel(_ panel: MultiFOVPanelItem) -> Bool {
+        let activePaths = activeBundleSourcePathSet
+        guard !activePaths.isEmpty else { return false }
+        let std = panel.url.standardizedFileURL.resolvingSymlinksInPath().path
+        if activePaths.contains(std) { return true }
+        return panel.sourceURLs.contains {
+            activePaths.contains($0.standardizedFileURL.resolvingSymlinksInPath().path)
+        }
+    }
+
+    private func panelMetadata(for panel: MultiFOVPanelItem) -> PanelFOVMetadata? {
+        if isActiveImagePanel(panel), let bundle = model.bundle {
+            return PanelFOVMetadata(
+                width: bundle.width,
+                height: bundle.height,
+                physicalSizeXUm: bundle.physicalSizeXUm
+            )
+        }
+        let path = panel.url.standardizedFileURL.resolvingSymlinksInPath().path
+        return panelMetadataByPath[path]
+    }
+
+    private func resolvePanelMetadataSync(for panel: MultiFOVPanelItem) -> PanelFOVMetadata? {
+        if let cached = panelMetadata(for: panel) {
+            return cached
+        }
+        let path = panel.url.standardizedFileURL.resolvingSymlinksInPath().path
+        if let probed = PanelFOVProbe.probeImageMetadata(at: panel.url) {
+            panelMetadataByPath[path] = probed
+            return probed
+        }
+        return nil
+    }
+
+    private func refreshCachedSelectedCell() {
+        guard let bundle = model.bundle,
+              let cid32 = model.selectedCellID32 ?? model.selectedCellID.map(UInt32.init),
+              cid32 > 0 else {
+            cachedSelectedCellInfo = nil
+            return
+        }
+        let cellRect: CGRect? = {
+            if let mask32 = model.activeMask32Plane(for: bundle) {
+                return mask32.boundingRect(of: cid32, padPx: 24)
+            }
+            if cid32 <= UInt32(UInt16.max) {
+                let maskPlane = model.activeMaskLayer?.effectivePlane()
+                    ?? (bundle.isLabelMask ? bundle.channels.first?.plane : bundle.maskPlane)
+                if let mask = maskPlane {
+                    return ZOrthoExtractor.cellBoundingRect(in: mask, cellID: UInt16(cid32), padPx: 24)
+                }
+            }
+            return nil
+        }()
+        guard let cellRect,
+              let crop = Self.exportCropRect(from: cellRect, maxWidth: bundle.width, maxHeight: bundle.height) else {
+            cachedSelectedCellInfo = nil
+            return
+        }
+        cachedSelectedCellInfo = SelectedCellCropInfo(cellID: cid32, crop: crop)
+    }
+
+    private func loadMetadataAndSidecarROIsIfNeeded(for currentPanels: [MultiFOVPanelItem]) {
+        let activePaths = activeBundleSourcePathSet
+        let activeDims: PanelFOVMetadata? = model.bundle.map {
+            PanelFOVMetadata(width: $0.width, height: $0.height, physicalSizeXUm: $0.physicalSizeXUm)
+        }
+
+        var toProbe: [(path: String, url: URL)] = []
+        var seen = Set<String>()
+        for panel in currentPanels {
+            let path = panel.url.standardizedFileURL.resolvingSymlinksInPath().path
+            guard seen.insert(path).inserted else { continue }
+            if activePaths.contains(path), let activeDims {
+                panelMetadataByPath[path] = activeDims
+                continue
+            }
+            if panelMetadataByPath[path] == nil || sidecarROIsByPath[path] == nil {
+                toProbe.append((path, panel.url))
+            }
+        }
+        guard !toProbe.isEmpty else { return }
+
+        metadataProbeTask?.cancel()
+        let probeList = toProbe
+        metadataProbeTask = Task {
+            let probedResults = await Task.detached(priority: .utility) { () -> [(String, PanelFOVMetadata?, [ImageJROI])] in
+                var out: [(String, PanelFOVMetadata?, [ImageJROI])] = []
+                out.reserveCapacity(probeList.count)
+                for entry in probeList {
+                    if Task.isCancelled { break }
+                    let meta = PanelFOVProbe.probeImageMetadata(at: entry.url)
+                    let rois = PanelFOVProbe.loadSidecarAreaROIs(for: entry.url)
+                    out.append((entry.path, meta, rois))
+                }
+                return out
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                for (path, meta, rois) in probedResults {
+                    if let meta {
+                        self.panelMetadataByPath[path] = meta
+                    }
+                    self.sidecarROIsByPath[path] = rois
+                }
+            }
+        }
+    }
+
+    private func buildActiveROIAddOptions(for bundle: ChannelBundle) -> [(value: String, title: String)] {
+        var opts: [(value: String, title: String)] = [("", "+ Add ROI / Crop")]
+        let areaROIs = activeAreaROIs
+        if (1...(MultiFOVFigureEngine.maxPanels - 1)).contains(areaROIs.count) {
+            opts.append(("overview_all_rois", "Overview + All ROIs (\(areaROIs.count))"))
+        }
+        if !areaROIs.isEmpty {
+            opts.append(("add_all_rois", "Add All Managed ROIs (\(areaROIs.count))"))
+        }
+        if let spotCrop = activeSpotCropRect {
+            opts.append(("add_spot_crop", "Add Active Crop Box (\(spotCrop.width)×\(spotCrop.height) px)"))
+        }
+        if let cell = cachedSelectedCellInfo {
+            opts.append(("add_selected_cell", "Add Selected Cell #\(cell.cellID) (\(cell.crop.width)×\(cell.crop.height) px)"))
+        }
+        for (idx, roi) in areaROIs.enumerated() {
+            let r = roi.bounds.standardized
+            let w = min(bundle.width, max(1, Int(r.width.rounded(.up))))
+            let h = min(bundle.height, max(1, Int(r.height.rounded(.up))))
+            let name = roi.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = name.isEmpty ? "ROI \(idx + 1)" : name
+            opts.append(("roi:\(idx)", "ROI: \(displayName) (\(w)×\(h) px)"))
+        }
+        return opts
+    }
+
+    private func handleActiveROIAddAction(_ actionID: String, bundle: ChannelBundle) {
+        guard let primaryURL = currentOpenFOVURL else { return }
+        let sources = activeBundleSourceURLs.isEmpty ? [primaryURL] : activeBundleSourceURLs
+        let areaROIs = activeAreaROIs
+
+        if actionID == "overview_all_rois" {
+            var built: [MultiFOVPanelItem] = [
+                makePanelItem(
+                    url: primaryURL,
+                    sourceURLs: sources,
+                    panelLetter: Self.panelLetters[0],
+                    titleOverride: "Overview",
+                    cropRect: nil,
+                    cropLabel: nil
+                )
+            ]
+            for (idx, roi) in areaROIs.enumerated() {
+                guard built.count < MultiFOVFigureEngine.maxPanels else { break }
+                guard let crop = Self.exportCropRect(from: roi.bounds, maxWidth: bundle.width, maxHeight: bundle.height) else {
+                    continue
+                }
+                let clean = roi.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = clean.isEmpty ? "ROI \(idx + 1)" : clean
+                let letter = Self.panelLetters[built.count % Self.panelLetters.count]
+                built.append(makePanelItem(
+                    url: primaryURL,
+                    sourceURLs: sources,
+                    panelLetter: letter,
+                    titleOverride: label,
+                    cropRect: crop,
+                    cropLabel: label
+                ))
+            }
+            panels = built
+            reassignPanelLetters()
+            config.showCropCalloutBoxes = true
+            return
+        }
+
+        if actionID == "add_all_rois" {
+            for (idx, roi) in areaROIs.enumerated() {
+                guard panels.count < MultiFOVFigureEngine.maxPanels else { break }
+                guard let crop = Self.exportCropRect(from: roi.bounds, maxWidth: bundle.width, maxHeight: bundle.height) else {
+                    continue
+                }
+                let clean = roi.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = clean.isEmpty ? "ROI \(idx + 1)" : clean
+                addCroppedPanel(
+                    url: primaryURL,
+                    sourceURLs: sources,
+                    title: label,
+                    cropRect: crop,
+                    cropLabel: label
+                )
+            }
+            return
+        }
+
+        if actionID == "add_spot_crop", let spotCrop = activeSpotCropRect {
+            addCroppedPanel(
+                url: primaryURL,
+                sourceURLs: sources,
+                title: "Crop",
+                cropRect: spotCrop,
+                cropLabel: "Crop Box"
+            )
+            return
+        }
+
+        if actionID == "add_selected_cell", let cell = cachedSelectedCellInfo {
+            let label = "Cell #\(cell.cellID)"
+            addCroppedPanel(
+                url: primaryURL,
+                sourceURLs: sources,
+                title: label,
+                cropRect: cell.crop,
+                cropLabel: label
+            )
+            return
+        }
+
+        if actionID.hasPrefix("roi:"),
+           let roiIdx = Int(actionID.dropFirst(4)),
+           areaROIs.indices.contains(roiIdx) {
+            let roi = areaROIs[roiIdx]
+            let r = roi.bounds.standardized
+            let crop = ExportCropRect(
+                x: Int(r.minX.rounded(.down)),
+                y: Int(r.minY.rounded(.down)),
+                width: max(1, Int(r.width.rounded(.up))),
+                height: max(1, Int(r.height.rounded(.up)))
+            ).clamped(toWidth: bundle.width, height: bundle.height)
+            let clean = roi.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = clean.isEmpty ? "ROI \(roiIdx + 1)" : clean
+            addCroppedPanel(
+                url: primaryURL,
+                sourceURLs: sources,
+                title: label,
+                cropRect: crop.coversFullImage(width: bundle.width, height: bundle.height) ? nil : crop,
+                cropLabel: crop.coversFullImage(width: bundle.width, height: bundle.height) ? nil : label
+            )
+        }
+    }
+
+    private func cropBadgeText(for panel: MultiFOVPanelItem, meta: PanelFOVMetadata?) -> String {
+        guard let crop = panel.cropRect else { return "Full Image" }
+        var parts: [String] = []
+        if let lbl = panel.cropLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !lbl.isEmpty {
+            parts.append(lbl)
+        }
+        parts.append("\(crop.width)×\(crop.height) px")
+        if let um = meta?.physicalSizeXUm, um.isFinite, um > 0 {
+            let widthUm = Double(crop.width) * um
+            let formattedUm = widthUm >= 1000.0
+                ? String(format: "%.0f µm", widthUm)
+                : String(format: "%.1f µm", widthUm)
+            parts.append(formattedUm)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func cropBadgeHelpText(for panel: MultiFOVPanelItem, meta: PanelFOVMetadata?) -> String {
+        guard let crop = panel.cropRect else {
+            return "Full image — click to crop to an ROI, center square, or matched size"
+        }
+        let summary = cropBadgeText(for: panel, meta: meta)
+        return "\(summary) (origin \(crop.x), \(crop.y)) — click to change crop or ROI"
+    }
+
+    private func matchCropReference(excluding panelID: UUID) -> PanelCropMatchReference? {
+        if let first = panels.first, first.id != panelID, let crop = first.cropRect {
+            return PanelCropMatchReference(letter: first.panelLetter, crop: crop)
+        }
+        if let other = panels.first(where: { $0.id != panelID && $0.cropRect != nil }),
+           let crop = other.cropRect {
+            return PanelCropMatchReference(letter: other.panelLetter, crop: crop)
+        }
+        return nil
+    }
+
+    private func setPanelCrop(at index: Int, cropRect: ExportCropRect?, cropLabel: String?) {
+        guard panels.indices.contains(index) else { return }
+        if let cropRect, let meta = resolvePanelMetadataSync(for: panels[index]) {
+            let clamped = cropRect.clamped(toWidth: meta.width, height: meta.height)
+            if clamped.coversFullImage(width: meta.width, height: meta.height) {
+                panels[index].cropRect = nil
+                panels[index].cropLabel = nil
+            } else {
+                panels[index].cropRect = clamped
+                panels[index].cropLabel = cropLabel
+            }
+        } else {
+            panels[index].cropRect = cropRect
+            panels[index].cropLabel = cropRect == nil ? nil : cropLabel
+        }
+    }
+
+    private func applyCenterSquareCrop(at index: Int, fraction: Double, label: String) {
+        guard panels.indices.contains(index),
+              let meta = resolvePanelMetadataSync(for: panels[index]) else { return }
+        let side = max(4, min(meta.width, meta.height, Int((Double(min(meta.width, meta.height)) * fraction).rounded())))
+        let crop = ExportCropRect(
+            x: max(0, (meta.width - side) / 2),
+            y: max(0, (meta.height - side) / 2),
+            width: side,
+            height: side
+        )
+        setPanelCrop(at: index, cropRect: crop, cropLabel: label)
+    }
+
+    private func applyMatchedSizeCrop(at index: Int, width targetW: Int, height targetH: Int, refLetter: String) {
+        guard panels.indices.contains(index),
+              let meta = resolvePanelMetadataSync(for: panels[index]) else { return }
+        let clampedW = max(1, min(meta.width, targetW))
+        let clampedH = max(1, min(meta.height, targetH))
+        let centerX: Int
+        let centerY: Int
+        if let existing = panels[index].cropRect {
+            centerX = existing.x + existing.width / 2
+            centerY = existing.y + existing.height / 2
+        } else {
+            centerX = meta.width / 2
+            centerY = meta.height / 2
+        }
+        let originX = max(0, min(meta.width - clampedW, centerX - clampedW / 2))
+        let originY = max(0, min(meta.height - clampedH, centerY - clampedH / 2))
+        let crop = ExportCropRect(x: originX, y: originY, width: clampedW, height: clampedH)
+        let label = panels[index].cropLabel ?? "Match \(refLetter)"
+        setPanelCrop(at: index, cropRect: crop, cropLabel: label)
+    }
+
+    private func matchAllPanelsToFirstCropSize() {
+        guard let refPanel = panels.first(where: { $0.cropRect != nil }),
+              let refCrop = refPanel.cropRect else { return }
+        for i in panels.indices {
+            if panels[i].id == refPanel.id { continue }
+            applyMatchedSizeCrop(
+                at: i,
+                width: refCrop.width,
+                height: refCrop.height,
+                refLetter: refPanel.panelLetter
+            )
+        }
+    }
+
     private func movePanel(from index: Int, delta: Int) {
         let target = index + delta
         guard panels.indices.contains(index), panels.indices.contains(target) else { return }
@@ -1045,6 +1729,8 @@ struct FigureComposerSheetView: View {
     private func closeComposer() {
         previewTask?.cancel()
         previewTask = nil
+        metadataProbeTask?.cancel()
+        metadataProbeTask = nil
         exportToken &+= 1
         exportTask?.cancel()
         exportTask = nil
@@ -1332,10 +2018,527 @@ struct FigureComposerSheetView: View {
     }
 
     private func defaultFigureSlug() -> String {
+        let uniqueSources = Set(panels.map { canonicalSourceKey(for: $0) })
+        let croppedPanels = panels.filter { $0.cropRect != nil }
+        if uniqueSources.count == 1, !croppedPanels.isEmpty {
+            let imageBase = model.bundle?.title
+                ?? panels.first?.url.deletingPathExtension().lastPathComponent
+                ?? "fieldglass"
+            let cleanBase = FilenameSlugifier.slug(from: imageBase, fallback: "fieldglass", maxLength: 44)
+            let hasNamedROI = croppedPanels.contains { panel in
+                guard let lbl = panel.cropLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !lbl.isEmpty else { return false }
+                let lower = lbl.lowercased()
+                return lower != "crop" && lower != "crop box" && lower != "custom"
+                    && !lower.hasPrefix("center ") && !lower.hasPrefix("match ")
+            }
+            let suffix = hasNamedROI ? "roi" : "crop"
+            return "\(cleanBase)_figure_\(panels.count)\(suffix)"
+        }
         let base = model.activeFolderURL?.lastPathComponent
             ?? model.bundle?.title
             ?? "fieldglass"
         let cleanBase = FilenameSlugifier.slug(from: base, fallback: "fieldglass", maxLength: 44)
         return "\(cleanBase)_figure_\(panels.count)fov"
+    }
+}
+
+// MARK: - Per-Panel Crop & ROI Popover Menu
+
+private struct PanelCropPopoverButton: View {
+    let badgeText: String
+    let isCropped: Bool
+    let helpText: String
+    let activeAreaROIs: [ImageJROI]
+    let sidecarAreaROIs: [ImageJROI]
+    let activeSpotCrop: ExportCropRect?
+    let selectedCell: SelectedCellCropInfo?
+    let matchReference: PanelCropMatchReference?
+    let metadata: PanelFOVMetadata?
+    let resolveMetadata: () -> PanelFOVMetadata?
+    let onSelectFull: () -> Void
+    let onSelectCenterFraction: (Double, String) -> Void
+    let onSelectCrop: (ExportCropRect, String) -> Void
+    let onMatchReference: (PanelCropMatchReference) -> Void
+
+    @ViewState private var isOpen = false
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        let bgFill: Color = {
+            if isCropped {
+                return WorkbenchPalette.emerald.opacity(isOpen ? 0.22 : (isHovered ? 0.18 : 0.13))
+            }
+            return Color.white.opacity(isOpen ? 0.13 : (isHovered ? 0.09 : 0.05))
+        }()
+
+        Button {
+            isOpen.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "crop")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(isCropped ? WorkbenchPalette.emerald : Darkroom.tertiary)
+                Text(verbatim: badgeText)
+                    .font(.system(size: 10, weight: isCropped ? .medium : .regular, design: .monospaced))
+                    .foregroundStyle(isCropped ? Darkroom.text : Darkroom.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 2)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                    .fill(bgFill)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(Text(verbatim: helpText))
+        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
+            popoverBody
+        }
+    }
+
+    @ViewBuilder
+    private var popoverBody: some View {
+        let roiSource = activeAreaROIs.isEmpty ? sidecarAreaROIs : activeAreaROIs
+        let totalRows = 3
+            + (activeSpotCrop != nil ? 1 : 0)
+            + (selectedCell != nil ? 1 : 0)
+            + (matchReference != nil ? 1 : 0)
+            + roiSource.count
+
+        let list = VStack(alignment: .leading, spacing: 2) {
+            PanelCropMenuRow(title: "Full Image", isSelected: !isCropped) {
+                isOpen = false
+                onSelectFull()
+            }
+            PanelCropMenuRow(title: "Center Square (50%)", isSelected: false) {
+                isOpen = false
+                onSelectCenterFraction(0.50, "Center 50%")
+            }
+            PanelCropMenuRow(title: "Center Square (25%)", isSelected: false) {
+                isOpen = false
+                onSelectCenterFraction(0.25, "Center 25%")
+            }
+
+            if let ref = matchReference {
+                PanelCropMenuRow(
+                    title: "Match Panel \(ref.letter) Size (\(ref.crop.width)×\(ref.crop.height))",
+                    isSelected: false
+                ) {
+                    isOpen = false
+                    onMatchReference(ref)
+                }
+            }
+
+            if activeSpotCrop != nil || selectedCell != nil || !roiSource.isEmpty {
+                Rectangle()
+                    .fill(Darkroom.hairlineStrong)
+                    .frame(height: 1)
+                    .padding(.vertical, 3)
+            }
+
+            if let spot = activeSpotCrop {
+                PanelCropMenuRow(
+                    title: "Active Crop Box (\(spot.width)×\(spot.height) px)",
+                    isSelected: false
+                ) {
+                    isOpen = false
+                    onSelectCrop(spot, "Crop Box")
+                }
+            }
+
+            if let cell = selectedCell {
+                PanelCropMenuRow(
+                    title: "Selected Cell #\(cell.cellID) (\(cell.crop.width)×\(cell.crop.height) px)",
+                    isSelected: false
+                ) {
+                    isOpen = false
+                    onSelectCrop(cell.crop, "Cell #\(cell.cellID)")
+                }
+            }
+
+            if !roiSource.isEmpty {
+                Text(activeAreaROIs.isEmpty ? "Saved Sidecar ROIs" : "Managed ROIs")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .padding(.horizontal, 8)
+                    .padding(.top, 2)
+
+                ForEach(Array(roiSource.enumerated()), id: \.element.id) { rIdx, roi in
+                    let r = roi.bounds.standardized
+                    let w = max(1, Int(r.width.rounded(.up)))
+                    let h = max(1, Int(r.height.rounded(.up)))
+                    let cleanName = roi.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let displayName = cleanName.isEmpty ? "ROI \(rIdx + 1)" : cleanName
+                    PanelCropMenuRow(
+                        title: "\(displayName) (\(w)×\(h) px)",
+                        isSelected: false
+                    ) {
+                        isOpen = false
+                        let rawCrop = ExportCropRect(
+                            x: max(0, Int(r.minX.rounded(.down))),
+                            y: max(0, Int(r.minY.rounded(.down))),
+                            width: w,
+                            height: h
+                        )
+                        if let dims = metadata ?? resolveMetadata() {
+                            onSelectCrop(rawCrop.clamped(toWidth: dims.width, height: dims.height), displayName)
+                        } else {
+                            onSelectCrop(rawCrop, displayName)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(6)
+
+        Group {
+            if totalRows > 11 {
+                ScrollView {
+                    list
+                }
+                .frame(maxHeight: 300)
+            } else {
+                list
+            }
+        }
+        .frame(minWidth: 210, maxWidth: 290)
+        .background(Darkroom.card)
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct PanelCropMenuRow: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(isSelected ? WorkbenchPalette.emerald : .clear)
+                    .frame(width: 12)
+                Text(verbatim: title)
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Color.white.opacity(0.96) : Darkroom.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(
+                        isSelected
+                            ? Darkroom.raised
+                            : (isHovered ? Color.white.opacity(0.08) : Color.clear)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - Per-Panel Custom Crop Coordinates Popover
+
+private struct PanelCustomCropPopoverButton: View {
+    let panelLetter: String
+    let currentCrop: ExportCropRect?
+    let currentLabel: String?
+    let metadata: PanelFOVMetadata?
+    let matchReference: PanelCropMatchReference?
+    let resolveMetadata: () -> PanelFOVMetadata?
+    let onApply: (ExportCropRect?, String?) -> Void
+
+    @ViewState private var isOpen = false
+    @ViewState private var isHovered = false
+    @ViewState private var resolvedMeta: PanelFOVMetadata? = nil
+    @ViewState private var xText: String = "0"
+    @ViewState private var yText: String = "0"
+    @ViewState private var wText: String = "256"
+    @ViewState private var hText: String = "256"
+    @ViewState private var draftLabel: String? = nil
+
+    private var effectiveMeta: PanelFOVMetadata? {
+        resolvedMeta ?? metadata
+    }
+
+    private var liveSummaryText: String {
+        let w = max(1, Int(wText.trimmingCharacters(in: .whitespaces)) ?? 0)
+        let h = max(1, Int(hText.trimmingCharacters(in: .whitespaces)) ?? 0)
+        if let um = effectiveMeta?.physicalSizeXUm, um.isFinite, um > 0 {
+            let wUm = Double(w) * um
+            let hUm = Double(h) * um
+            return String(format: "%d × %d px · %.1f × %.1f µm", w, h, wUm, hUm)
+        }
+        return "\(w) × \(h) px"
+    }
+
+    var body: some View {
+        Button {
+            loadDraftValues()
+            isOpen.toggle()
+        } label: {
+            Text("Custom…")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(isOpen ? Darkroom.text : Darkroom.secondary)
+                .padding(.horizontal, 6)
+                .frame(height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: DarkroomMetrics.radiusBadge)
+                        .fill(Color.white.opacity(isOpen ? 0.14 : (isHovered ? 0.10 : 0.05)))
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .onHover { isHovered = $0 }
+        .help("Edit exact X, Y, W, H pixel crop coordinates")
+        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
+            popoverContent
+        }
+    }
+
+    private var popoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text(verbatim: "Crop Panel \(panelLetter)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Darkroom.text)
+                Spacer(minLength: 6)
+                if let meta = effectiveMeta {
+                    Text(verbatim: "FOV \(meta.width)×\(meta.height)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Darkroom.tertiary)
+                }
+            }
+
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                GridRow {
+                    coordField(label: "X", text: $xText)
+                    coordField(label: "Y", text: $yText)
+                }
+                GridRow {
+                    coordField(label: "W", text: $wText)
+                    coordField(label: "H", text: $hText)
+                }
+            }
+
+            Text(verbatim: liveSummaryText)
+                .font(.system(size: 10.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(Darkroom.secondary)
+
+            VStack(spacing: 5) {
+                HStack(spacing: 5) {
+                    Button("Center 50%") {
+                        applyQuickCenter(fraction: 0.50)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+
+                    Button("Center 256") {
+                        applyQuickCenterPixels(256)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                }
+
+                HStack(spacing: 5) {
+                    Button("Pad +15%") {
+                        applyPadPercent(0.15)
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+
+                    Button(matchReference.map { "Match Panel \($0.letter)" } ?? "Match Panel A") {
+                        if let ref = matchReference {
+                            applyMatchReference(ref)
+                        }
+                    }
+                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
+                    .disabled(matchReference == nil)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Button("Full Image") {
+                    isOpen = false
+                    onApply(nil, nil)
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+
+                Spacer(minLength: 4)
+
+                Button("Cancel") {
+                    isOpen = false
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+
+                Button("Apply") {
+                    commitAndClose()
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true))
+            }
+        }
+        .padding(12)
+        .frame(width: 248)
+        .background(Darkroom.card)
+        .preferredColorScheme(.dark)
+    }
+
+    private func coordField(label: String, text: Binding<String>) -> some View {
+        HStack(spacing: 5) {
+            Text(verbatim: label)
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Darkroom.tertiary)
+                .frame(width: 14, alignment: .trailing)
+            TextField("0", text: text)
+                .darkroomField(height: 24)
+                .font(.system(size: 11, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(Darkroom.text)
+                .onSubmit {
+                    commitAndClose()
+                }
+        }
+    }
+
+    private func loadDraftValues() {
+        let meta = metadata ?? resolveMetadata()
+        resolvedMeta = meta
+        if let crop = currentCrop {
+            xText = "\(crop.x)"
+            yText = "\(crop.y)"
+            wText = "\(crop.width)"
+            hText = "\(crop.height)"
+            draftLabel = currentLabel
+        } else if let meta {
+            xText = "0"
+            yText = "0"
+            wText = "\(meta.width)"
+            hText = "\(meta.height)"
+            draftLabel = "Custom"
+        } else {
+            xText = "0"
+            yText = "0"
+            wText = "256"
+            hText = "256"
+            draftLabel = "Custom"
+        }
+    }
+
+    private func currentDraftNumbers() -> (x: Int, y: Int, w: Int, h: Int) {
+        let x = max(0, Int(xText.trimmingCharacters(in: .whitespaces)) ?? 0)
+        let y = max(0, Int(yText.trimmingCharacters(in: .whitespaces)) ?? 0)
+        let w = max(1, Int(wText.trimmingCharacters(in: .whitespaces)) ?? 1)
+        let h = max(1, Int(hText.trimmingCharacters(in: .whitespaces)) ?? 1)
+        return (x, y, w, h)
+    }
+
+    private func setDraft(x: Int, y: Int, w: Int, h: Int, label: String?) {
+        xText = "\(max(0, x))"
+        yText = "\(max(0, y))"
+        wText = "\(max(1, w))"
+        hText = "\(max(1, h))"
+        draftLabel = label
+    }
+
+    private func applyQuickCenter(fraction: Double) {
+        guard let meta = effectiveMeta ?? resolveMetadata() else { return }
+        resolvedMeta = meta
+        let side = max(4, min(meta.width, meta.height, Int((Double(min(meta.width, meta.height)) * fraction).rounded())))
+        setDraft(
+            x: max(0, (meta.width - side) / 2),
+            y: max(0, (meta.height - side) / 2),
+            w: side,
+            h: side,
+            label: "Center \(Int((fraction * 100).rounded()))%"
+        )
+    }
+
+    private func applyQuickCenterPixels(_ sideTarget: Int) {
+        guard let meta = effectiveMeta ?? resolveMetadata() else {
+            setDraft(x: 0, y: 0, w: sideTarget, h: sideTarget, label: "Center \(sideTarget)")
+            return
+        }
+        resolvedMeta = meta
+        let side = max(4, min(sideTarget, meta.width, meta.height))
+        setDraft(
+            x: max(0, (meta.width - side) / 2),
+            y: max(0, (meta.height - side) / 2),
+            w: side,
+            h: side,
+            label: "Center \(side)"
+        )
+    }
+
+    private func applyPadPercent(_ fraction: Double) {
+        let cur = currentDraftNumbers()
+        let padX = max(2, Int((Double(cur.w) * fraction).rounded()))
+        let padY = max(2, Int((Double(cur.h) * fraction).rounded()))
+        if let meta = effectiveMeta ?? resolveMetadata() {
+            resolvedMeta = meta
+            let nextW = min(meta.width, cur.w + padX * 2)
+            let nextH = min(meta.height, cur.h + padY * 2)
+            let nextX = max(0, min(meta.width - nextW, cur.x - padX))
+            let nextY = max(0, min(meta.height - nextH, cur.y - padY))
+            setDraft(x: nextX, y: nextY, w: nextW, h: nextH, label: draftLabel ?? "Custom")
+        } else {
+            setDraft(
+                x: max(0, cur.x - padX),
+                y: max(0, cur.y - padY),
+                w: cur.w + padX * 2,
+                h: cur.h + padY * 2,
+                label: draftLabel ?? "Custom"
+            )
+        }
+    }
+
+    private func applyMatchReference(_ ref: PanelCropMatchReference) {
+        let cur = currentDraftNumbers()
+        if let meta = effectiveMeta ?? resolveMetadata() {
+            resolvedMeta = meta
+            let nextW = max(1, min(meta.width, ref.crop.width))
+            let nextH = max(1, min(meta.height, ref.crop.height))
+            let cx = cur.x + cur.w / 2
+            let cy = cur.y + cur.h / 2
+            let nextX = max(0, min(meta.width - nextW, cx - nextW / 2))
+            let nextY = max(0, min(meta.height - nextH, cy - nextH / 2))
+            setDraft(x: nextX, y: nextY, w: nextW, h: nextH, label: currentLabel ?? "Match \(ref.letter)")
+        } else {
+            setDraft(x: cur.x, y: cur.y, w: ref.crop.width, h: ref.crop.height, label: currentLabel ?? "Match \(ref.letter)")
+        }
+    }
+
+    private func commitAndClose() {
+        let raw = currentDraftNumbers()
+        let rect = ExportCropRect(x: raw.x, y: raw.y, width: raw.w, height: raw.h)
+        isOpen = false
+        if let meta = effectiveMeta ?? resolveMetadata() {
+            let clamped = rect.clamped(toWidth: meta.width, height: meta.height)
+            if clamped.coversFullImage(width: meta.width, height: meta.height) {
+                onApply(nil, nil)
+                return
+            }
+            let unchanged = (currentCrop == clamped)
+            let finalLabel = unchanged ? currentLabel : (draftLabel ?? "Custom")
+            onApply(clamped, finalLabel)
+        } else {
+            onApply(rect, draftLabel ?? "Custom")
+        }
     }
 }

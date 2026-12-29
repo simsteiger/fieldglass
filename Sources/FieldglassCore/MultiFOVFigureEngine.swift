@@ -39,6 +39,10 @@ public struct MultiFOVPanelItem: Identifiable, Equatable, Sendable {
     public var zProjectionMode: ZProjectionMode?
     /// Optional 0-based inclusive Z-slab substack range (`nil` projects across full `0...(sizeZ - 1)`).
     public var zProjectionRange: ClosedRange<Int>?
+    /// Optional pixel crop rectangle in full-FOV image coordinates (`nil` = full image).
+    public var cropRect: ExportCropRect?
+    /// Optional human-readable crop/ROI label (e.g. `"ROI-001"`, `"Cell #42"`, `"Center 50%"`).
+    public var cropLabel: String?
 
     public init(
         id: UUID = UUID(),
@@ -49,7 +53,9 @@ public struct MultiFOVPanelItem: Identifiable, Equatable, Sendable {
         sliceZ: Int? = nil,
         sliceT: Int? = nil,
         zProjectionMode: ZProjectionMode? = nil,
-        zProjectionRange: ClosedRange<Int>? = nil
+        zProjectionRange: ClosedRange<Int>? = nil,
+        cropRect: ExportCropRect? = nil,
+        cropLabel: String? = nil
     ) {
         self.id = id
         self.url = url
@@ -60,6 +66,8 @@ public struct MultiFOVPanelItem: Identifiable, Equatable, Sendable {
         self.sliceT = sliceT
         self.zProjectionMode = zProjectionMode
         self.zProjectionRange = zProjectionRange
+        self.cropRect = cropRect
+        self.cropLabel = cropLabel
     }
 }
 
@@ -75,6 +83,7 @@ public struct MultiFOVFigureConfig: Equatable, Sendable {
     public var tileEdgePx: Int = 640             // Output pixels per panel edge (preview 320, export 640/1024)
     public var dpi: Int = 300
     public var gapPx: Int = 14
+    public var showCropCalloutBoxes: Bool = true
 
     public init(
         layout: MultiFOVLayoutMode = .horizontalStrip,
@@ -87,7 +96,8 @@ public struct MultiFOVFigureConfig: Equatable, Sendable {
         scaleBarOnAllPanels: Bool = false,
         tileEdgePx: Int = 640,
         dpi: Int = 300,
-        gapPx: Int = 14
+        gapPx: Int = 14,
+        showCropCalloutBoxes: Bool = true
     ) {
         self.layout = layout
         self.theme = theme
@@ -100,6 +110,7 @@ public struct MultiFOVFigureConfig: Equatable, Sendable {
         self.tileEdgePx = tileEdgePx
         self.dpi = dpi
         self.gapPx = gapPx
+        self.showCropCalloutBoxes = showCropCalloutBoxes
     }
 }
 
@@ -186,6 +197,13 @@ public enum MultiFOVFigureEngine {
         let invertedLightBackground: Bool
     }
 
+    private struct CropCalloutBox: Sendable {
+        let rect: ExportCropRect
+        let label: String
+        let fullWidth: Int
+        let fullHeight: Int
+    }
+
     private struct TileSlot: Sendable {
         let frame: CGRect
         let imageDrawRect: CGRect
@@ -193,6 +211,7 @@ public enum MultiFOVFigureEngine {
         let headerLetter: String?
         let headerTitle: String?
         let scaleBar: ScaleBarPlacement?
+        let calloutBoxes: [CropCalloutBox]
     }
 
     private struct ColumnHeaderSlot: Sendable {
@@ -224,6 +243,10 @@ public enum MultiFOVFigureEngine {
         let item: MultiFOVPanelItem
         let bundle: ChannelBundle
         let matchedRecipeIndices: Set<Int>
+        let appliedCrop: ExportCropRect?
+        let fullWidth: Int
+        let fullHeight: Int
+        let canonicalSourcePaths: [String]
     }
 
     internal struct FOVCacheKey: Hashable, Sendable {
@@ -356,17 +379,19 @@ public enum MultiFOVFigureEngine {
         }
     }
 
+    private static func canonicalSourcePaths(for item: MultiFOVPanelItem) -> [String] {
+        let effectiveURLs = item.sourceURLs.isEmpty ? [item.url] : item.sourceURLs
+        return effectiveURLs.map { $0.standardizedFileURL.resolvingSymlinksInPath().path }
+    }
+
     private static func cacheKey(for item: MultiFOVPanelItem) -> (key: FOVCacheKey, urls: [URL], tIndex: Int) {
         let effectiveURLs = item.sourceURLs.isEmpty ? [item.url] : item.sourceURLs
         let tIndex = max(0, item.sliceT ?? 0)
         let fm = FileManager.default
-        var paths: [String] = []
+        let paths = canonicalSourcePaths(for: item)
         var stamps: [String] = []
-        paths.reserveCapacity(effectiveURLs.count)
-        stamps.reserveCapacity(effectiveURLs.count)
-        for u in effectiveURLs {
-            let stdPath = u.standardizedFileURL.resolvingSymlinksInPath().path
-            paths.append(stdPath)
+        stamps.reserveCapacity(paths.count)
+        for stdPath in paths {
             if let attrs = try? fm.attributesOfItem(atPath: stdPath) {
                 let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
                 let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
@@ -474,10 +499,32 @@ public enum MultiFOVFigureEngine {
                     recipe: effectiveRecipe,
                     lockContrast: config.lockContrast
                 )
+                let fullWidth = applied.bundle.width
+                let fullHeight = applied.bundle.height
+                let finalBundle: ChannelBundle
+                let appliedCrop: ExportCropRect?
+                if let rawCrop = item.cropRect {
+                    let clamped = rawCrop.clamped(toWidth: fullWidth, height: fullHeight)
+                    if !clamped.coversFullImage(width: fullWidth, height: fullHeight) {
+                        finalBundle = HeadlessExporter.cropBundle(applied.bundle, to: clamped, recomputeStats: false)
+                        appliedCrop = clamped
+                    } else {
+                        finalBundle = applied.bundle
+                        appliedCrop = nil
+                    }
+                } else {
+                    finalBundle = applied.bundle
+                    appliedCrop = nil
+                }
+
                 loaded.append(LoadedFOV(
                     item: item,
-                    bundle: applied.bundle,
-                    matchedRecipeIndices: applied.matchedIndices
+                    bundle: finalBundle,
+                    matchedRecipeIndices: applied.matchedIndices,
+                    appliedCrop: appliedCrop,
+                    fullWidth: fullWidth,
+                    fullHeight: fullHeight,
+                    canonicalSourcePaths: canonicalSourcePaths(for: item)
                 ))
             }
 
@@ -695,6 +742,11 @@ public enum MultiFOVFigureEngine {
 
             // Choose which panel(s) receive calibrated scale bars
             let defaultScaleIdx: Int? = loaded.lastIndex(where: { $0.bundle.hasValidCalibration })
+            let panelsHaveDifferentScale = panelsHaveDifferentPhysicalScale(
+                loaded: loaded,
+                tileWidth: tileW,
+                tileHeight: tileH
+            )
 
             var tiles: [TileSlot] = []
             tiles.reserveCapacity(n)
@@ -721,10 +773,11 @@ public enum MultiFOVFigureEngine {
                 let drawRect = aspectFitRect(imageWidth: fov.bundle.width, imageHeight: fov.bundle.height, in: tileRect)
                 let resampled = resampleCGImage(fullImg, targetWidth: Int(drawRect.width.rounded()), targetHeight: Int(drawRect.height.rounded()))
 
-                let wantsBar = config.showScaleBar && (config.scaleBarOnAllPanels || idx == defaultScaleIdx)
+                let wantsBar = config.showScaleBar && (config.scaleBarOnAllPanels || panelsHaveDifferentScale || idx == defaultScaleIdx)
                 let barPlacement = wantsBar
                     ? makeScaleBarPlacement(bundle: fov.bundle, singleChannel: nil, drawRect: drawRect)
                     : nil
+                let callouts = calloutBoxesForOverview(at: idx, in: loaded, config: config)
 
                 let letter: String? = config.showPanelLetters && !fov.item.panelLetter.isEmpty ? fov.item.panelLetter : nil
                 let title: String? = config.showTitles && !fov.item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -737,7 +790,8 @@ public enum MultiFOVFigureEngine {
                     image: resampled,
                     headerLetter: letter,
                     headerTitle: title,
-                    scaleBar: barPlacement
+                    scaleBar: barPlacement,
+                    calloutBoxes: callouts
                 ))
             }
 
@@ -831,6 +885,11 @@ public enum MultiFOVFigureEngine {
             }
 
             let lastCalibratedRow = loaded.lastIndex(where: { $0.bundle.hasValidCalibration })
+            let rowsHaveDifferentScale = panelsHaveDifferentPhysicalScale(
+                loaded: loaded,
+                tileWidth: tileW,
+                tileHeight: tileH
+            )
 
             var rowHeaders: [RowHeaderSlot] = []
             var tiles: [TileSlot] = []
@@ -839,6 +898,7 @@ public enum MultiFOVFigureEngine {
             for (rIdx, fov) in loaded.enumerated() {
                 try Task.checkCancellation()
                 let tileY = gridTopY - CGFloat(rIdx * (tileH + gap) + tileH)
+                let rowCallouts = calloutBoxesForOverview(at: rIdx, in: loaded, config: config)
 
                 if showRowRail {
                     let railRect = CGRect(x: CGFloat(outerPad), y: tileY, width: CGFloat(rowRailW), height: CGFloat(tileH))
@@ -861,7 +921,7 @@ public enum MultiFOVFigureEngine {
                     let tileRect = CGRect(x: gridOriginX, y: tileY, width: CGFloat(tileW), height: CGFloat(tileH))
                     let drawRect = aspectFitRect(imageWidth: fov.bundle.width, imageHeight: fov.bundle.height, in: tileRect)
                     let resampled = resampleCGImage(fullImg, targetWidth: Int(drawRect.width.rounded()), targetHeight: Int(drawRect.height.rounded()))
-                    let wantsBar = config.showScaleBar && (config.scaleBarOnAllPanels || rIdx == lastCalibratedRow)
+                    let wantsBar = config.showScaleBar && (config.scaleBarOnAllPanels || rowsHaveDifferentScale || rIdx == lastCalibratedRow)
                     let barPlacement = wantsBar
                         ? makeScaleBarPlacement(bundle: fov.bundle, singleChannel: nil, drawRect: drawRect)
                         : nil
@@ -871,7 +931,8 @@ public enum MultiFOVFigureEngine {
                         image: resampled,
                         headerLetter: nil,
                         headerTitle: nil,
-                        scaleBar: barPlacement
+                        scaleBar: barPlacement,
+                        calloutBoxes: rowCallouts
                     ))
                     continue
                 }
@@ -898,7 +959,7 @@ public enum MultiFOVFigureEngine {
                         let drawRect = aspectFitRect(imageWidth: fov.bundle.width, imageHeight: fov.bundle.height, in: tileRect)
                         let resampled = resampleCGImage(fullImg, targetWidth: Int(drawRect.width.rounded()), targetHeight: Int(drawRect.height.rounded()))
                         let isOnlyColumn = !includeMerge && cIdx == channelCols.count - 1
-                        let wantsBar = config.showScaleBar && isOnlyColumn && (config.scaleBarOnAllPanels || rIdx == lastCalibratedRow)
+                        let wantsBar = config.showScaleBar && isOnlyColumn && (config.scaleBarOnAllPanels || rowsHaveDifferentScale || rIdx == lastCalibratedRow)
                         let barPlacement = wantsBar
                             ? makeScaleBarPlacement(bundle: singleBundle, singleChannel: singleBundle.channels[matchIdx], drawRect: drawRect)
                             : nil
@@ -908,7 +969,8 @@ public enum MultiFOVFigureEngine {
                             image: resampled,
                             headerLetter: nil,
                             headerTitle: nil,
-                            scaleBar: barPlacement
+                            scaleBar: barPlacement,
+                            calloutBoxes: isOnlyColumn ? rowCallouts : []
                         ))
                     } else {
                         tiles.append(TileSlot(
@@ -917,7 +979,8 @@ public enum MultiFOVFigureEngine {
                             image: nil,
                             headerLetter: nil,
                             headerTitle: nil,
-                            scaleBar: nil
+                            scaleBar: nil,
+                            calloutBoxes: []
                         ))
                     }
                 }
@@ -936,7 +999,7 @@ public enum MultiFOVFigureEngine {
                     )
                     let drawRect = aspectFitRect(imageWidth: fov.bundle.width, imageHeight: fov.bundle.height, in: tileRect)
                     let resampled = resampleCGImage(fullImg, targetWidth: Int(drawRect.width.rounded()), targetHeight: Int(drawRect.height.rounded()))
-                    let wantsBar = config.showScaleBar && (config.scaleBarOnAllPanels || rIdx == lastCalibratedRow)
+                    let wantsBar = config.showScaleBar && (config.scaleBarOnAllPanels || rowsHaveDifferentScale || rIdx == lastCalibratedRow)
                     let barPlacement = wantsBar
                         ? makeScaleBarPlacement(bundle: fov.bundle, singleChannel: nil, drawRect: drawRect)
                         : nil
@@ -946,7 +1009,8 @@ public enum MultiFOVFigureEngine {
                         image: resampled,
                         headerLetter: nil,
                         headerTitle: nil,
-                        scaleBar: barPlacement
+                        scaleBar: barPlacement,
+                        calloutBoxes: rowCallouts
                     ))
                 }
             }
@@ -972,6 +1036,88 @@ public enum MultiFOVFigureEngine {
                 contrastNote: contrastNote
             )
         }
+    }
+
+    private static func panelsHaveDifferentPhysicalScale(
+        loaded: [LoadedFOV],
+        tileWidth: Int,
+        tileHeight: Int
+    ) -> Bool {
+        let unitTile = CGRect(x: 0, y: 0, width: CGFloat(tileWidth), height: CGFloat(tileHeight))
+        var minCanvasPxPerUm = Double.infinity
+        var maxCanvasPxPerUm = 0.0
+        var minPxScale = Double.infinity
+        var maxPxScale = 0.0
+        var calibratedCount = 0
+
+        for fov in loaded {
+            guard fov.bundle.hasValidCalibration,
+                  let um = fov.bundle.physicalSizeXUm,
+                  um.isFinite, um > 0,
+                  fov.bundle.width > 0 else { continue }
+            let drawRect = aspectFitRect(imageWidth: fov.bundle.width, imageHeight: fov.bundle.height, in: unitTile)
+            let pxScale = Double(drawRect.width) / Double(fov.bundle.width)
+            let canvasPxPerUm = pxScale / um
+            guard pxScale > 0, canvasPxPerUm.isFinite, canvasPxPerUm > 0 else { continue }
+            calibratedCount += 1
+            minPxScale = min(minPxScale, pxScale)
+            maxPxScale = max(maxPxScale, pxScale)
+            minCanvasPxPerUm = min(minCanvasPxPerUm, canvasPxPerUm)
+            maxCanvasPxPerUm = max(maxCanvasPxPerUm, canvasPxPerUm)
+        }
+
+        guard calibratedCount >= 2 else { return false }
+        let relCanvas = (maxCanvasPxPerUm - minCanvasPxPerUm) / max(minCanvasPxPerUm, 1e-12)
+        let relPx = (maxPxScale - minPxScale) / max(minPxScale, 1e-12)
+        return relCanvas > 0.02 || relPx > 0.02
+    }
+
+    private static func calloutBoxesForOverview(
+        at idx: Int,
+        in loaded: [LoadedFOV],
+        config: MultiFOVFigureConfig
+    ) -> [CropCalloutBox] {
+        guard config.showCropCalloutBoxes, loaded.indices.contains(idx) else { return [] }
+        let overview = loaded[idx]
+        guard overview.appliedCrop == nil else { return [] }
+
+        let overviewT = max(0, overview.item.sliceT ?? 0)
+        let overviewRange = overview.item.zProjectionMode != nil ? overview.item.zProjectionRange : nil
+
+        var boxes: [CropCalloutBox] = []
+        for (otherIdx, other) in loaded.enumerated() where otherIdx != idx {
+            guard let crop = other.appliedCrop else { continue }
+            guard other.canonicalSourcePaths == overview.canonicalSourcePaths else { continue }
+            guard other.item.sliceZ == overview.item.sliceZ else { continue }
+            guard max(0, other.item.sliceT ?? 0) == overviewT else { continue }
+            guard other.item.zProjectionMode == overview.item.zProjectionMode else { continue }
+            let otherRange = other.item.zProjectionMode != nil ? other.item.zProjectionRange : nil
+            guard otherRange == overviewRange else { continue }
+
+            let letter = other.item.panelLetter.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cropLbl = other.item.cropLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let titleLbl = other.item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label: String = {
+                if config.showPanelLetters && !letter.isEmpty {
+                    return letter
+                }
+                if !cropLbl.isEmpty {
+                    return cropLbl
+                }
+                if !titleLbl.isEmpty {
+                    return titleLbl
+                }
+                return letter
+            }()
+
+            boxes.append(CropCalloutBox(
+                rect: crop,
+                label: label,
+                fullWidth: overview.fullWidth,
+                fullHeight: overview.fullHeight
+            ))
+        }
+        return boxes
     }
 
     private static func extractLegendChannels(from bundle: ChannelBundle) -> [LegendChannelEntry] {
@@ -1258,6 +1404,16 @@ public enum MultiFOVFigureEngine {
                 CTLineDraw(dash.line, ctx)
             }
 
+            // Overview crop callout boxes (vector crisp in both PNG and PDF)
+            if scene.config.showCropCalloutBoxes && !tile.calloutBoxes.isEmpty {
+                drawCropCalloutBoxes(
+                    ctx: ctx,
+                    boxes: tile.calloutBoxes,
+                    in: tile.imageDrawRect,
+                    scaleRef: scaleRef
+                )
+            }
+
             // Crisp calibrated vector scale bar
             if let bar = tile.scaleBar {
                 _ = HeadlessExporter.drawScaleBar(
@@ -1289,6 +1445,112 @@ public enum MultiFOVFigureEngine {
                 scaleRef: scaleRef,
                 palette: pal
             )
+        }
+
+        ctx.restoreGState()
+    }
+
+    private static func drawCropCalloutBoxes(
+        ctx: CGContext,
+        boxes: [CropCalloutBox],
+        in imageDrawRect: CGRect,
+        scaleRef: CGFloat
+    ) {
+        guard !boxes.isEmpty, imageDrawRect.width > 2.0, imageDrawRect.height > 2.0 else { return }
+
+        let lineScale = max(1.0, scaleRef / 420.0)
+        let shadowLineW: CGFloat = 2.5 * lineScale
+        let whiteLineW: CGFloat = 1.5 * lineScale
+        let badgeFontSize: CGFloat = max(10.0, (scaleRef * 0.036).rounded())
+        let padX: CGFloat = max(4.0, (badgeFontSize * 0.36).rounded())
+        let padY: CGFloat = max(2.0, (badgeFontSize * 0.16).rounded())
+        let badgeInset: CGFloat = max(2.0, (lineScale * 2.0).rounded())
+
+        struct MappedBox {
+            let rect: CGRect
+            let label: String
+        }
+
+        let mapped: [MappedBox] = boxes.compactMap { box in
+            guard box.fullWidth > 0, box.fullHeight > 0 else { return nil }
+            let scaleX = imageDrawRect.width / CGFloat(box.fullWidth)
+            let scaleY = imageDrawRect.height / CGFloat(box.fullHeight)
+            let bx = imageDrawRect.minX + CGFloat(box.rect.x) * scaleX
+            let bw = max(2.0, CGFloat(box.rect.width) * scaleX)
+            let bh = max(2.0, CGFloat(box.rect.height) * scaleY)
+            // Flip top-left image pixel space into CoreGraphics bottom-left coordinates.
+            let by = imageDrawRect.minY + CGFloat(box.fullHeight - box.rect.y - box.rect.height) * scaleY
+            return MappedBox(rect: CGRect(x: bx, y: by, width: bw, height: bh), label: box.label)
+        }
+        guard !mapped.isEmpty else { return }
+
+        ctx.saveGState()
+        ctx.clip(to: imageDrawRect)
+
+        // Pass 1: Dark-haloed crisp white hairline boxes
+        for item in mapped {
+            let strokeRect = item.rect.insetBy(dx: 0.5, dy: 0.5)
+            ctx.setStrokeColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.45)
+            ctx.setLineWidth(shadowLineW)
+            ctx.stroke(strokeRect)
+
+            ctx.setStrokeColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.96)
+            ctx.setLineWidth(whiteLineW)
+            ctx.stroke(strokeRect)
+        }
+
+        // Pass 2: Compact top-left pill badges with target panel letter / label
+        let safeBounds = imageDrawRect.insetBy(dx: badgeInset, dy: badgeInset)
+        for item in mapped where !item.label.isEmpty {
+            let textLine = makeTruncatedCTLine(
+                text: item.label,
+                fontName: "HelveticaNeue-Bold",
+                size: badgeFontSize,
+                color: CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.98),
+                maxWidth: max(20.0, safeBounds.width * 0.45)
+            )
+            let pillW = max(badgeFontSize + padX * 1.4, textLine.width + padX * 2.0)
+            let pillH = textLine.ascent + textLine.descent + padY * 2.0
+            let radius = min(4.0 * lineScale, pillH * 0.30, pillW * 0.30)
+
+            let fitsInside = (item.rect.width >= pillW + badgeInset * 2.0) && (item.rect.height >= pillH + badgeInset * 2.0)
+            var pillX: CGFloat
+            var pillY: CGFloat
+            if fitsInside {
+                pillX = item.rect.minX + badgeInset
+                pillY = item.rect.maxY - pillH - badgeInset
+            } else if item.rect.maxY + badgeInset + pillH <= safeBounds.maxY {
+                pillX = item.rect.minX
+                pillY = item.rect.maxY + badgeInset
+            } else if item.rect.minY - badgeInset - pillH >= safeBounds.minY {
+                pillX = item.rect.minX
+                pillY = item.rect.minY - badgeInset - pillH
+            } else {
+                pillX = item.rect.minX + badgeInset
+                pillY = item.rect.maxY - pillH - badgeInset
+            }
+
+            pillX = max(safeBounds.minX, min(safeBounds.maxX - pillW, pillX))
+            pillY = max(safeBounds.minY, min(safeBounds.maxY - pillH, pillY))
+
+            let pillRect = CGRect(x: pillX.rounded(), y: pillY.rounded(), width: pillW.rounded(), height: pillH.rounded())
+            let pillPath = CGPath(roundedRect: pillRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+            ctx.saveGState()
+            ctx.addPath(pillPath)
+            ctx.setFillColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 0.78)
+            ctx.fillPath()
+
+            ctx.addPath(pillPath)
+            ctx.setStrokeColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.80)
+            ctx.setLineWidth(max(0.75, 0.75 * lineScale))
+            ctx.strokePath()
+
+            let textX = pillRect.midX - textLine.width * 0.5
+            let textBaselineY = pillRect.midY - (textLine.ascent - textLine.descent) * 0.5
+            ctx.textPosition = CGPoint(x: textX.rounded(), y: textBaselineY.rounded())
+            CTLineDraw(textLine.line, ctx)
+            ctx.restoreGState()
         }
 
         ctx.restoreGState()

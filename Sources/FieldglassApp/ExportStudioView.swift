@@ -437,7 +437,8 @@ enum ExportDataBridge {
             spotCurationVersion: model.spotCurationVersion,
             spotChannelThresholds: model.spotChannelThresholds,
             partnerTransform: partnerTransform,
-            partnerTransformSummary: partnerTransformSummary
+            partnerTransformSummary: partnerTransformSummary,
+            counterClassNames: model.counterClassNames
         )
     }
 
@@ -534,7 +535,8 @@ enum ExportDataBridge {
                             spotCurationVersion: input.spotCurationVersion,
                             spotChannelThresholds: input.spotChannelThresholds,
                             partnerTransform: input.partnerTransform,
-                            partnerTransformSummary: input.partnerTransformSummary
+                            partnerTransformSummary: input.partnerTransformSummary,
+                            counterClassNames: input.counterClassNames
                         )
                     }()
 
@@ -874,7 +876,7 @@ struct ExportStudioView: View {
         let roiSel = cfg.selectedROIIDs.map { $0.map(\.uuidString).sorted().joined(separator: ",") } ?? "all"
         let compKey = "\(cfg.primaryMaskLayerID?.uuidString ?? "auto")|\(cfg.secondaryMaskLayerID?.uuidString ?? "none")|\(cfg.rule.rawValue)|\(cfg.clampedRimWidthPx)|\(cfg.restrictToROIs)"
         let maskSig = model.maskLayers.map {
-            "\($0.id.uuidString):\($0.name):\($0.activeObjectCount):\($0.excludedCellIDs.count):\($0.flaggedCellIDs.count)"
+            "\($0.id.uuidString):\($0.name):\($0.activeObjectCount):\($0.excludedCellIDs.count):\($0.flaggedCellIDs.count):\($0.cellClasses.count)"
         }.joined(separator: ",")
         let spotPerCh = model.spotChannelThresholds.keys.sorted().map {
             "\($0)=\(String(format: "%.2f", model.spotChannelThresholds[$0] ?? model.spotProbThreshold))"
@@ -895,7 +897,9 @@ struct ExportStudioView: View {
         let sumKey = "\(sumCfg.grouping.rawValue)|\(sumMetrics)|\(sumCfg.includeGeometry)|\(sumCfg.includeIntensity)|\(sumCfg.includeSpots)|\(sumCh)"
         let activeFlaggedCount = model.activeMaskLayer?.flaggedCellIDs.count ?? 0
         let activeExcludedCount = model.activeMaskLayer?.excludedCellIDs.count ?? 0
-        return "\(previewDataKind.rawValue)|\(includeTidyLongFormROI)|\(model.roiMeasurements.count)|\(model.lastMaskStats?.objectCount ?? -1)|\(model.maskStatsScope.rawValue)|\(activeFlaggedCount)|\(activeExcludedCount)|\(String(format: "%.2f", model.spotOverlapRadiusPx))|\(model.cachedInlineSpotPSFResults.count)|\(model.lastColocalization?.pearsonR ?? -999)|\(model.lastParticleSummary?.particleCount ?? -1)|\(model.timeSeriesProfile?.frameCount ?? -1)|\(sumKey)|\(compartmentInputSignature)"
+        let activeClassifiedCount = model.activeMaskLayer?.cellClasses.count ?? 0
+        let counterNamesSig = (1...8).map { "\($0)=\(model.counterClassName(for: $0))" }.joined(separator: ",")
+        return "\(previewDataKind.rawValue)|\(includeTidyLongFormROI)|\(model.roiMeasurements.count)|\(model.lastMaskStats?.objectCount ?? -1)|\(model.maskStatsScope.rawValue)|\(activeFlaggedCount)|\(activeExcludedCount)|\(activeClassifiedCount)|\(counterNamesSig)|\(String(format: "%.2f", model.spotOverlapRadiusPx))|\(model.cachedInlineSpotPSFResults.count)|\(model.lastColocalization?.pearsonR ?? -999)|\(model.lastParticleSummary?.particleCount ?? -1)|\(model.timeSeriesProfile?.frameCount ?? -1)|\(sumKey)|\(compartmentInputSignature)"
     }
 
     var body: some View {
@@ -4881,7 +4885,8 @@ struct ExportStudioView: View {
                     spotCurationVersion: input.spotCurationVersion,
                     spotChannelThresholds: input.spotChannelThresholds,
                     partnerTransform: input.partnerTransform,
-                    partnerTransformSummary: input.partnerTransformSummary
+                    partnerTransformSummary: input.partnerTransformSummary,
+                    counterClassNames: input.counterClassNames
                 )
 
                 let avail = DataStatsExporter.availability(for: resolvedInput, selection: selection)
@@ -6224,6 +6229,7 @@ struct ExportStudioView: View {
             return model.lastColocalization.map { [$0] } ?? []
         }()
         let cellCounters = model.cellCounterSummaries
+        let counterClassNamesSnap = model.counterClassNames
         let partnerTransform = model.activePartnerSamplingTransform
         let partnerTransformSummary: String? = partner != nil ? partnerTransform.summaryDescription : nil
         let activeSpots = dataInput?.spots ?? []
@@ -6456,7 +6462,9 @@ struct ExportStudioView: View {
                                 spots: activeSpots.isEmpty ? nil : activeSpots,
                                 excludedIDs: layer.excludedCellIDs,
                                 flaggedIDs: layer.flaggedCellIDs,
-                                backgroundMeanByChannel: bgParam
+                                backgroundMeanByChannel: bgParam,
+                                cellClasses: layer.cellClasses,
+                                counterClassNames: counterClassNamesSnap
                             )
                         }
                         return MaskStatsEngine.extract(
@@ -6467,7 +6475,9 @@ struct ExportStudioView: View {
                             spots: activeSpots.isEmpty ? nil : activeSpots,
                             excludedIDs: layer.excludedCellIDs,
                             flaggedIDs: layer.flaggedCellIDs,
-                            backgroundMeanByChannel: bgParam
+                            backgroundMeanByChannel: bgParam,
+                            cellClasses: layer.cellClasses,
+                            counterClassNames: counterClassNamesSnap
                         )
                     }()
 

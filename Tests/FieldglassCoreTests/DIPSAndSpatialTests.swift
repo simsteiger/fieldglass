@@ -3106,5 +3106,149 @@ struct DIPSStackTests {
         #expect(abs(reopenedCropSpots[0].yPx - 700.0) < 1e-3)
         #expect(reopenedCropSpots[0].peakIntensity == 35_000)
     }
+
+    @Test func cellposeFociClippedLog1pDriverDisablesAutoNormalizeAndClipsToUnitRange() throws {
+        let url = URL(fileURLWithPath: "/tmp/foci_test_637nm.tif")
+        let pixels = [UInt16](repeating: 500, count: 16 * 16)
+        let meta = TIFFMetadata(
+            width: 16, height: 16, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false, ifdOffset: 0, imageDescription: nil
+        )
+        let ch = LoadedChannel(
+            index: 0,
+            label: "637 nm",
+            wavelengthNm: 637,
+            plane: TIFFPlane(url: url, metadata: meta, pixels: pixels),
+            stats: HistogramMath.computeStats(pixels: pixels),
+            rawSiblingURL: nil,
+            rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, tint: .magenta)
+        )
+        let bundle = ChannelBundle(
+            title: "foci_test",
+            sourceDirectory: url.deletingLastPathComponent(),
+            width: 16,
+            height: 16,
+            channels: [ch]
+        )
+        let cfg = CellposeRunConfig(
+            modelNameOrPath: "cpsam",
+            layerName: "Foci",
+            primaryChannelIndex: 0,
+            secondaryChannelIndex: nil,
+            diameterPx: 8,
+            flowThreshold: 0.80,
+            cellprobThreshold: -1.5,
+            minSizePx: 5,
+            intensityScaling: .log
+        )
+        let spec = CellposeRunner.buildSpec(bundle: bundle, config: cfg)
+        let (scriptURL, specURL) = try CellposeRunner.prepareExecutionFiles(spec: spec)
+        defer {
+            try? FileManager.default.removeItem(at: scriptURL)
+            try? FileManager.default.removeItem(at: specURL)
+        }
+        let script = try String(contentsOf: scriptURL, encoding: .utf8)
+        #expect(script.contains(#"if intensity_scaling in ("display", "log"):"#))
+        #expect(script.contains(#"eval_kwargs["normalize"] = False"#))
+        #expect(script.contains("np.percentile(lg_nz, [5, 99.5])"))
+        #expect(script.contains("np.clip((lg - lo) / (hi - lo), 0.0, 1.0).astype(np.float32)"))
+        #expect(script.contains("hi = float(np.max(lg))"))
+        #expect(script.contains("Diam = 8 px, Flow = 0.80, Cellprob = -1.5, Scaling = Log (log1p)"))
+    }
+
+    @Test func cellCounterMaskClassesSummariesTSVExporterAndCodableRoundTrip() throws {
+        // 1. Mixed point ROI + maskCellClasses + excludedCellIDs + customClassNames + clamping (99 -> 8)
+        let pointROI = ImageJROI.cellCounter(
+            classIndex: 1,
+            points: [CGPoint(x: 4, y: 4), CGPoint(x: 8, y: 8)]
+        )
+        let summaries = ImageJROI.summarizeCellCounter(
+            rois: [pointROI],
+            maskCellClasses: [1: 1, 2: 1, 3: 2, 4: 2, 5: 3, 6: 99],
+            excludedCellIDs: [2, 5],
+            customClassNames: [1: "Positive", 2: "Negative"]
+        )
+        #expect(summaries.map(\.classIndex) == [1, 2, 8])
+        #expect(summaries.map(\.name) == ["Positive", "Negative", "Class 8"])
+        #expect(summaries.map(\.count) == [3, 2, 1])
+        #expect(abs(summaries[0].fractionOfTotal - 0.5) < 1e-9)
+        #expect(abs(summaries[1].fractionOfTotal - (2.0 / 6.0)) < 1e-9)
+        #expect(abs(summaries[2].fractionOfTotal - (1.0 / 6.0)) < 1e-9)
+
+        // 2. formatCellCounterTSV(summaries:)
+        let tsv = ImageJROI.formatCellCounterTSV(summaries: summaries)
+        #expect(tsv.contains("Class\tName\tCount\tFraction\tPercent"))
+        #expect(tsv.contains("1\tPositive\t3\t0.5000\t50.00"))
+        #expect(tsv.contains("2\tNegative\t2\t0.3333\t33.33"))
+        #expect(tsv.contains("8\tClass 8\t1\t0.1667\t16.67"))
+
+        // 3. SavedMaskLayerRecord cellClasses Codable JSON round-trip (clean JSON object keys + legacy nil)
+        let original = SavedMaskLayerRecord(
+            name: "Nuclei",
+            source: .cellposeSAM,
+            relativePath: "masks/01_nuclei_mask.tif",
+            objectCount: 6,
+            cellClasses: [1: 1, 3: 2, 6: 8]
+        )
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        let jsonData = try enc.encode(original)
+        let jsonObj = try #require(try JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
+        let encodedClasses = try #require(jsonObj["cellClasses"] as? [String: Int])
+        #expect(encodedClasses == ["1": 1, "3": 2, "6": 8])
+        let decoded = try JSONDecoder().decode(SavedMaskLayerRecord.self, from: jsonData)
+        #expect(decoded == original)
+        #expect(decoded.cellClasses == [1: 1, 3: 2, 6: 8])
+
+        let legacyJSON = Data(#"{"name":"Legacy","source":"DIPS","objectCount":2,"isVisible":true,"colorARGB":4281652121}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(SavedMaskLayerRecord.self, from: legacyJSON)
+        #expect(decodedLegacy.cellClasses == nil)
+
+        // 4. DataStatsExporter includes `cell_class` column when classified and omits it when unclassified
+        let w = 8, h = 8
+        let url = URL(fileURLWithPath: "/tmp/cc_export_test.tif")
+        let meta = TIFFMetadata(
+            width: w, height: h, bitsPerSample: 16, samplesPerPixel: 1,
+            compression: 1, photometricInterpretation: 1, isBigEndian: false, ifdOffset: 0, imageDescription: nil
+        )
+        let imgPx = [UInt16](repeating: 1000, count: w * h)
+        var maskPx = [UInt16](repeating: 0, count: w * h)
+        maskPx[1 * w + 1] = 1
+        maskPx[1 * w + 2] = 1
+        maskPx[5 * w + 5] = 2
+        maskPx[5 * w + 6] = 2
+        let ch = LoadedChannel(
+            index: 0, label: "488 nm", wavelengthNm: 488,
+            plane: TIFFPlane(url: url, metadata: meta, pixels: imgPx),
+            stats: HistogramMath.computeStats(pixels: imgPx),
+            rawSiblingURL: nil, rawPlane: nil,
+            display: ChannelDisplaySettings(blackPoint: 0, whitePoint: 65535, tint: .green)
+        )
+        let bundle = ChannelBundle(title: "cc_export", sourceDirectory: url.deletingLastPathComponent(), width: w, height: h, channels: [ch])
+        let maskPlane = TIFFPlane(url: url, metadata: meta, pixels: maskPx)
+
+        let classifiedLayer = SegmentationMaskLayer(
+            name: "Cells", source: .cellposeSAM, plane: maskPlane, objectCount: 2, cellClasses: [1: 1]
+        )
+        let classifiedInput = DataExportInput(
+            bundle: bundle, maskLayers: [classifiedLayer], counterClassNames: [1: "Positive"]
+        )
+        let classifiedCSV = try #require(DataStatsExporter.formatDataset(
+            kind: .maskObjectStats, input: classifiedInput, selection: DataExportSelection(), delimiter: ","
+        ))
+        let classifiedLines = classifiedCSV.split(separator: "\n")
+        #expect(classifiedLines.count == 3)
+        #expect(classifiedLines[0].contains("cell_class"))
+        #expect(classifiedLines[1].contains("Positive"))
+        #expect(!classifiedLines[2].contains("Positive"))
+
+        let unclassifiedLayer = SegmentationMaskLayer(name: "Cells", source: .cellposeSAM, plane: maskPlane, objectCount: 2)
+        let unclassifiedInput = DataExportInput(bundle: bundle, maskLayers: [unclassifiedLayer])
+        let unclassifiedCSV = try #require(DataStatsExporter.formatDataset(
+            kind: .maskObjectStats, input: unclassifiedInput, selection: DataExportSelection(), delimiter: ","
+        ))
+        #expect(!unclassifiedCSV.contains("cell_class"))
+    }
 }
 

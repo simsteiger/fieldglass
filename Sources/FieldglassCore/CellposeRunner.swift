@@ -610,7 +610,16 @@ def main():
         if intensity_scaling == "log":
             nz = arr[arr > 0]
             p1 = float(np.percentile(nz, 1)) if nz.size else 0.0
-            return np.where(arr > 0, np.log1p(np.maximum(0.0, arr - p1)), 0.0).astype(np.float32)
+            lg = np.where(arr > 0, np.log1p(np.maximum(0.0, arr - p1)), 0.0).astype(np.float32)
+            lg_nz = lg[arr > 0]
+            if not lg_nz.size:
+                return lg
+            lo, hi = [float(v) for v in np.percentile(lg_nz, [5, 99.5])]
+            if hi <= lo + 1e-6:
+                hi = float(np.max(lg))
+            if hi <= lo + 1e-6:
+                return np.zeros_like(lg, dtype=np.float32)
+            return np.clip((lg - lo) / (hi - lo), 0.0, 1.0).astype(np.float32)
         if intensity_scaling == "display":
             bp = ch_info.get("displayBlack")
             wp = ch_info.get("displayWhite")
@@ -659,7 +668,7 @@ def main():
         cellprob_threshold=cp_thr,
         min_size=min_size,
     )
-    if intensity_scaling == "display":
+    if intensity_scaling in ("display", "log"):
         eval_kwargs["normalize"] = False
     if not is_v4:
         eval_kwargs["channels"] = cp_channels
@@ -695,7 +704,7 @@ def main():
             print(
                 f"[Fieldglass Cellpose]   Hint: 0 objects ({cp_str}; p1={p1:.0f}, p50={p50:.0f}, p99={p99:.0f}). "
                 f"With Diam=auto, CellposeSAM runs at ~30 px cell scale; for small foci (6–15 px), "
-                f"set Diam = 8–15 px (upscales the crop), Flow = 0.80, Cellprob = -1.0, and Scaling = Linear or Display (B/W/γ), "
+                f"set Diam = 8 px, Flow = 0.80, Cellprob = -1.5, Scaling = Log (log1p) (Foci / Small preset), "
                 f"or use Spots (⇧⌘O) / GPU Threshold (⇧⌘T).",
                 flush=True,
             )

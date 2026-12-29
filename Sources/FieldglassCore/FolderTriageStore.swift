@@ -10,17 +10,20 @@ public struct FOVTriageEntry: Codable, Equatable, Sendable {
     public var flag: FOVTriageFlag = .none
     public var rating: Int = 0          // 0...5 stars
     public var condition: String? = nil // e.g. "Control", "Treated", "KO"
+    public var replicate: String? = nil // e.g. "Rep1", "Exp1", "Well A01"
     public var notes: String? = nil
 
     public init(
         flag: FOVTriageFlag = .none,
         rating: Int = 0,
         condition: String? = nil,
-        notes: String? = nil
+        notes: String? = nil,
+        replicate: String? = nil
     ) {
         self.flag = flag
         self.rating = min(5, max(0, rating))
         self.condition = condition
+        self.replicate = replicate
         self.notes = notes
     }
 
@@ -30,6 +33,7 @@ public struct FOVTriageEntry: Codable, Equatable, Sendable {
         let rawRating = try container.decodeIfPresent(Int.self, forKey: .rating) ?? 0
         self.rating = min(5, max(0, rawRating))
         self.condition = try container.decodeIfPresent(String.self, forKey: .condition)
+        self.replicate = try container.decodeIfPresent(String.self, forKey: .replicate)
         self.notes = try container.decodeIfPresent(String.self, forKey: .notes)
     }
 
@@ -37,6 +41,7 @@ public struct FOVTriageEntry: Codable, Equatable, Sendable {
         flag == .none
             && rating == 0
             && (condition?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            && (replicate?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             && (notes?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 }
@@ -199,6 +204,145 @@ public enum FolderTriageStore {
         return "Default"
     }
 
+    /// Infers a canonical biological replicate, experiment, plate, batch, or well identifier
+    /// from parent directory components (between `folderURL` and `url`) and filename stem tokens.
+    ///
+    /// Recognizes explicit experiment/replicate tokens (`exp1`, `experiment_2`, `rep1`, `br2`,
+    /// `biol_rep3`, `replicate-4`, `batch1`, `plate2`) and well identifiers (`well_a01`, `WellB4`,
+    /// or standalone 96-well tokens `A01`–`H12`). Combines experiment/plate with replicate/well
+    /// concisely (e.g. `"Exp1 · A01"`), or returns a single canonical tag (`"Rep1"`, `"Exp2"`,
+    /// `"Well A01"`). Pure FOV/position/tile tokens (`fov01`, `pos02`, `site3`, `tile04`, `xy01`,
+    /// `s01`) are never treated as biological replicates; returns `nil` when none are present.
+    public static func inferReplicate(for url: URL, relativeTo folderURL: URL? = nil) -> String? {
+        var segments: [String] = []
+        if let folderURL {
+            segments.append(contentsOf: relativeParentDirectories(for: url, relativeTo: folderURL))
+        }
+        let stem = stripMicroscopyExtensions(from: url.lastPathComponent)
+        if !stem.isEmpty {
+            segments.append(stem)
+        }
+        guard !segments.isEmpty else { return nil }
+
+        var experimentTag: String? = nil // Exp#, Batch#
+        var plateTag: String? = nil      // Plate#
+        var repTag: String? = nil        // Rep#, BR#
+        var wellCode: String? = nil      // e.g. "A01", "B04", "C12"
+
+        for segment in segments {
+            let tokens = splitAlphanumericTokens(segment)
+            var idx = 0
+            while idx < tokens.count {
+                let raw = tokens[idx]
+                let lower = raw.lowercased()
+
+                // 2- or 3-token: "biol" / "biological" + "rep" / "replicate" (+ digits)
+                if (lower == "biol" || lower == "bio" || lower == "biological"),
+                   idx + 1 < tokens.count {
+                    let nextLower = tokens[idx + 1].lowercased()
+                    if (nextLower == "rep" || nextLower == "replicate"),
+                       idx + 2 < tokens.count,
+                       let num = parseReplicateIndex(tokens[idx + 2]) {
+                        if repTag == nil { repTag = "Rep\(num)" }
+                        idx += 3
+                        continue
+                    }
+                    if let num = matchPrefixDigits(nextLower, prefixes: ["replicate", "rep"]) {
+                        if repTag == nil { repTag = "Rep\(num)" }
+                        idx += 2
+                        continue
+                    }
+                }
+
+                // 2-token: "exp"/"experiment" + digits
+                if (lower == "exp" || lower == "experiment"),
+                   idx + 1 < tokens.count,
+                   let num = parseReplicateIndex(tokens[idx + 1]) {
+                    if experimentTag == nil { experimentTag = "Exp\(num)" }
+                    idx += 2
+                    continue
+                }
+
+                // 2-token: "batch" + digits
+                if lower == "batch",
+                   idx + 1 < tokens.count,
+                   let num = parseReplicateIndex(tokens[idx + 1]) {
+                    if experimentTag == nil { experimentTag = "Batch\(num)" }
+                    idx += 2
+                    continue
+                }
+
+                // 2-token: "plate" + digits
+                if lower == "plate",
+                   idx + 1 < tokens.count,
+                   let num = parseReplicateIndex(tokens[idx + 1]) {
+                    if plateTag == nil { plateTag = "Plate\(num)" }
+                    idx += 2
+                    continue
+                }
+
+                // 2-token: "rep"/"replicate"/"biolrep" + digits
+                if (lower == "rep" || lower == "replicate" || lower == "biolrep"),
+                   idx + 1 < tokens.count,
+                   let num = parseReplicateIndex(tokens[idx + 1]) {
+                    if repTag == nil { repTag = "Rep\(num)" }
+                    idx += 2
+                    continue
+                }
+
+                // 2-token: "br" + digits
+                if lower == "br",
+                   idx + 1 < tokens.count,
+                   let num = parseReplicateIndex(tokens[idx + 1]) {
+                    if repTag == nil { repTag = "BR\(num)" }
+                    idx += 2
+                    continue
+                }
+
+                // 2-token: "well" + [a-h]\d{1,2} (case-insensitive)
+                if lower == "well",
+                   idx + 1 < tokens.count,
+                   let parsedWell = parseExplicitWellCode(tokens[idx + 1]) {
+                    if wellCode == nil { wellCode = parsedWell }
+                    idx += 2
+                    continue
+                }
+
+                // 1-token matches
+                if let num = matchPrefixDigits(lower, prefixes: ["experiment", "exp"]) {
+                    if experimentTag == nil { experimentTag = "Exp\(num)" }
+                } else if let num = matchPrefixDigits(lower, prefixes: ["batch"]) {
+                    if experimentTag == nil { experimentTag = "Batch\(num)" }
+                } else if let num = matchPrefixDigits(lower, prefixes: ["plate"]) {
+                    if plateTag == nil { plateTag = "Plate\(num)" }
+                } else if let num = matchPrefixDigits(lower, prefixes: ["biolrep", "replicate", "rep"]) {
+                    if repTag == nil { repTag = "Rep\(num)" }
+                } else if let num = matchPrefixDigits(lower, prefixes: ["br"]) {
+                    if repTag == nil { repTag = "BR\(num)" }
+                } else if lower.hasPrefix("well"),
+                          let parsedWell = parseExplicitWellCode(String(raw.dropFirst(4))) {
+                    if wellCode == nil { wellCode = parsedWell }
+                } else if let standaloneWell = parseStandalone96WellCode(raw) {
+                    if wellCode == nil { wellCode = standaloneWell }
+                }
+
+                idx += 1
+            }
+        }
+
+        var parts: [String] = []
+        if let exp = experimentTag { parts.append(exp) }
+        if let plate = plateTag { parts.append(plate) }
+        if let rep = repTag { parts.append(rep) }
+        if let well = wellCode {
+            if parts.isEmpty {
+                return "Well \(well)"
+            }
+            parts.append(well)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     // MARK: - Subfolder & Filename Token Parsing
 
     private static let compoundExtensions: [String] = [
@@ -230,6 +374,86 @@ public enum FolderTriageStore {
         "alexa488", "alexa568", "alexa647", "bf", "brightfield", "trans",
         "dic", "phase", "ph", "cp"
     ]
+
+    private static func relativeParentDirectories(for url: URL, relativeTo folderURL: URL) -> [String] {
+        let baseComponents = folderURL.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        let parentComponents = url.standardizedFileURL.resolvingSymlinksInPath().deletingLastPathComponent().pathComponents
+        guard parentComponents.count > baseComponents.count else { return [] }
+        for i in 0..<baseComponents.count {
+            if parentComponents[i] != baseComponents[i] { return [] }
+        }
+        return parentComponents.dropFirst(baseComponents.count).compactMap { dir in
+            let trimmed = dir.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix(".") else { return nil }
+            return trimmed
+        }
+    }
+
+    private static func splitAlphanumericTokens(_ text: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        for ch in text {
+            if ch == "_" || ch == "-" || ch == " " || ch == "\t" || ch == "." || ch == "/" || ch == "(" || ch == ")" || ch == "[" || ch == "]" {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty {
+            tokens.append(current)
+        }
+        return tokens
+    }
+
+    private static func parseReplicateIndex(_ token: String) -> Int? {
+        guard !token.isEmpty, token.count <= 4,
+              token.allSatisfy({ $0.isASCII && $0.isNumber }),
+              !isDateOrTimestampToken(token),
+              let val = Int(token), val >= 0 else {
+            return nil
+        }
+        return val
+    }
+
+    private static func matchPrefixDigits(_ lowerToken: String, prefixes: [String]) -> Int? {
+        for prefix in prefixes where lowerToken.hasPrefix(prefix) {
+            let suffix = String(lowerToken.dropFirst(prefix.count))
+            if let num = parseReplicateIndex(suffix) {
+                return num
+            }
+        }
+        return nil
+    }
+
+    private static func parseExplicitWellCode(_ token: String) -> String? {
+        guard token.count == 2 || token.count == 3 else { return nil }
+        guard let first = token.first, first.isASCII else { return nil }
+        let upperRow = String(first).uppercased()
+        guard upperRow >= "A" && upperRow <= "H" else { return nil }
+        let digits = String(token.dropFirst())
+        guard !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let col = Int(digits), (1...24).contains(col) else {
+            return nil
+        }
+        let colStr = col < 10 ? "0\(col)" : "\(col)"
+        return "\(upperRow)\(colStr)"
+    }
+
+    private static func parseStandalone96WellCode(_ rawToken: String) -> String? {
+        guard rawToken.count == 3 else { return nil }
+        let chars = Array(rawToken)
+        let row = chars[0]
+        guard row.isASCII && row >= "A" && row <= "H" else { return nil }
+        let digits = String(chars[1...2])
+        guard digits.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let col = Int(digits), (1...12).contains(col) else {
+            return nil
+        }
+        return "\(row)\(digits)"
+    }
 
     private static func meaningfulRelativeSubfolder(for url: URL, relativeTo folderURL: URL) -> String? {
         let baseComponents = folderURL.standardizedFileURL.resolvingSymlinksInPath().pathComponents

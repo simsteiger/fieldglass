@@ -57,6 +57,14 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
     public let modelLabel: String?
     public let excludedCellIDs: [UInt32]?
     public let flaggedCellIDs: [UInt32]?
+    /// Multi-Class Cell Counter assignments (`cellID -> counterClass 1...8`), serialized as string-keyed JSON object.
+    public let cellClasses: [UInt32: Int]?
+
+    private enum CodingKeys: String, CodingKey {
+        case layerID, name, source, relativePath, externalPath
+        case objectCount, isVisible, colorARGB, roiScopeLabel, modelLabel
+        case excludedCellIDs, flaggedCellIDs, cellClasses
+    }
 
     public init(
         name: String,
@@ -70,7 +78,8 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         modelLabel: String? = nil,
         excludedCellIDs: [UInt32]? = nil,
         flaggedCellIDs: [UInt32]? = nil,
-        layerID: UUID? = nil
+        layerID: UUID? = nil,
+        cellClasses: [UInt32: Int]? = nil
     ) {
         self.layerID = layerID
         self.name = name
@@ -84,6 +93,7 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         self.modelLabel = modelLabel
         self.excludedCellIDs = excludedCellIDs
         self.flaggedCellIDs = flaggedCellIDs
+        self.cellClasses = cellClasses
     }
 
     public init(from decoder: Decoder) throws {
@@ -100,6 +110,42 @@ public struct SavedMaskLayerRecord: Codable, Sendable, Equatable {
         modelLabel = try c.decodeIfPresent(String.self, forKey: .modelLabel)
         excludedCellIDs = try c.decodeIfPresent([UInt32].self, forKey: .excludedCellIDs)
         flaggedCellIDs = try c.decodeIfPresent([UInt32].self, forKey: .flaggedCellIDs)
+        if c.contains(.cellClasses), try !c.decodeNil(forKey: .cellClasses) {
+            if let rawMap = try? c.decode([String: Int].self, forKey: .cellClasses) {
+                var parsed: [UInt32: Int] = [:]
+                parsed.reserveCapacity(rawMap.count)
+                for (k, v) in rawMap {
+                    if let id = UInt32(k) {
+                        parsed[id] = v
+                    }
+                }
+                cellClasses = parsed
+            } else {
+                cellClasses = try c.decode([UInt32: Int].self, forKey: .cellClasses)
+            }
+        } else {
+            cellClasses = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(layerID, forKey: .layerID)
+        try c.encode(name, forKey: .name)
+        try c.encode(source, forKey: .source)
+        try c.encodeIfPresent(relativePath, forKey: .relativePath)
+        try c.encodeIfPresent(externalPath, forKey: .externalPath)
+        try c.encode(objectCount, forKey: .objectCount)
+        try c.encode(isVisible, forKey: .isVisible)
+        try c.encode(colorARGB, forKey: .colorARGB)
+        try c.encodeIfPresent(roiScopeLabel, forKey: .roiScopeLabel)
+        try c.encodeIfPresent(modelLabel, forKey: .modelLabel)
+        try c.encodeIfPresent(excludedCellIDs, forKey: .excludedCellIDs)
+        try c.encodeIfPresent(flaggedCellIDs, forKey: .flaggedCellIDs)
+        if let cellClasses {
+            let stringKeyed = Dictionary(uniqueKeysWithValues: cellClasses.map { (String($0.key), $0.value) })
+            try c.encode(stringKeyed, forKey: .cellClasses)
+        }
     }
 }
 
@@ -590,7 +636,8 @@ public struct FieldglassProjectSession: Codable, Sendable, Equatable {
                         modelLabel: layer.modelLabel,
                         excludedCellIDs: layer.excludedCellIDs.isEmpty ? nil : layer.excludedCellIDs.sorted(),
                         flaggedCellIDs: layer.flaggedCellIDs.isEmpty ? nil : layer.flaggedCellIDs.sorted(),
-                        layerID: layer.id
+                        layerID: layer.id,
+                        cellClasses: layer.cellClasses.isEmpty ? nil : layer.cellClasses
                     ))
                 }
             }

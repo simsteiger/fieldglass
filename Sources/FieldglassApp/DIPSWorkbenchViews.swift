@@ -583,9 +583,9 @@ struct CellInspectorCard: View {
                 Spacer(minLength: 0)
             }
 
-            // Consolidated borderless ghost curation row (Flag, Hide, → ROI | red Erase)
+            // Consolidated borderless ghost curation row (Flag, Spotlight Flagged, Hide, → ROI | red Erase)
             Rectangle().fill(Darkroom.hairline).frame(height: 1)
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Button {
                     model.toggleFlagMaskCell(cid32)
                 } label: {
@@ -595,6 +595,21 @@ struct CellInspectorCard: View {
                 .buttonStyle(DarkroomButtonStyle(compact: true, active: isFlagged, ghost: !isFlagged))
                 .fixedSize()
                 .help("Mark Cell #\(id32) for review or batch hiding")
+
+                if model.activeMaskFlaggedCount > 0 {
+                    let flaggedTotal = model.activeMaskFlaggedCount
+                    DarkroomTogglePill(
+                        nil,
+                        systemImage: "flag.circle.fill",
+                        isOn: model.isHighlightingFlaggedCells,
+                        activeTint: Darkroom.amber,
+                        compact: true,
+                        helpText: "Spotlight all \(flaggedTotal) flagged cell\(flaggedTotal == 1 ? "" : "s") on the canvas"
+                    ) {
+                        model.toggleFlaggedCellHighlight()
+                    }
+                    .fixedSize()
+                }
 
                 Button {
                     model.toggleExcludeMaskCell(cid32)
@@ -616,7 +631,7 @@ struct CellInspectorCard: View {
                 .fixedSize()
                 .help("Trace exact contour of Cell #\(id32) into ROI Manager")
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
 
                 Button {
                     model.eraseMaskCellPermanently(cid32)
@@ -631,7 +646,7 @@ struct CellInspectorCard: View {
             }
         }
         .padding(11)
-        .frame(width: 316, alignment: .leading)
+        .frame(width: 332, alignment: .leading)
         .canvasHUDShell(cornerRadius: 10)
     }
 
@@ -1519,7 +1534,7 @@ struct DIPSRunnerSheet: View {
                     .help("Cellpose v3 Cyto3 (Membrane + Nuclear channels)")
                 Button("Foci / Small") { session.applyCellposePreset("foci", bundle: model.bundle) }
                     .buttonStyle(DarkroomButtonStyle(compact: true, active: isFociPreset))
-                    .help("CellposeSAM tuned for small foci / puncta: Diam = 10 px (upscales small features), Flow = 0.80, Cellprob = -1.0, Min = 5 px, Linear scaling")
+                    .help("CellposeSAM tuned for small foci / puncta: Diam = 8 px (3.75× upscale), Flow = 0.80, Cellprob = -1.5, Min = 5 px, clipped Log (log1p) scaling")
                 Spacer(minLength: 4)
                 Button { chooseCustomCellposeModel() } label: {
                     Label("Custom Model…", systemImage: "folder.badge.plus")

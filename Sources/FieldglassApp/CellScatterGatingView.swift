@@ -734,7 +734,18 @@ struct ScatterPreparedData: Sendable {
         return ids
     }
 
-    func nearestPoint(to location: CGPoint, in rect: CGRect, maxDistance: CGFloat = 12) -> ScatterPoint? {
+    /// Shared subsampling stride used by BOTH scatter rendering and hit-testing so every
+    /// drawn dot is guaranteed clickable (zero stride coprimality misses at >25k cells).
+    static func renderStride(for pointCount: Int) -> Int {
+        pointCount > 25_000 ? max(1, pointCount / 25_000) : 1
+    }
+
+    func nearestPoint(
+        to location: CGPoint,
+        in rect: CGRect,
+        maxDistance: CGFloat = 12,
+        prioritizeIDs: Set<UInt32> = []
+    ) -> ScatterPoint? {
         guard !points.isEmpty, rect.width > 1, rect.height > 1 else { return nil }
         let xLo = xRange.lowerBound
         let xSpan = max(1e-9, xRange.upperBound - xLo)
@@ -750,7 +761,10 @@ struct ScatterPreparedData: Sendable {
 
         var bestDist2 = maxD2
         var best: ScatterPoint? = nil
-        let strideStep = points.count > 40_000 ? max(1, points.count / 40_000) : 1
+        let strideStep = Self.renderStride(for: points.count)
+
+        // 1. Check every rendered point first (exact same stride as ScatterPlotCanvasRenderer + always-drawn flagged/selected/hovered)
+        //    so clicking any visible dot always selects that exact visible dot.
         var idx = 0
         while idx < points.count {
             let p = points[idx]
@@ -764,6 +778,19 @@ struct ScatterPreparedData: Sendable {
                 best = p
             }
             idx += strideStep
+        }
+        if strideStep > 1 {
+            for p in points where p.isFlagged || prioritizeIDs.contains(p.id) {
+                let sx = rMinX + ((p.plotX - xLo) / xSpan) * rW
+                let sy = rMaxY - ((p.plotY - yLo) / ySpan) * rH
+                let dx = sx - tx
+                let dy = sy - ty
+                let d2 = dx * dx + dy * dy
+                if d2 <= bestDist2 {
+                    bestDist2 = d2
+                    best = p
+                }
+            }
         }
         return best
     }
@@ -913,7 +940,7 @@ private enum ScatterPlotCanvasRenderer {
             let dotRadius = dotDiameter * 0.5
             let activeAlpha: Double = n <= 2_500 ? 0.88 : (n <= 10_000 ? 0.72 : (n <= 25_000 ? 0.54 : 0.42))
             let ungatedAlpha: Double = n <= 6_000 ? 0.22 : (n <= 25_000 ? 0.16 : 0.12)
-            let strideStep = n > 25_000 ? max(1, n / 25_000) : 1
+            let strideStep = ScatterPreparedData.renderStride(for: n)
 
             let emerald = Color(hex: 0x2FA878)
             let cyan = Color(hex: 0x3AD4E8)
@@ -1161,11 +1188,6 @@ struct CellScatterGatingView: View {
                 rebuildPreparedData(autoResetGate: !hasInitializedAxes)
                 syncLiveCanvasGate()
             }
-            .onDisappear {
-                if model.gatedCellHighlightIDs != nil {
-                    model.setGatedCellHighlightIDs(nil)
-                }
-            }
     }
 
     private func attachDatasetObservers<V: View>(_ content: V) -> some View {
@@ -1369,19 +1391,35 @@ struct CellScatterGatingView: View {
         ]
 
         let isAllQuadrants = (activeQuadrant == .all)
-        let liveToggle = DarkroomSwitchToggle(
-            "Live Highlight on Canvas",
-            isOn: Binding(
-                get: { liveCanvasHighlight && !isAllQuadrants },
-                set: { liveCanvasHighlight = $0 }
-            ),
-            compact: true,
-            accent: isAllQuadrants ? Darkroom.tertiary : Color(hex: 0x2FA878),
-            helpText: isAllQuadrants
-                ? "Select a quadrant (Q1–Q4) to spotlight gated cells live on the canvas"
-                : "Spotlight gated cells live on the 60 fps Metal canvas while dimming non-gated cells"
-        )
-        .disabled(isAllQuadrants)
+        let liveToggle = HStack(spacing: 6) {
+            DarkroomSwitchToggle(
+                "Highlight on Canvas",
+                isOn: Binding(
+                    get: { liveCanvasHighlight && !isAllQuadrants },
+                    set: { liveCanvasHighlight = $0 }
+                ),
+                compact: true,
+                accent: isAllQuadrants ? Darkroom.tertiary : Color(hex: 0x2FA878),
+                helpText: isAllQuadrants
+                    ? "Select a quadrant (Q1–Q4) to spotlight gated cells live on the canvas"
+                    : "Spotlight gated cells live on the 60 fps Metal canvas (stays active even if Masks are off or Mask Manager closes)"
+            )
+            .disabled(isAllQuadrants)
+            .fixedSize()
+
+            if liveCanvasHighlight && !isAllQuadrants {
+                DarkroomSegmentedSwitch(
+                    options: AppModel.CellHighlightEmphasis.allCases.map { (value: $0, title: $0.title) },
+                    selection: Binding(
+                        get: { model.cellHighlightEmphasis },
+                        set: { model.setCellHighlightEmphasis($0) }
+                    ),
+                    compact: true,
+                    helpText: "Highlight visibility: Subtle outline, Vivid luminous border, or Spotlight (dims non-gated background)"
+                )
+                .fixedSize()
+            }
+        }
         .fixedSize()
 
         return ViewThatFits(in: .horizontal) {
@@ -1525,7 +1563,11 @@ struct CellScatterGatingView: View {
                     let handle = hitTestCrosshair(at: loc, gateX: gateX, gateY: gateY, plotRect: plotRect)
                     hoverHandle = handle
                     if handle == .none && plotRect.insetBy(dx: -8, dy: -8).contains(loc) {
-                        hoveredPoint = data.nearestPoint(to: loc, in: plotRect, maxDistance: 12)
+                        var prio = Set<UInt32>()
+                        let sel32 = model.activeSelectedCellID32
+                        if sel32 != 0 { prio.insert(sel32) }
+                        if let hid = hoveredPoint?.id { prio.insert(hid) }
+                        hoveredPoint = data.nearestPoint(to: loc, in: plotRect, maxDistance: 12, prioritizeIDs: prio)
                     } else {
                         hoveredPoint = nil
                     }
@@ -1567,7 +1609,11 @@ struct CellScatterGatingView: View {
                             let dx = value.location.x - dragStartLocation.x
                             let dy = value.location.y - dragStartLocation.y
                             if dx * dx + dy * dy <= 25 {
-                                if let hit = data.nearestPoint(to: value.location, in: plotRect, maxDistance: 14),
+                                var prio = Set<UInt32>()
+                                let sel32 = model.activeSelectedCellID32
+                                if sel32 != 0 { prio.insert(sel32) }
+                                if let hid = hoveredPoint?.id { prio.insert(hid) }
+                                if let hit = data.nearestPoint(to: value.location, in: plotRect, maxDistance: 14, prioritizeIDs: prio),
                                    stats.objects.indices.contains(hit.objectIndex) {
                                     model.zoomToMaskObject(stats.objects[hit.objectIndex])
                                 }
@@ -1844,14 +1890,15 @@ struct CellScatterGatingView: View {
 
     private func syncLiveCanvasGate() {
         guard liveCanvasHighlight, activeQuadrant != .all, !cachedData.points.isEmpty else {
-            if model.gatedCellHighlightIDs != nil {
-                model.setGatedCellHighlightIDs(nil)
+            if case .gate = model.cellHighlightSource {
+                model.clearCellHighlight()
             }
             return
         }
         let ids = cachedData.gatedCellIDs(for: activeQuadrant, xThresh: xThreshold, yThresh: yThreshold)
-        if model.gatedCellHighlightIDs != ids {
-            model.setGatedCellHighlightIDs(ids)
+        let src: AppModel.CellHighlightSource = .gate(activeQuadrant.rawValue)
+        if model.gatedCellHighlightIDs != ids || model.cellHighlightSource != src {
+            model.setGatedCellHighlightIDs(ids, source: src)
         }
     }
 

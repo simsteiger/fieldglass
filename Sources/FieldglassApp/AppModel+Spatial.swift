@@ -183,6 +183,10 @@ extension AppModel {
         if partnerLiveWarpMode == .landmarkTPS, activeWarpField == nil, let fit = lastAffineFit {
             return .affine(fit)
         }
+        if let b = bundle, let pb = compareBundle,
+           (!partnerNudge.isIdentity || b.width != pb.width || b.height != pb.height) {
+            return .manualNudge(partnerNudge)
+        }
         if !partnerNudge.isIdentity {
             return .manualNudge(partnerNudge)
         }
@@ -1357,10 +1361,10 @@ extension AppModel {
                 SIMD4<Float>(0, 0, 1, 0)
             )
         }
-        if partnerLiveWarpMode == .landmarkAffine, let inv = lastAffineFit?.inverseMatrix3x3 {
+        if partnerLiveWarpMode == .landmarkAffine, let inv = lastAffineFit?.inverseMatrix3x3PixelCenter {
             return inv
         }
-        if partnerLiveWarpMode == .landmarkTPS, activeWarpField == nil, let inv = lastAffineFit?.inverseMatrix3x3 {
+        if partnerLiveWarpMode == .landmarkTPS, activeWarpField == nil, let inv = lastAffineFit?.inverseMatrix3x3PixelCenter {
             return inv
         }
         let pW = Double(compareBundle?.width ?? b.width)
@@ -1379,7 +1383,7 @@ extension AppModel {
         if isPartnerWarpFieldActive, let field = activeWarpField {
             let pt = field.sampleMovingCoord(fixedX: Double(ip.x) - 0.5, fixedY: Double(ip.y) - 0.5)
             if pt.x.isFinite && pt.y.isFinite {
-                return CGPoint(x: pt.x, y: pt.y)
+                return CGPoint(x: pt.x + 0.5, y: pt.y + 0.5)
             }
         }
         let (r0, r1, r2) = partnerNudgeMatrix3x3()

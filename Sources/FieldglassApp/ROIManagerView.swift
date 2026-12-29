@@ -406,7 +406,7 @@ struct ROIManagerView: View {
                 compact: true,
                 helpText: model.isCellCounterMode
                     ? "Exit Multi-Class Cell Counter mode"
-                    : "Multi-Class Cell Counter: click canvas to tally classes 1–8 with live percentages"
+                    : "Multi-Class Cell Counter — classify segmented Cell Masks or place Points (1–8 switches class, ⌫ undoes)"
             ) {
                 let next = !model.isCellCounterMode
                 model.setCellCounterMode(next)
@@ -449,9 +449,12 @@ struct ROIManagerView: View {
     }
 
     private var cellCounterBar: some View {
-        let summaries = model.cellCounterSummaries
+        let summaries = model.activeCellCounterSummaries
         let byClass = Dictionary(uniqueKeysWithValues: summaries.map { ($0.classIndex, $0) })
         let total = summaries.reduce(0) { $0 + $1.count }
+        let isMaskTarget = (model.cellCounterTarget == .masks)
+        let activeMaskTotal = model.activeMaskLayer?.activeObjectCount ?? 0
+        let totalLabel = isMaskTarget ? "Σ \(total)/\(activeMaskTotal)" : "Σ \(total)"
 
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
@@ -459,6 +462,18 @@ struct ROIManagerView: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Darkroom.secondary)
                     .fixedSize()
+
+                DarkroomSegmentedSwitch(
+                    options: [(CellCounterTarget.masks, "Masks"), (CellCounterTarget.points, "Points")],
+                    selection: model.cellCounterTarget,
+                    compact: true,
+                    helpText: model.canClassifyMaskCells
+                        ? "Classify segmented Cell Masks or place freehand Points"
+                        : "Load or generate a segmentation mask to classify Cell Masks"
+                ) { target in
+                    model.setCellCounterTarget(target)
+                }
+                .fixedSize()
 
                 let visibleClasses = Array(Set([1, 2, 3, 4] + summaries.map(\.classIndex) + [model.activeCounterClass])).sorted()
                 ForEach(visibleClasses, id: \.self) { cls in
@@ -578,26 +593,27 @@ struct ROIManagerView: View {
 
                 Divider().frame(height: 15).overlay(Darkroom.hairline)
 
-                Text(verbatim: "Σ \(total)")
+                Text(verbatim: totalLabel)
                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(Darkroom.secondary)
                     .fixedSize()
 
                 Button {
-                    let csv = ImageJROI.formatCellCounterCSV(rois: model.managedROIs)
+                    let tsv = ImageJROI.formatCellCounterTSV(summaries: summaries)
+                    let unit = isMaskTarget ? "cells" : "marks"
                     ClipboardAndSaveHelper.copyText(
-                        csv,
-                        status: "Copied cell counter CSV (\(total) marks)",
+                        tsv,
+                        status: "Copied cell counter TSV (\(total) \(unit))",
                         model: model
                     )
                 } label: {
-                    Label("Copy CSV", systemImage: "doc.on.clipboard")
+                    Label("Copy TSV", systemImage: "doc.on.clipboard")
                 }
                 .buttonStyle(DarkroomButtonStyle(compact: true))
                 .disabled(total == 0)
                 .fixedSize()
-                .help("Copy cell counter class counts & percentages as CSV")
+                .help("Copy cell counter class counts & percentages as TSV")
 
                 Button {
                     showCounterClearPopover.toggle()
@@ -1826,16 +1842,16 @@ struct ROIManagerView: View {
                         sortNumber: ch.stdDev
                     ),
                     "min": ScientificCellContent(
-                        Fmt.grouped(ch.minValue),
+                        formatCalibratedIntensity(ch.minPhysical, raw: ch.minValue),
                         textColor: Darkroom.secondary,
                         isMonospaced: true,
-                        sortNumber: Double(ch.minValue)
+                        sortNumber: ch.minPhysical
                     ),
                     "max": ScientificCellContent(
-                        Fmt.grouped(ch.maxValue),
+                        formatCalibratedIntensity(ch.maxPhysical, raw: ch.maxValue),
                         textColor: Darkroom.secondary,
                         isMonospaced: true,
-                        sortNumber: Double(ch.maxValue)
+                        sortNumber: ch.maxPhysical
                     ),
                     "intDen": ScientificCellContent(
                         Fmt.grouped(Int(ch.intDen.rounded())),
@@ -1903,6 +1919,27 @@ struct ROIManagerView: View {
         return (columns, rows, entryByRowID)
     }
 
+    private func formatCalibratedIntensity(_ physical: Double, raw: UInt16) -> String {
+        guard physical.isFinite else { return Fmt.grouped(raw) }
+        let nearest = physical.rounded()
+        if abs(physical - nearest) < 1e-4 && abs(nearest) < Double(Int.max / 2) {
+            return Fmt.grouped(Int(nearest))
+        }
+        return Fmt.groupedDecimal(physical, decimals: 2)
+    }
+
+    private func formatCalibratedIntensityCSV(_ physical: Double, raw: UInt16) -> String {
+        guard physical.isFinite else { return String(raw) }
+        if abs(physical - Double(raw)) > 1e-6 {
+            let nearest = physical.rounded()
+            if abs(physical - nearest) < 1e-6 && abs(nearest) < 1e12 {
+                return String(Int64(nearest))
+            }
+            return String(format: "%.4f", physical)
+        }
+        return String(raw)
+    }
+
     private func formatSortedROIMeasurementRows(
         _ entries: [ROIMeasurementTableEntry],
         delimiter: String
@@ -1959,8 +1996,8 @@ struct ROIManagerView: View {
                 String(format: "%.3f", ch.mean),
                 String(format: "%.3f", ch.stdDev),
                 String(format: "%.1f", ch.median),
-                String(ch.minValue),
-                String(ch.maxValue),
+                formatCalibratedIntensityCSV(ch.minPhysical, raw: ch.minValue),
+                formatCalibratedIntensityCSV(ch.maxPhysical, raw: ch.maxValue),
                 String(format: "%.2f", ch.intDen),
                 String(format: "%.0f", ch.rawIntDen),
             ]

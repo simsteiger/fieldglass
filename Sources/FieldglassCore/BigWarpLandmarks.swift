@@ -158,7 +158,7 @@ public struct Affine2DFitResult: Sendable, Equatable {
         return (mx, my)
     }
 
-    /// 3×3 inverse affine rows (`fixed (fx, fy, 1) -> moving (mx, my, 1)`) ready for 60 fps Metal GPU compositing.
+    /// 3×3 inverse affine rows (`fixed (fx, fy, 1) -> moving (mx, my, 1)`) in pixel-index space.
     public var inverseMatrix3x3: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)? {
         let det = a * d - b * c
         guard det.isFinite, abs(det) > 1e-12 else { return nil }
@@ -173,6 +173,30 @@ public struct Affine2DFitResult: Sendable, Equatable {
         return (
             SIMD4<Float>(Float(inv00), Float(inv01), Float(invTx), 0),
             SIMD4<Float>(Float(inv10), Float(inv11), Float(invTy), 0),
+            SIMD4<Float>(0, 0, 1, 0)
+        )
+    }
+
+    /// 3×3 inverse affine rows conjugated into continuous pixel-center canvas coordinates
+    /// (`fixed (fx + 0.5, fy + 0.5, 1) -> moving (mx + 0.5, my + 0.5, 1)`) so Metal GPU shaders
+    /// (`fg_nudgePartnerCoord` + `fg_sample_partner`) match `inverseTransform(fixedX:fixedY:)`
+    /// and `RegisteredPartnerSampler` to sub-pixel machine precision across rotations, scales, and shears.
+    public var inverseMatrix3x3PixelCenter: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)? {
+        let det = a * d - b * c
+        guard det.isFinite, abs(det) > 1e-12 else { return nil }
+        let inv00 = d / det
+        let inv01 = -b / det
+        let inv10 = -c / det
+        let inv11 = a / det
+        let invTx = -(inv00 * tx + inv01 * ty)
+        let invTy = -(inv10 * tx + inv11 * ty)
+        let gpuTx = invTx + 0.5 - 0.5 * (inv00 + inv01)
+        let gpuTy = invTy + 0.5 - 0.5 * (inv10 + inv11)
+        guard inv00.isFinite, inv01.isFinite, gpuTx.isFinite,
+              inv10.isFinite, inv11.isFinite, gpuTy.isFinite else { return nil }
+        return (
+            SIMD4<Float>(Float(inv00), Float(inv01), Float(gpuTx), 0),
+            SIMD4<Float>(Float(inv10), Float(inv11), Float(gpuTy), 0),
             SIMD4<Float>(0, 0, 1, 0)
         )
     }

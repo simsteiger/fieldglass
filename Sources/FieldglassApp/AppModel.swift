@@ -64,6 +64,12 @@ struct RulerLine: Equatable, Sendable {
     var end: CGPoint
 }
 
+enum CellCounterTarget: String, CaseIterable, Identifiable, Sendable {
+    case masks = "Cell Masks"
+    case points = "Points"
+    var id: String { rawValue }
+}
+
 /// Split-channel grid geometry: `count` tiles (N channels + 1 composite) laid out `cols × rows`.
 struct GridLayout: Equatable {
     let cols: Int
@@ -1017,10 +1023,58 @@ final class AppModel {
 
     // MARK: Wave 3 — Live 2D Cell Scatter & Quadrant Gating, vImage Enhance Display Preview & Figure Composer
 
-    /// Live 2D Cell Scatter & Quadrant Gating (linked directly to GPU `filterBuffer`).
+    /// Visual emphasis for GPU-highlighted cell subsets (Gate-selected or Flagged cells).
+    enum CellHighlightEmphasis: Int, CaseIterable, Identifiable, Sendable {
+        case subtle = 0
+        case vivid = 1
+        case spotlight = 2
+
+        var id: Int { rawValue }
+
+        var title: String {
+            switch self {
+            case .subtle: return "Subtle"
+            case .vivid: return "Vivid"
+            case .spotlight: return "Spotlight"
+            }
+        }
+    }
+
+    enum CellHighlightSource: Equatable, Sendable {
+        case gate(String)
+        case flagged
+        case profile(String)
+
+        var accentKind: UInt32 {
+            switch self {
+            case .flagged: return 1
+            case .gate, .profile: return 0
+            }
+        }
+
+        func badgeTitle(count: Int) -> String {
+            let noun = count == 1 ? "cell" : "cells"
+            switch self {
+            case .flagged:
+                return "Flagged · \(Fmt.grouped(count)) \(noun)"
+            case .gate(let name):
+                return "\(name) · \(Fmt.grouped(count)) \(noun)"
+            case .profile(let name):
+                return "\(name) · \(Fmt.grouped(count)) \(noun)"
+            }
+        }
+    }
+
+    /// Live 2D Cell Scatter & Quadrant Gating or Flagged-Cell spotlight (linked directly to GPU `filterBuffer`).
     var gatedCellHighlightIDs: Set<UInt32>? = nil
+    var cellHighlightSource: CellHighlightSource? = nil
+    var cellHighlightEmphasis: CellHighlightEmphasis = .vivid
     private(set) var gatedCellFilterToken: Int = 0
     var pendingOpenMaskScatterTab: Bool = false
+
+    var isHighlightingFlaggedCells: Bool {
+        cellHighlightSource == .flagged && gatedCellHighlightIDs != nil
+    }
 
     /// Non-destructive vImage Enhance Display Preview (populated in `AppModel+Workbench.swift`).
     var enhanceConfig: ImageEnhanceConfig = ImageEnhanceConfig() {
@@ -1066,11 +1120,66 @@ final class AppModel {
     var showFigureComposer: Bool = false
     var figureComposerSeedURLs: [URL] = []
 
-    func setGatedCellHighlightIDs(_ ids: Set<UInt32>?) {
+    func setGatedCellHighlightIDs(_ ids: Set<UInt32>?, source: CellHighlightSource? = nil) {
         gatedCellHighlightIDs = ids
+        if ids == nil {
+            cellHighlightSource = nil
+        } else if let source {
+            cellHighlightSource = source
+        } else if cellHighlightSource == nil {
+            cellHighlightSource = .gate("Gated")
+        }
         gatedCellFilterToken &+= 1
         bumpDisplayRevision()
         requestRedraw()
+    }
+
+    func setCellHighlightEmphasis(_ emphasis: CellHighlightEmphasis) {
+        guard cellHighlightEmphasis != emphasis else { return }
+        cellHighlightEmphasis = emphasis
+        bumpDisplayRevision()
+        requestRedraw()
+    }
+
+    func clearCellHighlight() {
+        guard gatedCellHighlightIDs != nil || cellHighlightSource != nil else { return }
+        gatedCellHighlightIDs = nil
+        cellHighlightSource = nil
+        gatedCellFilterToken &+= 1
+        bumpDisplayRevision()
+        requestRedraw()
+    }
+
+    func setFlaggedCellHighlight(_ enabled: Bool) {
+        if !enabled {
+            if cellHighlightSource == .flagged {
+                clearCellHighlight()
+            }
+            return
+        }
+        syncMaskLayersFromBundle()
+        let flagged = activeMaskLayer.map { $0.flaggedCellIDs.subtracting($0.excludedCellIDs) } ?? []
+        guard !flagged.isEmpty else {
+            if cellHighlightSource == .flagged { clearCellHighlight() }
+            flashStatus("No flagged cells on the active mask layer")
+            return
+        }
+        setGatedCellHighlightIDs(flagged, source: .flagged)
+        flashStatus("Highlighting \(Fmt.grouped(flagged.count)) flagged cell\(flagged.count == 1 ? "" : "s") on canvas (\(cellHighlightEmphasis.title))")
+    }
+
+    func toggleFlaggedCellHighlight() {
+        setFlaggedCellHighlight(!isHighlightingFlaggedCells)
+    }
+
+    func syncFlaggedCellHighlightIfActive() {
+        guard cellHighlightSource == .flagged else { return }
+        let flagged = activeMaskLayer.map { $0.flaggedCellIDs.subtracting($0.excludedCellIDs) } ?? []
+        if flagged.isEmpty {
+            clearCellHighlight()
+        } else if gatedCellHighlightIDs != flagged {
+            setGatedCellHighlightIDs(flagged, source: .flagged)
+        }
     }
 
     func openFigureComposer(seedURLs: [URL] = []) {
@@ -1088,9 +1197,20 @@ final class AppModel {
         openMaskManager()
     }
 
+    func clearAllPhenotypeState() {
+        predictedCellIDsByLayer.removeAll()
+        cellPredictionsByLayer.removeAll()
+        lastPhenotypeResultByLayer.removeAll()
+        phenotypeCursorByLayer.removeAll()
+        isRunningPhenotypePrediction = false
+        phenotypeRequestToken &+= 1
+    }
+
     func resetWave3TransientState() {
-        if gatedCellHighlightIDs != nil {
+        clearAllPhenotypeState()
+        if gatedCellHighlightIDs != nil || cellHighlightSource != nil {
             gatedCellHighlightIDs = nil
+            cellHighlightSource = nil
             gatedCellFilterToken &+= 1
         }
         pendingOpenMaskScatterTab = false
@@ -1125,9 +1245,18 @@ final class AppModel {
         maskLayers[idx].flaggedCellIDs.formUnion(newlyFlagged)
         let allFlagged = maskLayers[idx].flaggedCellIDs
         if let stats = lastMaskStats {
+            let predictedSet = predictedCellIDsByLayer[activeID] ?? []
+            let predsByID = cellPredictionsByLayer[activeID] ?? [:]
+            let activeClasses = maskLayers[idx].cellClasses
             let updated = stats.objects.map { obj -> MaskObjectStat in
                 let isFlag = allFlagged.contains(obj.id)
-                guard isFlag != obj.isFlagged else { return obj }
+                let resolvedClass = activeClasses[obj.id].map { counterClassName(for: $0) }
+                let isPred = (resolvedClass != nil) && predictedSet.contains(obj.id)
+                let conf: Double? = isPred ? predsByID[obj.id]?.confidence : nil
+                guard isFlag != obj.isFlagged
+                    || resolvedClass != obj.cellClass
+                    || isPred != obj.isPredictedClass
+                    || conf != obj.cellClassConfidence else { return obj }
                 return MaskObjectStat(
                     id: obj.id, layerName: obj.layerName, roiName: obj.roiName,
                     areaPx: obj.areaPx, areaUm2: obj.areaUm2,
@@ -1135,7 +1264,11 @@ final class AppModel {
                     bbox: obj.bbox, perimeterPx: obj.perimeterPx,
                     circularity: obj.circularity, spotCount: obj.spotCount,
                     channels: obj.channels, isFlagged: isFlag,
-                    perimeterUm: obj.perimeterUm
+                    perimeterUm: obj.perimeterUm,
+                    cellClass: resolvedClass,
+                    touchesBorder: obj.touchesBorder,
+                    isPredictedClass: isPred,
+                    cellClassConfidence: conf
                 )
             }
             lastMaskStats = MaskStatsSummary(
@@ -1156,6 +1289,7 @@ final class AppModel {
             }
         }
         commitMaskLayerMutation(layerID: activeID, invalidateEffectiveCache: false, clearStats: false, scheduleAutoSave: true)
+        syncFlaggedCellHighlightIfActive()
         flashStatus("Flagged \(Fmt.grouped(newlyFlagged.count)) \(label.lowercased()) cell\(newlyFlagged.count == 1 ? "" : "s") (⌘Z to undo)")
     }
 
@@ -1457,13 +1591,54 @@ final class AppModel {
 
     /// Activates Multi-Class Cell Counter on top of the `.multiPoint` ROI tool.
     var isCellCounterMode: Bool = false
+    /// Whether Multi-Class Cell Counter classifies segmented Cell Masks or places Points.
+    var cellCounterTarget: CellCounterTarget = .masks
     /// Active 1-based cell counter class (`1...8`).
     var activeCounterClass: Int = 1
     /// Editable labels for Multi-Class Cell Counter classes (`1...8`).
     var counterClassNames: [Int: String] = [1: "Positive", 2: "Negative", 3: "Mitotic", 4: "Other"]
+    /// Ordered history of cell-mask classification clicks for `⌫` / HUD Undo.
+    @ObservationIgnored var cellCounterMaskHistory: [(layerID: UUID, cellID: UInt32, previousClass: Int?)] = []
+    /// Interactive Cell Phenotyping (Random Forest active learning) state keyed by mask layer ID.
+    var predictedCellIDsByLayer: [UUID: Set<UInt32>] = [:]
+    var cellPredictionsByLayer: [UUID: [UInt32: CellPhenotypePrediction]] = [:]
+    var lastPhenotypeResultByLayer: [UUID: CellPhenotypeClassificationResult] = [:]
+    var isRunningPhenotypePrediction: Bool = false
+    @ObservationIgnored var phenotypeCursorByLayer: [UUID: Int] = [:]
+    @ObservationIgnored var phenotypeRequestToken: Int = 0
+
+    var canClassifyMaskCells: Bool {
+        !maskLayers.isEmpty || (bundle?.hasMaskOverlay == true)
+    }
 
     var cellCounterSummaries: [CellCounterClassSummary] {
-        ImageJROI.summarizeCellCounter(rois: managedROIs)
+        let activeLayer = activeMaskLayer
+        return ImageJROI.summarizeCellCounter(
+            rois: managedROIs,
+            maskCellClasses: activeLayer?.cellClasses ?? [:],
+            excludedCellIDs: activeLayer?.excludedCellIDs ?? [],
+            customClassNames: counterClassNames
+        )
+    }
+
+    var activeCellCounterSummaries: [CellCounterClassSummary] {
+        switch cellCounterTarget {
+        case .masks:
+            let activeLayer = activeMaskLayer
+            return ImageJROI.summarizeCellCounter(
+                rois: [],
+                maskCellClasses: activeLayer?.cellClasses ?? [:],
+                excludedCellIDs: activeLayer?.excludedCellIDs ?? [],
+                customClassNames: counterClassNames
+            )
+        case .points:
+            return ImageJROI.summarizeCellCounter(
+                rois: managedROIs,
+                maskCellClasses: [:],
+                excludedCellIDs: [],
+                customClassNames: counterClassNames
+            )
+        }
     }
 
     // MARK: First-Look Workbench Hooks (Command Palette, Lightbox, Kymograph, Focus Curve & Folder Triage)
@@ -1548,26 +1723,29 @@ final class AppModel {
             snapshot = folderTriageManifest.pruningEmptyEntries()
         }
         let prevSave = triageSaveTask
-        triageSaveTask = Task.detached(priority: .utility) { [weak self] in
-            _ = await prevSave?.value
-            do {
-                if isMultiFolderQueue {
-                    var disk = FolderTriageStore.load(forFolder: targetFolder)
-                    for (k, v) in snapshot.entries {
-                        disk.entries[k] = v
+        triageSaveTask = Task(priority: .utility) { [weak self] in
+            let errorMsg: String? = await Task.detached(priority: .utility) {
+                _ = await prevSave?.value
+                do {
+                    if isMultiFolderQueue {
+                        var disk = FolderTriageStore.load(forFolder: targetFolder)
+                        for (k, v) in snapshot.entries {
+                            disk.entries[k] = v
+                        }
+                        if entryIsEmpty {
+                            disk.entries.removeValue(forKey: key)
+                        }
+                        try FolderTriageStore.save(disk.pruningEmptyEntries(), forFolder: targetFolder)
+                    } else {
+                        try FolderTriageStore.save(snapshot, forFolder: targetFolder)
                     }
-                    if entryIsEmpty {
-                        disk.entries.removeValue(forKey: key)
-                    }
-                    try FolderTriageStore.save(disk.pruningEmptyEntries(), forFolder: targetFolder)
-                } else {
-                    try FolderTriageStore.save(snapshot, forFolder: targetFolder)
+                    return nil
+                } catch {
+                    return error.localizedDescription
                 }
-            } catch {
-                let msg = error.localizedDescription
-                await MainActor.run {
-                    self?.flashStatus("Could not save triage metadata: \(msg)")
-                }
+            }.value
+            if let errorMsg {
+                self?.flashStatus("Could not save triage metadata: \(errorMsg)")
             }
         }
     }
@@ -2538,6 +2716,8 @@ final class AppModel {
             }
             activeSignalProfileFilter = nil
             isCellCounterMode = false
+            cellCounterMaskHistory.removeAll()
+            clearAllPhenotypeState()
             selectedSpotID = nil
             selectedSpotRunID = nil
             fit()
@@ -2559,6 +2739,8 @@ final class AppModel {
         flushPendingAutoSaveSidecarIfNeeded()
         stopCine()
         bundle = nil
+        isCellCounterMode = false
+        cellCounterMaskHistory.removeAll()
         activeInspectorTab = .channels
         selectedChannelID = nil
         enhanceTargetChannelID = nil
@@ -2594,6 +2776,7 @@ final class AppModel {
         cachedFocusCurve = nil
         isComputingFocusCurve = false
         isCellCounterMode = false
+        cellCounterMaskHistory.removeAll()
         closeSubwindow(.kymograph)
         backgroundMeanCache = nil
         comparePartnerFolderIndex = nil
@@ -2936,6 +3119,8 @@ final class AppModel {
         statusToken += 1
         stageHUDToken += 1
         bundle = nil
+        isCellCounterMode = false
+        cellCounterMaskHistory.removeAll()
         activeInspectorTab = .channels
         selectedChannelID = nil
         enhanceTargetChannelID = nil
@@ -3602,6 +3787,8 @@ final class AppModel {
             // A fresh image never shows (or flashes) the previous one: drop it before decoding starts.
             flushPendingAutoSaveSidecarIfNeeded(synchronous: targetMatchesPendingAutoSave)
             bundle = nil
+            isCellCounterMode = false
+            cellCounterMaskHistory.removeAll()
             stageCache = nil
             ruler = nil
             rulerMode = false
@@ -3913,6 +4100,7 @@ final class AppModel {
             cachedFocusCurve = nil
             isComputingFocusCurve = false
             isCellCounterMode = false
+            cellCounterMaskHistory.removeAll()
             closeSubwindow(.kymograph)
             backgroundMeanCache = nil
             comparePartnerFolderIndex = nil

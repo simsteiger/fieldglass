@@ -322,6 +322,7 @@ extension AppModel {
                         || (prevMaskPlanes32ByID[layer.id] != maskPlanes32ByID[layer.id])
                     let curationChanged = (prev.excludedCellIDs != layer.excludedCellIDs)
                         || (prev.flaggedCellIDs != layer.flaggedCellIDs)
+                        || (prev.cellClasses != layer.cellClasses)
                     if pixelsChanged || curationChanged {
                         dirtyMaskLayerIDs.insert(layer.id)
                         maskLayerEditGenerations[layer.id, default: 0] &+= 1

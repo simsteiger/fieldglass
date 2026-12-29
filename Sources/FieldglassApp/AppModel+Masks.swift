@@ -13,6 +13,17 @@ enum ROIRasterizeMode: Sendable {
 struct MaskCurationSidecar: Codable, Sendable, Equatable {
     let excludedCellIDs: [UInt32]
     let flaggedCellIDs: [UInt32]
+    let cellClasses: [UInt32: Int]?
+
+    init(
+        excludedCellIDs: [UInt32],
+        flaggedCellIDs: [UInt32],
+        cellClasses: [UInt32: Int]? = nil
+    ) {
+        self.excludedCellIDs = excludedCellIDs
+        self.flaggedCellIDs = flaggedCellIDs
+        self.cellClasses = cellClasses
+    }
 }
 
 struct SidecarSaveOutcome: Sendable {
@@ -292,23 +303,25 @@ extension AppModel {
         return maskURL.deletingLastPathComponent().appendingPathComponent("\(stem).curation.json")
     }
 
-    nonisolated static func loadMaskCurationSidecar(forMaskURL maskURL: URL) -> (excluded: Set<UInt32>, flagged: Set<UInt32>) {
+    nonisolated static func loadMaskCurationSidecar(forMaskURL maskURL: URL) -> (excluded: Set<UInt32>, flagged: Set<UInt32>, cellClasses: [UInt32: Int]) {
         let url = maskCurationSidecarURL(forMaskURL: maskURL)
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(MaskCurationSidecar.self, from: data) else {
-            return ([], [])
+            return ([], [], [:])
         }
-        return (Set(decoded.excludedCellIDs), Set(decoded.flaggedCellIDs))
+        return (Set(decoded.excludedCellIDs), Set(decoded.flaggedCellIDs), decoded.cellClasses ?? [:])
     }
 
     nonisolated static func writeMaskCurationSidecar(
         excludedCellIDs: Set<UInt32>,
         flaggedCellIDs: Set<UInt32>,
+        cellClasses: [UInt32: Int] = [:],
         forMaskURL maskURL: URL
     ) {
         try? writeMaskCurationSidecarThrowing(
             excludedCellIDs: excludedCellIDs,
             flaggedCellIDs: flaggedCellIDs,
+            cellClasses: cellClasses,
             forMaskURL: maskURL
         )
     }
@@ -316,11 +329,12 @@ extension AppModel {
     nonisolated static func writeMaskCurationSidecarThrowing(
         excludedCellIDs: Set<UInt32>,
         flaggedCellIDs: Set<UInt32>,
+        cellClasses: [UInt32: Int] = [:],
         forMaskURL maskURL: URL
     ) throws {
         let fm = FileManager.default
         let url = maskCurationSidecarURL(forMaskURL: maskURL)
-        if excludedCellIDs.isEmpty && flaggedCellIDs.isEmpty {
+        if excludedCellIDs.isEmpty && flaggedCellIDs.isEmpty && cellClasses.isEmpty {
             if fm.fileExists(atPath: url.path) {
                 try fm.removeItem(at: url)
             }
@@ -328,7 +342,8 @@ extension AppModel {
         }
         let payload = MaskCurationSidecar(
             excludedCellIDs: excludedCellIDs.sorted(),
-            flaggedCellIDs: flaggedCellIDs.sorted()
+            flaggedCellIDs: flaggedCellIDs.sorted(),
+            cellClasses: cellClasses.isEmpty ? nil : cellClasses
         )
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(payload)
@@ -517,11 +532,12 @@ extension AppModel {
     }
 
     /// True whenever multiple mask layers are visible simultaneously, a non-active layer is visible,
-    /// or any visible layer uses an explicit custom tint color (matches Export Studio WYSIWYG!).
+    /// any visible layer has per-cell class tags, or uses an explicit custom tint color (matches Export Studio WYSIWYG!).
     var usesMultiLayerMaskComposite: Bool {
         let vis = visibleMaskLayersForLiveComposite
         guard !vis.isEmpty else { return false }
         if vis.count > 1 { return true }
+        if vis.contains(where: { !$0.cellClasses.isEmpty }) { return true }
         if vis[0].id != activeMaskLayerID { return true }
         return customColoredMaskLayerIDs.contains(vis[0].id)
     }
@@ -555,8 +571,8 @@ extension AppModel {
                     .replacingOccurrences(of: "_mask", with: "")
                     .replacingOccurrences(of: "_cp_masks", with: "")
                 let friendly = b.dipsOverview != nil ? "Nuclei / Cells (DIPS)" : (rawName.isEmpty ? "Primary Mask" : rawName)
-                let curation = b.isLabelMask
-                    ? (excluded: Set<UInt32>(), flagged: Set<UInt32>())
+                let curation: (excluded: Set<UInt32>, flagged: Set<UInt32>, cellClasses: [UInt32: Int]) = b.isLabelMask
+                    ? ([], [], [:])
                     : Self.loadMaskCurationSidecar(forMaskURL: url)
                 let layer = SegmentationMaskLayer(
                     name: friendly,
@@ -568,7 +584,8 @@ extension AppModel {
                     colorARGB: SegmentationMaskLayer.defaultPaletteARGB[0],
                     roiScopeLabel: "Full Image",
                     excludedCellIDs: curation.excluded,
-                    flaggedCellIDs: curation.flagged
+                    flaggedCellIDs: curation.flagged,
+                    cellClasses: curation.cellClasses
                 )
                 maskLayers.insert(layer, at: 0)
                 recordKnownFGMaskURL(url)
@@ -596,7 +613,8 @@ extension AppModel {
                     colorARGB: SegmentationMaskLayer.defaultPaletteARGB[0],
                     roiScopeLabel: scopeLabel,
                     excludedCellIDs: curation.excluded,
-                    flaggedCellIDs: curation.flagged
+                    flaggedCellIDs: curation.flagged,
+                    cellClasses: curation.cellClasses
                 )
                 maskLayers.insert(layer, at: 0)
                 recordKnownFGMaskURL(mA.url)
@@ -950,7 +968,8 @@ extension AppModel {
                         colorARGB: SegmentationMaskLayer.defaultPaletteARGB[(i + 1) % SegmentationMaskLayer.defaultPaletteARGB.count],
                         modelLabel: item.isDetectLabels ? "chromasuite" : nil,
                         excludedCellIDs: curation.excluded,
-                        flaggedCellIDs: curation.flagged
+                        flaggedCellIDs: curation.flagged,
+                        cellClasses: curation.cellClasses
                     )
                     found.append((layer, preserved32))
                 }
@@ -1259,7 +1278,8 @@ extension AppModel {
         mode: CellposeOutputMode = .addNewLayer,
         mask32: MaskPlane? = nil,
         excludedCellIDs: Set<UInt32> = [],
-        flaggedCellIDs: Set<UInt32> = []
+        flaggedCellIDs: Set<UInt32> = [],
+        cellClasses: [UInt32: Int] = [:]
     ) {
         guard let b = bundle, plane.width == b.width, plane.height == b.height else {
             flashStatus("Mask dimensions don't match active image")
@@ -1315,7 +1335,8 @@ extension AppModel {
                 roiScopeLabel: roiScopeLabel,
                 modelLabel: modelLabel,
                 excludedCellIDs: excludedCellIDs,
-                flaggedCellIDs: flaggedCellIDs
+                flaggedCellIDs: flaggedCellIDs,
+                cellClasses: cellClasses
             )
             recordUndo("Add Mask Layer")
             maskLayers.append(layer)
@@ -1348,6 +1369,8 @@ extension AppModel {
                 maskLayers[idx].source = source
                 maskLayers[idx].excludedCellIDs = excludedCellIDs
                 maskLayers[idx].flaggedCellIDs = flaggedCellIDs
+                maskLayers[idx].cellClasses = cellClasses
+                clearPhenotypeState(forLayerID: activeID)
                 if let preserved32 {
                     maskPlanes32ByID[activeID] = preserved32
                 } else {
@@ -1364,7 +1387,7 @@ extension AppModel {
             } else {
                 addMaskLayer(plane: plane, name: name, source: source, url: url, objectCount: count,
                              roiScopeLabel: roiScopeLabel, modelLabel: modelLabel, mode: .addNewLayer, mask32: preserved32,
-                             excludedCellIDs: excludedCellIDs, flaggedCellIDs: flaggedCellIDs)
+                             excludedCellIDs: excludedCellIDs, flaggedCellIDs: flaggedCellIDs, cellClasses: cellClasses)
             }
         }
     }
@@ -1419,16 +1442,30 @@ extension AppModel {
         }
         // Refresh in-memory stats flag immediately without full pixel rescan
         if let stats = lastMaskStats {
+            let predictedSet = predictedCellIDsByLayer[activeID] ?? []
+            let predsByID = cellPredictionsByLayer[activeID] ?? [:]
+            let activeClasses = maskLayers[idx].cellClasses
             let updated = stats.objects.map { obj -> MaskObjectStat in
-                guard obj.id == cellID else { return obj }
+                let isFlag = (obj.id == cellID) ? nowFlagged : obj.isFlagged
+                let resolvedClass = activeClasses[obj.id].map { counterClassName(for: $0) }
+                let isPred = (resolvedClass != nil) && predictedSet.contains(obj.id)
+                let conf: Double? = isPred ? predsByID[obj.id]?.confidence : nil
+                guard isFlag != obj.isFlagged
+                    || resolvedClass != obj.cellClass
+                    || isPred != obj.isPredictedClass
+                    || conf != obj.cellClassConfidence else { return obj }
                 return MaskObjectStat(
                     id: obj.id, layerName: obj.layerName, roiName: obj.roiName,
                     areaPx: obj.areaPx, areaUm2: obj.areaUm2,
                     centroidX: obj.centroidX, centroidY: obj.centroidY,
                     bbox: obj.bbox, perimeterPx: obj.perimeterPx,
                     circularity: obj.circularity, spotCount: obj.spotCount,
-                    channels: obj.channels, isFlagged: nowFlagged,
-                    perimeterUm: obj.perimeterUm
+                    channels: obj.channels, isFlagged: isFlag,
+                    perimeterUm: obj.perimeterUm,
+                    cellClass: resolvedClass,
+                    touchesBorder: obj.touchesBorder,
+                    isPredictedClass: isPred,
+                    cellClassConfidence: conf
                 )
             }
             lastMaskStats = MaskStatsSummary(
@@ -1449,6 +1486,7 @@ extension AppModel {
             }
         }
         commitMaskLayerMutation(layerID: activeID, invalidateEffectiveCache: false, clearStats: false, scheduleAutoSave: true)
+        syncFlaggedCellHighlightIfActive()
         flashStatus(nowFlagged ? "Flagged Cell #\(cellID)" : "Unflagged Cell #\(cellID)")
     }
 
@@ -1551,6 +1589,9 @@ extension AppModel {
             maskLayers[idx].plane = updated16
             maskLayers[idx].excludedCellIDs.remove(cellID)
             maskLayers[idx].flaggedCellIDs.remove(cellID)
+            maskLayers[idx].cellClasses.removeValue(forKey: cellID)
+            prunePhenotypePredictions(forLayerID: activeID, cellIDs: [cellID])
+            cellCounterMaskHistory.removeAll { $0.layerID == activeID && $0.cellID == cellID }
             maskLayers[idx].objectCount = updated32.uniqueCellCount
             if updated32.maxLabelID > UInt32(UInt16.max) {
                 maskPlanes32ByID[activeID] = updated32
@@ -1592,6 +1633,9 @@ extension AppModel {
         maskLayers[idx].plane = updatedPlane
         maskLayers[idx].excludedCellIDs.remove(cellID)
         maskLayers[idx].flaggedCellIDs.remove(cellID)
+        maskLayers[idx].cellClasses.removeValue(forKey: cellID)
+        prunePhenotypePredictions(forLayerID: activeID, cellIDs: [cellID])
+        cellCounterMaskHistory.removeAll { $0.layerID == activeID && $0.cellID == cellID }
         maskLayers[idx].objectCount = DIPSInspector.countUniqueLabels(in: pixels)
         maskPlanes32ByID.removeValue(forKey: activeID)
         if selectedCellID32 == cellID || selectedCellID.map(UInt32.init) == cellID {
@@ -1639,6 +1683,9 @@ extension AppModel {
             maskLayers[idx].plane = updated16
             maskLayers[idx].excludedCellIDs.removeAll()
             maskLayers[idx].flaggedCellIDs.subtract(toErase)
+            for cid in toErase { maskLayers[idx].cellClasses.removeValue(forKey: cid) }
+            prunePhenotypePredictions(forLayerID: activeID, cellIDs: toErase)
+            cellCounterMaskHistory.removeAll { $0.layerID == activeID && toErase.contains($0.cellID) }
             maskLayers[idx].objectCount = updated32.uniqueCellCount
             if updated32.maxLabelID > UInt32(UInt16.max) {
                 maskPlanes32ByID[activeID] = updated32
@@ -1667,6 +1714,9 @@ extension AppModel {
             maskLayers[idx].plane = updatedPlane
             maskLayers[idx].excludedCellIDs.removeAll()
             maskLayers[idx].flaggedCellIDs.subtract(toErase)
+            for cid in toErase { maskLayers[idx].cellClasses.removeValue(forKey: cid) }
+            prunePhenotypePredictions(forLayerID: activeID, cellIDs: toErase)
+            cellCounterMaskHistory.removeAll { $0.layerID == activeID && toErase.contains($0.cellID) }
             maskLayers[idx].objectCount = DIPSInspector.countUniqueLabels(in: pixels)
             maskPlanes32ByID.removeValue(forKey: activeID)
         }
@@ -1694,6 +1744,7 @@ extension AppModel {
             flashStatus("No hidden cells to bake into a clean mask layer")
             return
         }
+        let survivingClasses = active.cellClasses.filter { !active.excludedCellIDs.contains($0.key) }
         if let eff32 = effectiveMask32Plane(for: active), eff32.maxLabelID > UInt32(UInt16.max) {
             let cleaned16 = eff32.toUInt16TIFFPlane()
             let count = eff32.uniqueCellCount
@@ -1706,7 +1757,8 @@ extension AppModel {
                 roiScopeLabel: active.roiScopeLabel,
                 modelLabel: active.modelLabel,
                 mode: .addNewLayer,
-                mask32: eff32
+                mask32: eff32,
+                cellClasses: survivingClasses
             )
             flashStatus("Created cleaned 32-bit mask layer “\(active.name) (Cleaned)” (\(Fmt.grouped(count)) objects)")
             return
@@ -1721,7 +1773,8 @@ extension AppModel {
             objectCount: count,
             roiScopeLabel: active.roiScopeLabel,
             modelLabel: active.modelLabel,
-            mode: .addNewLayer
+            mode: .addNewLayer,
+            cellClasses: survivingClasses
         )
         flashStatus("Created cleaned mask layer “\(active.name) (Cleaned)” (\(Fmt.grouped(count)) objects)")
     }
@@ -2166,6 +2219,31 @@ extension AppModel {
 
         maskLayers[idx].excludedCellIDs.subtract(validIDs)
         maskLayers[idx].flaggedCellIDs.subtract(absorbedIDs)
+        if maskLayers[idx].cellClasses[targetID] == nil {
+            for cid in absorbedIDs.sorted() {
+                if let inherited = maskLayers[idx].cellClasses[cid] {
+                    maskLayers[idx].cellClasses[targetID] = inherited
+                    if predictedCellIDsByLayer[activeID]?.contains(cid) == true {
+                        predictedCellIDsByLayer[activeID, default: []].insert(targetID)
+                        if let pred = cellPredictionsByLayer[activeID]?[cid] {
+                            cellPredictionsByLayer[activeID, default: [:]][targetID] = CellPhenotypePrediction(
+                                cellID: targetID,
+                                predictedClass: pred.predictedClass,
+                                confidence: pred.confidence,
+                                uncertainty: pred.uncertainty,
+                                classProbabilities: pred.classProbabilities
+                            )
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        for cid in absorbedIDs {
+            maskLayers[idx].cellClasses.removeValue(forKey: cid)
+        }
+        prunePhenotypePredictions(forLayerID: activeID, cellIDs: absorbedIDs)
+        cellCounterMaskHistory.removeAll { $0.layerID == activeID && absorbedIDs.contains($0.cellID) }
         if anyWasFlagged {
             maskLayers[idx].flaggedCellIDs.insert(targetID)
         }
@@ -2694,7 +2772,11 @@ extension AppModel {
                     spotCount: obj.spotCount,
                     channels: obj.channels,
                     isFlagged: obj.isFlagged,
-                    perimeterUm: obj.perimeterUm
+                    perimeterUm: obj.perimeterUm,
+                    cellClass: obj.cellClass,
+                    touchesBorder: obj.touchesBorder,
+                    isPredictedClass: obj.isPredictedClass,
+                    cellClassConfidence: obj.cellClassConfidence
                 )
             }
             lastMaskStats = MaskStatsSummary(
@@ -2751,6 +2833,7 @@ extension AppModel {
         let eff16 = eff32?.toUInt16TIFFPlane() ?? layer.effectivePlane()
         let count = eff32?.uniqueCellCount ?? layer.activeObjectCount
         let newName = layer.excludedCellIDs.isEmpty ? "\(layer.name) Copy" : "\(layer.name) (Cleaned)"
+        let survivingClasses = layer.cellClasses.filter { !layer.excludedCellIDs.contains($0.key) }
         addMaskLayer(
             plane: eff16,
             name: newName,
@@ -2760,7 +2843,8 @@ extension AppModel {
             roiScopeLabel: layer.roiScopeLabel,
             modelLabel: layer.modelLabel,
             mode: .addNewLayer,
-            mask32: preserved32
+            mask32: preserved32,
+            cellClasses: survivingClasses
         )
     }
 
@@ -2802,6 +2886,7 @@ extension AppModel {
         maskPlanes32ByID.removeValue(forKey: id)
         customColoredMaskLayerIDs.remove(id)
         dirtyMaskLayerIDs.remove(id)
+        clearPhenotypeState(forLayerID: id)
         if maskLayers.isEmpty {
             activeMaskLayerID = nil
             clearMaskPlane()
@@ -2940,6 +3025,7 @@ extension AppModel {
             effectiveMask16Cache.removeValue(forKey: id)
             customColoredMaskLayerIDs.remove(id)
             dirtyMaskLayerIDs.remove(id)
+            clearPhenotypeState(forLayerID: id)
         }
 
         if maskLayers.isEmpty {
@@ -3029,6 +3115,7 @@ extension AppModel {
         effectiveMask16Cache.removeAll()
         customColoredMaskLayerIDs.removeAll()
         dirtyMaskLayerIDs.removeAll()
+        clearAllPhenotypeState()
         activeMaskLayerID = nil
         if hadSpatialA {
             spatialMaskA = nil
@@ -3377,9 +3464,12 @@ extension AppModel {
             flashStatus("No segmentation mask loaded — run Cellpose/SAM or import a *_mask.tif first")
             return
         }
+        let layerID = layer?.id
         let layerName = layer?.name ?? "Primary Mask"
         let excludedIDs = layer?.excludedCellIDs ?? []
         let flaggedIDs = layer?.flaggedCellIDs ?? []
+        let activeCellClasses = layer?.cellClasses ?? [:]
+        let counterNamesSnap = counterClassNames
         let resolved = resolveROIsForScope(activeScope)
         let rawFlag = showRaw
         let spots = effectiveSpotiflow != nil ? filteredSpotiflowSpots(ignoringImageSync: true) : nil
@@ -3413,7 +3503,9 @@ extension AppModel {
                         spots: spots,
                         excludedIDs: excludedIDs,
                         flaggedIDs: flaggedIDs,
-                        backgroundMeanByChannel: bgMeans
+                        backgroundMeanByChannel: bgMeans,
+                        cellClasses: activeCellClasses,
+                        counterClassNames: counterNamesSnap
                     )
                 }
                 return MaskStatsEngine.extract(
@@ -3426,25 +3518,72 @@ extension AppModel {
                     spots: spots,
                     excludedIDs: excludedIDs,
                     flaggedIDs: flaggedIDs,
-                    backgroundMeanByChannel: bgMeans
+                    backgroundMeanByChannel: bgMeans,
+                    cellClasses: activeCellClasses,
+                    counterClassNames: counterNamesSnap
                 )
             }.value
             await MainActor.run {
                 guard let self, self.loadToken == token, self.maskStatsRequestToken == reqToken else { return }
                 self.isExtractingMaskStats = false
                 guard self.imagePixelGeneration == startPixelGen else { return }
-                self.lastMaskStats = summary
+                let annotatedSummary: MaskStatsSummary = {
+                    guard let layerID,
+                          let currentLayer = self.maskLayers.first(where: { $0.id == layerID }) else {
+                        return summary
+                    }
+                    return self.syncingPhenotypeAnnotations(in: summary, for: currentLayer)
+                }()
+                self.lastMaskStats = annotatedSummary
                 self.lastMaskStatsFingerprint = statsFingerprint
-                self.flashStatus(String(format: "Extracted stats for %@ objects (%.0f ms)", Fmt.grouped(summary.objectCount), summary.elapsedMs))
+                self.flashStatus(String(format: "Extracted stats for %@ objects (%.0f ms)", Fmt.grouped(annotatedSummary.objectCount), annotatedSummary.elapsedMs))
             }
         }
     }
 
     private func buildMaskStatsExportSummary(objects: [MaskObjectStat]?) -> MaskStatsSummary? {
         guard let stats = lastMaskStats else { return nil }
-        let list = objects ?? stats.objects
-        guard !list.isEmpty else { return nil }
-        guard objects != nil else { return stats }
+        let rawList = objects ?? stats.objects
+        guard !rawList.isEmpty else { return nil }
+        let activeLayer = activeMaskLayer
+        let activeClasses = activeLayer?.cellClasses ?? [:]
+        let predictedSet = activeLayer.flatMap { predictedCellIDsByLayer[$0.id] } ?? []
+        let predsByID = activeLayer.flatMap { cellPredictionsByLayer[$0.id] } ?? [:]
+        let list: [MaskObjectStat] = {
+            let needsClassSync = !activeClasses.isEmpty
+                || !predictedSet.isEmpty
+                || rawList.contains { $0.cellClass != nil || $0.isPredictedClass || $0.cellClassConfidence != nil }
+            guard needsClassSync else { return rawList }
+            return rawList.map { obj in
+                let resolved = activeClasses[obj.id].map { counterClassName(for: $0) }
+                let isPred = (resolved != nil) && predictedSet.contains(obj.id)
+                let conf: Double? = isPred ? predsByID[obj.id]?.confidence : nil
+                guard resolved != obj.cellClass
+                    || isPred != obj.isPredictedClass
+                    || conf != obj.cellClassConfidence else { return obj }
+                return MaskObjectStat(
+                    id: obj.id,
+                    layerName: obj.layerName,
+                    roiName: obj.roiName,
+                    areaPx: obj.areaPx,
+                    areaUm2: obj.areaUm2,
+                    centroidX: obj.centroidX,
+                    centroidY: obj.centroidY,
+                    bbox: obj.bbox,
+                    perimeterPx: obj.perimeterPx,
+                    circularity: obj.circularity,
+                    spotCount: obj.spotCount,
+                    channels: obj.channels,
+                    isFlagged: obj.isFlagged,
+                    perimeterUm: obj.perimeterUm,
+                    cellClass: resolved,
+                    touchesBorder: obj.touchesBorder,
+                    isPredictedClass: isPred,
+                    cellClassConfidence: conf
+                )
+            }
+        }()
+        if objects == nil && list == stats.objects { return stats }
         let totalPx = list.reduce(0) { $0 + $1.areaPx }
         let umAreas = list.compactMap(\.areaUm2)
         let totalUm2: Double? = umAreas.count == list.count ? umAreas.reduce(0, +) : nil
@@ -3709,11 +3848,12 @@ extension AppModel {
                 if let existingURL {
                     usedDestPaths.insert(existingURL.standardizedFileURL.path)
                     let curationURL = maskCurationSidecarURL(forMaskURL: existingURL)
-                    if !layer.excludedCellIDs.isEmpty || !layer.flaggedCellIDs.isEmpty || fm.fileExists(atPath: curationURL.path) {
+                    if !layer.excludedCellIDs.isEmpty || !layer.flaggedCellIDs.isEmpty || !layer.cellClasses.isEmpty || fm.fileExists(atPath: curationURL.path) {
                         do {
                             try writeMaskCurationSidecarThrowing(
                                 excludedCellIDs: layer.excludedCellIDs,
                                 flaggedCellIDs: layer.flaggedCellIDs,
+                                cellClasses: layer.cellClasses,
                                 forMaskURL: existingURL
                             )
                         } catch {
@@ -3759,6 +3899,7 @@ extension AppModel {
                 try writeMaskCurationSidecarThrowing(
                     excludedCellIDs: layer.excludedCellIDs,
                     flaggedCellIDs: layer.flaggedCellIDs,
+                    cellClasses: layer.cellClasses,
                     forMaskURL: dest
                 )
                 updatedMaskURLs.append((id: layer.id, url: dest, editGeneration: entry.editGeneration))
@@ -3992,6 +4133,7 @@ extension AppModel {
                 try writeMaskCurationSidecarThrowing(
                     excludedCellIDs: layer.excludedCellIDs,
                     flaggedCellIDs: layer.flaggedCellIDs,
+                    cellClasses: layer.cellClasses,
                     forMaskURL: candidate
                 )
                 updatedMaskURLs.append((id: layer.id, url: candidate, editGeneration: entry.editGeneration))

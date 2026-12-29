@@ -653,41 +653,13 @@ public enum HeadlessExporter {
                 || curPlane.metadata.isSignedInt16Source
                 || parPlane.metadata.isSignedInt16Source
             self.usePhysicalCalibration = calibrated
-            if calibrated {
-                let cSpan = abs(
-                    cCal.physicalValue(forUInt16: curDisplay.whitePoint)
-                        - cCal.physicalValue(forUInt16: curDisplay.blackPoint)
-                )
-                let pSpan = abs(
-                    pCal.physicalValue(forUInt16: parDisplay.whitePoint)
-                        - pCal.physicalValue(forUInt16: parDisplay.blackPoint)
-                )
-                let cFull = abs(
-                    cCal.physicalValue(forUInt16: 65535)
-                        - cCal.physicalValue(forUInt16: 0)
-                )
-                let pFull = abs(
-                    pCal.physicalValue(forUInt16: 65535)
-                        - pCal.physicalValue(forUInt16: 0)
-                )
-                let range: Double
-                if cSpan > 1e-12 {
-                    range = cSpan
-                } else if pSpan > 1e-12 {
-                    range = pSpan
-                } else if cFull > 1e-12 {
-                    range = cFull
-                } else if pFull > 1e-12 {
-                    range = pFull
-                } else {
-                    let mag = max(abs(cCal.offset), abs(pCal.offset))
-                    range = mag > 1e-12 ? mag : 1.0
-                }
-                self.invRange = 1.0 / range
-            } else {
-                let range = max(1.0, Double(curDisplay.whitePoint) - Double(curDisplay.blackPoint))
-                self.invRange = 1.0 / range
-            }
+            let params = HeadlessExporter.residualCalibrationParams(
+                curPlane: curPlane,
+                curDisplay: curDisplay,
+                parPlane: parPlane,
+                parDisplay: parDisplay
+            )
+            self.invRange = params.invRange
         }
 
         @inline(__always)
@@ -973,13 +945,21 @@ public enum HeadlessExporter {
                             var px: Float
                             var py: Float
                             if let wf = warpField {
-                                let sampled = wf.sampleMovingCoord(fixedX: Double(gx), fixedY: Double(gy))
-                                px = Float(sampled.x)
-                                py = Float(sampled.y)
+                                // `WarpDisplacementField` maps fixed pixel-index `(x, y)` -> moving pixel-index `(mx, my)`;
+                                // add `+ 0.5` so `sampleBilinear` / `sampledDelta` (which subtract `0.5`) hit exact `(mx, my)`.
+                                let sampled = wf.sampleMovingCoord(
+                                    fixedX: Double(x + cropOriginX),
+                                    fixedY: Double(y + cropOriginY)
+                                )
+                                px = Float(sampled.x) + 0.5
+                                py = Float(sampled.y) + 0.5
                             } else if let fit = affineFit,
-                                      let inv = fit.inverseTransform(fixedX: Double(gx), fixedY: Double(gy)) {
-                                px = Float(inv.x)
-                                py = Float(inv.y)
+                                      let inv = fit.inverseTransform(
+                                        fixedX: Double(x + cropOriginX),
+                                        fixedY: Double(y + cropOriginY)
+                                      ) {
+                                px = Float(inv.x) + 0.5
+                                py = Float(inv.y) + 0.5
                             } else {
                                 px = nRow0.x * gx + nRow0.y * gy + nRow0.z
                                 py = nRow1.x * gx + nRow1.y * gy + nRow1.z
@@ -1539,25 +1519,92 @@ public enum HeadlessExporter {
         try writePNG(image: image, to: outputURL)
     }
 
-    /// Matches a visible primary channel to its partner channel for difference/residual rendering.
+    /// Matches a visible primary channel to its partner channel index for difference/residual rendering.
+    /// Shared by BOTH `HeadlessExporter` and the Metal GPU residual shader so on-screen residual and
+    /// exported residual are bit-for-bit scientifically consistent.
     /// When `ch.wavelengthNm` is set, requires an exact wavelength match whenever the partner carries
     /// any wavelength metadata (never falls back by index to subtract mismatched fluorophores).
+    public static func matchingDifferencePartnerChannelIndex(
+        for ch: LoadedChannel,
+        at index: Int,
+        in partner: ChannelBundle
+    ) -> Int? {
+        if let nm = ch.wavelengthNm {
+            if let exactIdx = partner.channels.firstIndex(where: { $0.wavelengthNm == nm }) {
+                return exactIdx
+            }
+            if partner.channels.contains(where: { $0.wavelengthNm != nil }) {
+                return nil
+            }
+            return partner.channels.indices.contains(index) ? index : nil
+        }
+        guard partner.channels.indices.contains(index) else { return nil }
+        return index
+    }
+
     private static func matchingDifferencePartnerChannel(
         for ch: LoadedChannel,
         at index: Int,
         in partner: ChannelBundle
     ) -> LoadedChannel? {
-        if let nm = ch.wavelengthNm {
-            if let exact = partner.channels.first(where: { $0.wavelengthNm == nm }) {
-                return exact
-            }
-            if partner.channels.contains(where: { $0.wavelengthNm != nil }) {
-                return nil
-            }
-            return partner.channels.indices.contains(index) ? partner.channels[index] : nil
+        guard let idx = matchingDifferencePartnerChannelIndex(for: ch, at: index, in: partner) else {
+            return nil
         }
-        guard partner.channels.indices.contains(index) else { return nil }
-        return partner.channels[index]
+        return partner.channels[idx]
+    }
+
+    /// Computes the exact physical residual normalization parameters `(curScale, curOffset, parScale, parOffset, invRange)`
+    /// shared by both `HeadlessExporter.DifferencePair` and the Metal GPU residual shader.
+    public static func residualCalibrationParams(
+        curPlane: TIFFPlane,
+        curDisplay: ChannelDisplaySettings,
+        parPlane: TIFFPlane,
+        parDisplay: ChannelDisplaySettings
+    ) -> (curScale: Double, curOffset: Double, parScale: Double, parOffset: Double, invRange: Double) {
+        let cCal = curPlane.intensityCalibration
+        let pCal = parPlane.intensityCalibration
+        let calibrated = cCal != pCal
+            || !cCal.isIdentity
+            || !pCal.isIdentity
+            || curPlane.metadata.isFloat32Source
+            || parPlane.metadata.isFloat32Source
+            || curPlane.metadata.isSignedInt16Source
+            || parPlane.metadata.isSignedInt16Source
+        if calibrated {
+            let cSpan = abs(
+                cCal.physicalValue(forUInt16: curDisplay.whitePoint)
+                    - cCal.physicalValue(forUInt16: curDisplay.blackPoint)
+            )
+            let pSpan = abs(
+                pCal.physicalValue(forUInt16: parDisplay.whitePoint)
+                    - pCal.physicalValue(forUInt16: parDisplay.blackPoint)
+            )
+            let cFull = abs(
+                cCal.physicalValue(forUInt16: 65535)
+                    - cCal.physicalValue(forUInt16: 0)
+            )
+            let pFull = abs(
+                pCal.physicalValue(forUInt16: 65535)
+                    - pCal.physicalValue(forUInt16: 0)
+            )
+            let range: Double
+            if cSpan > 1e-12 {
+                range = cSpan
+            } else if pSpan > 1e-12 {
+                range = pSpan
+            } else if cFull > 1e-12 {
+                range = cFull
+            } else if pFull > 1e-12 {
+                range = pFull
+            } else {
+                let mag = max(abs(cCal.offset), abs(pCal.offset))
+                range = mag > 1e-12 ? mag : 1.0
+            }
+            return (cCal.scale, cCal.offset, pCal.scale, pCal.offset, 1.0 / range)
+        } else {
+            let range = max(1.0, Double(curDisplay.whitePoint) - Double(curDisplay.blackPoint))
+            return (1.0, 0.0, 1.0, 0.0, 1.0 / range)
+        }
     }
 
     /// Signed residual QC image (`current - partner`) in diverging blue (−removed) / obsidian (0) / amber-red (+amplified).

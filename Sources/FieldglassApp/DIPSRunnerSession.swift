@@ -258,12 +258,12 @@ final class DIPSRunnerSession {
             supportsStitchBorderCrop = false
             return
         }
-        Task.detached(priority: .utility) { [weak self] in
-            let supported = DIPSRunner.supportsOption("--crop-black-borders", subcommand: "stitch", executable: exe)
-            await MainActor.run { [weak self] in
-                guard let self, self.probedBorderCropExecutablePath == key else { return }
-                self.supportsStitchBorderCrop = supported
-            }
+        Task(priority: .utility) { [weak self] in
+            let supported = await Task.detached(priority: .utility) {
+                DIPSRunner.supportsOption("--crop-black-borders", subcommand: "stitch", executable: exe)
+            }.value
+            guard let self, self.probedBorderCropExecutablePath == key else { return }
+            self.supportsStitchBorderCrop = supported
         }
     }
 
@@ -509,12 +509,27 @@ final class DIPSRunnerSession {
         case "foci":
             cellposeConfig.modelNameOrPath = "cpsam"
             cellposeConfig.secondaryChannelIndex = nil
-            cellposeConfig.diameterPx = 10
+            cellposeConfig.diameterPx = 8
             cellposeConfig.flowThreshold = 0.80
-            cellposeConfig.cellprobThreshold = -1.0
+            cellposeConfig.cellprobThreshold = -1.5
             cellposeConfig.minSizePx = 5
-            cellposeConfig.intensityScaling = .linear
+            cellposeConfig.intensityScaling = .log
             cellposeConfig.layerName = "Foci"
+            if let b = bundle, !b.channels.isEmpty {
+                let visibleChannels = b.channels.filter { $0.display.isVisible }
+                if visibleChannels.count == 1, let soloed = visibleChannels.first {
+                    cellposeConfig.primaryChannelIndex = soloed.index
+                    cellposePrimaryChannelInitialized = true
+                } else if cellposeConfig.primaryChannelIndex == nucIdx {
+                    if let nonNuclear = visibleChannels.first(where: { $0.index != nucIdx }) {
+                        cellposeConfig.primaryChannelIndex = nonNuclear.index
+                        cellposePrimaryChannelInitialized = true
+                    } else if cytoIdx != nucIdx {
+                        cellposeConfig.primaryChannelIndex = cytoIdx
+                        cellposePrimaryChannelInitialized = true
+                    }
+                }
+            }
         default:
             cellposeConfig.modelNameOrPath = preset
         }
