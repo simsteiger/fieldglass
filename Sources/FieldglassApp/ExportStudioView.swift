@@ -722,6 +722,7 @@ struct ExportStudioView: View {
     var initialScope: ExportCropScope = .full
     var initialMode: ExportStudioMode = .imageFigure
     var initialPreviewKind: DataStatsDatasetKind? = nil
+    var initialDataDatasetID: String? = nil
     var initialStageTab: ExportStageTab = .crop
     var onPreviewReady: (() -> Void)? = nil
 
@@ -1020,6 +1021,7 @@ struct ExportStudioView: View {
                 handleDisplayRevisionChange()
             }
             .onChange(of: studioMode) {
+                guard didCompleteBootstrap else { return }
                 if studioMode == .dataStats {
                     if colocNeedsRecompute && !colocExcludedFromExport && canConfigureExportColocalization
                         && (previewDataKind == .colocalization || selectedDataKinds.contains(.colocalization)) {
@@ -1169,6 +1171,7 @@ struct ExportStudioView: View {
                 }
             }
             .onChange(of: dataPreviewTrigger) {
+                guard didCompleteBootstrap else { return }
                 reconcileDataSelections()
                 if previewDataKind != lastPreviewDataKind {
                     dataPreviewSortSpec = nil
@@ -4464,26 +4467,58 @@ struct ExportStudioView: View {
                 }
 
                 if model.compartmentConfig.rule == .primaryRim || model.compartmentConfig.rule == .primaryInterior {
+                    let rimPx = model.compartmentConfig.clampedRimWidthPx
                     HStack(spacing: 8) {
                         Text("Rim Width")
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(Darkroom.secondary)
                         Spacer()
-                        Stepper(
-                            value: Binding(
-                                get: { model.compartmentConfig.clampedRimWidthPx },
-                                set: { model.compartmentConfig.rimWidthPx = min(32, max(1, $0)) }
-                            ),
-                            in: 1...32,
-                            step: 1
-                        ) {
-                            Text(verbatim: "\(model.compartmentConfig.clampedRimWidthPx) px")
+                        HStack(spacing: 0) {
+                            Button {
+                                model.compartmentConfig.rimWidthPx = min(32, max(1, rimPx - 1))
+                            } label: {
+                                Image(systemName: "minus")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                            .disabled(rimPx <= 1)
+                            .accessibilityLabel("Decrease rim width")
+
+                            Rectangle()
+                                .fill(Darkroom.hairline)
+                                .frame(width: 1, height: 14)
+
+                            Text(verbatim: "\(rimPx) px")
                                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                 .monospacedDigit()
                                 .foregroundStyle(Darkroom.text)
-                                .frame(minWidth: 42, alignment: .trailing)
+                                .frame(minWidth: 44, alignment: .center)
+                                .padding(.horizontal, 4)
+
+                            Rectangle()
+                                .fill(Darkroom.hairline)
+                                .frame(width: 1, height: 14)
+
+                            Button {
+                                model.compartmentConfig.rimWidthPx = min(32, max(1, rimPx + 1))
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                            .disabled(rimPx >= 32)
+                            .accessibilityLabel("Increase rim width")
                         }
-                        .controlSize(.small)
+                        .frame(height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                                .fill(Darkroom.well)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                                .strokeBorder(Darkroom.hairline, lineWidth: 1)
+                        )
                     }
                 }
 
@@ -5465,8 +5500,10 @@ struct ExportStudioView: View {
                     }
                     if !newlyAdded.isEmpty {
                         selectedDataKinds.formUnion(newlyAdded)
-                        if let firstTabular = newlyAdded.first(where: { $0.isTabular && $0 != .customSummary })
-                            ?? newlyAdded.first(where: \.isTabular) {
+                        let shouldAutoSwitchPreview = !currentAvail.contains(previewDataKind) || !previouslyAvailableKinds.isEmpty
+                        if shouldAutoSwitchPreview,
+                           let firstTabular = nonManifest.first(where: { newlyAdded.contains($0.kind) && $0.kind.isTabular && $0.kind != .customSummary })?.kind
+                            ?? nonManifest.first(where: { newlyAdded.contains($0.kind) && $0.kind.isTabular })?.kind {
                             previewDataKind = firstTabular
                             if firstTabular != .customSummary && firstTabular.isTabular {
                                 lastDetailPreviewKind = firstTabular
@@ -5613,14 +5650,17 @@ struct ExportStudioView: View {
             }
         }
 
-        if initialPreviewKind == .compartmentAnalysis || model.compartmentConfig.rule != .all {
+        let resolvedInitialKind: DataStatsDatasetKind? = initialPreviewKind
+            ?? initialDataDatasetID.flatMap(Self.resolveInitialDataDatasetKind(for:))
+        if resolvedInitialKind == .compartmentAnalysis || model.compartmentConfig.rule != .all {
             isCompartmentSetupExpanded = true
         }
         if applyPendingPreviewKindIfPresent(triggerRefresh: false) {
             // Direct preview target (e.g. `.compartmentAnalysis`) already configured `studioMode`, `previewDataKind`, and `showExportSummaryTable`.
-        } else if let initialKind = initialPreviewKind {
+        } else if let initialKind = resolvedInitialKind {
             previewDataKind = initialKind
             lastPreviewDataKind = initialKind
+            selectedDataKinds.insert(initialKind)
             if initialKind != .customSummary && initialKind.isTabular {
                 lastDetailPreviewKind = initialKind
             }
@@ -5642,7 +5682,9 @@ struct ExportStudioView: View {
             colocExportMode = 0
             exportSinglePairColoc = nil
             initializeSmartExportColocPair(bundle: b)
-            selectedDataKinds.remove(.colocalization)
+            if resolvedInitialKind != .colocalization {
+                selectedDataKinds.remove(.colocalization)
+            }
         }
 
         if studioMode == .dataStats {
@@ -5654,15 +5696,79 @@ struct ExportStudioView: View {
                 refreshDataPreview()
             }
         } else {
-            syncNewlyAvailableDataKinds(selectInitialPreview: initialPreviewKind == nil)
+            syncNewlyAvailableDataKinds(selectInitialPreview: resolvedInitialKind == nil)
         }
-        if studioMode == .imageFigure && stageTab == .preview {
-            scheduleOutputPreview()
+        if studioMode == .imageFigure {
+            basePreviewNeedsRefresh = false
+            if stageTab == .preview {
+                scheduleOutputPreview()
+            } else {
+                refreshBasePreviewImage(bundle: b, triggerOutputPreviewWhenDone: true)
+            }
         } else {
-            refreshBasePreviewImage(bundle: b, triggerOutputPreviewWhenDone: true)
+            basePreviewNeedsRefresh = true
         }
         DispatchQueue.main.async {
             didCompleteBootstrap = true
+        }
+    }
+
+    private static func resolveInitialDataDatasetKind(for rawID: String) -> DataStatsDatasetKind? {
+        let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let exact = DataStatsDatasetKind(rawValue: trimmed) {
+            return exact
+        }
+        if let caseInsensitive = DataStatsDatasetKind.allCases.first(where: {
+            $0.rawValue.caseInsensitiveCompare(trimmed) == .orderedSame
+        }) {
+            return caseInsensitive
+        }
+        let normalized = trimmed
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        if let byFilename = DataStatsDatasetKind.allCases.first(where: { kind in
+            let file = kind.defaultFilename.lowercased()
+            let stem = (file as NSString).deletingPathExtension
+            return normalized == file || normalized == stem
+        }) {
+            return byFilename
+        }
+        switch normalized {
+        case "custom_summary", "customsummary", "summary":
+            return .customSummary
+        case "roi", "rois", "roi_measurements", "roimeasurements":
+            return .roiMeasurements
+        case "mask", "masks", "mask_stats", "mask_object_stats", "maskobjectstats":
+            return .maskObjectStats
+        case "spot", "spots", "spot_detections", "spotdetections":
+            return .spotDetections
+        case "compartment", "compartments", "compartment_analysis", "compartmentanalysis",
+             "compartment_breakdown", "compartment_cells", "compartment_spots":
+            return .compartmentAnalysis
+        case "spot_overlaps", "spot_overlap_clusters", "spotoverlapclusters", "overlaps":
+            return .spotOverlapClusters
+        case "coloc", "colocalization", "2d_colocalization":
+            return .colocalization
+        case "line_profile", "lineprofile":
+            return .lineProfile
+        case "time_series", "timeseries":
+            return .timeSeries
+        case "particles", "threshold_particles", "thresholdparticles":
+            return .thresholdParticles
+        case "roi_coordinates", "roicoordinates":
+            return .roiCoordinates
+        case "roiset", "roi_set", "roiset_zip", "roisetzip":
+            return .roiSetZip
+        case "mask_tiffs", "masktiffs":
+            return .maskTIFFs
+        case "display_recipe", "displayrecipe", "recipe":
+            return .displayRecipe
+        case "manifest", "dataset_manifest":
+            return .manifest
+        default:
+            return nil
         }
     }
 

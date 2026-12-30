@@ -22,6 +22,13 @@ private enum SpotQuickFilterChip: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum SpotDetectEngine: String, CaseIterable, Identifiable {
+    case dogRS = "DoG+RS"
+    case rsFish = "RS-FISH"
+    case spotiflow = "Spotiflow"
+    var id: String { rawValue }
+}
+
 private struct SyncedHiddenChannelDiagnosis {
     let hiddenSpotCount: Int
     let channelLabels: [String]
@@ -44,6 +51,7 @@ struct SpotManagerView: View {
     @ViewState private var quickChip: SpotQuickFilterChip = .all
     @ViewState private var tableSortSpec: ScientificSortSpec? = ScientificSortSpec(columnID: "prob", direction: .descending)
     @ViewState private var spotRunScope: ROIRunScope = .fullImage
+    @ViewState private var selectedDetectEngine: SpotDetectEngine = .dogRS
     @ViewState private var instantSigma: Double = 1.5
     @ViewState private var instantSNR: Double = 5.0
     @ViewState private var detectFeedback: String?
@@ -251,6 +259,11 @@ struct SpotManagerView: View {
             }
             .onChange(of: model.spotCellFilter) { _, _ in
                 syncQuickChipFromCellFilter()
+            }
+            .onChange(of: selectedDetectEngine) { _, engine in
+                if engine != .rsFish {
+                    showRSFishSettings = false
+                }
             }
             .onChange(of: model.focusSearchSignal) { _, _ in
                 guard model.focusSearchTargetKind == .spotManager else { return }
@@ -2143,7 +2156,6 @@ struct SpotManagerView: View {
         let selectedChIndices = Set(model.resolvedSpotDetectionChannelIndices())
         let scopeROIs = model.resolveROIGeometries(for: spotRunScope)
         let scopeNeedsROI = (spotRunScope != .fullImage && scopeROIs.isEmpty)
-        let rsLabel = fijiRSFishButtonLabel(selectedChIndices: selectedChIndices)
 
         return VStack(spacing: 0) {
             // Top Visualizer Controls: Layers + Display popover + Overlay eye toggle
@@ -2196,14 +2208,14 @@ struct SpotManagerView: View {
 
             Divider().overlay(Darkroom.hairline)
 
-            // Detect Spots (DoG + Radial Symmetry) with explicit channel selection & scope guard
-            VStack(alignment: .leading, spacing: 7) {
+            // Detect Spots: unified engine picker (DoG+RS / RS-FISH / Spotiflow) + contextual params + single CTA
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Text("Detect Spots")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Darkroom.text)
                         .lineLimit(1)
-                        .help("Native 2D DoG + Radial Symmetry subpixel spot detection")
+                        .help("Detect subpixel spots with native DoG + RS, Fiji RS-FISH, or Spotiflow AI")
                     Spacer(minLength: 4)
                     DarkroomPopUp(
                         options: ROIRunScope.allCases.map { (value: $0, title: $0.rawValue) },
@@ -2281,120 +2293,26 @@ struct SpotManagerView: View {
                     }
                 }
 
-                HStack(spacing: 8) {
-                    HStack(spacing: 5) {
-                        Text("DoG σ")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(Darkroom.tertiary)
-                            .fixedSize()
-                        SpotLocaleSafeDoubleField(
-                            placeholder: "1.5",
-                            value: $instantSigma,
-                            range: 0.8...5.0,
-                            fractionDigits: 1,
-                            fontSize: 11,
-                            width: 54
-                        )
-                    }
-                    HStack(spacing: 5) {
-                        Text("SNR")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(Darkroom.tertiary)
-                            .fixedSize()
-                        SpotLocaleSafeDoubleField(
-                            placeholder: "5.0",
-                            value: $instantSNR,
-                            range: 1.5...20.0,
-                            fractionDigits: 1,
-                            fontSize: 11,
-                            width: 54
-                        )
-                    }
-                    Spacer(minLength: 0)
-                }
+                DarkroomSegmentedSwitch(
+                    options: SpotDetectEngine.allCases.map { (value: $0, title: $0.rawValue) },
+                    selection: $selectedDetectEngine,
+                    compact: true,
+                    fill: true,
+                    helpText: "Select spot detection engine: native instant DoG+RS, Fiji RS-FISH, or Spotiflow AI (MPS/GPU)"
+                )
 
-                Button {
-                    runInstantDetect(scope: spotRunScope)
-                } label: {
-                    HStack(spacing: 5) {
-                        if model.isRunningInstantSpots {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "bolt.fill")
-                        }
-                        Text("Find Spots")
-                    }
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, prominent: true, fill: true))
-                .disabled(model.isRunningInstantSpots || !canDetectSpots || selectedChIndices.isEmpty || scopeNeedsROI)
-                .help(isLabelMask
-                      ? "Spot detection requires a fluorescence image"
-                      : (selectedChIndices.isEmpty
-                         ? "Select at least one channel above"
-                         : (scopeNeedsROI
-                            ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
-                            : "Find subpixel spots with native 2D DoG + Radial Symmetry on selected channel(s)")))
+                detectEngineParametersRow(
+                    canDetectSpots: canDetectSpots,
+                    isLabelMask: isLabelMask,
+                    scopeNeedsROI: scopeNeedsROI
+                )
 
-                let spotiflowLabel = spotiflowButtonLabel(selectedChIndices: selectedChIndices)
-                HStack(spacing: 5) {
-                    Button {
-                        launchFijiRSFish()
-                    } label: {
-                        Label(rsLabel, systemImage: "arrow.up.forward.app")
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
-                    .disabled(!canDetectSpots || selectedChIndices.isEmpty || scopeNeedsROI || model.isFijiRSFISHBatchRunning)
-                    .help(isLabelMask
-                          ? "Spot detection requires a fluorescence image"
-                          : (scopeNeedsROI
-                             ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
-                             : (rsInstalled
-                                ? (selectedChIndices.count > 1
-                                   ? "Run Fiji RS-FISH sequentially across all \(selectedChIndices.count) selected channels (\(spotRunScope.rawValue)) and auto-import each channel as a spot layer"
-                                   : (rsInteractiveMode
-                                      ? "Open Fiji RS-FISH in Interactive slider preview mode on \(resolvedFijiRSFishTargetChannel().map(shortChannelTag(for:)) ?? "selected channel") (\(spotRunScope.rawValue)); click OK in Fiji to auto-import"
-                                      : "Run Fiji RS-FISH on \(resolvedFijiRSFishTargetChannel().map(shortChannelTag(for:)) ?? "selected channel") (\(spotRunScope.rawValue)) with exact ROI cropping and calibrated DoG/intensity thresholds"))
-                                : "Launch Fiji RS-FISH plugin (not detected in Fiji.app — enable Radial Symmetry update site in Fiji)")))
-
-                    Button {
-                        NSApp.keyWindow?.makeFirstResponder(nil)
-                        if showRSFishSettings {
-                            showRSFishSettings = false
-                        } else {
-                            showRSFishSettings = true
-                            refreshRSFishBaselineAsync(applyToCustomFields: true)
-                        }
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 10, weight: .semibold))
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true, active: showRSFishSettings || rsInteractiveMode || rsCustomThresholdEnabled || rsCustomSpotMinEnabled))
-                    .fixedSize()
-                    .disabled(!canDetectSpots)
-                    .help(isLabelMask
-                          ? "Spot detection requires a fluorescence image"
-                          : "Configure Fiji RS-FISH channels, mode (Auto calibrated vs Interactive preview), and RANSAC thresholds")
-                    .popover(isPresented: $showRSFishSettings, arrowEdge: .trailing) {
-                        fijiRSFishSettingsPopover(scopeNeedsROI: scopeNeedsROI)
-                    }
-                }
-
-                Button {
-                    openSpotiflowWithSelectedChannels()
-                } label: {
-                    Label(spotiflowLabel, systemImage: "play.rectangle")
-                        .lineLimit(1)
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true, fill: true))
-                .disabled(!canDetectSpots || selectedChIndices.isEmpty || scopeNeedsROI)
-                .help(isLabelMask
-                      ? "Spot detection requires a fluorescence image"
-                      : (selectedChIndices.isEmpty
-                         ? "Select at least one channel above"
-                         : (scopeNeedsROI
-                            ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
-                            : "Open Spotiflow AI spot detection (MPS/GPU) pre-filled with the selected channel(s) and \(spotRunScope.rawValue) scope")))
+                detectPrimaryCTAButton(
+                    canDetectSpots: canDetectSpots,
+                    isLabelMask: isLabelMask,
+                    selectedChIndices: selectedChIndices,
+                    scopeNeedsROI: scopeNeedsROI
+                )
 
                 if let rsStatus, model.fijiRSFISHQueueProgress == nil {
                     Text(verbatim: rsStatus)
@@ -2574,6 +2492,210 @@ struct SpotManagerView: View {
                 .background(Darkroom.sidebar.opacity(0.5))
         }
         .background(Darkroom.sidebar.opacity(0.35))
+    }
+
+    @ViewBuilder
+    private func detectEngineParametersRow(
+        canDetectSpots: Bool,
+        isLabelMask: Bool,
+        scopeNeedsROI: Bool
+    ) -> some View {
+        switch selectedDetectEngine {
+        case .dogRS:
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Text("DoG σ")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .fixedSize()
+                    SpotLocaleSafeDoubleField(
+                        placeholder: "1.5",
+                        value: $instantSigma,
+                        range: 0.8...5.0,
+                        fractionDigits: 1,
+                        fontSize: 11,
+                        width: 54
+                    )
+                }
+                HStack(spacing: 5) {
+                    Text("SNR")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Darkroom.tertiary)
+                        .fixedSize()
+                    SpotLocaleSafeDoubleField(
+                        placeholder: "5.0",
+                        value: $instantSNR,
+                        range: 1.5...20.0,
+                        fractionDigits: 1,
+                        fontSize: 11,
+                        width: 54
+                    )
+                }
+                Spacer(minLength: 0)
+            }
+        case .rsFish:
+            let rsModeSummary: String = {
+                if !rsInstalled {
+                    return "Plugin not detected in Fiji.app"
+                }
+                if rsInteractiveMode {
+                    return "Interactive · σ \(String(format: "%.1f", instantSigma))"
+                }
+                var parts: [String] = []
+                if rsCustomThresholdEnabled {
+                    parts.append(String(format: "thr %.4f", rsCustomThreshold))
+                } else {
+                    parts.append("Auto calibrated")
+                }
+                if rsCustomSpotMinEnabled {
+                    parts.append(String(format: "min %.0f", rsCustomSpotMin))
+                }
+                parts.append("σ \(String(format: "%.1f", instantSigma))")
+                return parts.joined(separator: " · ")
+            }()
+            HStack(spacing: 6) {
+                Text(verbatim: rsModeSummary)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(rsInstalled ? Darkroom.secondary : Darkroom.amber)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    .help(rsModeSummary)
+
+                Button {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                    if showRSFishSettings {
+                        showRSFishSettings = false
+                    } else {
+                        showRSFishSettings = true
+                        refreshRSFishBaselineAsync(applyToCustomFields: true)
+                    }
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Settings")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true, active: showRSFishSettings || rsInteractiveMode || rsCustomThresholdEnabled || rsCustomSpotMinEnabled))
+                .fixedSize()
+                .disabled(!canDetectSpots)
+                .help(isLabelMask
+                      ? "Spot detection requires a fluorescence image"
+                      : "Configure Fiji RS-FISH channels, mode (Auto calibrated vs Interactive preview), and RANSAC thresholds")
+                .popover(isPresented: $showRSFishSettings, arrowEdge: .trailing) {
+                    fijiRSFishSettingsPopover(scopeNeedsROI: scopeNeedsROI)
+                }
+            }
+        case .spotiflow:
+            let spotiflowModelName: String = {
+                let enabledModels = model.runner.spotiflowRuns
+                    .filter(\.enabled)
+                    .map { $0.modelNameOrPath.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if enabledModels.count == 1, let sole = enabledModels.first {
+                    return URL(fileURLWithPath: sole).lastPathComponent
+                } else if enabledModels.count > 1 {
+                    return "\(enabledModels.count) presets"
+                }
+                return "general"
+            }()
+            HStack(spacing: 5) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Darkroom.tertiary)
+                Text(verbatim: "Model: \(spotiflowModelName) · \(spotRunScope.rawValue) · MPS/GPU")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Darkroom.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: 24)
+            .help("Opens Spotiflow AI spot detection (MPS/GPU) pre-filled with the selected channel(s) and \(spotRunScope.rawValue) scope")
+        }
+    }
+
+    @ViewBuilder
+    private func detectPrimaryCTAButton(
+        canDetectSpots: Bool,
+        isLabelMask: Bool,
+        selectedChIndices: Set<Int>,
+        scopeNeedsROI: Bool
+    ) -> some View {
+        switch selectedDetectEngine {
+        case .dogRS:
+            Button {
+                runInstantDetect(scope: spotRunScope)
+            } label: {
+                HStack(spacing: 5) {
+                    if model.isRunningInstantSpots {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "bolt.fill")
+                    }
+                    Text("Find Spots")
+                }
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true, fill: true))
+            .disabled(model.isRunningInstantSpots || !canDetectSpots || selectedChIndices.isEmpty || scopeNeedsROI)
+            .help(isLabelMask
+                  ? "Spot detection requires a fluorescence image"
+                  : (selectedChIndices.isEmpty
+                     ? "Select at least one channel above"
+                     : (scopeNeedsROI
+                        ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
+                        : "Find subpixel spots with native 2D DoG + Radial Symmetry on selected channel(s)")))
+        case .rsFish:
+            let rawRSLabel = fijiRSFishButtonLabel(selectedChIndices: selectedChIndices)
+            let ctaLabel = rsInstalled ? "Run \(rawRSLabel)" : rawRSLabel
+            Button {
+                launchFijiRSFish()
+            } label: {
+                HStack(spacing: 5) {
+                    if model.isFijiRSFISHBatchRunning {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.up.forward.app")
+                    }
+                    Text(verbatim: ctaLabel)
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true, fill: true))
+            .disabled(!canDetectSpots || selectedChIndices.isEmpty || scopeNeedsROI || model.isFijiRSFISHBatchRunning)
+            .help(isLabelMask
+                  ? "Spot detection requires a fluorescence image"
+                  : (selectedChIndices.isEmpty
+                     ? "Select at least one channel above"
+                     : (scopeNeedsROI
+                        ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
+                        : (rsInstalled
+                           ? (selectedChIndices.count > 1
+                              ? "Run Fiji RS-FISH sequentially across all \(selectedChIndices.count) selected channels (\(spotRunScope.rawValue)) and auto-import each channel as a spot layer"
+                              : (rsInteractiveMode
+                                 ? "Open Fiji RS-FISH in Interactive slider preview mode on \(resolvedFijiRSFishTargetChannel().map(shortChannelTag(for:)) ?? "selected channel") (\(spotRunScope.rawValue)); click OK in Fiji to auto-import"
+                                 : "Run Fiji RS-FISH on \(resolvedFijiRSFishTargetChannel().map(shortChannelTag(for:)) ?? "selected channel") (\(spotRunScope.rawValue)) with exact ROI cropping and calibrated DoG/intensity thresholds"))
+                           : "Launch Fiji RS-FISH plugin (not detected in Fiji.app — enable Radial Symmetry update site in Fiji)"))))
+        case .spotiflow:
+            let ctaLabel = "Run \(spotiflowButtonLabel(selectedChIndices: selectedChIndices))"
+            Button {
+                openSpotiflowWithSelectedChannels()
+            } label: {
+                Label(ctaLabel, systemImage: "play.rectangle")
+                    .lineLimit(1)
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: false, prominent: true, fill: true))
+            .disabled(!canDetectSpots || selectedChIndices.isEmpty || scopeNeedsROI)
+            .help(isLabelMask
+                  ? "Spot detection requires a fluorescence image"
+                  : (selectedChIndices.isEmpty
+                     ? "Select at least one channel above"
+                     : (scopeNeedsROI
+                        ? "Draw a crop box (X) or add an ROI first, or switch scope to Full Image"
+                        : "Open Spotiflow AI spot detection (MPS/GPU) pre-filled with the selected channel(s) and \(spotRunScope.rawValue) scope")))
+        }
     }
 
     private func spotDisplayPopoverContent(hasRuns: Bool) -> some View {

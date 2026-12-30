@@ -42,7 +42,8 @@ private enum MaskManagerConfirmation: Identifiable {
 
 struct MaskManagerView: View {
     let model: AppModel
-    @ViewState private var editingLayerID: UUID?
+    var initialCompareMode: Bool = false
+    @ViewState private var editingLayerID: UUID? = nil
     @ViewState private var renameDraft = ""
     @ViewState private var renameDidCancel = false
     @ViewState private var selectedLayerIDs: Set<UUID> = []
@@ -51,7 +52,7 @@ struct MaskManagerView: View {
     @ViewState private var armedTrashDisarmTask: Task<Void, Never>? = nil
     @ViewState private var pendingConfirmation: MaskManagerConfirmation? = nil
     @FocusState private var focusedRenameLayerID: UUID?
-    @ViewState private var colorPickerLayerID: UUID?
+    @ViewState private var colorPickerLayerID: UUID? = nil
     @ViewState private var showExportPopover = false
     @ViewState private var showDisplayPopover = false
     @ViewState private var showSegmentPopover = false
@@ -61,18 +62,19 @@ struct MaskManagerView: View {
     @FocusState private var isObjectSearchFocused: Bool
     @ViewState private var curationFilter: MaskCurationFilter = .active
     @ViewState private var excludeBorderObjects: Bool = false
-    @ViewState private var selectedObjectID: UInt32?
-    @ViewState private var selectedHiddenID: UInt32?
+    @ViewState private var selectedObjectID: UInt32? = nil
+    @ViewState private var selectedHiddenID: UInt32? = nil
     @ViewState private var scrollToRowID: String? = nil
     @ViewState private var scrollToRowToken: Int = 0
     @ViewState private var tableSortSpec: ScientificSortSpec? = ScientificSortSpec(columnID: "id", direction: .ascending)
     @ViewState private var hiddenSortSpec: ScientificSortSpec? = ScientificSortSpec(columnID: "id", direction: .ascending)
     @ViewState private var summarySortSpec: ScientificSortSpec? = nil
-    @ViewState private var paneMode: MaskRightPaneMode = .detail
+    @ViewState private var paneMode: MaskRightPaneMode
+    @ViewState private var compareState = SegmentationCompareState()
     @ViewState private var additionalLayerStatsCache: [MaskStatsSummary] = []
     @ViewState private var additionalLayerStatsKey: String = ""
     @ViewState private var additionalLayerStatsToken: Int = 0
-    @ViewState private var multiLayerSummaryTask: Task<Void, Never>?
+    @ViewState private var multiLayerSummaryTask: Task<Void, Never>? = nil
 
     // Memoized object table, sorted rows, and summary cache (avoids rebuilding & re-sorting on every body pass)
     @ViewState private var cachedObjectTableColumns: [ScientificTableColumn] = []
@@ -84,6 +86,12 @@ struct MaskManagerView: View {
     @ViewState private var cachedObjectSummaryKey: String = ""
     @ViewState private var cachedScatterStats: MaskStatsSummary? = nil
     @ViewState private var cachedScatterLayerID: UUID? = nil
+
+    init(model: AppModel, initialCompareMode: Bool = false) {
+        self.model = model
+        self.initialCompareMode = initialCompareMode
+        self._paneMode = ViewState(initialValue: (initialCompareMode && model.maskLayers.count >= 2) ? .compare : .detail)
+    }
 
     private var needsMultiLayerSummary: Bool {
         model.sharedSummaryConfig.grouping == .byMaskLayer
@@ -258,6 +266,13 @@ struct MaskManagerView: View {
         .onAppear {
             model.syncMaskLayersFromBundle()
             selectedObjectID = modelSelectedCellID32
+            if compareState.lastLoadToken != nil && compareState.lastLoadToken != model.loadToken {
+                compareState.resetForDatasetChange()
+            }
+            compareState.lastLoadToken = model.loadToken
+            if initialCompareMode && model.maskLayers.count >= 2 && curationFilter != .hidden && !model.pendingOpenMaskScatterTab {
+                paneMode = .compare
+            }
             if model.pendingOpenMaskScatterTab {
                 model.pendingOpenMaskScatterTab = false
                 if curationFilter == .hidden { curationFilter = .active }
@@ -288,6 +303,7 @@ struct MaskManagerView: View {
         .onDisappear {
             model.unregisterSubwindowEscapeHandler(for: .maskManager)
             disarmTrashLayer()
+            compareState.cancelComputation()
             multiLayerSummaryTask?.cancel()
             multiLayerSummaryTask = nil
         }
@@ -339,9 +355,11 @@ struct MaskManagerView: View {
                 }
                 refreshMultiLayerSummaryIfNeeded()
             }
-            .onChange(of: model.loadToken) { _, _ in
+            .onChange(of: model.loadToken) { _, newToken in
                 disarmTrashLayer()
                 pendingConfirmation = nil
+                compareState.resetForDatasetChange()
+                compareState.lastLoadToken = newToken
                 curationFilter = .active
                 if model.maskLayers.count < 2 {
                     paneMode = .detail
@@ -361,6 +379,7 @@ struct MaskManagerView: View {
                 if isEmpty {
                     disarmTrashLayer()
                     pendingConfirmation = nil
+                    compareState.resetForDatasetChange()
                     curationFilter = .active
                     paneMode = .detail
                     selectedObjectID = nil
@@ -2494,7 +2513,7 @@ struct MaskManagerView: View {
                             hiddenRows: sortedHiddenRows
                         )
                     } else if showingCompare {
-                        SegmentationCompareView(model: model)
+                        SegmentationCompareView(model: model, state: compareState)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if showingScatterGate {
                         let effectiveScatterStats: MaskStatsSummary? = {

@@ -237,6 +237,7 @@ struct WelcomeView: View {
     let isDropTargeted: Bool
     @ViewState private var recentTab: WelcomeRecentTab = .files
     @ViewState private var didSelectInitialTab = false
+    @ViewState private var showSamplePopover = false
 
     var body: some View {
         let hasRecents = !model.recentProjects.isEmpty || !model.recentFiles.isEmpty || !model.recentFolders.isEmpty
@@ -302,14 +303,47 @@ struct WelcomeView: View {
                     .buttonStyle(DarkroomButtonStyle())
 
                     Button {
-                        model.openSampleDataset()
+                        showSamplePopover.toggle()
                     } label: {
-                        Label("Sample Image", systemImage: "photo.stack")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .padding(.horizontal, 4)
+                        HStack(spacing: CGFloat(5)) {
+                            Image(systemName: "photo.stack")
+                            Text("Sample Image")
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: CGFloat(10), weight: .bold))
+                                .foregroundStyle(Darkroom.tertiary)
+                        }
+                        .font(.system(size: CGFloat(12.5), weight: .medium))
+                        .padding(.horizontal, CGFloat(4))
                     }
-                    .buttonStyle(DarkroomButtonStyle())
-                    .help("Open built-in 4-channel 16-bit fluorescence sample dataset")
+                    .buttonStyle(DarkroomButtonStyle(active: showSamplePopover))
+                    .help("Choose a built-in calibrated fluorescence sample dataset")
+                    .popover(isPresented: $showSamplePopover, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: CGFloat(4)) {
+                            sampleDatasetMenuRow(
+                                icon: "photo.stack",
+                                title: "Fluorescence + Masks + Spots (4-ch, 2 FOVs)",
+                                subtitle: "1024×1024 · DAPI, F-Actin, RNA A/B & nuclear masks"
+                            ) {
+                                showSamplePopover = false
+                                model.openSampleDataset()
+                            }
+                            Rectangle()
+                                .fill(Darkroom.hairline)
+                                .frame(height: CGFloat(1))
+                                .padding(.horizontal, CGFloat(4))
+                            sampleDatasetMenuRow(
+                                icon: "square.on.square.intersection.dashed",
+                                title: "Segmentation Compare & Partner Demo (3-ch, 2 Masks)",
+                                subtitle: "512×512 · 2 competing masks, RNA-FISH spots & confocal partner"
+                            ) {
+                                showSamplePopover = false
+                                model.openComparisonSampleDataset()
+                            }
+                        }
+                        .padding(CGFloat(8))
+                        .frame(width: CGFloat(396))
+                        .background(Darkroom.card)
+                    }
                 }
 
                 if hasRecents {
@@ -631,6 +665,189 @@ struct WelcomeView: View {
             .help("Remove from Recent Folders")
         }
         .padding(.horizontal, 6).padding(.vertical, 8)
+    }
+
+    private func sampleDatasetMenuRow(
+        icon: String,
+        title: String,
+        subtitle: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(alignment: .center, spacing: CGFloat(10)) {
+                Image(systemName: icon)
+                    .font(.system(size: CGFloat(14), weight: .medium))
+                    .foregroundStyle(Darkroom.secondary)
+                    .frame(width: CGFloat(22), height: CGFloat(22))
+                VStack(alignment: .leading, spacing: CGFloat(2)) {
+                    Text(verbatim: title)
+                        .font(.system(size: CGFloat(12), weight: .semibold))
+                        .foregroundStyle(Darkroom.text)
+                        .lineLimit(1)
+                    Text(verbatim: subtitle)
+                        .font(.system(size: CGFloat(11)))
+                        .foregroundStyle(Darkroom.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: CGFloat(4))
+            }
+            .padding(.horizontal, CGFloat(8))
+            .padding(.vertical, CGFloat(7))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(WelcomePopoverRowButtonStyle())
+    }
+}
+
+private struct WelcomePopoverRowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        WelcomePopoverRowButtonBody(configuration: configuration)
+    }
+}
+
+private struct WelcomePopoverRowButtonBody: View {
+    let configuration: ButtonStyle.Configuration
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        let fillOpacity: Double = configuration.isPressed ? 0.14 : (isHovered ? 0.08 : 0.0)
+        configuration.label
+            .background(
+                RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                    .fill(Color.white.opacity(fillOpacity))
+            )
+            .contentShape(Rectangle())
+            .onHover { isHovered = $0 }
+    }
+}
+
+extension AppModel {
+    /// Generates (or reuses cached) 3-channel dual-mask comparison & registration demo dataset,
+    /// opens `fov_01_fluorescence.tif`, attaches the competing mask layer (`alt_mask.tif`) alongside
+    /// Reference Mask A without duplication, attaches `fov_01_partner_confocal.tif` as the live
+    /// comparison partner, and flashes a quick-start status toast.
+    func openComparisonSampleDataset() {
+        confirmDiscardUnsavedWorkIfNeeded { [weak self] in
+            guard let self else { return }
+            self.dismissError()
+            self.flashStatus("Preparing Compare & Registration sample…")
+            let tokenBeforeGen = self.loadToken
+            Task { @MainActor [weak self] in
+                let sampleResult = await Task.detached(priority: .userInitiated) { () -> Result<ComparisonSampleBundle, any Error> in
+                    Result { try SampleDatasetGenerator.ensureComparisonSampleDataset() }
+                }.value
+                guard let self, self.loadToken == tokenBeforeGen else { return }
+                let sample: ComparisonSampleBundle
+                switch sampleResult {
+                case .success(let generated):
+                    sample = generated
+                case .failure(let error):
+                    self.errorMessage = error.localizedDescription
+                    return
+                }
+
+                self.reload(urls: [sample.imageURL])
+                let activeToken = self.loadToken
+
+                let loadDeadline = Date().addingTimeInterval(10.0)
+                while Date() < loadDeadline {
+                    guard self.loadToken == activeToken else { return }
+                    if !self.isLoading && !self.isEnrichingDIPS && self.bundle != nil {
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                guard self.loadToken == activeToken,
+                      let loadedBundle = self.bundle,
+                      loadedBundle.sourceURLs.first?.standardizedFileURL.resolvingSymlinksInPath()
+                          == sample.imageURL.standardizedFileURL.resolvingSymlinksInPath() else {
+                    return
+                }
+
+                let altStdPath = sample.competingMaskURL.standardizedFileURL.path
+                let altResolvedPath = sample.competingMaskURL.standardizedFileURL.resolvingSymlinksInPath().path
+                let refStdPath = sample.referenceMaskURL.standardizedFileURL.path
+                let refResolvedPath = sample.referenceMaskURL.standardizedFileURL.resolvingSymlinksInPath().path
+
+                @MainActor
+                func hasMask(stdPath: String, resolvedPath: String) -> Bool {
+                    self.maskLayers.contains { layer in
+                        guard let u = layer.url else { return false }
+                        let s = u.standardizedFileURL.path
+                        let r = u.standardizedFileURL.resolvingSymlinksInPath().path
+                        return s == stdPath || r == resolvedPath || s == resolvedPath || r == stdPath
+                    }
+                }
+
+                let discoverDeadline = Date().addingTimeInterval(0.25)
+                while Date() < discoverDeadline {
+                    guard self.loadToken == activeToken else { return }
+                    if hasMask(stdPath: altStdPath, resolvedPath: altResolvedPath) {
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                guard self.loadToken == activeToken else { return }
+
+                if !hasMask(stdPath: refStdPath, resolvedPath: refResolvedPath) {
+                    let refURL = sample.referenceMaskURL
+                    if let refPlane = await Task.detached(priority: .userInitiated, operation: {
+                        try? TIFFReader.read(url: refURL)
+                    }).value {
+                        guard self.loadToken == activeToken else { return }
+                        if !hasMask(stdPath: refStdPath, resolvedPath: refResolvedPath) {
+                            self.addMaskLayer(
+                                plane: refPlane,
+                                name: "Reference Mask A",
+                                source: .imported,
+                                url: refURL,
+                                mode: .addNewLayer
+                            )
+                        }
+                    }
+                }
+
+                if !hasMask(stdPath: altStdPath, resolvedPath: altResolvedPath) {
+                    let altURL = sample.competingMaskURL
+                    if let altPlane = await Task.detached(priority: .userInitiated, operation: {
+                        try? TIFFReader.read(url: altURL)
+                    }).value {
+                        guard self.loadToken == activeToken else { return }
+                        if !hasMask(stdPath: altStdPath, resolvedPath: altResolvedPath) {
+                            self.addMaskLayer(
+                                plane: altPlane,
+                                name: "Competing Mask B",
+                                source: .imported,
+                                url: altURL,
+                                mode: .addNewLayer
+                            )
+                        }
+                    }
+                }
+
+                if let refLayer = self.maskLayers.first(where: { layer in
+                    guard let u = layer.url else { return false }
+                    let s = u.standardizedFileURL.path
+                    let r = u.standardizedFileURL.resolvingSymlinksInPath().path
+                    return s == refStdPath || r == refResolvedPath || s == refResolvedPath || r == refStdPath
+                }) {
+                    if self.activeMaskLayerID != refLayer.id {
+                        self.selectMaskLayer(refLayer.id)
+                    }
+                }
+                self.showMasks = true
+
+                self.loadExternalPartnerImage(
+                    url: sample.partnerImageURL,
+                    label: "Confocal Partner",
+                    defaultMode: .off,
+                    forceAdvancedMode: true,
+                    activateSideBySideOnLoad: false,
+                    customStatusMessage: "Loaded Compare & Registration sample — open Masks (⌘M) › Compare or Wipe (W)"
+                )
+            }
+        }
     }
 }
 

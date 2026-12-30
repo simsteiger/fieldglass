@@ -73,8 +73,8 @@ extension AppModel {
             isDepthColorProjectionActive: isDepthColorProjectionActive,
             isEnhancePreviewActive: enhanceConfig.isActive && !showRaw && !isDepthColorProjectionActive,
             isMaskStatsStale: isMaskStatsStale,
-            unassignedBatchFOVCount: 0,
-            batchWellOnlyWarning: false
+            unassignedBatchFOVCount: lastBatchQCUnassignedFOVCount,
+            batchWellOnlyWarning: lastBatchQCWellOnlyWarning
         )
         return ScientificQualityAuditor.audit(input)
     }

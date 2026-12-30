@@ -65,6 +65,69 @@ extension GUISelfTest {
                 to: outDir.appendingPathComponent("33_sample_dataset_showcase.png")
             )
 
+            // 21b: Curated Dual-Mask Comparison & Registration Sample Dataset validation
+            //      (keeps delegate.model's loaded SampleDataset-v2 intact for T22–T24)
+            do {
+                let compDir = outDir.appendingPathComponent("_t21b_comparison_sample", isDirectory: true)
+                try? fm.removeItem(at: compDir)
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let compSample = try SampleDatasetGenerator.ensureComparisonSampleDataset(in: compDir)
+                let genMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                let compCached = try SampleDatasetGenerator.ensureComparisonSampleDataset(in: compDir)
+                let filesExist = fm.fileExists(atPath: compSample.imageURL.path)
+                    && fm.fileExists(atPath: compSample.referenceMaskURL.path)
+                    && fm.fileExists(atPath: compSample.competingMaskURL.path)
+                    && fm.fileExists(atPath: compSample.spotsCSVURL.path)
+                    && fm.fileExists(atPath: compSample.partnerImageURL.path)
+                    && compCached == compSample
+
+                let compBundle = try ChannelLoader.load(urls: [compSample.imageURL], includeDIPSContext: false)
+                let partnerBundle = try ChannelLoader.load(urls: [compSample.partnerImageURL], includeDIPSContext: false)
+                let maskA = try MaskReader.read(url: compSample.referenceMaskURL, expectedWidth: 512, expectedHeight: 512)
+                let maskB = try MaskReader.read(url: compSample.competingMaskURL, expectedWidth: 512, expectedHeight: 512)
+                let spotRuns = SpotiflowReader.discoverRuns(
+                    for: [compSample.imageURL],
+                    channels: compBundle.channels,
+                    maskPlane: maskA.toUInt16TIFFPlane(),
+                    width: compBundle.width,
+                    height: compBundle.height
+                )
+                let discoveredSpots = spotRuns.first?.dataset.spots ?? []
+                let segComp = SegmentationSensitivityEngine.compare(
+                    maskA: maskA,
+                    maskB: maskB,
+                    layerAName: "Reference Mask A",
+                    layerBName: "Competing Mask B",
+                    spots: discoveredSpots,
+                    physicalSizeXUm: compBundle.physicalSizeXUm,
+                    physicalSizeYUm: compBundle.effectivePhysicalSizeYUm
+                )
+                let partnerDiffers = (compBundle.channels.first?.plane.pixels != partnerBundle.channels.first?.plane.pixels)
+                let compOK = filesExist
+                    && compBundle.width == 512 && compBundle.height == 512
+                    && compBundle.channels.count == 3
+                    && compBundle.hasValidCalibration
+                    && abs((compBundle.physicalSizeXUm ?? 0) - 0.12) < 0.001
+                    && partnerBundle.width == 512 && partnerBundle.height == 512
+                    && partnerBundle.channels.count == 3
+                    && partnerDiffers
+                    && maskA.uniqueCellCount == 20
+                    && maskB.uniqueCellCount == 20
+                    && !discoveredSpots.isEmpty
+                    && segComp.totalCellsA == 20
+                    && segComp.splitCount == 2
+                    && segComp.mergedCount == 2
+                    && segComp.unmatchedACount == 1
+                    && segComp.matchedCount == 15
+                    && segComp.reassignedSpotCount > 0
+                    && (segComp.medianBoundaryDisplacementPx ?? 0) > 0.5
+                try check(
+                    "T21b-comparison-sample-dataset",
+                    compOK,
+                    "genMs=\(String(format: "%.0f", genMs)), ch=\(compBundle.channels.count), maskA=\(maskA.uniqueCellCount), maskB=\(maskB.uniqueCellCount), splits=\(segComp.splitCount), merged=\(segComp.mergedCount), missing=\(segComp.unmatchedACount), matched=\(segComp.matchedCount), spots=\(discoveredSpots.count), spotsReassigned=\(segComp.reassignedSpotCount), medDispPx=\(String(format: "%.2f", segComp.medianBoundaryDisplacementPx ?? 0))"
+                )
+            }
+
             // ------------------------------------------------------------------
             // TEST 22: ROI Mask Layer Preservation, Spot Channel Selection & Window Resize Stress Audit
             // ------------------------------------------------------------------
@@ -262,18 +325,26 @@ extension GUISelfTest {
                             physicalSizeYUm: sampleB.effectivePhysicalSizeYUm
                         )
                         let compareURL = outDir.appendingPathComponent("34b_segmentation_compare.png")
+                        let compareMinURL = outDir.appendingPathComponent("34c_masks_compare_min_860x520.png")
                         await renderSwiftUISheetSnapshot(
-                            SegmentationCompareView(model: delegate.model),
-                            size: CGSize(width: 960, height: 560),
+                            MaskManagerView(model: delegate.model, initialCompareMode: true),
+                            size: CGSize(width: 1120, height: 680),
                             waitMs: 2800,
                             to: compareURL
+                        )
+                        await renderSwiftUISheetSnapshot(
+                            MaskManagerView(model: delegate.model, initialCompareMode: true),
+                            size: CGSize(width: 860, height: 520),
+                            waitMs: 2800,
+                            to: compareMinURL
                         )
                         try check(
                             "T23d-segmentation-sensitivity-compare-live",
                             segReport.totalCellsA == origCount
                                 && segReport.matchedCount == origCount - 1
                                 && segReport.unmatchedACount == 1
-                                && fm.fileExists(atPath: compareURL.path),
+                                && fm.fileExists(atPath: compareURL.path)
+                                && fm.fileExists(atPath: compareMinURL.path),
                             "cellsA=\(segReport.totalCellsA), matched=\(segReport.matchedCount), unmatchedA=\(segReport.unmatchedACount), spotsReassigned=\(segReport.reassignedSpotCount), ms=\(String(format: "%.0f", segReport.elapsedMs))"
                         )
                     }
@@ -337,7 +408,7 @@ extension GUISelfTest {
                     await renderSwiftUISheetSnapshot(
                         SpotiflowInvestigatorView(model: delegate.model, embedded: false, initialTab: .psfSize),
                         size: CGSize(width: 1120, height: 680),
-                        waitMs: 1400,
+                        waitMs: 4500,
                         to: psfURL
                     )
                     try check("T24-spots-psf-size-visualizer-snapshot", fm.fileExists(atPath: psfURL.path))
@@ -1137,16 +1208,16 @@ extension GUISelfTest {
             )
             let snap38 = outDir.appendingPathComponent("38_export_compartments_table.png")
             await renderSwiftUISheetSnapshot(
-                ExportStudioView(model: delegate.model, initialScope: .full, initialMode: .dataStats),
+                ExportStudioView(model: delegate.model, initialScope: .full, initialMode: .dataStats, initialDataDatasetID: "compartments"),
                 size: CGSize(width: 1160, height: 780),
-                waitMs: 360,
+                waitMs: 1200,
                 to: snap38
             )
             let snap39 = outDir.appendingPathComponent("39_roi_unified_summary_table.png")
             await renderSwiftUISheetSnapshot(
-                ROIManagerView(model: delegate.model),
+                ROIManagerView(model: delegate.model, initialSummaryMode: true),
                 size: CGSize(width: 1120, height: 680),
-                waitMs: 280,
+                waitMs: 500,
                 to: snap39
             )
             try check(

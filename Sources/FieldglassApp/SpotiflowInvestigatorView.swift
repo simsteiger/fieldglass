@@ -1668,10 +1668,10 @@ struct SpotiflowInvestigatorView: View {
             .onChange(of: listTab) { _, tab in
                 model.activeSpotInvestigatorListTabIsOverlap = (tab == .colocalization)
                 if tab == .psfSize {
-                    if psfEnsembleNeedsRefresh || psfEnsemble == nil {
+                    if (psfEnsembleNeedsRefresh || psfEnsemble == nil) && !isComputingPSFEnsemble {
                         psfEnsembleNeedsRefresh = false
                         recomputePSFEnsemble()
-                    } else {
+                    } else if !isComputingPSFEnsemble {
                         refreshPSFChannelVisuals()
                     }
                 } else if tab == .colocalization {

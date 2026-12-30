@@ -744,7 +744,8 @@ struct ScatterPreparedData: Sendable {
         to location: CGPoint,
         in rect: CGRect,
         maxDistance: CGFloat = 12,
-        prioritizeIDs: Set<UInt32> = []
+        prioritizeIDs: Set<UInt32> = [],
+        preferredOverlayIDs: Set<UInt32> = []
     ) -> ScatterPoint? {
         guard !points.isEmpty, rect.width > 1, rect.height > 1 else { return nil }
         let xLo = xRange.lowerBound
@@ -759,11 +760,34 @@ struct ScatterPreparedData: Sendable {
         let ty = Double(location.y)
         let maxD2 = Double(maxDistance * maxDistance)
 
+        // 0. Prioritize visible foreground overlay cells (e.g. Compare / Flagged amber bridge series)
+        //    so hovering or clicking an emphasized overlay dot sitting over dense background points
+        //    reliably targets the foreground overlay cell.
+        if !preferredOverlayIDs.isEmpty {
+            let overlayRadius = min(maxDistance, CGFloat(10))
+            var bestOverlayDist2 = Double(overlayRadius * overlayRadius)
+            var bestOverlay: ScatterPoint? = nil
+            for p in points where preferredOverlayIDs.contains(p.id) {
+                let sx = rMinX + ((p.plotX - xLo) / xSpan) * rW
+                let sy = rMaxY - ((p.plotY - yLo) / ySpan) * rH
+                let dx = sx - tx
+                let dy = sy - ty
+                let d2 = dx * dx + dy * dy
+                if d2 <= bestOverlayDist2 {
+                    bestOverlayDist2 = d2
+                    bestOverlay = p
+                }
+            }
+            if let bestOverlay {
+                return bestOverlay
+            }
+        }
+
         var bestDist2 = maxD2
         var best: ScatterPoint? = nil
         let strideStep = Self.renderStride(for: points.count)
 
-        // 1. Check every rendered point first (exact same stride as ScatterPlotCanvasRenderer + always-drawn flagged/selected/hovered)
+        // 1. Check every rendered point first (exact same stride as ScatterPlotCanvasRenderer + always-drawn flagged/selected/hovered/overlay)
         //    so clicking any visible dot always selects that exact visible dot.
         var idx = 0
         while idx < points.count {
@@ -780,7 +804,7 @@ struct ScatterPreparedData: Sendable {
             idx += strideStep
         }
         if strideStep > 1 {
-            for p in points where p.isFlagged || prioritizeIDs.contains(p.id) {
+            for p in points where p.isFlagged || prioritizeIDs.contains(p.id) || preferredOverlayIDs.contains(p.id) {
                 let sx = rMinX + ((p.plotX - xLo) / xSpan) * rW
                 let sy = rMaxY - ((p.plotY - yLo) / ySpan) * rH
                 let dx = sx - tx
@@ -831,6 +855,7 @@ private enum ScatterPlotCanvasRenderer {
         activeQuadrant: ScatterQuadrantFilter,
         selectedCellID: UInt32?,
         hoveredCellID: UInt32?,
+        externalHighlightIDs: Set<UInt32> = [],
         dragMode: ScatterDragMode,
         hoverHandle: ScatterDragMode,
         showInteractiveHandles: Bool
@@ -1033,13 +1058,45 @@ private enum ScatterPlotCanvasRenderer {
                 clipped.fill(emeraldPath, with: .color(emerald.opacity(activeAlpha)))
             }
             if !flaggedRingPath.isEmpty {
-                clipped.stroke(flaggedRingPath, with: .color(Darkroom.amber.opacity(0.95)), lineWidth: 1.2)
+                clipped.stroke(flaggedRingPath, with: .color(Darkroom.amber.opacity(0.95)), lineWidth: CGFloat(1.2))
+            }
+
+            // Emphasized Compare / Flagged visual bridge overlay series (dark halo + amber point + luminous rim)
+            if !externalHighlightIDs.isEmpty {
+                var overlayHaloPath = Path()
+                var overlayFillPath = Path()
+                var overlayRingPath = Path()
+                let overlayRadius = max(dotRadius + CGFloat(1.0), CGFloat(3.0))
+                let haloRadius = overlayRadius + CGFloat(2.2)
+                let ringRadius = overlayRadius + CGFloat(1.25)
+                let haloDiameter = haloRadius * CGFloat(2.0)
+                let fillDiameter = overlayRadius * CGFloat(2.0)
+                let ringDiameter = ringRadius * CGFloat(2.0)
+                for p in data.points where externalHighlightIDs.contains(p.id) {
+                    let sx = rMinX + CGFloat((p.plotX - xLo) / xSpan) * rW
+                    let sy = rMaxY - CGFloat((p.plotY - yLo) / ySpan) * rH
+                    overlayHaloPath.addEllipse(in: CGRect(x: sx - haloRadius, y: sy - haloRadius, width: haloDiameter, height: haloDiameter))
+                    overlayFillPath.addEllipse(in: CGRect(x: sx - overlayRadius, y: sy - overlayRadius, width: fillDiameter, height: fillDiameter))
+                    overlayRingPath.addEllipse(in: CGRect(x: sx - ringRadius, y: sy - ringRadius, width: ringDiameter, height: ringDiameter))
+                }
+                if !overlayHaloPath.isEmpty {
+                    clipped.fill(overlayHaloPath, with: .color(Color.black.opacity(0.84)))
+                    clipped.fill(overlayFillPath, with: .color(Darkroom.amber))
+                    clipped.stroke(overlayRingPath, with: .color(Color.white.opacity(0.80)), lineWidth: CGFloat(1.1))
+                }
             }
 
             // Hovered cell subtle crisp halo
             if let hp = hoveredPoint {
-                let hr = CGRect(x: hp.x - dotRadius - 3.0, y: hp.y - dotRadius - 3.0, width: dotDiameter + 6.0, height: dotDiameter + 6.0)
-                clipped.stroke(Path(ellipseIn: hr), with: .color(Color.white.opacity(0.75)), lineWidth: 1.25)
+                let isOverlayHovered = hoveredCellID.map { externalHighlightIDs.contains($0) } ?? false
+                let hoverPad: CGFloat = isOverlayHovered ? CGFloat(4.6) : CGFloat(3.0)
+                let hr = CGRect(
+                    x: hp.x - dotRadius - hoverPad,
+                    y: hp.y - dotRadius - hoverPad,
+                    width: dotDiameter + hoverPad * CGFloat(2.0),
+                    height: dotDiameter + hoverPad * CGFloat(2.0)
+                )
+                clipped.stroke(Path(ellipseIn: hr), with: .color(Color.white.opacity(0.82)), lineWidth: CGFloat(1.3))
             }
 
             // Selected cell bold white halo ring
@@ -1177,6 +1234,30 @@ struct CellScatterGatingView: View {
         "\(statsIdentityKey)|\(axisSelectionKey)|\(scaleSelectionKey)"
     }
 
+    private struct ExternalHighlightOverlay: Equatable {
+        let ids: Set<UInt32>
+        let label: String
+    }
+
+    private var externalHighlightOverlay: ExternalHighlightOverlay? {
+        guard let ids = model.gatedCellHighlightIDs, !ids.isEmpty,
+              let source = model.cellHighlightSource else { return nil }
+        switch source {
+        case .compare(let label):
+            let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let display: String = {
+                if trimmed.isEmpty { return "Compare" }
+                if trimmed.hasPrefix("Compare:") { return trimmed }
+                return "Compare: \(trimmed)"
+            }()
+            return ExternalHighlightOverlay(ids: ids, label: display)
+        case .flagged:
+            return ExternalHighlightOverlay(ids: ids, label: "Flagged")
+        case .gate, .profile:
+            return nil
+        }
+    }
+
     private var modelSelectedCellID32: UInt32? {
         model.selectedCellID32 ?? model.selectedCellID.map(UInt32.init)
     }
@@ -1228,19 +1309,24 @@ struct CellScatterGatingView: View {
         let activeCount = counts.count(for: activeQuadrant)
         let ungatedCount = max(0, counts.total - activeCount)
 
-        return VStack(spacing: 0) {
+        return VStack(spacing: CGFloat(0)) {
             axisControlsStrip
             Divider().overlay(Darkroom.hairline)
 
             quadrantFilterStrip(counts: counts)
             Divider().overlay(Darkroom.hairline)
 
+            if let overlay = externalHighlightOverlay {
+                externalHighlightChipBar(overlay: overlay, data: data)
+                Divider().overlay(Darkroom.hairline)
+            }
+
             if data.points.isEmpty {
                 emptyPlotPlaceholder
             } else {
                 interactivePlotArea(data: data, counts: counts)
-                    .padding(10)
-                    .frame(minHeight: 240, maxHeight: .infinity)
+                    .padding(CGFloat(10))
+                    .frame(minHeight: CGFloat(210), maxHeight: .infinity)
             }
 
             Divider().overlay(Darkroom.hairline)
@@ -1448,12 +1534,75 @@ struct CellScatterGatingView: View {
         .background(Darkroom.sidebar.opacity(0.4))
     }
 
+    // MARK: External Compare / Flagged Overlay Chip
+
+    private func externalHighlightChipBar(
+        overlay: ExternalHighlightOverlay,
+        data: ScatterPreparedData
+    ) -> some View {
+        let plottedCount = data.points.reduce(0) { $0 + (overlay.ids.contains($1.id) ? 1 : 0) }
+        let totalCount = overlay.ids.count
+        let countText: String = {
+            if plottedCount == totalCount {
+                let noun = totalCount == 1 ? "cell" : "cells"
+                return "\(Fmt.grouped(totalCount)) \(noun)"
+            }
+            return "\(Fmt.grouped(plottedCount)) / \(Fmt.grouped(totalCount)) cells"
+        }()
+
+        return HStack(spacing: CGFloat(8)) {
+            HStack(spacing: CGFloat(6)) {
+                Circle()
+                    .fill(Darkroom.amber)
+                    .frame(width: CGFloat(6.5), height: CGFloat(6.5))
+                Text(verbatim: "\(overlay.label) (\(countText))")
+                    .font(.system(size: CGFloat(10.5), weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(Darkroom.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Button {
+                    model.clearCellHighlight()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: CGFloat(10), weight: .semibold))
+                        .foregroundStyle(Darkroom.secondary)
+                        .frame(width: CGFloat(16), height: CGFloat(16))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Clear \(overlay.label) overlay from scatter plot and canvas")
+            }
+            .padding(.horizontal, CGFloat(8))
+            .padding(.vertical, CGFloat(3))
+            .background(
+                Capsule()
+                    .fill(Darkroom.amber.opacity(0.14))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(Darkroom.amber.opacity(0.42), lineWidth: CGFloat(0.75))
+            )
+
+            Spacer(minLength: CGFloat(4))
+
+            Text("Amber overlay · click dot to zoom")
+                .font(.system(size: CGFloat(10)))
+                .foregroundStyle(Darkroom.tertiary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, CGFloat(12))
+        .padding(.vertical, CGFloat(4))
+        .background(Darkroom.amber.opacity(0.05))
+    }
+
     // MARK: Interactive Quadrant Scatter Plot
 
     private func interactivePlotArea(data: ScatterPreparedData, counts: ScatterQuadrantCounts) -> some View {
         let selID = modelSelectedCellID32
         let xTitle = resolvedXAxis.title
         let yTitle = resolvedYAxis.title
+        let overlayIDs = externalHighlightOverlay?.ids ?? []
 
         return GeometryReader { geo in
             let size = geo.size
@@ -1474,6 +1623,7 @@ struct CellScatterGatingView: View {
                         activeQuadrant: activeQuadrant,
                         selectedCellID: selID,
                         hoveredCellID: hoveredPoint?.id,
+                        externalHighlightIDs: overlayIDs,
                         dragMode: dragMode,
                         hoverHandle: hoverHandle,
                         showInteractiveHandles: true
@@ -1546,12 +1696,18 @@ struct CellScatterGatingView: View {
                     hoverScreenLocation = loc
                     let handle = hitTestCrosshair(at: loc, gateX: gateX, gateY: gateY, plotRect: plotRect)
                     hoverHandle = handle
-                    if handle == .none && plotRect.insetBy(dx: -8, dy: -8).contains(loc) {
+                    if handle == .none && plotRect.insetBy(dx: CGFloat(-8), dy: CGFloat(-8)).contains(loc) {
                         var prio = Set<UInt32>()
                         let sel32 = model.activeSelectedCellID32
                         if sel32 != 0 { prio.insert(sel32) }
                         if let hid = hoveredPoint?.id { prio.insert(hid) }
-                        hoveredPoint = data.nearestPoint(to: loc, in: plotRect, maxDistance: 12, prioritizeIDs: prio)
+                        hoveredPoint = data.nearestPoint(
+                            to: loc,
+                            in: plotRect,
+                            maxDistance: CGFloat(12),
+                            prioritizeIDs: prio,
+                            preferredOverlayIDs: overlayIDs
+                        )
                     } else {
                         hoveredPoint = nil
                     }
@@ -1597,7 +1753,13 @@ struct CellScatterGatingView: View {
                                 let sel32 = model.activeSelectedCellID32
                                 if sel32 != 0 { prio.insert(sel32) }
                                 if let hid = hoveredPoint?.id { prio.insert(hid) }
-                                if let hit = data.nearestPoint(to: value.location, in: plotRect, maxDistance: 14, prioritizeIDs: prio),
+                                if let hit = data.nearestPoint(
+                                    to: value.location,
+                                    in: plotRect,
+                                    maxDistance: CGFloat(14),
+                                    prioritizeIDs: prio,
+                                    preferredOverlayIDs: overlayIDs
+                                ),
                                    stats.objects.indices.contains(hit.objectIndex) {
                                     model.zoomToMaskObject(stats.objects[hit.objectIndex])
                                 }
@@ -1674,40 +1836,46 @@ struct CellScatterGatingView: View {
     private func hoverTooltipView(for point: ScatterPoint, in canvasSize: CGSize) -> some View {
         let xStr = ScatterAxisTransform.formatReadout(point.rawX)
         let yStr = ScatterAxisTransform.formatReadout(point.rawY)
-        let tipW: CGFloat = 228
-        let tipH: CGFloat = 46
-        let flipLeft = hoverScreenLocation.x + tipW + 18 > canvasSize.width
-        let flipUp = hoverScreenLocation.y - tipH - 14 < 6
-        let rawX = flipLeft ? (hoverScreenLocation.x - tipW * 0.5 - 14) : (hoverScreenLocation.x + tipW * 0.5 + 14)
-        let rawY = flipUp ? (hoverScreenLocation.y + tipH * 0.5 + 14) : (hoverScreenLocation.y - tipH * 0.5 - 12)
-        let clampedX = min(max(rawX, tipW * 0.5 + 8), max(tipW * 0.5 + 8, canvasSize.width - tipW * 0.5 - 8))
-        let clampedY = min(max(rawY, tipH * 0.5 + 6), max(tipH * 0.5 + 6, canvasSize.height - tipH * 0.5 - 6))
+        let isOverlayHit = externalHighlightOverlay?.ids.contains(point.id) ?? false
+        let tipW: CGFloat = CGFloat(228)
+        let tipH: CGFloat = CGFloat(46)
+        let flipLeft = hoverScreenLocation.x + tipW + CGFloat(18) > canvasSize.width
+        let flipUp = hoverScreenLocation.y - tipH - CGFloat(14) < CGFloat(6)
+        let rawX = flipLeft ? (hoverScreenLocation.x - tipW * CGFloat(0.5) - CGFloat(14)) : (hoverScreenLocation.x + tipW * CGFloat(0.5) + CGFloat(14))
+        let rawY = flipUp ? (hoverScreenLocation.y + tipH * CGFloat(0.5) + CGFloat(14)) : (hoverScreenLocation.y - tipH * CGFloat(0.5) - CGFloat(12))
+        let clampedX = min(max(rawX, tipW * CGFloat(0.5) + CGFloat(8)), max(tipW * CGFloat(0.5) + CGFloat(8), canvasSize.width - tipW * CGFloat(0.5) - CGFloat(8)))
+        let clampedY = min(max(rawY, tipH * CGFloat(0.5) + CGFloat(6)), max(tipH * CGFloat(0.5) + CGFloat(6), canvasSize.height - tipH * CGFloat(0.5) - CGFloat(6)))
 
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 5) {
+        return VStack(alignment: .leading, spacing: CGFloat(2)) {
+            HStack(spacing: CGFloat(5)) {
+                if isOverlayHit {
+                    Circle()
+                        .fill(Darkroom.amber)
+                        .frame(width: CGFloat(6), height: CGFloat(6))
+                }
                 Text(verbatim: "Cell #\(point.id)")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .font(.system(size: CGFloat(11), weight: .semibold, design: .monospaced))
                     .foregroundStyle(Darkroom.text)
                 if point.isFlagged {
                     Image(systemName: "flag.fill")
-                        .font(.system(size: 10))
+                        .font(.system(size: CGFloat(10)))
                         .foregroundStyle(Darkroom.amber)
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: CGFloat(4))
                 Text("Click to zoom")
-                    .font(.system(size: 10))
+                    .font(.system(size: CGFloat(10)))
                     .foregroundStyle(Darkroom.tertiary)
             }
             Text(verbatim: "X: \(xStr) · Y: \(yStr)")
-                .font(.system(size: 10.5, design: .monospaced))
+                .font(.system(size: CGFloat(10.5), design: .monospaced))
                 .monospacedDigit()
                 .foregroundStyle(Darkroom.secondary)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
+        .padding(.horizontal, CGFloat(9))
+        .padding(.vertical, CGFloat(6))
         .frame(width: tipW, alignment: .leading)
-        .canvasHUDShell(cornerRadius: 8)
+        .canvasHUDShell(cornerRadius: CGFloat(8))
         .position(x: clampedX, y: clampedY)
     }
 
@@ -1930,9 +2098,15 @@ struct CellScatterGatingView: View {
     }
 
     private func renderPlotPNGData(data: ScatterPreparedData, counts: ScatterQuadrantCounts) -> Data? {
+        let overlay = externalHighlightOverlay
+        let overlaySuffix: String = {
+            guard let overlay else { return "" }
+            let noun = overlay.ids.count == 1 ? "cell" : "cells"
+            return " · \(overlay.label) (\(Fmt.grouped(overlay.ids.count)) \(noun))"
+        }()
         let card = CellScatterExportCard(
             title: "\(model.bundle?.title ?? "Fieldglass") — \(stats.layerName)",
-            subtitle: "\(stats.scopeLabel) · N = \(Fmt.grouped(counts.total)) cells · Active: \(activeQuadrant.rawValue) (\(Fmt.grouped(counts.count(for: activeQuadrant))), \(String(format: "%.1f%%", counts.percent(for: activeQuadrant))))",
+            subtitle: "\(stats.scopeLabel) · N = \(Fmt.grouped(counts.total)) cells · Active: \(activeQuadrant.rawValue) (\(Fmt.grouped(counts.count(for: activeQuadrant))), \(String(format: "%.1f%%", counts.percent(for: activeQuadrant))))\(overlaySuffix)",
             xAxisTitle: "\(resolvedXAxis.title) (\(xScale.rawValue))",
             yAxisTitle: "\(resolvedYAxis.title) (\(yScale.rawValue))",
             data: data,
@@ -1940,7 +2114,8 @@ struct CellScatterGatingView: View {
             xThresh: xThreshold,
             yThresh: yThreshold,
             activeQuadrant: activeQuadrant,
-            selectedCellID: modelSelectedCellID32
+            selectedCellID: modelSelectedCellID32,
+            externalHighlightIDs: overlay?.ids ?? []
         )
         let renderer = ImageRenderer(content: card)
         renderer.scale = 2.0
@@ -1998,6 +2173,7 @@ private struct CellScatterExportCard: View {
     let yThresh: Double
     let activeQuadrant: ScatterQuadrantFilter
     let selectedCellID: UInt32?
+    let externalHighlightIDs: Set<UInt32>
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -2025,6 +2201,7 @@ private struct CellScatterExportCard: View {
                         activeQuadrant: activeQuadrant,
                         selectedCellID: selectedCellID,
                         hoveredCellID: nil,
+                        externalHighlightIDs: externalHighlightIDs,
                         dragMode: .none,
                         hoverHandle: .none,
                         showInteractiveHandles: false

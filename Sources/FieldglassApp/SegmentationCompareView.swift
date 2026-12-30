@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 import FieldglassCore
@@ -9,7 +10,7 @@ import FieldglassCore
 // layers exist. Every headline metric card is clickable: filtering the per-cell drilldown table AND
 // highlighting the exact affected Mask A cell IDs directly on the live Metal GPU canvas.
 
-private enum SegCompareFilterKind: String, CaseIterable, Identifiable {
+enum SegCompareFilterKind: String, CaseIterable, Identifiable {
     case all = "All"
     case split = "Split"
     case merged = "Merged"
@@ -20,6 +21,53 @@ private enum SegCompareFilterKind: String, CaseIterable, Identifiable {
     case matched = "Matched"
 
     var id: String { rawValue }
+}
+
+@Observable
+@MainActor
+final class SegmentationCompareState {
+    var layerAID: UUID? = nil
+    var layerBID: UUID? = nil
+    var lastReportedLayerAID: UUID? = nil
+    var lastReportedLayerBID: UUID? = nil
+    var minIoU: Double = 0.15
+    var restrictToROIBounds: Bool = false
+    var activeFilter: SegCompareFilterKind = .all
+    var pendingFilterAfterSwap: SegCompareFilterKind? = nil
+    var activeHighlightLabel: String? = nil
+    var report: SegmentationSensitivityReport? = nil
+    var isComputing: Bool = false
+    var computedKey: String = ""
+    var inFlightKey: String = ""
+    var sortSpec: ScientificSortSpec? = ScientificSortSpec(columnID: "status", direction: .ascending)
+    var selectedRowID: String? = nil
+    var lastLoadToken: Int? = nil
+
+    @ObservationIgnored var computeTask: Task<Void, Never>? = nil
+
+    nonisolated init() {}
+
+    func cancelComputation() {
+        computeTask?.cancel()
+        computeTask = nil
+        inFlightKey = ""
+        isComputing = false
+    }
+
+    func resetForDatasetChange() {
+        cancelComputation()
+        layerAID = nil
+        layerBID = nil
+        lastReportedLayerAID = nil
+        lastReportedLayerBID = nil
+        restrictToROIBounds = false
+        activeFilter = .all
+        pendingFilterAfterSwap = nil
+        activeHighlightLabel = nil
+        selectedRowID = nil
+        report = nil
+        computedKey = ""
+    }
 }
 
 private struct SegCompareStripViewportWidthKey: PreferenceKey {
@@ -38,34 +86,30 @@ private struct SegCompareStripTrailingEdgeKey: PreferenceKey {
 
 struct SegmentationCompareView: View {
     let model: AppModel
+    private let externalState: SegmentationCompareState?
+    @ViewState private var localState = SegmentationCompareState()
 
-    @ViewState private var layerAID: UUID? = nil
-    @ViewState private var layerBID: UUID? = nil
-    @ViewState private var lastReportedLayerAID: UUID? = nil
-    @ViewState private var lastReportedLayerBID: UUID? = nil
-    @ViewState private var minIoU: Double = 0.15
     @ViewState private var showLayerAPopover = false
     @ViewState private var showLayerBPopover = false
     @ViewState private var showIoUPopover = false
-    @ViewState private var activeFilter: SegCompareFilterKind = .all
-    @ViewState private var pendingFilterAfterSwap: SegCompareFilterKind? = nil
-    @ViewState private var activeHighlightLabel: String? = nil
-    @ViewState private var report: SegmentationSensitivityReport? = nil
-    @ViewState private var isComputing = false
-    @ViewState private var computedKey = ""
-    @ViewState private var inFlightKey = ""
-    @ViewState private var computeTask: Task<Void, Never>? = nil
-    @ViewState private var sortSpec: ScientificSortSpec? = ScientificSortSpec(columnID: "status", direction: .ascending)
-    @ViewState private var selectedRowID: String? = nil
     @ViewState private var stripViewportWidth: CGFloat = 0
     @ViewState private var stripTrailingEdge: CGFloat = 0
+
+    init(model: AppModel, state: SegmentationCompareState? = nil) {
+        self.model = model
+        self.externalState = state
+    }
+
+    private var state: SegmentationCompareState {
+        externalState ?? localState
+    }
 
     private var layers: [SegmentationMaskLayer] {
         model.maskLayers
     }
 
     private var resolvedLayerA: SegmentationMaskLayer? {
-        if let id = layerAID, let match = layers.first(where: { $0.id == id }) {
+        if let id = state.layerAID, let match = layers.first(where: { $0.id == id }) {
             return match
         }
         return model.activeMaskLayer ?? layers.first
@@ -73,7 +117,7 @@ struct SegmentationCompareView: View {
 
     private var resolvedLayerB: SegmentationMaskLayer? {
         let aID = resolvedLayerA?.id
-        if let id = layerBID, id != aID, let match = layers.first(where: { $0.id == id }) {
+        if let id = state.layerBID, id != aID, let match = layers.first(where: { $0.id == id }) {
             return match
         }
         return layers
@@ -86,8 +130,17 @@ struct SegmentationCompareView: View {
         return a.plane.width != b.plane.width || a.plane.height != b.plane.height
     }
 
+    private var canRestrictToBBounds: Bool {
+        guard let a = resolvedLayerA, let b = resolvedLayerB else { return false }
+        return !Self.isROIScoped(a) && Self.isROIScoped(b)
+    }
+
+    private var effectiveRestrictToBBounds: Bool {
+        canRestrictToBBounds && state.restrictToROIBounds
+    }
+
     private var isStale: Bool {
-        isComputing || (computedKey != requestKey)
+        state.isComputing || (state.computedKey != requestKey)
     }
 
     private var scopeMismatchMessage: String? {
@@ -101,6 +154,9 @@ struct SegmentationCompareView: View {
             return "Scope caveat: Mask A is ROI-scoped (\(labelA)) while Mask B covers Full Image — B-only counts include cells outside the ROI."
         }
         if !aScoped && bScoped {
+            if state.restrictToROIBounds {
+                return "Scope restricted to Mask B’s active bounds (\(labelB)) — Mask A cells outside Mask B’s ROI are ignored."
+            }
             return "Scope caveat: Mask A covers Full Image while Mask B is ROI-scoped (\(labelB)) — A-only counts include cells outside Mask B’s ROI."
         }
         if labelA != labelB {
@@ -131,7 +187,8 @@ struct SegmentationCompareView: View {
         let exB = "\(b.excludedCellIDs.count):\(Self.setDigest(b.excludedCellIDs))"
         let clsA = "\(a.cellClasses.count):\(Self.classMapDigest(a.cellClasses))"
         let clsB = "\(b.cellClasses.count):\(Self.classMapDigest(b.cellClasses))"
-        return "\(model.loadToken)|\(a.id.uuidString):\(a.name):r\(a.planeRevision)|\(b.id.uuidString):\(b.name):r\(b.planeRevision)|\(a.plane.width)x\(a.plane.height)|\(b.plane.width)x\(b.plane.height)|\(a.objectCount)|\(b.objectCount)|\(exA)|\(exB)|\(clsA)|\(clsB)|\(spotFilterKey)|\(String(format: "%.2f", minIoU))|\(String(format: "%.5f:%.5f", calX, calY))"
+        let roiTag = effectiveRestrictToBBounds ? "roiB" : "full"
+        return "\(model.loadToken)|\(a.id.uuidString):\(a.name):r\(a.planeRevision)|\(b.id.uuidString):\(b.name):r\(b.planeRevision)|\(a.plane.width)x\(a.plane.height)|\(b.plane.width)x\(b.plane.height)|\(a.objectCount)|\(b.objectCount)|\(exA)|\(exB)|\(clsA)|\(clsB)|\(spotFilterKey)|\(String(format: "%.2f", state.minIoU))|\(roiTag)|\(String(format: "%.5f:%.5f", calX, calY))"
     }
 
     var body: some View {
@@ -154,7 +211,7 @@ struct SegmentationCompareView: View {
                         .foregroundStyle(Darkroom.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if isComputing && report == nil {
+            } else if state.isComputing && state.report == nil {
                 VStack(spacing: CGFloat(10)) {
                     ProgressView().controlSize(.small)
                     Text("Comparing segmentations, boundary displacement & spot stability…")
@@ -166,7 +223,7 @@ struct SegmentationCompareView: View {
                     .buttonStyle(DarkroomButtonStyle(compact: true))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let rep = report {
+            } else if let rep = state.report {
                 VStack(spacing: CGFloat(0)) {
                     if let caveat = scopeMismatchMessage {
                         scopeCaveatBanner(caveat)
@@ -197,24 +254,23 @@ struct SegmentationCompareView: View {
         .background(Darkroom.canvas)
         .preferredColorScheme(.dark)
         .onAppear {
+            if let prevToken = state.lastLoadToken, prevToken != model.loadToken {
+                state.resetForDatasetChange()
+            }
+            state.lastLoadToken = model.loadToken
+            if let expected = state.activeHighlightLabel,
+               model.cellHighlightSource != .compare(expected) {
+                state.activeHighlightLabel = nil
+            }
             syncDefaultLayerSelection()
             recomputeIfNeeded()
         }
         .onDisappear {
             cancelComputation()
         }
-        .onChange(of: model.loadToken) { _, _ in
-            cancelComputation()
-            layerAID = nil
-            layerBID = nil
-            lastReportedLayerAID = nil
-            lastReportedLayerBID = nil
-            activeFilter = .all
-            pendingFilterAfterSwap = nil
-            activeHighlightLabel = nil
-            selectedRowID = nil
-            report = nil
-            computedKey = ""
+        .onChange(of: model.loadToken) { _, newToken in
+            state.resetForDatasetChange()
+            state.lastLoadToken = newToken
             syncDefaultLayerSelection()
             recomputeIfNeeded()
         }
@@ -223,10 +279,10 @@ struct SegmentationCompareView: View {
             recomputeIfNeeded()
         }
         .onChange(of: model.cellHighlightSource) { _, newValue in
-            if let expected = activeHighlightLabel, newValue != .compare(expected) {
-                activeHighlightLabel = nil
-                if activeFilter != .all {
-                    activeFilter = .all
+            if let expected = state.activeHighlightLabel, newValue != .compare(expected) {
+                state.activeHighlightLabel = nil
+                if state.activeFilter != .all {
+                    state.activeFilter = .all
                 }
             }
         }
@@ -235,214 +291,33 @@ struct SegmentationCompareView: View {
     // MARK: - Controls Header
 
     private var controlHeader: some View {
-        let exportRowsCount = report.map { filteredRows(for: $0).count } ?? 0
+        let exportRowsCount = state.report.map { filteredRows(for: $0).count } ?? 0
         let canExport = !isStale && exportRowsCount > 0
 
-        return HStack(spacing: CGFloat(6)) {
-            // Reference Mask A selector
-            Button {
-                showLayerAPopover.toggle()
-            } label: {
-                HStack(spacing: CGFloat(4)) {
-                    Text("A:")
-                        .font(.system(size: CGFloat(10.5), weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Darkroom.tertiary)
-                    Text(verbatim: resolvedLayerA?.name ?? "Select A")
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: CGFloat(240), alignment: .leading)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: CGFloat(10), weight: .semibold))
-                        .foregroundStyle(Darkroom.tertiary)
-                }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: CGFloat(6)) {
+                layerASelectorButton(compact: false)
+                swapLayersButton
+                layerBSelectorButton(compact: false)
+                iouThresholdButton
+                headerStatusBadge
+                Spacer(minLength: CGFloat(4))
+                exportActionButtons(exportRowsCount: exportRowsCount, canExport: canExport)
             }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: showLayerAPopover))
-            .popover(isPresented: $showLayerAPopover, arrowEdge: .bottom) {
-                layerPickerPopover(selectedID: resolvedLayerA?.id, excludingID: nil) { chosen in
-                    layerAID = chosen.id
-                    if layerBID == chosen.id {
-                        layerBID = layers.first(where: { $0.id != chosen.id })?.id
-                    }
-                    activeFilter = .all
-                    activeHighlightLabel = nil
-                    selectedRowID = nil
-                    if case .compare = model.cellHighlightSource {
-                        model.clearCellHighlight()
-                    }
-                    showLayerAPopover = false
-                }
-            }
-            .help("Reference mask (Mask A)")
+            .frame(minWidth: CGFloat(740))
 
-            // Swap A ↔ B button
-            Button {
-                swapLayers()
-            } label: {
-                Image(systemName: "arrow.left.arrow.right")
-                    .font(.system(size: CGFloat(10.5), weight: .semibold))
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true))
-            .disabled(resolvedLayerA == nil || resolvedLayerB == nil)
-            .fixedSize()
-            .help("Swap Mask A and Mask B to inspect B-only cells directly on canvas")
-
-            // Alternative Mask B selector
-            Button {
-                showLayerBPopover.toggle()
-            } label: {
-                HStack(spacing: CGFloat(4)) {
-                    Text("B:")
-                        .font(.system(size: CGFloat(10.5), weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Darkroom.tertiary)
-                    Text(verbatim: resolvedLayerB?.name ?? "Select B")
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: CGFloat(240), alignment: .leading)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: CGFloat(10), weight: .semibold))
-                        .foregroundStyle(Darkroom.tertiary)
+            VStack(alignment: .leading, spacing: CGFloat(5)) {
+                HStack(spacing: CGFloat(6)) {
+                    layerASelectorButton(compact: true)
+                    swapLayersButton
+                    layerBSelectorButton(compact: true)
                 }
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: showLayerBPopover))
-            .popover(isPresented: $showLayerBPopover, arrowEdge: .bottom) {
-                layerPickerPopover(selectedID: resolvedLayerB?.id, excludingID: resolvedLayerA?.id) { chosen in
-                    layerBID = chosen.id
-                    activeFilter = .all
-                    activeHighlightLabel = nil
-                    selectedRowID = nil
-                    if case .compare = model.cellHighlightSource {
-                        model.clearCellHighlight()
-                    }
-                    showLayerBPopover = false
+                HStack(spacing: CGFloat(6)) {
+                    iouThresholdButton
+                    headerStatusBadge
+                    Spacer(minLength: CGFloat(4))
+                    exportActionButtons(exportRowsCount: exportRowsCount, canExport: canExport)
                 }
-            }
-            .help("Alternative mask to compare against Mask A")
-
-            Button {
-                showIoUPopover.toggle()
-            } label: {
-                Text(verbatim: String(format: "IoU ≥ %.2f", minIoU))
-                    .font(.system(size: CGFloat(10.5), design: .monospaced))
-            }
-            .buttonStyle(DarkroomButtonStyle(compact: true, active: showIoUPopover))
-            .fixedSize()
-            .popover(isPresented: $showIoUPopover, arrowEdge: .bottom) {
-                VStack(alignment: .leading, spacing: CGFloat(3)) {
-                    Text("Minimum Match IoU")
-                        .font(.system(size: CGFloat(10), weight: .semibold))
-                        .foregroundStyle(Darkroom.tertiary)
-                        .padding(.horizontal, CGFloat(6))
-                        .padding(.top, CGFloat(2))
-                    ForEach([0.15, 0.30, 0.50], id: \.self) { thr in
-                        Button {
-                            minIoU = thr
-                            showIoUPopover = false
-                        } label: {
-                            HStack(spacing: CGFloat(6)) {
-                                Image(systemName: abs(minIoU - thr) < 1e-6 ? "checkmark" : "")
-                                    .font(.system(size: CGFloat(10), weight: .semibold))
-                                    .frame(width: CGFloat(12))
-                                Text(verbatim: String(format: "IoU ≥ %.2f", thr))
-                                    .font(.system(size: CGFloat(11.5), design: .monospaced))
-                                Spacer()
-                            }
-                            .foregroundStyle(Darkroom.text)
-                            .padding(.horizontal, CGFloat(8))
-                            .padding(.vertical, CGFloat(5))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(CGFloat(8))
-                .frame(width: CGFloat(148))
-                .background(Darkroom.card)
-                .preferredColorScheme(.dark)
-            }
-            .help("Minimum Intersection-over-Union required for 1:1 cell identity matching")
-
-            if isComputing {
-                HStack(spacing: CGFloat(5)) {
-                    ProgressView().controlSize(.mini).scaleEffect(CGFloat(0.78))
-                    Text("Updating…")
-                        .font(.system(size: CGFloat(10.5)))
-                        .foregroundStyle(Darkroom.secondary)
-                    Button("Cancel") {
-                        cancelComputation()
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                }
-                .fixedSize()
-            } else if isStale && layers.count >= 2 && !hasDimensionMismatch {
-                HStack(spacing: CGFloat(5)) {
-                    Text("Outdated")
-                        .font(.system(size: CGFloat(10.5), weight: .medium))
-                        .foregroundStyle(Darkroom.amber)
-                    Button("Recompute") {
-                        recomputeIfNeeded(force: true)
-                    }
-                    .buttonStyle(DarkroomButtonStyle(compact: true))
-                }
-                .fixedSize()
-            } else if let rep = report {
-                Text(verbatim: String(format: "%.0f ms", rep.elapsedMs))
-                    .font(.system(size: CGFloat(10), design: .monospaced))
-                    .foregroundStyle(Darkroom.tertiary)
-                    .fixedSize()
-            }
-
-            Spacer(minLength: CGFloat(4))
-
-            if let rep = report {
-                let filterDesc = activeFilter == .all ? "" : "\(activeFilter.rawValue.lowercased()) "
-                Button {
-                    let ordered = sortedComparisonRows(for: rep)
-                    let tsv = SegmentationSensitivityEngine.formatTable(
-                        rep,
-                        classNames: model.counterClassNames,
-                        delimiter: "\t",
-                        rowsOverride: ordered,
-                        activeFilterLabel: activeFilter.rawValue
-                    )
-                    ClipboardAndSaveHelper.copyText(
-                        tsv,
-                        status: "Copied \(Fmt.grouped(ordered.count)) \(filterDesc)cells as TSV",
-                        model: model
-                    )
-                } label: {
-                    Label("Copy TSV", systemImage: "doc.on.clipboard")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .disabled(!canExport)
-                .fixedSize()
-                .help("Copy \(Fmt.grouped(exportRowsCount)) \(filterDesc)cells as TSV in current filter & sort order")
-
-                Button {
-                    let ordered = sortedComparisonRows(for: rep)
-                    let exportedCount = ordered.count
-                    let csv = SegmentationSensitivityEngine.formatTable(
-                        rep,
-                        classNames: model.counterClassNames,
-                        delimiter: ",",
-                        rowsOverride: ordered,
-                        activeFilterLabel: activeFilter.rawValue
-                    )
-                    let stem = FilenameSlugifier.slug(from: model.bundle?.title ?? "fieldglass", fallback: "fieldglass")
-                    ClipboardAndSaveHelper.presentTextSavePanel(
-                        title: "Export Segmentation Comparison (CSV)",
-                        defaultFilename: "\(stem)_segmentation_compare.csv",
-                        allowedContentTypes: [.commaSeparatedText],
-                        content: csv,
-                        successStatus: { url in "Saved \(Fmt.grouped(exportedCount)) cells to \(url.lastPathComponent)" },
-                        model: model
-                    )
-                } label: {
-                    Label("CSV…", systemImage: "tablecells")
-                }
-                .buttonStyle(DarkroomButtonStyle(compact: true))
-                .disabled(!canExport)
-                .fixedSize()
-                .help("Export \(Fmt.grouped(exportRowsCount)) \(filterDesc)cells as CSV in current filter & sort order")
             }
         }
         .padding(.horizontal, CGFloat(12))
@@ -450,16 +325,271 @@ struct SegmentationCompareView: View {
         .background(Darkroom.sidebar.opacity(0.95))
     }
 
+    private func layerASelectorButton(compact: Bool) -> some View {
+        Button {
+            showLayerAPopover.toggle()
+        } label: {
+            HStack(spacing: CGFloat(4)) {
+                Text("A:")
+                    .font(.system(size: CGFloat(10.5), weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Darkroom.tertiary)
+                Text(verbatim: resolvedLayerA?.name ?? "Select A")
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: compact ? .infinity : CGFloat(200), alignment: .leading)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: CGFloat(10), weight: .semibold))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+        }
+        .buttonStyle(DarkroomButtonStyle(compact: true, active: showLayerAPopover, fill: compact))
+        .popover(isPresented: $showLayerAPopover, arrowEdge: .bottom) {
+            layerPickerPopover(selectedID: resolvedLayerA?.id, excludingID: nil) { chosen in
+                state.layerAID = chosen.id
+                if state.layerBID == chosen.id {
+                    state.layerBID = layers.first(where: { $0.id != chosen.id })?.id
+                }
+                state.restrictToROIBounds = false
+                state.activeFilter = .all
+                state.activeHighlightLabel = nil
+                state.selectedRowID = nil
+                if case .compare = model.cellHighlightSource {
+                    model.clearCellHighlight()
+                }
+                showLayerAPopover = false
+            }
+        }
+        .help("Reference mask (Mask A)")
+    }
+
+    private var swapLayersButton: some View {
+        Button {
+            swapLayers()
+        } label: {
+            Image(systemName: "arrow.left.arrow.right")
+                .font(.system(size: CGFloat(10.5), weight: .semibold))
+        }
+        .buttonStyle(DarkroomButtonStyle(compact: true))
+        .disabled(resolvedLayerA == nil || resolvedLayerB == nil)
+        .fixedSize()
+        .help("Swap Mask A and Mask B to inspect B-only cells directly on canvas")
+    }
+
+    private func layerBSelectorButton(compact: Bool) -> some View {
+        Button {
+            showLayerBPopover.toggle()
+        } label: {
+            HStack(spacing: CGFloat(4)) {
+                Text("B:")
+                    .font(.system(size: CGFloat(10.5), weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Darkroom.tertiary)
+                Text(verbatim: resolvedLayerB?.name ?? "Select B")
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: compact ? .infinity : CGFloat(200), alignment: .leading)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: CGFloat(10), weight: .semibold))
+                    .foregroundStyle(Darkroom.tertiary)
+            }
+        }
+        .buttonStyle(DarkroomButtonStyle(compact: true, active: showLayerBPopover, fill: compact))
+        .popover(isPresented: $showLayerBPopover, arrowEdge: .bottom) {
+            layerPickerPopover(selectedID: resolvedLayerB?.id, excludingID: resolvedLayerA?.id) { chosen in
+                state.layerBID = chosen.id
+                state.restrictToROIBounds = false
+                state.activeFilter = .all
+                state.activeHighlightLabel = nil
+                state.selectedRowID = nil
+                if case .compare = model.cellHighlightSource {
+                    model.clearCellHighlight()
+                }
+                showLayerBPopover = false
+            }
+        }
+        .help("Alternative mask to compare against Mask A")
+    }
+
+    private var iouThresholdButton: some View {
+        Button {
+            showIoUPopover.toggle()
+        } label: {
+            Text(verbatim: String(format: "IoU ≥ %.2f", state.minIoU))
+                .font(.system(size: CGFloat(10.5), design: .monospaced))
+        }
+        .buttonStyle(DarkroomButtonStyle(compact: true, active: showIoUPopover))
+        .fixedSize()
+        .popover(isPresented: $showIoUPopover, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: CGFloat(3)) {
+                Text("Minimum Match IoU")
+                    .font(.system(size: CGFloat(10), weight: .semibold))
+                    .foregroundStyle(Darkroom.tertiary)
+                    .padding(.horizontal, CGFloat(6))
+                    .padding(.top, CGFloat(2))
+                ForEach([0.15, 0.30, 0.50], id: \.self) { thr in
+                    Button {
+                        state.minIoU = thr
+                        showIoUPopover = false
+                    } label: {
+                        HStack(spacing: CGFloat(6)) {
+                            Image(systemName: abs(state.minIoU - thr) < 1e-6 ? "checkmark" : "")
+                                .font(.system(size: CGFloat(10), weight: .semibold))
+                                .frame(width: CGFloat(12))
+                            Text(verbatim: String(format: "IoU ≥ %.2f", thr))
+                                .font(.system(size: CGFloat(11.5), design: .monospaced))
+                            Spacer()
+                        }
+                        .foregroundStyle(Darkroom.text)
+                        .padding(.horizontal, CGFloat(8))
+                        .padding(.vertical, CGFloat(5))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(CGFloat(8))
+            .frame(width: CGFloat(148))
+            .background(Darkroom.card)
+            .preferredColorScheme(.dark)
+        }
+        .help("Minimum Intersection-over-Union required for 1:1 cell identity matching")
+    }
+
+    @ViewBuilder
+    private var headerStatusBadge: some View {
+        if state.isComputing {
+            HStack(spacing: CGFloat(5)) {
+                ProgressView().controlSize(.mini).scaleEffect(CGFloat(0.78))
+                Text("Updating…")
+                    .font(.system(size: CGFloat(10.5)))
+                    .foregroundStyle(Darkroom.secondary)
+                Button("Cancel") {
+                    cancelComputation()
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+            }
+            .fixedSize()
+        } else if isStale && layers.count >= 2 && !hasDimensionMismatch {
+            HStack(spacing: CGFloat(5)) {
+                Text("Outdated")
+                    .font(.system(size: CGFloat(10.5), weight: .medium))
+                    .foregroundStyle(Darkroom.amber)
+                Button("Recompute") {
+                    recomputeIfNeeded(force: true)
+                }
+                .buttonStyle(DarkroomButtonStyle(compact: true))
+            }
+            .fixedSize()
+        } else if let rep = state.report {
+            Text(verbatim: String(format: "%.0f ms", rep.elapsedMs))
+                .font(.system(size: CGFloat(10), design: .monospaced))
+                .foregroundStyle(Darkroom.tertiary)
+                .fixedSize()
+        }
+    }
+
+    @ViewBuilder
+    private func exportActionButtons(exportRowsCount: Int, canExport: Bool) -> some View {
+        if let rep = state.report {
+            let filterDesc = state.activeFilter == .all ? "" : "\(state.activeFilter.rawValue.lowercased()) "
+            Button {
+                let ordered = sortedComparisonRows(for: rep)
+                let tsv = SegmentationSensitivityEngine.formatTable(
+                    rep,
+                    classNames: model.counterClassNames,
+                    delimiter: "\t",
+                    rowsOverride: ordered,
+                    activeFilterLabel: state.activeFilter.rawValue
+                )
+                ClipboardAndSaveHelper.copyText(
+                    tsv,
+                    status: "Copied \(Fmt.grouped(ordered.count)) \(filterDesc)cells as TSV",
+                    model: model
+                )
+            } label: {
+                Label("Copy TSV", systemImage: "doc.on.clipboard")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .disabled(!canExport)
+            .fixedSize()
+            .help("Copy \(Fmt.grouped(exportRowsCount)) \(filterDesc)cells as TSV in current filter & sort order")
+
+            Button {
+                let ordered = sortedComparisonRows(for: rep)
+                let exportedCount = ordered.count
+                let csv = SegmentationSensitivityEngine.formatTable(
+                    rep,
+                    classNames: model.counterClassNames,
+                    delimiter: ",",
+                    rowsOverride: ordered,
+                    activeFilterLabel: state.activeFilter.rawValue
+                )
+                let stem = FilenameSlugifier.slug(from: model.bundle?.title ?? "fieldglass", fallback: "fieldglass")
+                ClipboardAndSaveHelper.presentTextSavePanel(
+                    title: "Export Segmentation Comparison (CSV)",
+                    defaultFilename: "\(stem)_segmentation_compare.csv",
+                    allowedContentTypes: [.commaSeparatedText],
+                    content: csv,
+                    successStatus: { url in "Saved \(Fmt.grouped(exportedCount)) cells to \(url.lastPathComponent)" },
+                    model: model
+                )
+            } label: {
+                Label("CSV…", systemImage: "tablecells")
+            }
+            .buttonStyle(DarkroomButtonStyle(compact: true))
+            .disabled(!canExport)
+            .fixedSize()
+            .help("Export \(Fmt.grouped(exportRowsCount)) \(filterDesc)cells as CSV in current filter & sort order")
+        }
+    }
+
     private func scopeCaveatBanner(_ message: String) -> some View {
-        HStack(spacing: CGFloat(7)) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: CGFloat(11), weight: .semibold))
-                .foregroundStyle(Darkroom.amber)
-            Text(verbatim: message)
-                .font(.system(size: CGFloat(11)))
-                .foregroundStyle(Darkroom.secondary)
-                .lineLimit(2)
-            Spacer(minLength: CGFloat(4))
+        let restrictButton = Button {
+            state.restrictToROIBounds.toggle()
+        } label: {
+            Label("Restrict to B Bounds", systemImage: "crop")
+        }
+        .buttonStyle(DarkroomButtonStyle(compact: true, active: state.restrictToROIBounds))
+        .fixedSize()
+        .help(
+            state.restrictToROIBounds
+                ? "Comparing only Mask A cells whose centroid falls inside Mask B’s active bounding box — click to include Full Image"
+                : "Ignore Mask A cells outside Mask B’s active pixel bounding box so A-only counts stay scoped to Mask B’s ROI"
+        )
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: CGFloat(7)) {
+                Image(systemName: state.restrictToROIBounds ? "crop" : "exclamationmark.triangle")
+                    .font(.system(size: CGFloat(11), weight: .semibold))
+                    .foregroundStyle(Darkroom.amber)
+                Text(verbatim: message)
+                    .font(.system(size: CGFloat(11)))
+                    .foregroundStyle(Darkroom.secondary)
+                    .lineLimit(2)
+                Spacer(minLength: CGFloat(4))
+                if canRestrictToBBounds {
+                    restrictButton
+                }
+            }
+            .frame(minWidth: canRestrictToBBounds ? CGFloat(680) : CGFloat(0))
+
+            VStack(alignment: .leading, spacing: CGFloat(5)) {
+                HStack(spacing: CGFloat(7)) {
+                    Image(systemName: state.restrictToROIBounds ? "crop" : "exclamationmark.triangle")
+                        .font(.system(size: CGFloat(11), weight: .semibold))
+                        .foregroundStyle(Darkroom.amber)
+                    Text(verbatim: message)
+                        .font(.system(size: CGFloat(11)))
+                        .foregroundStyle(Darkroom.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: CGFloat(4))
+                }
+                if canRestrictToBBounds {
+                    HStack {
+                        Spacer(minLength: CGFloat(0))
+                        restrictButton
+                    }
+                }
+            }
         }
         .padding(.horizontal, CGFloat(12))
         .padding(.vertical, CGFloat(6))
@@ -544,26 +674,57 @@ struct SegmentationCompareView: View {
                     highlightIDs: rep.unmatchedIDsA
                 )
                 if let dispUm = rep.medianBoundaryDisplacementUm {
+                    let subtitleText: String = {
+                        if let p95Um = rep.medianBoundaryDisplacementP95Um {
+                            return String(format: "median %.2f · P95 %.2f µm", dispUm, p95Um)
+                        }
+                        return rep.medianBoundaryDisplacementPx.map { String(format: "median %.2f px", $0) } ?? "median"
+                    }()
+                    let helpText: String = {
+                        let detail: String
+                        if let p95Um = rep.medianBoundaryDisplacementP95Um {
+                            if let dispPx = rep.medianBoundaryDisplacementPx, let p95Px = rep.medianBoundaryDisplacementP95Px {
+                                detail = String(format: " (median %.2f µm / %.2f px · P95 %.2f µm / %.2f px)", dispUm, dispPx, p95Um, p95Px)
+                            } else {
+                                detail = String(format: " (median %.2f µm · P95 %.2f µm)", dispUm, p95Um)
+                            }
+                        } else {
+                            detail = ""
+                        }
+                        return "Edge distance A→B across matched cells\(detail) — click to filter and highlight \(Fmt.grouped(shiftedIDs.count)) boundary-shifted cells on canvas"
+                    }()
                     metricCard(
                         title: "Boundary Δ",
                         value: String(format: "%.2f µm", dispUm),
-                        subtitle: rep.medianBoundaryDisplacementPx.map { String(format: "median %.2f px", $0) } ?? "median",
+                        subtitle: subtitleText,
                         dotColor: Darkroom.secondary,
                         filter: .boundaryShifted,
                         highlightIDs: shiftedIDs,
                         sortOverride: ScientificSortSpec(columnID: "disp", direction: .descending),
-                        helpOverride: "Mean edge distance A→B across matched cells — click to filter and highlight \(Fmt.grouped(shiftedIDs.count)) boundary-shifted cells on canvas"
+                        helpOverride: helpText
                     )
                 } else if let dispPx = rep.medianBoundaryDisplacementPx {
+                    let subtitleText: String = {
+                        if let p95Px = rep.medianBoundaryDisplacementP95Px {
+                            return String(format: "median %.2f · P95 %.2f px", dispPx, p95Px)
+                        }
+                        return "median (uncalibrated)"
+                    }()
+                    let helpText: String = {
+                        let detail = rep.medianBoundaryDisplacementP95Px.map {
+                            String(format: " (median %.2f px · P95 %.2f px)", dispPx, $0)
+                        } ?? ""
+                        return "Edge distance A→B across matched cells\(detail) — click to filter and highlight \(Fmt.grouped(shiftedIDs.count)) boundary-shifted cells on canvas"
+                    }()
                     metricCard(
                         title: "Boundary Δ",
                         value: String(format: "%.2f px", dispPx),
-                        subtitle: "median (uncalibrated)",
+                        subtitle: subtitleText,
                         dotColor: Darkroom.secondary,
                         filter: .boundaryShifted,
                         highlightIDs: shiftedIDs,
                         sortOverride: ScientificSortSpec(columnID: "disp", direction: .descending),
-                        helpOverride: "Mean edge distance A→B across matched cells — click to filter and highlight \(Fmt.grouped(shiftedIDs.count)) boundary-shifted cells on canvas"
+                        helpOverride: helpText
                     )
                 }
                 if let spotPct = rep.reassignedSpotPercent {
@@ -589,10 +750,10 @@ struct SegmentationCompareView: View {
                         highlightIDs: rep.changedClassCellIDsA
                     )
                 }
-                if activeFilter != .all {
+                if state.activeFilter != .all {
                     Button {
-                        activeFilter = .all
-                        activeHighlightLabel = nil
+                        state.activeFilter = .all
+                        state.activeHighlightLabel = nil
                         if case .compare = model.cellHighlightSource {
                             model.clearCellHighlight()
                         }
@@ -663,18 +824,18 @@ struct SegmentationCompareView: View {
         sortOverride: ScientificSortSpec? = nil,
         helpOverride: String? = nil
     ) -> some View {
-        let isSelected = (activeFilter == filter)
+        let isSelected = (state.activeFilter == filter)
         return Button {
             if isSelected {
-                activeFilter = .all
-                activeHighlightLabel = nil
+                state.activeFilter = .all
+                state.activeHighlightLabel = nil
                 if case .compare = model.cellHighlightSource {
                     model.clearCellHighlight()
                 }
             } else {
-                activeFilter = filter
+                state.activeFilter = filter
                 if let sortOverride {
-                    sortSpec = sortOverride
+                    state.sortSpec = sortOverride
                 }
                 highlightCellsOnCanvas(highlightIDs, label: title)
             }
@@ -717,7 +878,7 @@ struct SegmentationCompareView: View {
     // MARK: - Filtering, Sorting & Per-Cell Drilldown Table
 
     private func filteredRows(for rep: SegmentationSensitivityReport) -> [SegmentationCellSensitivityRow] {
-        switch activeFilter {
+        switch state.activeFilter {
         case .all: return rep.rows
         case .split: return rep.rows.filter { $0.status == .split }
         case .merged: return rep.rows.filter { $0.status == .merged }
@@ -731,7 +892,7 @@ struct SegmentationCompareView: View {
 
     private func sortedComparisonRows(for rep: SegmentationSensitivityReport) -> [SegmentationCellSensitivityRow] {
         let base = filteredRows(for: rep)
-        guard let spec = sortSpec else { return base }
+        guard let spec = state.sortSpec else { return base }
         let hasCal = rep.physicalSizeXUm != nil
 
         func statusRank(_ status: SegmentationCellMatchStatus) -> Double {
@@ -833,6 +994,23 @@ struct SegmentationCompareView: View {
             let areaDeltaText = r.areaDeltaPercent.map { String(format: "%+.1f%%", $0) } ?? "—"
             let dispVal = hasCal ? r.boundaryDisplacementUm : r.boundaryDisplacementPx
             let dispText = dispVal.map { String(format: "%.2f", $0) } ?? "—"
+            let dispHelp: String? = {
+                if hasCal, let du = r.boundaryDisplacementUm {
+                    let pxPart = r.boundaryDisplacementPx.map { String(format: " (%.2f px)", $0) } ?? ""
+                    if let p95u = r.boundaryDisplacementP95Um {
+                        let p95PxPart = r.boundaryDisplacementP95Px.map { String(format: " / %.2f px", $0) } ?? ""
+                        return String(format: "Mean edge Δ: %.2f µm%@ · P95: %.2f µm%@", du, pxPart, p95u, p95PxPart)
+                    }
+                    return String(format: "Mean edge Δ: %.2f µm%@", du, pxPart)
+                }
+                if let dp = r.boundaryDisplacementPx {
+                    if let p95p = r.boundaryDisplacementP95Px {
+                        return String(format: "Mean edge Δ: %.2f px · P95: %.2f px", dp, p95p)
+                    }
+                    return String(format: "Mean edge Δ: %.2f px", dp)
+                }
+                return nil
+            }()
 
             var cells: [String: ScientificCellContent] = [
                 "id": ScientificCellContent("#\(r.id)", textColor: Darkroom.text, isMonospaced: true, isBold: true, sortNumber: Double(r.id)),
@@ -840,7 +1018,7 @@ struct SegmentationCompareView: View {
                 "matchB": ScientificCellContent(matchBText, textColor: Darkroom.secondary, isMonospaced: true, sortNumber: r.matchedIDsB.first.map(Double.init)),
                 "iou": ScientificCellContent(String(format: "%.2f", r.iou), textColor: r.iou >= 0.7 ? Darkroom.text : Darkroom.secondary, isMonospaced: true, sortNumber: r.iou),
                 "areaDelta": ScientificCellContent(areaDeltaText, textColor: Darkroom.secondary, isMonospaced: true, sortNumber: r.areaDeltaPercent),
-                "disp": ScientificCellContent(dispText, textColor: Darkroom.secondary, isMonospaced: true, sortNumber: dispVal),
+                "disp": ScientificCellContent(dispText, textColor: Darkroom.secondary, isMonospaced: true, sortNumber: dispVal, help: dispHelp),
             ]
             if hasSpots {
                 cells["spots"] = ScientificCellContent(
@@ -869,7 +1047,7 @@ struct SegmentationCompareView: View {
             return ScientificTableRow(id: rowID, cells: cells)
         }
 
-        if activeFilter == .spotReassigned && tableRows.isEmpty && rep.gainedSpotCount > 0 {
+        if state.activeFilter == .spotReassigned && tableRows.isEmpty && rep.gainedSpotCount > 0 {
             return AnyView(
                 VStack(spacing: CGFloat(8)) {
                     Image(systemName: "arrow.left.arrow.right")
@@ -885,12 +1063,13 @@ struct SegmentationCompareView: View {
                         .frame(maxWidth: CGFloat(380))
                     Button {
                         if let a = resolvedLayerA, let b = resolvedLayerB {
-                            pendingFilterAfterSwap = .spotReassigned
-                            layerAID = b.id
-                            layerBID = a.id
-                            activeFilter = .spotReassigned
-                            selectedRowID = nil
-                            activeHighlightLabel = nil
+                            state.pendingFilterAfterSwap = .spotReassigned
+                            state.layerAID = b.id
+                            state.layerBID = a.id
+                            state.restrictToROIBounds = false
+                            state.activeFilter = .spotReassigned
+                            state.selectedRowID = nil
+                            state.activeHighlightLabel = nil
                             if case .compare = model.cellHighlightSource {
                                 model.clearCellHighlight()
                             }
@@ -907,31 +1086,34 @@ struct SegmentationCompareView: View {
         return AnyView(ScientificDataTable(
             columns: cols,
             rows: tableRows,
-            sortSpec: $sortSpec,
-            selectedRowID: selectedRowID,
+            sortSpec: Binding(
+                get: { state.sortSpec },
+                set: { state.sortSpec = $0 }
+            ),
+            selectedRowID: state.selectedRowID,
             onSelectRow: { tableRow in
-                selectedRowID = tableRow.id
+                state.selectedRowID = tableRow.id
                 if let row = rowMap[tableRow.id] {
                     focusCellOnCanvas(row)
                 }
             },
             onDoubleClickRow: { tableRow in
-                selectedRowID = tableRow.id
+                state.selectedRowID = tableRow.id
                 if let row = rowMap[tableRow.id] {
                     focusCellOnCanvas(row)
                 }
             },
-            emptyTitle: "No cells match the “\(activeFilter.rawValue)” filter.",
+            emptyTitle: "No cells match the “\(state.activeFilter.rawValue)” filter.",
             preSorted: true
         ) { tableRow in
             if let row = rowMap[tableRow.id] {
                 Button("Focus on Canvas") {
-                    selectedRowID = tableRow.id
+                    state.selectedRowID = tableRow.id
                     focusCellOnCanvas(row)
                 }
                 Button("Highlight Cell #\(row.id)") {
-                    selectedRowID = tableRow.id
-                    activeHighlightLabel = nil
+                    state.selectedRowID = tableRow.id
+                    state.activeHighlightLabel = nil
                     model.setGatedCellHighlightIDs([row.id], source: .compare("Cell #\(row.id)"))
                     focusCellOnCanvas(row)
                 }
@@ -997,23 +1179,24 @@ struct SegmentationCompareView: View {
     }
 
     private func syncDefaultLayerSelection() {
-        if layerAID == nil || !layers.contains(where: { $0.id == layerAID }) {
-            layerAID = model.activeMaskLayer?.id ?? layers.first?.id
+        if state.layerAID == nil || !layers.contains(where: { $0.id == state.layerAID }) {
+            state.layerAID = model.activeMaskLayer?.id ?? layers.first?.id
         }
-        if layerBID == nil || layerBID == layerAID || !layers.contains(where: { $0.id == layerBID }) {
-            layerBID = layers
-                .filter { $0.id != layerAID }
+        if state.layerBID == nil || state.layerBID == state.layerAID || !layers.contains(where: { $0.id == state.layerBID }) {
+            state.layerBID = layers
+                .filter { $0.id != state.layerAID }
                 .max(by: { $0.activeObjectCount < $1.activeObjectCount })?.id
         }
     }
 
     private func swapLayers() {
         guard let a = resolvedLayerA, let b = resolvedLayerB else { return }
-        layerAID = b.id
-        layerBID = a.id
-        activeFilter = .all
-        activeHighlightLabel = nil
-        selectedRowID = nil
+        state.layerAID = b.id
+        state.layerBID = a.id
+        state.restrictToROIBounds = false
+        state.activeFilter = .all
+        state.activeHighlightLabel = nil
+        state.selectedRowID = nil
         if case .compare = model.cellHighlightSource {
             model.clearCellHighlight()
         }
@@ -1043,18 +1226,18 @@ struct SegmentationCompareView: View {
     }
 
     private func reapplyActiveFilterHighlight(for rep: SegmentationSensitivityReport) {
-        guard activeFilter != .all else { return }
-        guard let spec = highlightSpec(for: activeFilter, in: rep) else {
-            activeFilter = .all
-            pendingFilterAfterSwap = nil
-            activeHighlightLabel = nil
+        guard state.activeFilter != .all else { return }
+        guard let spec = highlightSpec(for: state.activeFilter, in: rep) else {
+            state.activeFilter = .all
+            state.pendingFilterAfterSwap = nil
+            state.activeHighlightLabel = nil
             if case .compare = model.cellHighlightSource {
                 model.clearCellHighlight()
             }
             return
         }
         if spec.ids.isEmpty {
-            activeHighlightLabel = nil
+            state.activeHighlightLabel = nil
             if case .compare = model.cellHighlightSource {
                 model.clearCellHighlight()
             }
@@ -1062,7 +1245,7 @@ struct SegmentationCompareView: View {
             if let a = resolvedLayerA, model.activeMaskLayerID != a.id {
                 model.selectMaskLayer(a.id)
             }
-            activeHighlightLabel = spec.label
+            state.activeHighlightLabel = spec.label
             model.showMasks = true
             model.setGatedCellHighlightIDs(spec.ids, source: .compare(spec.label))
         }
@@ -1073,14 +1256,14 @@ struct SegmentationCompareView: View {
             model.selectMaskLayer(a.id)
         }
         if ids.isEmpty {
-            activeHighlightLabel = nil
+            state.activeHighlightLabel = nil
             if case .compare = model.cellHighlightSource {
                 model.clearCellHighlight()
             }
             model.flashStatus("No \(label.lowercased()) cells found")
             return
         }
-        activeHighlightLabel = label
+        state.activeHighlightLabel = label
         model.showMasks = true
         model.setGatedCellHighlightIDs(ids, source: .compare(label))
         model.flashStatus("Highlighting \(Fmt.grouped(ids.count)) \(label.lowercased()) cell\(ids.count == 1 ? "" : "s") on canvas")
@@ -1097,24 +1280,22 @@ struct SegmentationCompareView: View {
     }
 
     private func cancelComputation() {
-        computeTask?.cancel()
-        computeTask = nil
-        inFlightKey = ""
-        isComputing = false
+        state.cancelComputation()
     }
 
     private func recomputeIfNeeded(force: Bool = false) {
         let key = requestKey
-        if !force && isComputing && inFlightKey == key {
+        let targetState = state
+        if !force && targetState.isComputing && targetState.inFlightKey == key {
             return
         }
         // Cancel any in-flight computation BEFORE checking `computedKey` so A -> B -> A cancels B cleanly.
-        cancelComputation()
-        guard force || key != computedKey else { return }
+        targetState.cancelComputation()
+        guard force || key != targetState.computedKey else { return }
         guard let a = resolvedLayerA, let b = resolvedLayerB,
               a.plane.width == b.plane.width, a.plane.height == b.plane.height else {
-            report = nil
-            computedKey = key
+            targetState.report = nil
+            targetState.computedKey = key
             return
         }
         let existingMaskA = model.rawMask32Plane(for: a)
@@ -1134,11 +1315,12 @@ struct SegmentationCompareView: View {
         let spots = comparisonSpots()
         let calX = model.bundle?.hasValidCalibration == true ? model.bundle?.physicalSizeXUm : nil
         let calY = model.bundle?.hasValidCalibration == true ? model.bundle?.effectivePhysicalSizeYUm : nil
-        let iouThreshold = minIoU
+        let iouThreshold = targetState.minIoU
+        let restrictToB = effectiveRestrictToBBounds
 
-        inFlightKey = key
-        isComputing = true
-        computeTask = Task {
+        targetState.inFlightKey = key
+        targetState.isComputing = true
+        targetState.computeTask = Task {
             let worker = Task.detached(priority: .userInitiated) { () -> SegmentationSensitivityReport? in
                 guard !Task.isCancelled else { return nil }
                 let maskA: MaskPlane = existingMaskA ?? {
@@ -1175,7 +1357,8 @@ struct SegmentationCompareView: View {
                     classesB: clsB,
                     physicalSizeXUm: calX,
                     physicalSizeYUm: calY,
-                    minIoU: iouThreshold
+                    minIoU: iouThreshold,
+                    restrictToActiveBoundsOfB: restrictToB
                 )
                 return Task.isCancelled ? nil : computed
             }
@@ -1187,28 +1370,28 @@ struct SegmentationCompareView: View {
             }
 
             guard !Task.isCancelled, let result, requestKey == key else { return }
-            let pairChanged = (lastReportedLayerAID != capturedLayerAID || lastReportedLayerBID != capturedLayerBID)
-            report = result
-            computedKey = key
-            inFlightKey = ""
-            isComputing = false
-            lastReportedLayerAID = capturedLayerAID
-            lastReportedLayerBID = capturedLayerBID
+            let pairChanged = (targetState.lastReportedLayerAID != capturedLayerAID || targetState.lastReportedLayerBID != capturedLayerBID)
+            targetState.report = result
+            targetState.computedKey = key
+            targetState.inFlightKey = ""
+            targetState.isComputing = false
+            targetState.lastReportedLayerAID = capturedLayerAID
+            targetState.lastReportedLayerBID = capturedLayerBID
             if pairChanged {
-                if let preserved = pendingFilterAfterSwap {
-                    pendingFilterAfterSwap = nil
-                    activeFilter = preserved
-                    selectedRowID = nil
+                if let preserved = targetState.pendingFilterAfterSwap {
+                    targetState.pendingFilterAfterSwap = nil
+                    targetState.activeFilter = preserved
+                    targetState.selectedRowID = nil
                     reapplyActiveFilterHighlight(for: result)
                 } else {
-                    activeFilter = .all
-                    activeHighlightLabel = nil
-                    selectedRowID = nil
+                    targetState.activeFilter = .all
+                    targetState.activeHighlightLabel = nil
+                    targetState.selectedRowID = nil
                     if case .compare = model.cellHighlightSource {
                         model.clearCellHighlight()
                     }
                 }
-            } else if activeFilter != .all {
+            } else if targetState.activeFilter != .all {
                 reapplyActiveFilterHighlight(for: result)
             }
         }

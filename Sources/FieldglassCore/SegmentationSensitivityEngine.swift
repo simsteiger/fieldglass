@@ -27,6 +27,8 @@ public struct SegmentationCellSensitivityRow: Identifiable, Sendable, Equatable 
     public let areaDeltaPercent: Double?
     public let boundaryDisplacementPx: Double?
     public let boundaryDisplacementUm: Double?
+    public let boundaryDisplacementP95Px: Double?
+    public let boundaryDisplacementP95Um: Double?
     public let centroidX: Double
     public let centroidY: Double
     public let spotsA: Int
@@ -50,6 +52,8 @@ public struct SegmentationCellSensitivityRow: Identifiable, Sendable, Equatable 
         areaDeltaPercent: Double?,
         boundaryDisplacementPx: Double?,
         boundaryDisplacementUm: Double?,
+        boundaryDisplacementP95Px: Double? = nil,
+        boundaryDisplacementP95Um: Double? = nil,
         centroidX: Double,
         centroidY: Double,
         spotsA: Int,
@@ -67,6 +71,8 @@ public struct SegmentationCellSensitivityRow: Identifiable, Sendable, Equatable 
         self.areaDeltaPercent = areaDeltaPercent
         self.boundaryDisplacementPx = boundaryDisplacementPx
         self.boundaryDisplacementUm = boundaryDisplacementUm
+        self.boundaryDisplacementP95Px = boundaryDisplacementP95Px
+        self.boundaryDisplacementP95Um = boundaryDisplacementP95Um
         self.centroidX = centroidX
         self.centroidY = centroidY
         self.spotsA = spotsA
@@ -103,6 +109,9 @@ public struct SegmentationSensitivityReport: Sendable, Equatable {
     public let medianIoU: Double
     public let medianBoundaryDisplacementPx: Double?
     public let medianBoundaryDisplacementUm: Double?
+    public let medianBoundaryDisplacementP95Px: Double?
+    public let medianBoundaryDisplacementP95Um: Double?
+    public let restrictedBoundsApplied: Bool
 
     public let totalSpotsEvaluated: Int
     public let assignedSpotCount: Int
@@ -168,6 +177,8 @@ public enum SegmentationSensitivityEngine {
         physicalSizeXUm: Double? = nil,
         physicalSizeYUm: Double? = nil,
         minIoU: Double = 0.15,
+        restrictToActiveBoundsOfB: Bool = false,
+        restrictRect: (minX: Int, minY: Int, maxX: Int, maxY: Int)? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) -> SegmentationSensitivityReport {
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -195,6 +206,8 @@ public enum SegmentationSensitivityEngine {
                 unmatchedIDsA: [], unmatchedIDsB: [],
                 medianIoU: 0.0,
                 medianBoundaryDisplacementPx: nil, medianBoundaryDisplacementUm: nil,
+                medianBoundaryDisplacementP95Px: nil, medianBoundaryDisplacementP95Um: nil,
+                restrictedBoundsApplied: false,
                 totalSpotsEvaluated: spots?.count ?? 0,
                 assignedSpotCount: 0, reassignedSpotCount: 0,
                 swappedCellSpotCount: 0, gainedSpotCount: 0, lostSpotCount: 0,
@@ -212,10 +225,130 @@ public enum SegmentationSensitivityEngine {
             return makeEmptyReport()
         }
 
-        let maskA = excludedIDsA.isEmpty ? rawMaskA : rawMaskA.applyingExclusions(excludedIDsA)
-        if isCancelled() { return makeEmptyReport() }
         let maskB = excludedIDsB.isEmpty ? rawMaskB : rawMaskB.applyingExclusions(excludedIDsB)
         if isCancelled() { return makeEmptyReport() }
+
+        // Optional ROI-bounds restriction: compute tight pixel bounding box of non-zero pixels in `maskB`
+        // (or clamp explicit `restrictRect`) and exclude Mask A cells whose centroid falls outside.
+        var effectiveBounds: (minX: Int, minY: Int, maxX: Int, maxY: Int)? = nil
+        if let rect = restrictRect {
+            let minX = max(0, rect.minX)
+            let minY = max(0, rect.minY)
+            let maxX = min(w - 1, rect.maxX)
+            let maxY = min(h - 1, rect.maxY)
+            if minX <= maxX && minY <= maxY {
+                effectiveBounds = (minX: minX, minY: minY, maxX: maxX, maxY: maxY)
+            }
+        } else if restrictToActiveBoundsOfB {
+            var bMinX = w
+            var bMinY = h
+            var bMaxX = -1
+            var bMaxY = -1
+            var abortedBounds = false
+            maskB.labels.withUnsafeBufferPointer { bBuf in
+                guard let bPtr = bBuf.baseAddress else { return }
+                for y in 0..<h {
+                    if (y & 63) == 0 && isCancelled() {
+                        abortedBounds = true
+                        return
+                    }
+                    let row = y * w
+                    for x in 0..<w {
+                        if bPtr[row + x] > 0 {
+                            if x < bMinX { bMinX = x }
+                            if x > bMaxX { bMaxX = x }
+                            if y < bMinY { bMinY = y }
+                            if y > bMaxY { bMaxY = y }
+                        }
+                    }
+                }
+            }
+            if abortedBounds || isCancelled() { return makeEmptyReport() }
+            if bMinX <= bMaxX && bMinY <= bMaxY {
+                effectiveBounds = (minX: bMinX, minY: bMinY, maxX: bMaxX, maxY: bMaxY)
+            }
+        }
+
+        let restrictedBoundsApplied = (effectiveBounds != nil)
+        let maskA: MaskPlane
+        if let bounds = effectiveBounds {
+            var rawMaxA: UInt32 = 0
+            rawMaskA.labels.withUnsafeBufferPointer { buf in
+                guard let p = buf.baseAddress else { return }
+                for i in 0..<buf.count {
+                    let v = p[i]
+                    if v > rawMaxA { rawMaxA = v }
+                }
+            }
+            let denseLimitBounds: UInt32 = 131_072
+            let useDenseBoundsA = rawMaxA > 0 && rawMaxA <= denseLimitBounds
+            var preAreaDense = useDenseBoundsA ? [Int](repeating: 0, count: Int(rawMaxA) + 1) : []
+            var preSumXDense = useDenseBoundsA ? [Double](repeating: 0.0, count: Int(rawMaxA) + 1) : []
+            var preSumYDense = useDenseBoundsA ? [Double](repeating: 0.0, count: Int(rawMaxA) + 1) : []
+            var preAreaDict: [UInt32: Int] = [:]
+            var preSumXDict: [UInt32: Double] = [:]
+            var preSumYDict: [UInt32: Double] = [:]
+            var abortedPreA = false
+            let hasExclA = !excludedIDsA.isEmpty
+
+            rawMaskA.labels.withUnsafeBufferPointer { aBuf in
+                guard let aPtr = aBuf.baseAddress else { return }
+                for y in 0..<h {
+                    if (y & 63) == 0 && isCancelled() {
+                        abortedPreA = true
+                        return
+                    }
+                    let row = y * w
+                    let yd = Double(y)
+                    for x in 0..<w {
+                        let idA = aPtr[row + x]
+                        guard idA > 0 else { continue }
+                        if hasExclA && excludedIDsA.contains(idA) { continue }
+                        if useDenseBoundsA {
+                            let ia = Int(idA)
+                            preAreaDense[ia] &+= 1
+                            preSumXDense[ia] += Double(x)
+                            preSumYDense[ia] += yd
+                        } else {
+                            preAreaDict[idA, default: 0] += 1
+                            preSumXDict[idA, default: 0.0] += Double(x)
+                            preSumYDict[idA, default: 0.0] += yd
+                        }
+                    }
+                }
+            }
+            if abortedPreA || isCancelled() { return makeEmptyReport() }
+
+            let minXd = Double(bounds.minX)
+            let maxXd = Double(bounds.maxX)
+            let minYd = Double(bounds.minY)
+            let maxYd = Double(bounds.maxY)
+            var combinedExcludedA = excludedIDsA
+            if useDenseBoundsA {
+                for id in 1...Int(rawMaxA) {
+                    let c = preAreaDense[id]
+                    guard c > 0 else { continue }
+                    let cx = preSumXDense[id] / Double(c)
+                    let cy = preSumYDense[id] / Double(c)
+                    if cx < minXd || cx > maxXd || cy < minYd || cy > maxYd {
+                        combinedExcludedA.insert(UInt32(id))
+                    }
+                }
+            } else {
+                for (idA, c) in preAreaDict where c > 0 {
+                    let cx = (preSumXDict[idA] ?? 0.0) / Double(c)
+                    let cy = (preSumYDict[idA] ?? 0.0) / Double(c)
+                    if cx < minXd || cx > maxXd || cy < minYd || cy > maxYd {
+                        combinedExcludedA.insert(idA)
+                    }
+                }
+            }
+            maskA = combinedExcludedA.isEmpty ? rawMaskA : rawMaskA.applyingExclusions(combinedExcludedA)
+            if isCancelled() { return makeEmptyReport() }
+        } else {
+            maskA = excludedIDsA.isEmpty ? rawMaskA : rawMaskA.applyingExclusions(excludedIDsA)
+            if isCancelled() { return makeEmptyReport() }
+        }
 
         // 1. Single O(W×H) pass accumulating per-cell areas, centroids, overlaps, and boundary masks.
         //    Uses direct dense arrays when max label ID <= 131,072 (10× faster than Dictionary hashing
@@ -402,11 +535,16 @@ public enum SegmentationSensitivityEngine {
         }
 
         // 3. Exact linear-time 2D Euclidean distance transform from Mask B boundaries to measure
-        //    per-cell boundary displacement (in px and anisotropic-aware µm) on matched & overlapping cells.
+        //    per-cell mean & P95 boundary displacement (in px and anisotropic-aware µm) on matched & overlapping cells.
         if isCancelled() { return makeEmptyReport() }
         var dispSumPxByA: [UInt32: Double] = [:]
         var dispSumUmByA: [UInt32: Double] = [:]
         var dispCountByA: [UInt32: Int] = [:]
+        var dispValuesPxByA: [UInt32: [Float]] = [:]
+        var dispValuesUmByA: [UInt32: [Float]] = [:]
+        var usedAnisotropicUm = false
+        let dispReserveHint = matchedBForA.count + rawSplitIDsA.count + rawMergedIDsA.count
+        dispValuesPxByA.reserveCapacity(dispReserveHint)
         if hasAnyBoundaryB && !areaA.isEmpty {
             guard let distPx = euclideanDistanceTransform2D(
                 seedMask: boundaryMaskB,
@@ -432,6 +570,8 @@ public enum SegmentationSensitivityEngine {
                     return makeEmptyReport()
                 }
                 distUm = computedUm
+                usedAnisotropicUm = true
+                dispValuesUmByA.reserveCapacity(dispReserveHint)
             }
             if isCancelled() { return makeEmptyReport() }
 
@@ -445,12 +585,18 @@ public enum SegmentationSensitivityEngine {
                             let idA = aPtr[i]
                             guard idA > 0,
                                   matchedBForA[idA] != nil || rawSplitIDsA.contains(idA) || rawMergedIDsA.contains(idA) else { continue }
-                            let dp = Double(dPtr[i])
+                            let rawDp = dPtr[i]
+                            let dp = Double(rawDp)
                             guard dp.isFinite else { continue }
                             dispSumPxByA[idA, default: 0.0] += dp
                             dispCountByA[idA, default: 0] += 1
+                            dispValuesPxByA[idA, default: []].append(rawDp)
                             if let dUm = distUm {
-                                dispSumUmByA[idA, default: 0.0] += Double(dUm[i])
+                                let rawUm = dUm[i]
+                                if rawUm.isFinite {
+                                    dispSumUmByA[idA, default: 0.0] += Double(rawUm)
+                                    dispValuesUmByA[idA, default: []].append(rawUm)
+                                }
                             } else if let sx = calX {
                                 dispSumUmByA[idA, default: 0.0] += dp * sx
                             }
@@ -533,9 +679,13 @@ public enum SegmentationSensitivityEngine {
         var matchedIoUValues: [Double] = []
         var matchedDispPxValues: [Double] = []
         var matchedDispUmValues: [Double] = []
+        var matchedDispP95PxValues: [Double] = []
+        var matchedDispP95UmValues: [Double] = []
         matchedIoUValues.reserveCapacity(matchedBForA.count)
         matchedDispPxValues.reserveCapacity(matchedBForA.count)
         matchedDispUmValues.reserveCapacity(matchedBForA.count)
+        matchedDispP95PxValues.reserveCapacity(matchedBForA.count)
+        matchedDispP95UmValues.reserveCapacity(matchedBForA.count)
 
         let sortedIDsA = areaA.keys.sorted()
         var rows: [SegmentationCellSensitivityRow] = []
@@ -613,9 +763,21 @@ public enum SegmentationSensitivityEngine {
                 guard calX != nil, let c = dispCountByA[idA], c > 0, let s = dispSumUmByA[idA] else { return nil }
                 return s / Double(c)
             }()
+            let cellDispP95Px: Double? = dispValuesPxByA[idA].flatMap { Self.percentile(of: $0, q: 0.95) }
+            let cellDispP95Um: Double? = {
+                guard let sx = calX else { return nil }
+                if usedAnisotropicUm {
+                    return dispValuesUmByA[idA].flatMap { Self.percentile(of: $0, q: 0.95) }
+                }
+                return cellDispP95Px.map { $0 * sx }
+            }()
             if status == .matched, let dp = cellDispPx {
                 matchedDispPxValues.append(dp)
                 if let du = cellDispUm { matchedDispUmValues.append(du) }
+            }
+            if status == .matched, let p95Px = cellDispP95Px {
+                matchedDispP95PxValues.append(p95Px)
+                if let p95Um = cellDispP95Um { matchedDispP95UmValues.append(p95Um) }
             }
 
             rows.append(SegmentationCellSensitivityRow(
@@ -628,6 +790,8 @@ public enum SegmentationSensitivityEngine {
                 areaDeltaPercent: areaDeltaPct,
                 boundaryDisplacementPx: cellDispPx,
                 boundaryDisplacementUm: cellDispUm,
+                boundaryDisplacementP95Px: cellDispP95Px,
+                boundaryDisplacementP95Um: cellDispP95Um,
                 centroidX: cx,
                 centroidY: cy,
                 spotsA: spotsAByCell[idA] ?? 0,
@@ -648,6 +812,8 @@ public enum SegmentationSensitivityEngine {
         let finalMedianIoU = median(of: matchedIoUValues) ?? 0.0
         let medianDispPx = median(of: matchedDispPxValues)
         let medianDispUm = median(of: matchedDispUmValues)
+        let medianDispP95Px = median(of: matchedDispP95PxValues)
+        let medianDispP95Um = median(of: matchedDispP95UmValues)
 
         return SegmentationSensitivityReport(
             layerAName: layerAName,
@@ -672,6 +838,9 @@ public enum SegmentationSensitivityEngine {
             medianIoU: finalMedianIoU,
             medianBoundaryDisplacementPx: medianDispPx,
             medianBoundaryDisplacementUm: medianDispUm,
+            medianBoundaryDisplacementP95Px: medianDispP95Px,
+            medianBoundaryDisplacementP95Um: medianDispP95Um,
+            restrictedBoundsApplied: restrictedBoundsApplied,
             totalSpotsEvaluated: totalSpotsEvaluated,
             assignedSpotCount: assignedSpotCount,
             reassignedSpotCount: reassignedSpotCount,
@@ -721,9 +890,11 @@ public enum SegmentationSensitivityEngine {
         var headers = [
             "Cell_ID_A", "Status", "Matched_IDs_B", "IoU",
             "Area_A_px", "Area_B_px", "Area_Delta_Pct",
-            "Boundary_Disp_px",
+            "Boundary_Disp_px", "Boundary_P95_px",
         ]
-        if hasCal { headers.append("Boundary_Disp_um") }
+        if hasCal {
+            headers.append(contentsOf: ["Boundary_Disp_um", "Boundary_P95_um"])
+        }
         headers.append(contentsOf: ["Centroid_X", "Centroid_Y"])
         if hasSpots { headers.append(contentsOf: ["Spots_A", "Spots_B", "Reassigned_Spots"]) }
         if hasClasses { headers.append(contentsOf: ["Class_A", "Class_B", "Class_Changed"]) }
@@ -749,9 +920,11 @@ public enum SegmentationSensitivityEngine {
                 String(row.areaPxB),
                 row.areaDeltaPercent.map { String(format: "%.2f", $0) } ?? "",
                 row.boundaryDisplacementPx.map { String(format: "%.3f", $0) } ?? "",
+                row.boundaryDisplacementP95Px.map { String(format: "%.3f", $0) } ?? "",
             ]
             if hasCal {
                 cols.append(row.boundaryDisplacementUm.map { String(format: "%.4f", $0) } ?? "")
+                cols.append(row.boundaryDisplacementP95Um.map { String(format: "%.4f", $0) } ?? "")
             }
             cols.append(String(format: "%.2f", row.centroidX))
             cols.append(String(format: "%.2f", row.centroidY))
@@ -786,6 +959,18 @@ public enum SegmentationSensitivityEngine {
         let mid = sorted.count / 2
         if sorted.count % 2 == 1 { return sorted[mid] }
         return 0.5 * (sorted[mid - 1] + sorted[mid])
+    }
+
+    private static func percentile(of values: [Float], q: Double) -> Double? {
+        guard !values.isEmpty else { return nil }
+        let sorted = values.sorted()
+        if sorted.count == 1 { return Double(sorted[0]) }
+        let clampedQ = min(max(q, 0.0), 1.0)
+        let pos = clampedQ * Double(sorted.count - 1)
+        let lo = Int(floor(pos))
+        let hi = min(sorted.count - 1, lo + 1)
+        let frac = pos - Double(lo)
+        return Double(sorted[lo]) * (1.0 - frac) + Double(sorted[hi]) * frac
     }
 
     /// Computes exact Euclidean distance from every pixel to the nearest non-zero pixel in `seedMask`

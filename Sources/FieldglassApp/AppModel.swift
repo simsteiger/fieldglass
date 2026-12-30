@@ -1265,6 +1265,8 @@ final class AppModel {
         lastInspectableSelectionKind = nil
         maskStatsFingerprintCache = nil
         channelSaturationPercentCache = nil
+        lastBatchQCUnassignedFOVCount = 0
+        lastBatchQCWellOnlyWarning = false
         enhanceTask?.cancel()
         enhanceTask = nil
         enhanceRequestToken &+= 1
@@ -1888,6 +1890,9 @@ final class AppModel {
     var showKymographSheet: Bool = false
     var kymographRequestToken: Int = 0
     var pendingOpenBatchQC: Bool = false
+    /// Live Batch QC replicate quality signals synced from Batch & Conditions into `ScientificQualityPill`.
+    var lastBatchQCUnassignedFOVCount: Int = 0
+    var lastBatchQCWellOnlyWarning: Bool = false
     @ObservationIgnored var onOpenFolderLightbox: (() -> Void)? = nil
     @ObservationIgnored var onOpenKymograph: (() -> Void)? = nil
     var cachedFocusCurve: FocusCurveResult? = nil
@@ -1915,10 +1920,16 @@ final class AppModel {
             triageLoadTask = nil
             triageLoadedFolderPath = nil
             folderTriageManifest = FolderTriageManifest()
+            lastBatchQCUnassignedFOVCount = 0
+            lastBatchQCWellOnlyWarning = false
             return
         }
         let stdPath = folder.standardizedFileURL.resolvingSymlinksInPath().path
         if !force && triageLoadedFolderPath == stdPath { return }
+        if triageLoadedFolderPath != stdPath {
+            lastBatchQCUnassignedFOVCount = 0
+            lastBatchQCWellOnlyWarning = false
+        }
         triageLoadedFolderPath = stdPath
         triageLoadTask?.cancel()
         triageLoadTask = Task { [weak self] in
@@ -5219,6 +5230,8 @@ final class AppModel {
                 folderTIFFs = []
                 folderIndex = nil
                 cachedFolderDirectoryPath = nil
+                lastBatchQCUnassignedFOVCount = 0
+                lastBatchQCWellOnlyWarning = false
             }
             return
         }
@@ -5274,6 +5287,10 @@ final class AppModel {
                 return (sibs, dirList)
             }.value
             guard !Task.isCancelled, let self, token == self.loadToken else { return }
+            if self.cachedFolderDirectoryPath != dirPath {
+                self.lastBatchQCUnassignedFOVCount = 0
+                self.lastBatchQCWellOnlyWarning = false
+            }
             self.cachedFolderDirectoryPath = dirPath
             self.siblingChannelURLs = siblings
             self.folderTIFFs = list

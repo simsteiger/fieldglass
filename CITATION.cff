@@ -9,8 +9,8 @@ authors:
 repository-code: "https://github.com/simsteiger/fieldglass"
 url: "https://simsteiger.github.io/fieldglass/"
 license: MIT
-version: "1.4.0"
-date-released: "2026-12-25"
+version: "1.6.0"
+date-released: "2026-12-30"
 keywords:
   - fluorescence-microscopy
   - bioimage-analysis

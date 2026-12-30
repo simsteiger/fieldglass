@@ -343,4 +343,106 @@ struct SegmentationSensitivityAndQualityTests {
         #expect(aborted.rows.isEmpty)
         #expect(aborted.totalCellsA == 0)
     }
+
+    @Test("P95 boundary displacement accurately captures rigid +4 px shift on a 10x10 rectangle")
+    func boundaryDisplacementP95CapturesRigidShift() throws {
+        let w = 40, h = 30
+        var labelsA = [UInt32](repeating: 0, count: w * h)
+        var labelsB = [UInt32](repeating: 0, count: w * h)
+
+        // 10x10 rectangle in Mask A shifted rigidly +4 px right in Mask B (6x10 overlap -> IoU = 60/140 ≈ 0.43)
+        paintRect(&labelsA, width: w, xs: 4...13, ys: 6...15, id: 1)
+        paintRect(&labelsB, width: w, xs: 8...17, ys: 6...15, id: 101)
+
+        let report = SegmentationSensitivityEngine.compare(
+            maskA: makeMask(width: w, height: h, labels: labelsA, name: "shiftA.tif"),
+            maskB: makeMask(width: w, height: h, labels: labelsB, name: "shiftB.tif"),
+            layerAName: "Mask A",
+            layerBName: "Mask B",
+            physicalSizeXUm: 0.25,
+            physicalSizeYUm: 0.25,
+            minIoU: 0.15
+        )
+
+        #expect(report.matchedCount == 1)
+        #expect(report.restrictedBoundsApplied == false)
+
+        let row1 = try #require(report.rows.first(where: { $0.id == 1 }))
+        let meanPx = try #require(row1.boundaryDisplacementPx)
+        let p95Px = try #require(row1.boundaryDisplacementP95Px)
+        let p95Um = try #require(row1.boundaryDisplacementP95Um)
+        let reportP95Px = try #require(report.medianBoundaryDisplacementP95Px)
+        let reportP95Um = try #require(report.medianBoundaryDisplacementP95Um)
+
+        #expect(p95Px > meanPx)
+        #expect(abs(meanPx - 2.0) <= 0.5)
+        #expect(abs(p95Px - 4.0) <= 0.5)
+        #expect(abs(p95Um - p95Px * 0.25) < 1e-4)
+        #expect(abs(reportP95Px - p95Px) < 1e-6)
+        #expect(abs(reportP95Um - p95Um) < 1e-6)
+
+        let tsv = SegmentationSensitivityEngine.formatTable(report)
+        #expect(tsv.contains("Boundary_P95_px"))
+        #expect(tsv.contains("Boundary_P95_um"))
+        #expect(tsv.contains("4.000"))
+        #expect(tsv.contains("1.0000"))
+    }
+
+    @Test("restrictToActiveBoundsOfB scopes full-image Mask A to ROI-scoped Mask B and eliminates out-of-ROI A-only inflation")
+    func restrictToActiveBoundsOfBDropsOutOfROIAOnlyCells() {
+        let w = 80, h = 40
+        var labelsA = [UInt32](repeating: 0, count: w * h)
+        var labelsB = [UInt32](repeating: 0, count: w * h)
+
+        // Full-image Mask A with 3 cells: #1 (left), #2 (center ROI), #3 (right)
+        paintRect(&labelsA, width: w, xs: 4...13, ys: 6...15, id: 1)
+        paintRect(&labelsA, width: w, xs: 34...43, ys: 14...23, id: 2)
+        paintRect(&labelsA, width: w, xs: 64...73, ys: 24...33, id: 3)
+
+        // ROI-scoped Mask B with 1 cell matching #2
+        paintRect(&labelsB, width: w, xs: 34...43, ys: 14...23, id: 102)
+
+        let maskA = makeMask(width: w, height: h, labels: labelsA, name: "fullA.tif")
+        let maskB = makeMask(width: w, height: h, labels: labelsB, name: "roiB.tif")
+
+        let unrestricted = SegmentationSensitivityEngine.compare(
+            maskA: maskA,
+            maskB: maskB,
+            layerAName: "Full A",
+            layerBName: "ROI B",
+            restrictToActiveBoundsOfB: false
+        )
+        #expect(unrestricted.restrictedBoundsApplied == false)
+        #expect(unrestricted.totalCellsA == 3)
+        #expect(unrestricted.matchedCount == 1)
+        #expect(unrestricted.unmatchedACount == 2)
+        #expect(unrestricted.unmatchedIDsA == [1, 3])
+
+        let restricted = SegmentationSensitivityEngine.compare(
+            maskA: maskA,
+            maskB: maskB,
+            layerAName: "Full A",
+            layerBName: "ROI B",
+            restrictToActiveBoundsOfB: true
+        )
+        #expect(restricted.restrictedBoundsApplied == true)
+        #expect(restricted.totalCellsA == 1)
+        #expect(restricted.matchedCount == 1)
+        #expect(restricted.matchedIDsA == [2])
+        #expect(restricted.unmatchedACount == 0)
+        #expect(restricted.unmatchedIDsA.isEmpty)
+        #expect(restricted.rows.count == 1)
+
+        let explicitRect = SegmentationSensitivityEngine.compare(
+            maskA: maskA,
+            maskB: maskB,
+            layerAName: "Full A",
+            layerBName: "ROI B",
+            restrictRect: (minX: 30, minY: 10, maxX: 50, maxY: 28)
+        )
+        #expect(explicitRect.restrictedBoundsApplied == true)
+        #expect(explicitRect.totalCellsA == 1)
+        #expect(explicitRect.matchedCount == 1)
+        #expect(explicitRect.unmatchedACount == 0)
+    }
 }

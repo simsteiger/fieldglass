@@ -2112,12 +2112,57 @@ struct DIPSRunnerSheet: View {
             }
         case .denoise:
             HStack(spacing: 12) {
-                Stepper(value: o.denoiseEpochs, in: 1...200) {
-                    Text(verbatim: "Epochs: \(session.options.denoiseEpochs)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .monospacedDigit()
+                HStack(spacing: 6) {
+                    Text("Epochs")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Darkroom.secondary)
+                    HStack(spacing: 0) {
+                        Button {
+                            session.options.denoiseEpochs = max(1, session.options.denoiseEpochs - 1)
+                        } label: {
+                            Image(systemName: "minus")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                        .disabled(session.options.denoiseEpochs <= 1)
+                        .accessibilityLabel("Decrease denoise epochs")
+
+                        Rectangle()
+                            .fill(Darkroom.hairline)
+                            .frame(width: 1, height: 14)
+
+                        Text(verbatim: "\(session.options.denoiseEpochs)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(Darkroom.text)
+                            .frame(minWidth: 34, alignment: .center)
+                            .padding(.horizontal, 4)
+
+                        Rectangle()
+                            .fill(Darkroom.hairline)
+                            .frame(width: 1, height: 14)
+
+                        Button {
+                            session.options.denoiseEpochs = min(200, session.options.denoiseEpochs + 1)
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                        .disabled(session.options.denoiseEpochs >= 200)
+                        .accessibilityLabel("Increase denoise epochs")
+                    }
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                            .fill(Darkroom.well)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                            .strokeBorder(Darkroom.hairline, lineWidth: 1)
+                    )
                 }
-                .frame(width: 170)
                 .help("CLI flag: --epochs")
                 field("Mode", o.denoiseMode, helpText: "CLI flag: --mode")
             }

@@ -15,6 +15,13 @@ enum AnalysisStudioTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+@MainActor
+private final class ThresholdHistogramMemoBox {
+    var key: String? = nil
+    var stats: ChannelStats? = nil
+    nonisolated init() {}
+}
+
 struct AnalysisToolsView: View {
     let model: AppModel
 
@@ -35,8 +42,9 @@ struct AnalysisToolsView: View {
     @ViewState private var activeParticleRunToken: Int = 0
     @ViewState private var liveCountTask: Task<Void, Never>? = nil
     @ViewState private var lastCountedParticleSignature: String = ""
-    @ViewState private var rawThresholdStatsCache: (key: String, stats: ChannelStats)? = nil
-    @ViewState private var rawStatsTask: Task<Void, Never>? = nil
+    @ViewState private var thresholdStatsCache: (key: String, stats: ChannelStats)? = nil
+    @ViewState private var thresholdStatsTask: Task<Void, Never>? = nil
+    @ViewState private var thresholdStatsMemo = ThresholdHistogramMemoBox()
     @ViewState private var thresholdFullDomain: Bool = false
     @ViewState private var suspendedThresholdForTab: Bool = false
     @ViewState private var lastScopedROIGeometrySignature: String = ""
@@ -159,17 +167,124 @@ struct AnalysisToolsView: View {
             && lastCountedParticleSignature != currentParticleInputSignature
     }
 
+    private var thresholdScopeCacheKey: String {
+        switch model.analysisScope {
+        case .fullImage:
+            return "full"
+        case .quickCrop:
+            if let r = model.spotROIRect {
+                let s = r.standardized
+                return String(format: "crop:%.2f,%.2f,%.2f,%.2f", s.minX, s.minY, s.width, s.height)
+            }
+            return "full"
+        case .roi(let id):
+            return "roi:\(model.roiGeometryRevision):\(scopedROIGeometrySignature(for: id))"
+        }
+    }
+
+    private func thresholdHistogramCacheKey(for ch: LoadedChannel) -> String {
+        "\(model.loadToken):\(model.textureGeneration):\(model.imagePixelGeneration):\(ch.index):\(model.showRaw ? 1 : 0):\(thresholdScopeCacheKey)"
+    }
+
+    private nonisolated static func computeScopedThresholdStats(
+        plane: TIFFPlane,
+        roi: ImageJROI?
+    ) -> ChannelStats? {
+        guard plane.width > 0, plane.height > 0, !plane.pixels.isEmpty else { return nil }
+        if let roi {
+            let w = plane.width
+            let h = plane.height
+            if roi.type == .rect {
+                let b = roi.bounds.standardized
+                let x0 = max(0, min(w, Int(ceil(b.minX - 0.5))))
+                let y0 = max(0, min(h, Int(ceil(b.minY - 0.5))))
+                let x1 = max(x0, min(w, Int(ceil(b.maxX - 0.5))))
+                let y1 = max(y0, min(h, Int(ceil(b.maxY - 0.5))))
+                let rw = x1 - x0
+                let rh = y1 - y0
+                guard rw > 0, rh > 0 else { return nil }
+                var scoped: [UInt16] = []
+                scoped.reserveCapacity(rw * rh)
+                plane.pixels.withUnsafeBufferPointer { buf in
+                    guard let base = buf.baseAddress else { return }
+                    for y in y0..<y1 {
+                        let rowStart = y * w + x0
+                        scoped.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: rowStart), count: rw))
+                    }
+                }
+                guard !scoped.isEmpty else { return nil }
+                return HistogramMath.computeStats(pixels: scoped, parallel: scoped.count >= 4_194_304)
+            } else {
+                let indices = ROIMeasurementEngine.samplePixelIndices(for: roi, width: w, height: h)
+                guard !indices.isEmpty else { return nil }
+                var scoped = [UInt16](repeating: 0, count: indices.count)
+                plane.pixels.withUnsafeBufferPointer { src in
+                    guard let sBase = src.baseAddress else { return }
+                    scoped.withUnsafeMutableBufferPointer { dst in
+                        guard let dBase = dst.baseAddress else { return }
+                        for i in 0..<indices.count {
+                            dBase[i] = sBase[indices[i]]
+                        }
+                    }
+                }
+                return HistogramMath.computeStats(pixels: scoped, parallel: scoped.count >= 4_194_304)
+            }
+        }
+        return HistogramMath.computeStats(pixels: plane.pixels)
+    }
+
     private func activeThresholdStats(for activeCh: LoadedChannel?) -> ChannelStats? {
         guard let ch = activeCh else { return nil }
-        guard model.showRaw, let rawPlane = ch.rawPlane else { return ch.stats }
-        let key = "\(model.imagePixelGeneration):\(ch.index):raw"
-        if let cached = rawThresholdStatsCache, cached.key == key {
+        let roi = model.resolvedAnalysisROI
+        let useRawPlane = model.showRaw && ch.rawPlane != nil
+        guard useRawPlane || roi != nil else { return ch.stats }
+        let key = thresholdHistogramCacheKey(for: ch)
+        if let cached = thresholdStatsCache, cached.key == key {
             return cached.stats
         }
-        if rawPlane.pixels.count <= 2_000_000 {
-            return HistogramMath.computeStats(pixels: rawPlane.pixels)
+        if thresholdStatsMemo.key == key, let memoStats = thresholdStatsMemo.stats {
+            return memoStats
+        }
+        let plane = (useRawPlane ? ch.rawPlane : nil) ?? ch.plane
+        let estimatedPx: Int = {
+            if let roi {
+                let b = roi.bounds.standardized
+                return max(0, Int(ceil(b.width))) * max(0, Int(ceil(b.height)))
+            }
+            return plane.pixels.count
+        }()
+        if estimatedPx <= 2_000_000, let computed = Self.computeScopedThresholdStats(plane: plane, roi: roi) {
+            thresholdStatsMemo.key = key
+            thresholdStatsMemo.stats = computed
+            return computed
         }
         return ch.stats
+    }
+
+    private func activeThresholdDomain(for stats: ChannelStats?) -> (lo: UInt16, hi: UInt16) {
+        if thresholdFullDomain {
+            return (0, UInt16.max)
+        }
+        guard let stats else { return (0, UInt16.max) }
+        let adaptiveLo = stats.adaptiveDomainMin
+        let adaptiveHi = UInt16(min(Int(UInt16.max), max(Int(stats.adaptiveDomainMax), Int(adaptiveLo) + 1)))
+        var lo = min(adaptiveLo, model.thresholdLower)
+        var hi = adaptiveHi
+        if model.thresholdUpper < UInt16.max {
+            hi = max(hi, model.thresholdUpper)
+        }
+        if model.thresholdLower >= hi {
+            hi = UInt16(min(Int(UInt16.max), Int(model.thresholdLower) + 1))
+        }
+        if hi <= lo {
+            if lo == UInt16.max {
+                lo = UInt16.max - 1
+                hi = UInt16.max
+            } else {
+                hi = lo + 1
+            }
+        }
+        return (lo, hi)
     }
 
     private var isLabelMaskBundle: Bool {
@@ -180,28 +295,35 @@ struct AnalysisToolsView: View {
         model.managedROIs.filter { $0.type.isClosedArea }
     }
 
-    private func refreshRawThresholdStatsIfNeeded() {
-        rawStatsTask?.cancel()
-        rawStatsTask = nil
-        guard model.showRaw,
-              !isLabelMaskBundle,
+    private func refreshThresholdStatsIfNeeded() {
+        thresholdStatsTask?.cancel()
+        thresholdStatsTask = nil
+        guard !isLabelMaskBundle,
               let b = model.bundle,
               !b.channels.isEmpty else {
             return
         }
         let safeIdx = b.channels.indices.contains(model.thresholdChannelIndex) ? model.thresholdChannelIndex : 0
         let ch = b.channels[safeIdx]
-        guard let rawPlane = ch.rawPlane else { return }
-        let key = "\(model.imagePixelGeneration):\(ch.index):raw"
-        if rawThresholdStatsCache?.key == key { return }
-        let pixels = rawPlane.pixels
-        rawStatsTask = Task {
+        let roi = model.resolvedAnalysisROI
+        let useRawPlane = model.showRaw && ch.rawPlane != nil
+        guard useRawPlane || roi != nil else { return }
+        let key = thresholdHistogramCacheKey(for: ch)
+        if thresholdStatsCache?.key == key { return }
+        if thresholdStatsMemo.key == key, let memoStats = thresholdStatsMemo.stats {
+            thresholdStatsCache = (key: key, stats: memoStats)
+            return
+        }
+        let plane = (useRawPlane ? ch.rawPlane : nil) ?? ch.plane
+        thresholdStatsTask = Task {
             let computed = await Task.detached(priority: .userInitiated) {
-                HistogramMath.computeStats(pixels: pixels)
+                Self.computeScopedThresholdStats(plane: plane, roi: roi)
             }.value
             await MainActor.run {
-                guard !Task.isCancelled else { return }
-                rawThresholdStatsCache = (key: key, stats: computed)
+                guard !Task.isCancelled, let computed else { return }
+                thresholdStatsMemo.key = key
+                thresholdStatsMemo.stats = computed
+                thresholdStatsCache = (key: key, stats: computed)
             }
         }
     }
@@ -258,7 +380,7 @@ struct AnalysisToolsView: View {
                 }
                 return
             }
-            refreshRawThresholdStatsIfNeeded()
+            refreshThresholdStatsIfNeeded()
             if model.lastParticleSummary != nil && lastCountedParticleSignature.isEmpty {
                 lastCountedParticleSignature = currentParticleInputSignature
             }
@@ -271,8 +393,8 @@ struct AnalysisToolsView: View {
         .onDisappear {
             liveCountTask?.cancel()
             liveCountTask = nil
-            rawStatsTask?.cancel()
-            rawStatsTask = nil
+            thresholdStatsTask?.cancel()
+            thresholdStatsTask = nil
             isCountingParticles = false
             isComputingColoc = false
             suspendedThresholdForTab = false
@@ -345,8 +467,8 @@ struct AnalysisToolsView: View {
                 if isLabelMaskBundle {
                     liveCountTask?.cancel()
                     liveCountTask = nil
-                    rawStatsTask?.cancel()
-                    rawStatsTask = nil
+                    thresholdStatsTask?.cancel()
+                    thresholdStatsTask = nil
                     isCountingParticles = false
                     isComputingColoc = false
                     suspendedThresholdForTab = false
@@ -359,7 +481,7 @@ struct AnalysisToolsView: View {
                 initializeSmartDefaults()
                 reconcileChannelIndices()
                 reconcileScopedROI()
-                refreshRawThresholdStatsIfNeeded()
+                refreshThresholdStatsIfNeeded()
                 if activeScopePixelCount > Self.liveCountPixelLimit {
                     liveAutoCount = false
                 }
@@ -381,7 +503,7 @@ struct AnalysisToolsView: View {
                 refreshAfterDataChange()
             }
             .onChange(of: model.showRaw) { _, _ in
-                refreshRawThresholdStatsIfNeeded()
+                refreshThresholdStatsIfNeeded()
                 refreshAfterDataChange()
             }
             .onChange(of: model.compareGeneration) { _, _ in
@@ -392,7 +514,7 @@ struct AnalysisToolsView: View {
             }
             .onChange(of: model.thresholdChannelIndex) { _, _ in
                 invalidateThresholdCache()
-                refreshRawThresholdStatsIfNeeded()
+                refreshThresholdStatsIfNeeded()
                 if model.analysisStudioTab == .threshold {
                     scheduleLiveParticleCount(immediate: true)
                 }
@@ -439,11 +561,14 @@ struct AnalysisToolsView: View {
                 lastCommittedColocManualThresholds = nil
                 manualThreshAText = ""
                 manualThreshBText = ""
+                thresholdStatsCache = nil
+                thresholdStatsMemo.key = nil
+                thresholdStatsMemo.stats = nil
+                thresholdStatsTask?.cancel()
+                thresholdStatsTask = nil
                 if isLabelMaskBundle {
                     liveCountTask?.cancel()
                     liveCountTask = nil
-                    rawStatsTask?.cancel()
-                    rawStatsTask = nil
                     isCountingParticles = false
                     isComputingColoc = false
                     if model.thresholdEnabled {
@@ -452,16 +577,21 @@ struct AnalysisToolsView: View {
                     }
                     return
                 }
+                refreshThresholdStatsIfNeeded()
                 if !model.isLoading && model.analysisStudioTab == .colocalization {
                     initializeSmartDefaults()
                     recomputeColocalization()
                 }
+            }
+            .onChange(of: model.textureGeneration) { _, _ in
+                refreshThresholdStatsIfNeeded()
             }
     }
 
     private func refreshAfterDataChange() {
         invalidateThresholdCache()
         guard !isLabelMaskBundle else { return }
+        refreshThresholdStatsIfNeeded()
         if model.analysisStudioTab == .colocalization {
             recomputeColocalization()
         } else if model.analysisStudioTab == .threshold {
@@ -1190,12 +1320,16 @@ struct AnalysisToolsView: View {
     private func thresholdRangeCard(activeCh: LoadedChannel?, cov: (foreground: Int, total: Int, percent: Double)) -> some View {
         let displayStats = activeThresholdStats(for: activeCh)
         let showingRawHistogram = model.showRaw && activeCh?.rawPlane != nil
-        let histDomainMin: UInt16 = thresholdFullDomain ? 0 : (displayStats?.adaptiveDomainMin ?? 0)
-        let histDomainMax: UInt16 = thresholdFullDomain
-            ? UInt16.max
-            : UInt16(min(Int(UInt16.max), max(Int(displayStats?.adaptiveDomainMax ?? UInt16.max), Int(histDomainMin) + 1)))
+        let domain = activeThresholdDomain(for: displayStats)
+        let histDomainMin: UInt16 = domain.lo
+        let histDomainMax: UInt16 = domain.hi
         let sliderMin = Double(histDomainMin)
         let sliderMax = Double(max(Int(histDomainMax), Int(histDomainMin) + 1))
+        let isNoUpperCut: Bool = (model.thresholdUpper == UInt16.max)
+            || (!thresholdFullDomain
+                && displayStats != nil
+                && model.thresholdUpper >= histDomainMax
+                && model.thresholdUpper >= (displayStats?.maxValue ?? UInt16.max))
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
@@ -1225,15 +1359,17 @@ struct AnalysisToolsView: View {
 
             if let stats = displayStats {
                 HStack(spacing: 6) {
-                    if model.analysisScope != .fullImage {
+                    if model.resolvedAnalysisROI != nil {
                         HStack(spacing: 4) {
-                            Image(systemName: "info.circle")
+                            Image(systemName: "viewfinder")
                                 .font(.system(size: 10))
-                            Text("Full-image histogram")
+                            Text(verbatim: "\(model.analysisScopeDisplayLabel) histogram")
                                 .font(.system(size: 10, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
-                        .foregroundStyle(Darkroom.tertiary)
-                        .help("Histogram displays full-image intensity distribution while area coverage and object counts use the active ROI/Crop scope")
+                        .foregroundStyle(WorkbenchPalette.emerald)
+                        .help("Histogram distribution, auto-thresholds, area coverage, and object counts all evaluate the active \(model.analysisScopeDisplayLabel) pixel population")
                     }
                     Spacer(minLength: 4)
                     DarkroomSegmentedSwitch(
@@ -1247,6 +1383,8 @@ struct AnalysisToolsView: View {
 
                 ThresholdHistogramView(
                     stats: stats,
+                    domainLo: histDomainMin,
+                    domainHi: histDomainMax,
                     lower: model.thresholdLower,
                     upper: model.thresholdUpper,
                     overlayMode: model.thresholdOverlayMode,
@@ -1302,36 +1440,42 @@ struct AnalysisToolsView: View {
             }
 
             // Upper slider + exact uint16 numeric field (unified domain with histogram & Lower slider)
-            HStack(spacing: 8) {
-                Text("Upper")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Darkroom.secondary)
-                    .frame(width: 42, alignment: .leading)
-                Slider(value: Binding(
-                    get: { min(max(Double(model.thresholdUpper), sliderMin), sliderMax) },
-                    set: {
-                        let hi = UInt16(clamping: Int($0.rounded()))
-                        model.setManualThreshold(lower: min(hi, model.thresholdLower), upper: hi)
-                    }
-                ), in: sliderMin...sliderMax)
-                .controlSize(.mini)
-                TextField("65535", text: $upperText)
-                    .font(Darkroom.mono)
-                    .foregroundStyle(Darkroom.text)
-                    .multilineTextAlignment(.trailing)
-                    .darkroomField(height: 24)
-                    .frame(width: 68)
-                    .focused($focusedField, equals: .thresholdUpper)
-                    .onSubmit {
-                        commitUpperField()
-                        focusedField = nil
-                        NSApp.keyWindow?.makeFirstResponder(nil)
-                    }
-                    .onExitCommand {
-                        syncThresholdTextFields()
-                        focusedField = nil
-                        NSApp.keyWindow?.makeFirstResponder(nil)
-                    }
+            VStack(alignment: .trailing, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text("Upper")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Darkroom.secondary)
+                        .frame(width: 42, alignment: .leading)
+                    Slider(value: Binding(
+                        get: { min(max(Double(model.thresholdUpper), sliderMin), sliderMax) },
+                        set: {
+                            let rounded = Int($0.rounded())
+                            if Int(model.thresholdUpper) == rounded { return }
+                            let hi: UInt16 = (!thresholdFullDomain && histDomainMax < UInt16.max && rounded >= Int(histDomainMax))
+                                ? UInt16.max
+                                : UInt16(clamping: rounded)
+                            model.setManualThreshold(lower: min(hi, model.thresholdLower), upper: hi)
+                        }
+                    ), in: sliderMin...sliderMax)
+                    .controlSize(.mini)
+                    TextField("65535", text: $upperText)
+                        .font(Darkroom.mono)
+                        .foregroundStyle(Darkroom.text)
+                        .multilineTextAlignment(.trailing)
+                        .darkroomField(height: 24)
+                        .frame(width: 68)
+                        .focused($focusedField, equals: .thresholdUpper)
+                        .onSubmit {
+                            commitUpperField()
+                            focusedField = nil
+                            NSApp.keyWindow?.makeFirstResponder(nil)
+                        }
+                        .onExitCommand {
+                            syncThresholdTextFields()
+                            focusedField = nil
+                            NSApp.keyWindow?.makeFirstResponder(nil)
+                        }
+                }
             }
 
             HStack(spacing: 6) {
@@ -1341,7 +1485,21 @@ struct AnalysisToolsView: View {
                 Text(verbatim: "· \(Fmt.grouped(cov.foreground)) / \(Fmt.grouped(cov.total)) px")
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Darkroom.tertiary)
-                Spacer()
+                Spacer(minLength: 4)
+                if isNoUpperCut && (focusedField != .thresholdUpper || !thresholdFullDomain) {
+                    Text("No upper cut")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Darkroom.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule().fill(Color.white.opacity(0.06))
+                        )
+                        .fixedSize()
+                        .help(model.thresholdUpper == UInt16.max
+                              ? "Upper threshold is open (65,535) — all pixels ≥ Lower are included"
+                              : "Upper threshold (\(Fmt.grouped(model.thresholdUpper))) covers the maximum intensity in the active scope")
+                }
             }
         }
         .padding(11)
@@ -1367,12 +1525,52 @@ struct AnalysisToolsView: View {
                     Text("Min px")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Darkroom.secondary)
-                    Stepper(value: $minParticleAreaPx, in: 1...50_000, step: 2) {
+                    HStack(spacing: 0) {
+                        Button {
+                            minParticleAreaPx = max(1, minParticleAreaPx - 2)
+                        } label: {
+                            Image(systemName: "minus")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                        .disabled(minParticleAreaPx <= 1)
+                        .accessibilityLabel("Decrease minimum particle area")
+
+                        Rectangle()
+                            .fill(Darkroom.hairline)
+                            .frame(width: 1, height: 14)
+
                         Text(verbatim: "\(minParticleAreaPx)")
                             .font(Darkroom.mono)
                             .monospacedDigit()
-                            .frame(minWidth: 34, alignment: .trailing)
+                            .foregroundStyle(Darkroom.text)
+                            .frame(minWidth: 34, alignment: .center)
+                            .padding(.horizontal, 4)
+
+                        Rectangle()
+                            .fill(Darkroom.hairline)
+                            .frame(width: 1, height: 14)
+
+                        Button {
+                            minParticleAreaPx = min(50_000, minParticleAreaPx + 2)
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .buttonStyle(DarkroomButtonStyle(compact: true, ghost: true))
+                        .disabled(minParticleAreaPx >= 50_000)
+                        .accessibilityLabel("Increase minimum particle area")
                     }
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                            .fill(Darkroom.well)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DarkroomMetrics.radiusControl)
+                            .strokeBorder(Darkroom.hairline, lineWidth: 1)
+                    )
                     .onChange(of: minParticleAreaPx) { _, _ in
                         scheduleLiveParticleCount(immediate: false)
                     }
@@ -2516,6 +2714,8 @@ struct AnalysisToolsView: View {
 
 private struct ThresholdHistogramView: View {
     let stats: ChannelStats
+    let domainLo: UInt16
+    let domainHi: UInt16
     let lower: UInt16
     let upper: UInt16
     let overlayMode: Int
@@ -2523,20 +2723,15 @@ private struct ThresholdHistogramView: View {
     let onDragRange: (UInt16, UInt16) -> Void
     @ViewState private var draggingLower: Bool? = nil
     @ViewState private var hoverX: CGFloat? = nil
-    @ViewState private var dragDomHi: Double? = nil
 
     var body: some View {
-        let domLo = useFullDomain ? 0.0 : Double(stats.adaptiveDomainMin)
+        let domLo = Double(domainLo)
+        let domHi = Double(max(Int(domainHi), Int(domainLo) + 1))
         let adaptiveHi = Double(max(Int(stats.adaptiveDomainMax), Int(stats.adaptiveDomainMin) + 1))
-        let baseDomHi: Double = {
-            if useFullDomain { return 65535.0 }
-            let upperCeiling = upper < UInt16.max ? Double(upper) : adaptiveHi
-            return max(adaptiveHi, max(Double(lower) + 1.0, upperCeiling))
-        }()
-        let domHi = useFullDomain ? 65535.0 : (dragDomHi ?? baseDomHi)
         let bins = useFullDomain ? stats.displayBins : stats.adaptiveBins
         let linBins = useFullDomain ? stats.displayLinearBins : stats.adaptiveLinearBins
         let isOverUnder = (overlayMode == 1)
+        let isOpenUpperInDataMode = !useFullDomain && upper == UInt16.max && domainHi < UInt16.max
         let underBlue = Color(red: 0.14, green: 0.44, blue: 1.0)
         let overRed = Color(red: 1.0, green: 0.22, blue: 0.18)
         let accent: Color = overlayMode == 2
@@ -2546,7 +2741,7 @@ private struct ThresholdHistogramView: View {
         let hiColor = isOverUnder ? overRed : Color.white.opacity(0.85)
 
         GeometryReader { geo in
-            let w = max(1, geo.size.width)
+            let w = max(CGFloat(1), geo.size.width)
             let loFrac = min(1.0, max(0.0, (Double(lower) - domLo) / (domHi - domLo)))
             let hiFrac = min(1.0, max(0.0, (Double(upper) - domLo) / (domHi - domLo)))
             let xLo = CGFloat(loFrac) * w
@@ -2564,9 +2759,9 @@ private struct ThresholdHistogramView: View {
                     let span = max(1.0, domHi - domLo)
                     let x0 = CGFloat((binLo - domLo) / span) * size.width
                     let x1 = CGFloat((binHi - domLo) / span) * size.width
-                    let bw = max(0.5, (x1 - x0) / CGFloat(n))
+                    let bw = max(CGFloat(0.5), (x1 - x0) / CGFloat(n))
                     let topReserve: CGFloat = 16
-                    let barMaxH = max(8, size.height - topReserve)
+                    let barMaxH = max(CGFloat(8), size.height - topReserve)
 
                     // Region shading matched 1:1 to MetalCompositorView (Over/Under: < xLo blue, > xHi red; Fill/Outline: inside accented)
                     if isOverUnder {
@@ -2619,7 +2814,7 @@ private struct ThresholdHistogramView: View {
                         ctx.stroke(hLine, with: .color(Color.white.opacity(0.35)),
                                    style: StrokeStyle(lineWidth: 1.0, dash: [3, 2]))
 
-                        let hoverVal = UInt16(clamping: Int((domLo + Double(hx / max(1, size.width)) * (domHi - domLo)).rounded()))
+                        let hoverVal = UInt16(clamping: Int((domLo + Double(hx / max(CGFloat(1), size.width)) * (domHi - domLo)).rounded()))
                         let label = ctx.resolve(
                             Text(verbatim: "I \(Fmt.grouped(hoverVal))")
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -2629,7 +2824,7 @@ private struct ThresholdHistogramView: View {
                         let pw = ls.width + 10
                         let ph = ls.height + 4
                         let placeLeft = hx > size.width * 0.55
-                        let px = placeLeft ? 6 : max(6, size.width - pw - 6)
+                        let px: CGFloat = placeLeft ? 6 : max(CGFloat(6), size.width - pw - 6)
                         let py: CGFloat = 18
                         let pillRect = CGRect(x: px, y: py, width: pw, height: ph)
                         let pillPath = Path(roundedRect: pillRect, cornerRadius: 4)
@@ -2646,35 +2841,43 @@ private struct ThresholdHistogramView: View {
                     var hiLine = Path()
                     hiLine.move(to: CGPoint(x: xHi, y: 0))
                     hiLine.addLine(to: CGPoint(x: xHi, y: size.height))
-                    ctx.stroke(hiLine, with: .color(hiColor), lineWidth: 1.5)
+                    if isOpenUpperInDataMode {
+                        ctx.stroke(
+                            hiLine,
+                            with: .color(hiColor.opacity(0.55)),
+                            style: StrokeStyle(lineWidth: 1.5, dash: [3, 3])
+                        )
+                    } else {
+                        ctx.stroke(hiLine, with: .color(hiColor), lineWidth: 1.5)
+                    }
 
                     // Top handle grips + non-colliding L / U micro-labels (10 pt)
-                    let loGripX = max(1, min(size.width - 9, xLo - 4))
-                    let hiGripX = max(1, min(size.width - 9, xHi - 4))
+                    let loGripX = max(CGFloat(1), min(size.width - 9, xLo - 4))
+                    let hiGripX = max(CGFloat(1), min(size.width - 9, xHi - 4))
                     let loGrip = CGRect(x: loGripX, y: 2, width: 8, height: 10)
                     ctx.fill(Path(roundedRect: loGrip, cornerRadius: 2), with: .color(loColor))
                     let hiGrip = CGRect(x: hiGripX, y: 2, width: 8, height: 10)
-                    ctx.fill(Path(roundedRect: hiGrip, cornerRadius: 2), with: .color(hiColor))
+                    ctx.fill(Path(roundedRect: hiGrip, cornerRadius: 2), with: .color(isOpenUpperInDataMode ? hiColor.opacity(0.60) : hiColor))
 
                     var labelLX: CGFloat
                     var labelUX: CGFloat
                     let minSep: CGFloat = 16
                     if xHi - xLo >= 36 {
                         labelLX = min(size.width - 14, max(loGrip.maxX + 6, xLo + 12))
-                        labelUX = max(14, min(hiGrip.minX - 6, xHi - 12))
+                        labelUX = max(CGFloat(14), min(hiGrip.minX - 6, xHi - 12))
                     } else if xLo > 24 && xHi < size.width - 24 {
                         labelLX = loGrip.minX - 6
                         labelUX = hiGrip.maxX + 6
                     } else if xLo <= 24 {
-                        labelLX = max(14, loGrip.maxX + 6)
+                        labelLX = max(CGFloat(14), loGrip.maxX + 6)
                         labelUX = min(size.width - 10, labelLX + minSep)
                     } else {
                         labelUX = min(size.width - 14, hiGrip.minX - 6)
-                        labelLX = max(10, labelUX - minSep)
+                        labelLX = max(CGFloat(10), labelUX - minSep)
                     }
                     if labelUX - labelLX < minSep {
                         let mid = (labelLX + labelUX) * 0.5
-                        labelLX = max(10, min(size.width - 10 - minSep, mid - minSep * 0.5))
+                        labelLX = max(CGFloat(10), min(size.width - 10 - minSep, mid - minSep * 0.5))
                         labelUX = min(size.width - 10, labelLX + minSep)
                     }
                     ctx.draw(
@@ -2694,24 +2897,19 @@ private struct ThresholdHistogramView: View {
             .onContinuousHover { phase in
                 switch phase {
                 case .active(let pt):
-                    hoverX = min(max(0, pt.x), w)
+                    hoverX = min(max(CGFloat(0), pt.x), w)
                 case .ended:
                     hoverX = nil
                 }
             }
             .onDisappear {
                 draggingLower = nil
-                dragDomHi = nil
                 hoverX = nil
             }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { val in
-                        var curDomHi = useFullDomain ? 65535.0 : (dragDomHi ?? domHi)
-                        if !useFullDomain && dragDomHi == nil {
-                            dragDomHi = curDomHi
-                        }
-                        let x = min(max(0, val.location.x), w)
+                        let x = min(max(CGFloat(0), val.location.x), w)
                         if draggingLower == nil {
                             let distLo = abs(x - xLo)
                             let distHi = abs(x - xHi)
@@ -2719,21 +2917,18 @@ private struct ThresholdHistogramView: View {
                                 || (distHi <= 6 && distHi <= distLo)
                             draggingLower = !grabUpper
                         }
-                        if !useFullDomain, draggingLower == false, val.location.x > w * 0.98, curDomHi < 65535.0 {
-                            let span = max(1.0, curDomHi - domLo)
-                            curDomHi = min(65535.0, curDomHi + max(span * 0.05, 1.0))
-                            dragDomHi = curDomHi
-                        }
-                        let rawVal = UInt16(clamping: Int((domLo + Double(x / w) * (curDomHi - domLo)).rounded()))
+                        let rawVal = UInt16(clamping: Int((domLo + Double(x / w) * (domHi - domLo)).rounded()))
                         if draggingLower == true {
                             onDragRange(min(rawVal, upper), upper)
                         } else {
-                            onDragRange(lower, max(rawVal, lower))
+                            let nextHi: UInt16 = (!useFullDomain && domainHi < UInt16.max && x >= w - 1.5)
+                                ? UInt16.max
+                                : max(rawVal, lower)
+                            onDragRange(lower, max(nextHi, lower))
                         }
                     }
                     .onEnded { _ in
                         draggingLower = nil
-                        dragDomHi = nil
                     }
             )
         }
@@ -3851,12 +4046,22 @@ private struct BatchQCConditionsPane: View {
             userSelectedScope = false
             userSelectedStatUnit = false
             statUnit = .biologicalReplicate
+            model.lastBatchQCUnassignedFOVCount = 0
+            model.lastBatchQCWellOnlyWarning = false
             model.reloadFolderTriage()
             initializeSmartScopeIfNeeded()
         }
         .onChange(of: model.folderTriageManifest) { _, _ in
             if scanResult == nil && !isScanning && !userSelectedScope {
                 initializeSmartScopeIfNeeded()
+            }
+            if scanResult != nil {
+                syncBatchQCQualityWarnings(for: liveResult)
+            }
+        }
+        .onChange(of: scope) { _, _ in
+            if scanResult != nil {
+                syncBatchQCQualityWarnings(for: liveResult)
             }
         }
     }
@@ -5335,6 +5540,7 @@ private struct BatchQCConditionsPane: View {
             if let first = result.records.first, selectedFOVKey == nil {
                 selectedFOVKey = first.uniqueKey
             }
+            syncBatchQCQualityWarnings(for: liveResult ?? result)
             model.flashStatus("Batch QC scanned \(result.records.count) FOV\(result.records.count == 1 ? "" : "s")")
         }
     }
@@ -5431,12 +5637,92 @@ private struct BatchQCConditionsPane: View {
         }
     }
 
+    /// Computes live unassigned-FOV count and well-only replicate independence warning matching
+    /// `BatchQCEngine.summarizeByCondition` / `wellLevelIndependenceWarning` replicate hierarchy rules.
+    private static func computeReplicateQualityMetrics(
+        for records: [BatchFOVRecord]
+    ) -> (unassignedCount: Int, wellOnlyWarning: Bool) {
+        guard !records.isEmpty else { return (0, false) }
+
+        var unassigned = 0
+        var repsByCondition: [String: Set<String>] = [:]
+        for rec in records {
+            let condKey = rec.condition.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cond = condKey.isEmpty ? "Default" : condKey
+            let trimmedRep = rec.replicate?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let rep = trimmedRep, !rep.isEmpty {
+                repsByCondition[cond, default: []].insert(rep)
+            } else {
+                unassigned += 1
+            }
+        }
+
+        func isWellCodeToken(_ token: String) -> Bool {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            let upper = trimmed.uppercased()
+            let code: Substring
+            if upper.hasPrefix("WELL ") {
+                code = upper.dropFirst(5).trimmingCharacters(in: .whitespaces)[...]
+            } else if upper.hasPrefix("WELL_") || upper.hasPrefix("WELL-") {
+                code = upper.dropFirst(5)
+            } else {
+                code = upper[...]
+            }
+            guard code.count >= 2, code.count <= 3,
+                  let row = code.first, ("A"..."H").contains(row) else {
+                return false
+            }
+            guard let col = Int(code.dropFirst()), (1...12).contains(col) else {
+                return false
+            }
+            return true
+        }
+
+        func usesAmbiguousWellReplicates(_ labels: Set<String>) -> Bool {
+            guard labels.count >= 2 else { return false }
+            var sawWellLabel = false
+            var parentBuckets = Set<String>()
+            for label in labels {
+                let parts = label.components(separatedBy: "·")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if parts.count == 1, isWellCodeToken(parts[0]) {
+                    return true
+                }
+                if parts.count >= 2, let last = parts.last, isWellCodeToken(last) {
+                    sawWellLabel = true
+                    let parent = parts.dropLast().joined(separator: " · ").lowercased()
+                    parentBuckets.insert(parent)
+                } else {
+                    parentBuckets.insert(label.lowercased())
+                }
+            }
+            return sawWellLabel && parentBuckets.count < labels.count
+        }
+
+        let wellWarning = repsByCondition.values.contains(where: usesAmbiguousWellReplicates)
+        return (unassigned, wellWarning)
+    }
+
+    private func syncBatchQCQualityWarnings(for result: BatchQCResult?) {
+        let metrics = Self.computeReplicateQualityMetrics(for: result?.records ?? [])
+        if model.lastBatchQCUnassignedFOVCount != metrics.unassignedCount {
+            model.lastBatchQCUnassignedFOVCount = metrics.unassignedCount
+        }
+        if model.lastBatchQCWellOnlyWarning != metrics.wellOnlyWarning {
+            model.lastBatchQCWellOnlyWarning = metrics.wellOnlyWarning
+        }
+    }
+
     private func reassignCondition(_ newCondition: String?, for url: URL) {
         let cleaned = newCondition?.trimmingCharacters(in: .whitespacesAndNewlines)
         let stored = (cleaned?.isEmpty == false) ? cleaned : nil
         let label = displayLabel(for: url, in: scanResult?.records)
         updateBatchTriageEntry(for: url) { entry in
             entry.condition = stored
+        }
+        if scanResult != nil {
+            syncBatchQCQualityWarnings(for: liveResult)
         }
         if let stored {
             model.flashStatus("\(label) → “\(stored)”")
@@ -5451,6 +5737,9 @@ private struct BatchQCConditionsPane: View {
         let label = displayLabel(for: url, in: scanResult?.records)
         updateBatchTriageEntry(for: url) { entry in
             entry.replicate = stored
+        }
+        if scanResult != nil {
+            syncBatchQCQualityWarnings(for: liveResult)
         }
         if let stored {
             model.flashStatus("\(label) → replicate “\(stored)”")
